@@ -15,7 +15,7 @@ rebase, and compaction, segment drops and channel switches reset the cache with 
 
 | Item | Value |
 | --- | --- |
-| Current version | `0.5.1` (protocol spec v1.5.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
+| Current version | `0.5.2` (protocol spec v1.5.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | Host | DeepSeek Harness ≥ `0.2.2-rc.1` (type anchor; runtime tested on rc.3) |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
@@ -85,7 +85,7 @@ via the host, covers only that one execution).
 **Context governance** (shared by both channels — the main increment over plain host PTC):
 handle-based observation (large results return a handle + summary; `tf-peek` fetches on demand),
 span-ledger dedup, line-anchor indexes, deterministic compaction, effect elision, planned rebases,
-and a byte-level prefix assertion. Since 0.5.1, budget-triggered compaction drops **only the oldest
+and a byte-level prefix assertion. Since 0.5.2, budget-triggered compaction drops **only the oldest
 blocks needed to return to the low-water mark**, instead of discarding every compactable block,
 which reduces cold-request frequency and repeated cacheWrite. A non-monotonic prefix is **accepted
 pre-send as a cache reset point**: the same request goes out as-is (0 extra requests / 0 injected

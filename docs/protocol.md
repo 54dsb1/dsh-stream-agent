@@ -13,7 +13,7 @@
 | 命令 | 属性 | 语义 | 结果处理 |
 |---|---|---|---|
 | `tf-write` | `path`、`content`/`patch` | 写或改文件 | 成功只记 ledger，**绝不注入** |
-| `tf-read` | `path`，可选 `offset`/`limit`（1 基行号） | 读文件 | 读**外部文件**完整反馈一次（≤8000 字符，超限留头尾）；读**本任务 `tf-write` 写过的路径**默认同样全文注入（0.5.1 起，对齐上游 `max_content_chars=0`）；装配 `selfReadFeedback: 'receipt'` 则回退为只注入回执（`[tf-stream:receipt]`，行数 + sha256 指纹，0.2.0 O7）；补充走 `tf-peek` |
+| `tf-read` | `path`，可选 `offset`/`limit`（1 基行号） | 读文件 | 读**外部文件**完整反馈一次（≤8000 字符，超限留头尾）；读**本任务 `tf-write` 写过的路径**默认同样全文注入（0.5.2 起，对齐上游 `max_content_chars=0`）；装配 `selfReadFeedback: 'receipt'` 则回退为只注入回执（`[tf-stream:receipt]`，行数 + sha256 指纹，0.2.0 O7）；补充走 `tf-peek` |
 | `tf-edit`（0.3.0 F1） | `path`，可选 `replace_all`；body = `<<<<<<< OLD` / 原文 / `=======` / 新文 / `>>>>>>> NEW` 标记块 | 精确替换（映射宿主 `edit`；不做模糊匹配，匹配失败结构化报错，绝不静默改全文） | 成功只记 ledger；失败注结构化原因 |
 | `tf-append`（0.3.0 F1） | `path`，可选 `anchor`（锚点原文）；body = 追加正文 | 只追加不改既有内容：有 anchor = 锚点后插入（映射宿主 `edit`）；无 anchor = EOF 追加（映射宿主 `apply_patch` 的 `*** End of File` 锚） | 成功只记 ledger |
 | `tf-grep`（0.3.0 F2） | `pattern`，可选 `path`/`include` | 内容搜索（映射宿主 fs-search `grep`），只回匹配行（自带行号、按文件分组） | 首次/变化完整注入；超限句柄化 |
@@ -42,19 +42,19 @@ tf-call 是通用调用通道（G2：命令表净增 1，上限 14）：对等�
 | **过早 final 检测** | final 带未满足依赖或未完成命令时，注入引导让模型重发 | 提前收工 |
 | **错误取因** | 逐层解包 `ToolBatchExecutionError.cause` | 失败 detail 不可定位 |
 | **tf-code 隔离执行（0.2.0；0.3.0 收口）** | 程序体闭合即派发到宿主 PTC runtime（resolve→run）；返回值无损 JSON 句柄化，中间结果不进上下文；绑定失败对齐 ToolCallError 语义。0.3.0：回合 signal 直通（K4）、cwd 透传与沙箱事实逐次记账（K2）、八类失败 kind + 可重试结论（K3）、三项配额硬限制（K5）、默认关闭显式开启（K1） | 重型数据加工只回结论不回过程；取消/超限/沙箱拒绝都有具名失败与账本记录 |
-| **自写回验（O7）** | `tf-read` 命中本任务 `tf-write` 已写过的路径（分隔符规范化后比对）：0.5.1 起默认回灌全文（`selfReadFeedback: 'full'`，对齐上游 `max_content_chars=0`）；`selfReadFeedback: 'receipt'` 为 0.4.x 回退点，命中时注入 `[tf-stream:receipt]`（行数 + sha256） | 写批任务"写 → 读回验"循环：默认让模型看见自己写的原文，需省 token 时切回回执 |
+| **自写回验（O7）** | `tf-read` 命中本任务 `tf-write` 已写过的路径（分隔符规范化后比对）：0.5.2 起默认回灌全文（`selfReadFeedback: 'full'`，对齐上游 `max_content_chars=0`）；`selfReadFeedback: 'receipt'` 为 0.4.x 回退点，命中时注入 `[tf-stream:receipt]`（行数 + sha256） | 写批任务"写 → 读回验"循环：默认让模型看见自己写的原文，需省 token 时切回回执 |
 | **code 结果可见性（F3，0.3.0）** | 仅 tf-code 显式开启时：首成功/变化值 ≤4000 字符完整注入（省一次 tf-peek 往返），超限骨架 + 句柄 | 值可见 ≥95% 而 peek ≤10%；不恢复全量回灌 |
 | **原生通道上限（F4，0.3.0）** | 仅声明 `nativeToolSchemas` 时：原生 tool_call 结果单块 >6000 字符 → 骨架 + 句柄（obs 登记，可 tf-peek） | 原生通道不成为全量回灌后门 |
 | **计划与验收（F5，0.3.0）** | 计划状态在驱动器侧，请求只注差分（新计划全量一次，此后只注变化）；`accepts` 命令回执是唯一验证来源，模型自述不算；有未验证验收项时 tf-final 判过早 | 复合任务"声称完成但无回执"被结构性拦截 |
 | **恢复意图（F6，0.3.0）** | 变更类命令派发前意图 fsync 落盘、落定即回执；resume 发现"有意图无回执"→ 停机核对（零注入，不自动重放）；`dsh-stream-agent intents` 核对/--ack 闭合 | 强杀后写入状态三态可判定；不重放、不重复写 |
-| **段边界（F7，0.3.0，ADR-001）** | 追加区超 `segmentMaxChars`（0.5.1 起未设 = 不切段；显式设置后在新回合开始处整块丢弃旧段，原文句柄化可回取） | 长会话体积有界；边界只落完整回合，显式记录缓存重置点；前缀违约默认接受继续，仅 `prefixPolicy: 'fail'` 保留 fail-closed |
+| **段边界（F7，0.3.0，ADR-001）** | 追加区超 `segmentMaxChars`（0.5.2 起未设 = 不切段；显式设置后在新回合开始处整块丢弃旧段，原文句柄化可回取） | 长会话体积有界；边界只落完整回合，显式记录缓存重置点；前缀违约默认接受继续，仅 `prefixPolicy: 'fail'` 保留 fail-closed |
 
 ## 上下文装配
 
 一次请求的 messages 分三段：**稳定前缀**（系统提示 + 任务 + 冻结的动态段）→ **追加区**（持久历史与观测）→ **易变尾**（本轮新增内容）。装配规则：
 
 - **默认只追加，不改写**。只有显式计划性换基（确定性压缩、段边界、通道切换）可以改写追加区；换基必须记账并向模型注入 `[tf-stream:context-rebased]`。
-- **压缩保留低水位**。0.5.1 起，`maxInputTokens` 触顶后只丢弃回到 `shouldCompact().targetTokens` 所需的最少旧块，不再一次丢光全部可压缩历史，以减少冷请求与重复 cacheWrite。
+- **压缩保留低水位**。0.5.2 起，`maxInputTokens` 触顶后只丢弃回到 `shouldCompact().targetTokens` 所需的最少旧块，不再一次丢光全部可压缩历史，以减少冷请求与重复 cacheWrite。
 - **O3 目录差分**：句柄目录不整段重注，只注自上次请求以来的增量（added / changed / stale 三列）。
 - **O4 动态冻结**：时间戳、目录快照等逐请求变化的内容一律移到易变尾，稳定前缀里不允许出现。
 - **O6 前提断言**：每次发请求前对上一请求承诺前缀做逐字节断言。违约默认接受为缓存重置点并照常发送同一份请求；仅显式 `prefixPolicy: 'fail'` 拒绝发送（fail-closed）。

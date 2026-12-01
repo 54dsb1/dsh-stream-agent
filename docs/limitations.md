@@ -16,7 +16,7 @@
 - **取证**：`src/entry/loop.ts` 的 `#writtenPaths` 与 `#buildInjections` receipt 分支；
   `test/fix-limits.test.ts` R1–R3。
 - **余留**：真连收益需重跑两臂评测确认（本仓库 eval 数据是 0.1.0 口径）。
-- **0.5.1 回摆（如实记录）**：`selfReadFeedback` 默认已由 `receipt` 改为 `full`——自写路径同样全文
+- **0.5.2 回摆（如实记录）**：`selfReadFeedback` 默认已由 `receipt` 改为 `full`——自写路径同样全文
   回灌，本条的"只注入回执"不再是默认行为，`selfReadFeedback: 'receipt'` 才是回退点。理由是上游
   `max_content_chars=0`（观测全文可见）与"模型看不见自己写的原文就再读一遍"的实测代价；
   取证改用 `test/fix-limits.test.ts` R1（`receipt` 回退点）/ R2（默认 `full`）与
@@ -309,7 +309,7 @@
 - **limits 立即对当前会话生效**（`setLimits` / `setLimitsFor`）；显式 `0` 表示不限制。
 - **开关（fold/final/raw）在下一次创建 agent 时生效**——它们进稳定前缀/观测管线，
   构造期冻结，会话内不突变。
-- 0.5.1 已移除行为预设入口；旧 `control.json` 的 `preset` 标记只告警并忽略，不再整组覆盖 limits。
+- 0.5.2 已移除行为预设入口；旧 `control.json` 的 `preset` 标记只告警并忽略，不再整组覆盖 limits。
 
 ### 24. 上下文"完全不处理"（contextRaw）的精确语义
 
