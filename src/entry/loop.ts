@@ -29,7 +29,7 @@ import { TfStreamParser, splitEditBody } from '../kernel/parser.ts';
 import type { TfCommand, ParserEvent } from '../kernel/parser.ts';
 import { ContextRenderer, assertRequestPrefix, PrefixBrokenError, renderHash, contextRebasedLine } from '../kernel/render.ts';
 import type { RenderMessage, RequestBaseline } from '../kernel/render.ts';
-import { ObservationLedger, renderReadIndex, isBindingStale, queryCandidates as queryCandidateLines, staleLine } from '../kernel/obs.ts';
+import { ObservationLedger, classifyTool, renderReadIndex, isBindingStale, queryCandidates as queryCandidateLines, staleLine } from '../kernel/obs.ts';
 import type { ObservationResult, FileBinding } from '../kernel/obs.ts';
 import { checkFinalSummary } from '../kernel/final.ts';
 import { MAX_DECLARED_TOOLS, budgetContributions, budgetRefusal, projectAssembly } from '../kernel/assembly.ts';
@@ -277,11 +277,10 @@ export const DEFAULT_TOOL_MAPPING: ToolMapping = {
         return { name: 'glob', arguments: args };
       }
       case 'tf-bash':
-        // DSH Windows 宿主的 shell 工具是 pwsh（dsh-tool-pwsh：command 与 description 双必填，
-        // lib/index.js:249-250 实证）——v0.1.0 映射到不存在的 'bash'，真连 R3/R4/C1 的
-        // "unknown tool bash" 即此缺陷（2026-11-15 修复）。
+        // shell 工具随宿主平台变化：Windows 为 pwsh，POSIX/Linux 为 bash；两者都要求
+        // command + description。只按进程平台选择，不向模型暴露平台特定工具名。
         return {
-          name: 'pwsh',
+          name: process.platform === 'win32' ? 'pwsh' : 'bash',
           arguments: {
             command: cmd.attrs['cmd'] ?? '',
             description: `tf-bash: ${(cmd.attrs['cmd'] ?? '').slice(0, 80)}`,
@@ -505,8 +504,8 @@ export interface StreamDriverConfig {
   enablePlan?: boolean;
   /** 0.5.1（1.1，0.4.x 回退开关）：true = 旧行为——标准通道流末无 tf-final 一律 nudge
    *  （"回合必须以 tf-final 收尾"）；false（默认）= 无验收项且本回合有生产性产出时，
-   *  流末正文即交付（同轮收束，0 额外请求）。设 true 可逐字节回到 0.4.x 收束语义。 */
-  requireFinal?: boolean;
+   *  流末正文即交付（同轮收束，0 额外请求）。设 true 可逐字节回到 0.4.x 收束语义。 */ requireFinal?: boolean;
+  /** v0.5.1：true = 交付前必须至少成功修改一次文件（写入/改写/回滚或写入族 tf-call）。 */ requireDeliveryFileMutation?: boolean;
   /** F7 长会话段边界：追加区超过该字符数时，在新回合开始处整块丢弃旧段（保留当前任务块起
    *  的所有块），被丢弃原文句柄化可回取。0/负数 = 关闭（回退点）。缺省 DEFAULT_SEGMENT_MAX_CHARS。 */
   segmentMaxChars?: number;
@@ -1322,8 +1321,7 @@ export class SingleStreamDriver {
   enablePlan: boolean;
   /** 0.6.0：流末验收闸（tf-final / accepts / premature-final / 收束 nudge） */
   finalCheck: boolean;
-  /** 0.5.1（1.1）：true = 0.4.x 旧收束（流末无 tf-final 必 nudge）；false = 流末正文即交付。 */
-  requireFinal: boolean;
+  /** 0.5.1（1.1）：true = 0.4.x 旧收束（流末无 tf-final 必 nudge）；false = 流末正文即交付。 */ requireFinal: boolean; requireDeliveryFileMutation: boolean;
   /** F7：段边界阈值（追加区字符数；≤0 = 关闭） */
   segmentMaxChars: number;
   toolMapping: ToolMapping;
@@ -1520,6 +1518,8 @@ export class SingleStreamDriver {
   #cmdOrder = 0;
   #lastFinalOrder = 0;
   #lastNonFinalOrder = 0;
+  /** v0.5.1：本条流内是否声明过 tf-final（过期判定的适用范围，见 #turnLoop 的 ④ 面）。 */
+  #streamHasFinal = false;
   /**
    * 0.5.3：premature-final 注入记账（key = 拒绝事由文本，value = 注入时的生产性 ok 计数）。
    *
@@ -1850,6 +1850,7 @@ export class SingleStreamDriver {
       enablePlan: config.enablePlan ?? true,
       finalCheck: config.finalCheck !== false,
       requireFinal: config.requireFinal ?? false,
+      requireDeliveryFileMutation: config.requireDeliveryFileMutation === true,
       // 0.5.2：段边界阈值不预设（0 = 不限制）；参考 160000（旧默认）。
       segmentMaxChars: contextFold ? pickLimit(config.segmentMaxChars, 'segmentMaxChars') : 0,
       toolMapping: config.toolMapping ?? DEFAULT_TOOL_MAPPING,
@@ -2329,23 +2330,50 @@ export class SingleStreamDriver {
     // 折叠被丢弃块为确定性摘要（纯函数；原文块转 CompactItem——role 自块类型，内容原样；
     // 0.5.0 §5.6(1)：携带已折叠效果的块（观测/回灌/digest 行含该效果句柄）→ 先行折叠为
     // [applied pN] 一行（压缩是追加区唯一合法改写点，效果压缩在此生效）。
-    const dropCount = droppable;
     const before = this.#renderer.stableMessages();
-    const droppedBlocks = before.slice(1).slice(0, dropCount); // [0] = system 前缀
-    const items = droppedBlocks.map((m) => {
+    const appendMessages = before.slice(1);
+    const droppedBlocks = appendMessages.slice(0, droppable);
+    const allItems = droppedBlocks.map((m) => {
       const effectLine = this.#elidableEffectLineForBlock(m.content);
       if (effectLine !== null) {
         return { role: 'user' as const, content: effectLine };
       }
       return { role: m.role === 'assistant' ? 'assistant' as const : m.role === 'tool' ? 'tool' as const : 'user' as const, content: m.content };
     });
-    const compacted = compactItems(items, {
+    // 0.5.1：只丢到低水位所需的最少块，而不是一次丢光所有可压缩旧段。旧实现会把
+    // keepRecent 之前的全部历史移出，缓存只能保住 system；若丢后体积仍偏高，下一轮很
+    // 快再次触顶，形成“冷请求／命中请求”交替。先无上限地产出摘要行预算，再按真实块序
+    // 找第一个能把投影压回 decision.targetTokens 的前缀长度；maxSummaryChars 只会让实际
+    // 摘要更小，因此该选择保守且不会多丢。
+    const unbounded = compactItems(allItems, {
+      keepRecent: 0,
+      maxSummaryChars: 0,
+      aggressiveness: this.#cfg.compactAggressiveness,
+    });
+    const summaryLines = unbounded.summaryText === '' ? [] : unbounded.summaryText.split('\n').slice(1);
+    const rebasedLine = contextRebasedLine('压缩');
+    const fixedTokens = estimatePromptTokens([
+      before[0]!,
+      ...appendMessages.slice(droppable),
+      ...pendingTail,
+    ], toolsChars) + estimatePromptTokens([{ role: 'user', content: rebasedLine }]);
+    const headerUpper = `[tf-stream:summary] 已压缩 ${droppable} 条旧消息（原文已句柄化，可 tf-peek 取回；只做提取截断拼接，无语义归纳）：（全部条目超出摘要上限；原文按句柄取回）`;
+    let summaryTokens = estimatePromptTokens([{ role: 'user', content: headerUpper }]);
+    let dropCount = droppable;
+    for (let i = 0; i < summaryLines.length; i += 1) {
+      summaryTokens += estimatePromptTokens([{ role: 'user', content: summaryLines[i]! }]);
+      if (fixedTokens + summaryTokens <= decision.targetTokens) {
+        dropCount = i + 1;
+        break;
+      }
+    }
+    const compacted = compactItems(allItems.slice(0, dropCount), {
       keepRecent: 0, // 保留集合已由 keepFloor 表达
       maxSummaryChars: this.#cfg.maxSummaryChars,
       aggressiveness: this.#cfg.compactAggressiveness,
     });
     const { dropped } = this.#renderer.dropAppendHead(dropCount, {
-      reason: `maxInputTokens 触顶压缩（estimated≈${estimated} tokens ≥ ${decision.triggerRatio} × ${maxInput}；turn ${turn} 装配前）`,
+      reason: `maxInputTokens 触顶压缩（estimated≈${estimated} tokens ≥ ${decision.triggerRatio} × ${maxInput}；target≤${decision.targetTokens}；turn ${turn} 装配前）`,
     });
     // 原文句柄化（§7.6：原文去向 = OutputStore + handle）+ request:N 别名登记
     for (const [i, text] of dropped.entries()) {
@@ -2370,7 +2398,7 @@ export class SingleStreamDriver {
     }
     // 计划性换基（§8.3）：基线重置 + 模型可见一行 + 记账
     this.#renderer.rebase({ reason: '上下文压缩（maxInputTokens 触顶）', contextTokens: estimated });
-    this.#renderer.appendHistory({ role: 'user', content: contextRebasedLine('压缩') });
+    this.#renderer.appendHistory({ role: 'user', content: rebasedLine });
     this.#lastRequest = null;
     this.#resetSeq += 1;
     this.#resetCause = 'compaction';
@@ -2382,9 +2410,9 @@ export class SingleStreamDriver {
     this.#noteCacheReset('compaction', estimated);
     this.#record({
       seq: ++DRIVER_SEQ, kind: 'fault', fault: 'compaction',
-      detail: `${decision.reason} → 丢弃 ${dropped.length} 块（原文句柄化 obs:read:cmp-t${turn}-*，可 tf-peek/request:${turn} 取回）；摘要 ${compacted.summaryChars} 字符；换基记账 planned-rebase`,
+      detail: `${decision.reason} → 丢弃 ${dropped.length}/${droppable} 个可压缩块（target≤${decision.targetTokens} tokens；原文句柄化 obs:read:cmp-t${turn}-*，可 tf-peek/request:${turn} 取回）；摘要 ${compacted.summaryChars} 字符；换基记账 planned-rebase`,
     });
-    this.#ledgerWrite('plugin:tf-agent/cache', { cause: 'compaction', turn, droppedBlocks: dropped.length, summaryChars: compacted.summaryChars, estimated, triggerRatio: decision.triggerRatio });
+    this.#ledgerWrite('plugin:tf-agent/cache', { cause: 'compaction', turn, droppedBlocks: dropped.length, droppableBlocks: droppable, targetTokens: decision.targetTokens, summaryChars: compacted.summaryChars, estimated, triggerRatio: decision.triggerRatio });
   }
 
   /** 生效的双旋钮值（任务指令 > 用户上限 > 0=不限制；§4.6）。 */
@@ -3408,7 +3436,8 @@ export class SingleStreamDriver {
       // 拒绝只注入一次（同 cmdId+kind）：二次不放行、也不重复烧注入，交给 nudge 护栏收束。
       const candidate = this.#finalCandidates.length > 0 ? this.#finalCandidates[this.#finalCandidates.length - 1] : undefined;
       // 回合归属：上一回合的 final（或 resume 回放 turn=0）不得充当本回合答案
-      const lastFinal = candidate !== undefined && candidate.turn === turn ? candidate : undefined;
+      // v0.5.1：let —— ④ 面判定后可能把"本流根本没重发"的过期候选直接作废（见 #retireStaleFinal）。
+      let lastFinal = candidate !== undefined && candidate.turn === turn ? candidate : undefined;
       let prematureFinal: string | undefined;
       /** 拒绝事由的**稳定分类键**（用于"同一毛病只提示一次"的判定，与文案措辞无关）：
        *  ①② 面用事由原文（依赖集合/验收 id/构建错误都体现在文本里，变了就是新信息），
@@ -3444,11 +3473,25 @@ export class SingleStreamDriver {
           const summaryIssue = checkFinalSummary(lastFinal.summary);
           if (summaryIssue !== null) {
             hardIssue = { kind: summaryIssue.kind, detail: `tf-final 无效：${summaryIssue.detail}` };
-          } else if (this.#lastFinalOrder > 0 && this.#lastNonFinalOrder > this.#lastFinalOrder) {
+          } else if (this.#cfg.requireDeliveryFileMutation && this.#mutationOkCount() === 0) {
             hardIssue = {
-              kind: 'stale',
-              detail: 'tf-final 无效：这条 final 之后又发出了命令（答案已过期）——请在本流末尾用新 id 重新输出 tf-final，summary 写最终答案原文',
+              kind: 'delivery-file-required',
+              detail: 'tf-final 无效：交付门槛要求本回合至少成功修改一次交付文件，但当前只有只读进展——请先用 tf-write/tf-edit/tf-append/tf-revert 或写入族 tf-call 落到要求的文件路径，再重发 tf-final',
             };
+          } else if (this.#lastFinalOrder > 0 && this.#lastNonFinalOrder > this.#lastFinalOrder) {
+            if (this.#streamHasFinal) {
+              hardIssue = {
+                kind: 'stale',
+                detail: 'tf-final 无效：这条 final 之后又发出了命令（答案已过期）——请在本流末尾用新 id 重新输出 tf-final，summary 写最终答案原文',
+              };
+            } else if (lastFinal !== undefined) {
+              // v0.5.1（真机 gcode-to-text：同一条"答案已过期"连着复述 13 次）：本流根本没
+              // 再声明 final，模型只是在继续干活，旧 final 已不可能被当成交付。每一步重烧
+              // 同一条投诉等于白扔请求，且它挡不住模型干活（干活还会刷新进度水位）。这里直接
+              // 作废过期候选，收场交给 missing-final 通道一次提示——旧答案同样不会被交付。
+              this.#retireStaleFinal(lastFinal);
+              lastFinal = undefined;
+            }
           }
         }
         if (hardIssue !== undefined) {
@@ -3520,7 +3563,8 @@ export class SingleStreamDriver {
       const proseDelivery = expectsFinal && this.#cfg.requireFinal !== true
         && !finalSeen && !needsReentry && !awaitingUser && !acceptanceOpen
         && rejectedFinal === undefined && prematureFinal === undefined && this.#buildFailure === undefined
-        && this.#productiveOkCount() > 0 && deliveryProse !== '';
+        && this.#productiveOkCount() > 0 && deliveryProse !== ''
+        && (!this.#cfg.requireDeliveryFileMutation || this.#mutationOkCount() > 0);
       if (proseDelivery) {
         reason = { kind: 'completed' };
         try {
@@ -3599,8 +3643,10 @@ export class SingleStreamDriver {
       // nudge"（真打转）才 blocked。整体仍由停滞预算 / 请求硬上限 / O5 预算阶梯兜底。
       // 真机取证（session-8f22c7a0）：旧语义下 nudge 在写文件步被消耗，随后的崩溃步
       // （或任何无注入的写步）直接 nudgeExhausted → 任务中断。
-      const okCommandCount = [...this.#commands.values()].filter((r) => r.status === 'ok').length;
-      const progressSinceNudge = this.#nudgeMark === null || okCommandCount > this.#nudgeMark;
+      // v0.5.1：进度基准与产出口径统一（#productiveOkCount）。旧口径用"全部 ok 命令"，
+      // 一次只读探测就能把 nudge 判定重置成"模型还在推进"，缺失 final 的回合因此无限续命。
+      const productiveCount = this.#productiveOkCount();
+      const progressSinceNudge = this.#nudgeMark === null || productiveCount > this.#nudgeMark;
       const nudgeExhausted = !needsReentry && !finalSeen && this.#finalNudges >= 1 && !progressSinceNudge;
 
       // v0.4.0 收束改造 —— 真机"任务被砍在半途、用户只看到最后一句 prose"的根因就在这里：
@@ -3731,12 +3777,13 @@ export class SingleStreamDriver {
       if (closeOut) {
         // 收束期：保留失败/拒绝事实块（模型要知道哪里错了），收束指令压在最末
         tail = [...tail, { role: 'user' as const, content: this.#closeOutNudge(this.#closeOutRequests, wallDetail) }];
-      } else if (tail.length === 0 && !finalSeen && this.#cfg.finalCheck) {
+      } else if (!finalSeen && this.#cfg.finalCheck
+        && (tail.length === 0 || (this.#cfg.requireDeliveryFileMutation && this.#mutationOkCount() === 0))) {
         // 0.6.0（§0 A2）：finalCheck=false 时连"请输出 tf-final"的进度提示也不注入——
         // 开关承诺的是"不要求 tf-final"，只关验收闸却继续催交付等于自相矛盾。
         if (level === 'final-only') {
           // O5 >90% 档：停止一切注入，输出降级交付（已完成/未完成/已排除见台账），只收 tf-final
-          tail = [{
+          tail = [...tail, {
             role: 'user' as const,
             content: `[tf-stream:degraded] 预算已进入 final-only 档：停止一切注入。请根据台账现状立即输出 tf-final 结束任务；未完成项将在交付说明中列为未完成。`,
           }];
@@ -3746,12 +3793,14 @@ export class SingleStreamDriver {
           // 无重入事由但也没 tf-final：进度感知提示（护栏防无限循环——真打转由
           // nudgeExhausted 的"零产出"判定收束，不靠提示次数）。
           this.#finalNudges += 1;
-          this.#nudgeMark = [...this.#commands.values()].filter((r) => r.status === 'ok').length;
-          tail = [{
+          this.#nudgeMark = this.#productiveOkCount();
+          tail = [...tail, {
             role: 'user' as const,
             content: rejectedFinal !== undefined
               ? `[tf-stream:nudge] 上一条 tf-final 被拒（${rejectedFinal}）。请继续任务并在流末尾用新 id 重发 tf-final，summary 写最终答案原文；任务确实没做完就如实写明未完成项。`
-              : '[tf-stream:nudge] 输出已终止但未收到 tf-final。若任务已完成请输出 tf-final；否则继续输出剩余 tf-* 命令。',
+              : this.#cfg.requireDeliveryFileMutation
+                ? '[tf-stream:nudge] 输出已终止但未收到 tf-final，且交付文件尚未修改。请先用 tf-write/tf-edit/tf-append 写入要求的文件，再输出 tf-final；若任务未完成，继续剩余命令。'
+                : '[tf-stream:nudge] 输出已终止但未收到 tf-final。若任务已完成请输出 tf-final；否则继续输出剩余 tf-* 命令。',
           }];
           this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'missing-final-nudge' });
         }
@@ -3799,6 +3848,7 @@ export class SingleStreamDriver {
       usage: { ...this.#usage },
       ...(cacheHitRatio === undefined ? {} : { cacheHitRatio }),
       reason: reason.kind,
+      progress: { information: this.#informationOkCount(), fileMutations: this.#mutationOkCount() },
     });
     return reason;
   }
@@ -3836,6 +3886,7 @@ export class SingleStreamDriver {
     // 新流：隐式写序的流内序号清零（跨流依赖仍由 depends_on 显式声明）
     this.#streamSeqCounter = 0;
     this.#streamWrites = [];
+    this.#streamHasFinal = false;
     // v0.3.2：本步摘要与截断事实（续写注入 + 追加区转录用）
     this.#stepCommandIds = [];
     this.#stepNatives = [];
@@ -4222,6 +4273,7 @@ export class SingleStreamDriver {
         // "重复 id 不能伪造成功"不受影响——final 不产生副作用，只是声明。
         // v0.3.1：无论覆盖还是幂等，都算"本流末尾又声明了一次" → 刷新 final 序（不再判过期）。
         this.#lastFinalOrder = order;
+        this.#streamHasFinal = true;
         if (commandFingerprint(prev.cmd) === fp) {
           this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: 'duplicate-idempotent: 返回原回执' });
         } else {
@@ -4274,6 +4326,7 @@ export class SingleStreamDriver {
       record.status = 'ok';
       record.detail = cmd.attrs['summary'] ?? '';
       this.#lastFinalOrder = order;
+      this.#streamHasFinal = true;
       this.#finalCandidates.push({ cmdId: cmd.id, summary: record.detail, turn, step });
       this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: record.detail });
       this.#record({ seq: ++DRIVER_SEQ, kind: 'final', summary: record.detail });
@@ -4994,18 +5047,70 @@ export class SingleStreamDriver {
   // ------------------------------------------ v0.4.3 P0-6⑤ 兜底交付（回植 0.3.3；有产出时才有交付——核查 §4.3）
 
   /**
+   * v0.5.1（真机取证）：作废"本流之后又被工作甩下的旧 final"。
+   * 与 ④ 面的拒绝不同：这里模型根本没在本流交付答案，重复注入"答案已过期"只是重烧请求。
+   * 摘掉候选后，旧 summary 不可能再被取作交付（#finalCandidates 是交付的唯一来源）。
+   */
+  #retireStaleFinal(final: { cmdId: string; summary: string }): void {
+    const at = this.#finalCandidates.findIndex((c) => c.cmdId === final.cmdId);
+    if (at >= 0) this.#finalCandidates.splice(at, 1);
+    this.#lastFinalOrder = 0;
+    this.#record({
+      seq: ++DRIVER_SEQ, kind: 'fault', fault: 'final-expired',
+      detail: `本流未重发 tf-final，更早的 final 已随后续工作作废（${capText(final.summary, 80)}）`,
+    });
+    this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'final-expired', cmdId: final.cmdId });
+  }
+
+  /**
    * v0.4.3（P0-6⑤，自 0.3.3 回植）：本回合的"生产性 ok 命令"数（兜底交付的产出基准）。
-   * 排除 tf-final（声明不是工作）与 tf-plan（计划不是交付）。
+   * v0.5.1 真机取证修正：旧口径只排掉 tf-final/tf-plan，把每一次成功的只读探测
+   * （tf-read/tf-grep/tf-glob/tf-peek、重复跑同一条 tf-bash）也算成产出。17 题台账里
+   * 720 次 ok 只有 120 次真正改动产物，于是 premature-final 拒绝、停滞预算、nudge 耗尽
+   * 这三把"信息面零增量就收场"的闸被只读命令反复顶开，同一条拒绝事由能多烧十几轮请求。
+   * 新口径只认两类推进：① 产物面（写/改/追加/回滚成功）；② 信息面（观测首次出现或内容
+   * 变化，info_gain=full）。自写回验的 tf-read（原文是自己刚写的）不算新事实。
    */
   #productiveOkCount(): number {
+    return this.#informationOkCount() + this.#mutationOkCount();
+  }
+
+  /** v0.5.1：带来首次/变化事实的只读进展，不含文件修改。 */
+  #informationOkCount(): number {
     let n = 0;
     for (const id of this.#turnCommandIds) {
       const rec = this.#commands.get(id);
-      if (rec === undefined || rec.status !== 'ok') continue;
-      if (rec.cmd.name === 'tf-final' || rec.cmd.name === 'tf-plan') continue;
-      n += 1;
+      if (rec !== undefined && rec.status === 'ok' && !this.#isMutationOk(rec) && this.#isProductiveOk(rec)) n += 1;
     }
     return n;
+  }
+
+  /** v0.5.1：实际修改交付文件的成功进展。 */
+  #mutationOkCount(): number {
+    let n = 0;
+    for (const id of this.#turnCommandIds) {
+      const rec = this.#commands.get(id);
+      if (rec !== undefined && rec.status === 'ok' && this.#isMutationOk(rec)) n += 1;
+    }
+    return n;
+  }
+
+  /** v0.5.1：单条 ok 命令是否算"推进任务"（口径见 #productiveOkCount）。 */
+  #isProductiveOk(rec: CommandRecord): boolean {
+    if (DECLARATIVE_COMMANDS.has(rec.cmd.name) || this.#isMutationOk(rec)) return false;
+    // 自写回验：原文是本任务 tf-write 写的，读它不产生新事实（与修复限制 1 同判据）。
+    if (rec.cmd.name === 'tf-read' && this.#cfg.selfReadFeedback !== 'full'
+      && typeof rec.cmd.attrs['path'] === 'string'
+      && this.#writtenPaths.has(normalizeTaskPath(rec.cmd.attrs['path']))) return false;
+    return rec.observation?.info_gain === 'full';
+  }
+
+  /** v0.5.1：结构化文件修改命令与落到写入族的 tf-call 才算实际修改。 */
+  #isMutationOk(rec: CommandRecord): boolean {
+    if (MUTATING_COMMANDS.has(rec.cmd.name)) return true;
+    if (rec.cmd.name !== 'tf-call') return false;
+    const tool = rec.cmd.attrs['name'] ?? 'tf-call';
+    return !PLAN_ONLY_CALL_TOOLS.has(tool.toLowerCase()) && MUTATING_CALL_FAMILIES.has(classifyTool(tool));
   }
 
   /** v0.4.3（P0-6⑤，自 0.3.3 回植）：本回合 ok 的命令记录（兜底交付取证用；按解析序）。 */
@@ -5023,12 +5128,16 @@ export class SingleStreamDriver {
    * 模型最后读到它）。它不是"再试一次"的许可，而是"停止探索、立即交付"的最后通牒。
    */
   #closeOutNudge(attempt: number, detail: string): string {
-    const ok = this.#productiveOkCount();
+    const information = this.#informationOkCount();
+    const mutations = this.#mutationOkCount();
     const last = attempt >= 2;
     return [
       `[tf-stream:closeout attempt=${attempt}] ${last ? '这是最后一次收束机会。' : '进入收束阶段。'}`,
-      `本回合已成功执行 ${ok} 条命令；${detail}`,
+      `本回合已有 ${information} 项只读/新信息进展、${mutations} 项实际文件修改；${detail}`,
       '停止继续探索/验证：不要再读文件、跑检查或补新功能，除非缺少的结果会改变最终结论。',
+      // v0.5.1（真机取证）：TF-final-on 有 4 题因"必需产物文件从未写出"直接判负，而模型把
+      // 答案写进了 final 正文。收束指令必须把"先落盘"说在前面，否则交付口径与判分口径错位。
+      '任务要求产物文件时先用 tf-write/tf-bash 写到要求的路径，再输出 tf-final——正文不能替代文件。',
       '立即用 tf-final 交付：summary 写最终答案原文（数字/行内容/路径/结论）+ 未验证项清单；',
       '任务确实没做完就如实写“未完成：…”，不要用 placeholder/占位/TODO。',
     ].join('\n');
@@ -6690,6 +6799,20 @@ const REPLAYABLE_COMMANDS: ReadonlySet<string> = new Set(['tf-read', 'tf-grep', 
 /** 每回合最多回灌次数（防"模型原地打转 → 每步都回灌"的 token 黑洞；超限记 fault 不静默） */
 const MAX_REPLAY_INJECTIONS = 4;
 
+/**
+ * v0.5.1（真机取证）：产出基准的"声明/取回"类命令——成功也不代表推进任务。
+ * tf-final 是声明、tf-plan 是计划、tf-ask 是等待、tf-peek 是把**已有观测**再取回一次
+ * （信息面零新增，旧口径却把它计成一条产出）。
+ */
+const DECLARATIVE_COMMANDS: ReadonlySet<string> = new Set(['tf-final', 'tf-plan', 'tf-ask', 'tf-peek']);
+
+/** v0.5.1：产物面命令——成功即改写工作区，无需再看信息增益。 */
+const MUTATING_COMMANDS: ReadonlySet<string> = new Set(['tf-write', 'tf-edit', 'tf-append', 'tf-revert']);
+
+/** v0.5.1：tf-call 透传的宿主工具里，改写产物/工作区的族（todo_write 是计划面，不算交付）。 */
+const MUTATING_CALL_FAMILIES: ReadonlySet<string> = new Set(['write', 'append', 'mkdir', 'office']);
+const PLAN_ONLY_CALL_TOOLS: ReadonlySet<string> = new Set(['todo_write']);
+
 /** K4：识别取消类错误（AbortError / DOMException AbortError / 显式 abort 消息），与超时分账。 */
 function isAbortError(error: unknown): boolean {
   if (error instanceof Error) {
@@ -7999,8 +8122,8 @@ export interface LoopEntryConfig {
   /** F5：计划与验收开关（默认 true；false 关闭 tf-plan/accepts/验收拦截——回退点） */
   enablePlan?: boolean;
   /** 0.5.1（1.1）：true = 0.4.x 收束旧行为（流末无 tf-final 必 nudge）；
-   *  false（默认）= 无验收项且有产出时流末正文即交付。装配级回退开关。 */
-  requireFinal?: boolean;
+   *  false（默认）= 无验收项且有产出时流末正文即交付。装配级回退开关。 */ requireFinal?: boolean;
+  /** v0.5.1：true = 交付前必须至少成功修改一次文件；默认 false。 */ requireDeliveryFileMutation?: boolean;
   /** F6：写前意图日志开关（默认 true；false = 不落盘、不做 resume 核对——回退点） */
   enableIntents?: boolean;
   /** F6：resume 时"有意图无回执"的策略：'halt'（默认，停机核对）/ 'ignore'（只告警不阻断） */
@@ -8427,6 +8550,7 @@ export default function apply(ctx: {
         redactOutput: config.redactOutput,
         changeReceipts: config.changeReceipts,
         requireFinal: config.requireFinal,
+        requireDeliveryFileMutation: config.requireDeliveryFileMutation,
         segmentMaxChars: config.segmentMaxChars,
         nativeToolSchemas: config.nativeToolSchemas,
         systemPrompt: config.systemPrompt,

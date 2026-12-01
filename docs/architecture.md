@@ -33,7 +33,7 @@
 | `obs.ts` | 工具观测归类（`info_gain` = full / dedup / handle）、行骨架、目录差分 | 分类是纯函数，输入相同结果必相同 |
 | `parser.ts` | `tf-*` 命令的逐 chunk 解析 | 协议语法的唯一权威；命令闭合才派发，不等流结束 |
 | `gate.ts` | 动作准入：read / spec / commit / fatal 四级 + 一次性凭据 | 缺 reversibility 声明在 `registry.freeze()` 就抛错（启动期失败，不是运行期惊喜） |
-| `render.ts` | 上下文三段式装配 + 前缀单调断言 | 动态内容不得进入稳定前缀；hash 不单调即 fail-closed |
+| `render.ts` | 上下文三段式装配 + 前缀单调断言 | 动态内容不得进入稳定前缀；hash 不单调默认接受为缓存重置点，显式 `prefixPolicy: 'fail'` 才 fail-closed |
 | `modes.ts` | 四个运行模式目录（balanced / lean / compat / power）：只映射既有配置项，附中英双语说明 | 模式是默认值来源，装配里的显式配置永远压过它 |
 | `control-bar.ts` | 控制栏的纯渲染与按键状态机：文案表、宽度计算、面板/引导/帮助/JSON、按键意图 | 中英文案成对存在；结构字符只用 ASCII，CJK 记 2 列 |
 
@@ -99,6 +99,6 @@ profile 启动时按层叠加，后者覆盖前者（同 id 整行替换，`conf
 
 1. 不改上游源码——一切以 plugin entry + patch 形式存在。
 2. `src/kernel/` 零框架依赖，单独摘出可测。
-3. 禁止"智能压缩 / 摘要历史"——只允许整块丢弃尾部，任何中途改写都会摧毁前缀缓存。
+3. 禁止未经记账的历史改写——默认只追加；确定性压缩、切段与通道换基必须显式记账并重置缓存基线。
 4. 每个 entry 必须有 fail-open 开关：自身异常时退回默认行为并留账，不许静默。本地持久化兜底（0.2.0）同样逐级告警：宿主 storage/sessionPersistence/plugin record 模块 → 本地 JSON 文件 → 内存。
 5. 不如实报告等同失败：判定不过就写"不过"。
