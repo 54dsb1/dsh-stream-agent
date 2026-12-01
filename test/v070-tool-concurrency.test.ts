@@ -75,3 +75,43 @@ test('P0-3/5. 定义对象为 null/非对象时不抛错（宿主占位定义）
   assert.doesNotThrow(() => tools.executable('ghost'));
   assert.doesNotThrow(() => tools.executable('missing'));
 });
+
+test('P0-3/6. 服务被冻结时不得抛（并发标记是纯优化，不能把 entry 挂载打挂）', () => {
+  const svc = Object.freeze({ executable: (name: string) => ({ name }) });
+  const failures: Array<{ site: string; name: string }> = [];
+  let marked: string[] | null = [];
+  assert.doesNotThrow(() => {
+    marked = installReadOnlyConcurrency(svc, ['glob'], {
+      onFailure: (site, name) => failures.push({ site, name }),
+    });
+  });
+  assert.equal(marked, null, '装不上就返回 null，由调用方告警降级');
+  assert.equal(failures.length, 1, '失败必须回调留痕，不能静默');
+  assert.equal(failures[0]!.site, 'install');
+});
+
+test('P0-3/7. 定义被冻结时标记失败 → onFailure("mark")，且不影响调度返回值', () => {
+  const frozen = Object.freeze({ name: 'glob' });
+  const tools = { executable: () => frozen };
+  const failures: string[] = [];
+  const marks: string[] = [];
+  installReadOnlyConcurrency(tools, ['glob'], {
+    onMark: (n) => marks.push(n),
+    onFailure: (site) => failures.push(site),
+  });
+  assert.doesNotThrow(() => tools.executable('glob'));
+  assert.deepEqual(marks, [], '冻结定义标不上，不能谎报已标记');
+  assert.deepEqual(failures, ['mark']);
+});
+
+test('P0-3/8. 标记成功走 onMark 回调（旧实现靠返回值判定，永远是死分支）', () => {
+  const glob: Def = { name: 'glob' };
+  const tools = makeTools({ glob });
+  const marks: string[] = [];
+  const marked = installReadOnlyConcurrency(tools, ['glob', 'grep'], { onMark: (n) => marks.push(n) });
+  assert.deepEqual(marked, [], '安装时还没取过定义');
+  tools.executable('glob');
+  assert.deepEqual(marks, ['glob'], '第一次真正打上标记时回调一次');
+  tools.executable('glob');
+  assert.deepEqual(marks, ['glob'], '同一工具不重复回调');
+});

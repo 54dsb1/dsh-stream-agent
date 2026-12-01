@@ -61,8 +61,10 @@ const patchRows = insertRows(join(pkgRoot, 'cordis.patch.yml'));
 const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
 
 // ---- 检查 1：entry 集 ----
+// 0.5.3：停用行（disabled: true）不是 entry，永不参与"两份清单一致"的比较。
+// 此前只硬编码排除 agent-loop，新增第二个停用行（tool-plugin-manager）就误报"patch 独有"。
 {
-  const patchIds = patchRows.filter((r) => r.id !== 'agent-loop').map((r) => r.id);
+  const patchIds = patchRows.filter((r) => r.disabled !== true).map((r) => r.id);
   const presetIds = presetRows.map((r) => r.id);
   const onlyPatch = patchIds.filter((id) => !presetIds.includes(id));
   const onlyPreset = presetIds.filter((id) => !patchIds.includes(id));
@@ -74,6 +76,11 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
   const loopRow = patchRows.find((r) => r.id === 'agent-loop');
   if (loopRow === undefined || !loopRow.disabled) {
     failures.push('检查1 agent-loop 停用行缺失或未 disabled（C4：停用必须留在 bundle 层）');
+  }
+  // C4 的推论：任何停用声明只允许出现在主 bundle patch，绝不进 preset（preset 只 insert）。
+  const presetDisables = presetRows.filter((r) => r.disabled === true);
+  if (presetDisables.length > 0) {
+    failures.push(`检查1 preset 出现停用行（C4：preset 只 insert）：${presetDisables.map((r) => r.id).join(', ')}`);
   }
   const presetDisabled = patchRows.find((r) => r.id === 'agent-loop' && r.disabled);
   void presetDisabled;
@@ -105,7 +112,7 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
 
 // ---- 检查 3：装载顺序一致 ----
 {
-  const order = (rows) => rows.filter((r) => r.id !== 'agent-loop').map((r) => r.id).join(' → ');
+  const order = (rows) => rows.filter((r) => r.disabled !== true).map((r) => r.id).join(' → ');
   if (order(patchRows) !== order(presetRows)) {
     failures.push(`检查3 装载顺序不一致：\n  patch : ${order(patchRows)}\n  preset: ${order(presetRows)}`);
   } else {

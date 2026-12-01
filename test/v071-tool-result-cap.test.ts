@@ -82,3 +82,63 @@ test('P1-1/3. 驱动层：幂等重发的大输出回灌被截断，台账记 to
     '台账必须记 tool-result-capped（site=replay），不静默丢上下文',
   );
 });
+
+/** 起一个最小驱动：steps 脚本化，工具结果由 toolResult 决定。 */
+async function runScripted(steps: string[], toolResult: string, config: Record<string, unknown> = {}) {
+  const requests: StreamRequestOptions[] = [];
+  const block = (text: string) => [
+    { type: 'block-start', index: 0 },
+    { type: 'text-delta', index: 0, text },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ];
+  let call = 0;
+  const ports: DriverPorts = {
+    stream: (options) => {
+      requests.push(options);
+      const chunks = block(steps[Math.min(call, steps.length - 1)]!);
+      call += 1;
+      return normalizeStreamShim((async function* () {
+        for (const c of chunks) yield c as never;
+      })()) as never;
+    },
+    executeTools: async (input: ToolBatchInputLike): Promise<ToolBatchResultLike> => ({
+      results: input.calls.map((c) => ({ callId: c.id, result: { content: [{ type: 'text', text: toolResult }], isError: false } })),
+    }),
+  };
+  const driver = new SingleStreamDriver(ports, {
+    provider: 'mock', model: 'm', streamIdleTimeoutMs: 30_000, maxSteps: 8, requireFinal: true,
+    ...config,
+  } as never);
+  driver.pushUserTask('脚本化演练。');
+  const reason = await driver.runTurn();
+  const texts = requests.flatMap((r) => r.messages.map((m) => m.content.map((b) => b.text ?? '').join('')));
+  return { driver, reason, texts };
+}
+
+test('P1-1/4. 非 read 的工具结果（骨架）确实被 8192 上限截断（旧实现是死分支）', async () => {
+  // 400 行全命中 error → 骨架的 keyLines 把每行全文带上，渲染结果远大于原文上限
+  const noisy = Array.from({ length: 400 }, (_, i) => `line ${i}: ERROR something failed badly here`).join('\n');
+  const { texts } = await runScripted([
+    '跑一条超大输出。\n<tf-bash cmd="noisy" id="b1"/>\n',
+    '<tf-final id="f1" summary="完成：超大输出按上限截断，其余走句柄取回，答案原文 42。"/>\n',
+  ], noisy);
+
+  const obs = texts.find((t) => t.startsWith('[tf-stream:observation') && t.includes('line 0:'));
+  assert.ok(obs !== undefined, '前置条件：观测块已注入');
+  assert.match(obs!, /中段省略 \d+ 字符/, '骨架必须被截断并写明省略量');
+  assert.ok(obs!.length < 12_000, `注入块必须受限（实际 ${obs!.length} 字符 / 原文 ${noisy.length}）`);
+});
+
+test('P1-1/5. tf-read 的幂等回灌不受 8192 影响（读取面有自己的双旋钮）', async () => {
+  const file = `${'HEAD\n'}${'q'.repeat(24_000)}\nTAIL-END`;
+  const { texts } = await runScripted([
+    '读文件。\n<tf-read path="big.txt" id="r1"/>\n',
+    '再读一遍同一条。\n<tf-read path="big.txt" id="r1"/>\n',
+    '<tf-final id="f1" summary="完成：大文件重读回灌完整，答案原文 42，未验证项无。"/>\n',
+  ], file);
+
+  const replay = texts.find((t) => t.includes('[tf-stream:replay') && t.includes('tf-read'));
+  assert.ok(replay !== undefined, '前置条件：tf-read 回灌块已注入');
+  assert.ok(!/中段省略/.test(replay!), 'tf-read 回灌不该被工具结果上限截断（口径 = 非 tf-read）');
+  assert.ok(replay!.includes('TAIL-END') && replay!.includes('q'.repeat(1_000)), '回灌必须是原文而非片段');
+});

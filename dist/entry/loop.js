@@ -1017,6 +1017,15 @@ function capText(text        , limit        )         {  return text.length <= l
 }
 
 /**
+ * 尾部保留截断（0.5.3）：构建/测试日志的**失败断言在末尾**，头截断只会把前言灌给模型，
+ * 于是模型反复重跑同一条命令。limit <= 0 = 不截断。
+ */
+function capTextTail(text        , limit        )         {
+  if (limit <= 0 || text.length <= limit) return text;
+  return `…（前 ${text.length - limit} 字符已省略）\n${text.slice(text.length - limit)}`;
+}
+
+/**
  * v0.3.2：输出截断的续写注入。带已生成内容尾部（≤800 字符）——正文命令被 max-tokens
  * 截断时，模型可以从断点继续，而不是从头重写整个文件。
  */
@@ -1523,6 +1532,16 @@ export class SingleStreamDriver {
   #verifyFailure                    ;
   /** P0-2：本任务已补验收的次数（上限见 verifyScript.maxRounds） */
   #verifyRounds = 0;
+  /** P0-2：本任务验收脚本已通过（通过后同一任务不再重跑） */
+  #verifyPassed = false;
+  /** P0-2：本任务探测到的脚本名（undefined=未探测，null=没有） */
+  #verifyScriptName                           ;
+  /** P0-2：验收门已跑满 maxRounds —— 此后放行交付（拦不住的模型不被无限重灌） */
+  #verifyReleased = false;
+  /** P0-2：放行台账只记一次 */
+  #verifyReleaseLogged = false;
+  /** P0-2：端口缺失告警只发一次 */
+  #verifyUnavailableWarned = false;
   #taskId = 'task';
   #sessionId                    ;
   /** 已上报的结构化问题（同一失败只注入一次） */
@@ -2879,6 +2898,11 @@ export class SingleStreamDriver {
     this.#buildVerifiedTask = -1; // 1.2：新任务重置交付构建校验状态
     this.#verifyFailure = undefined; // P0-2：验收脚本状态随任务重置
     this.#verifyRounds = 0;
+    this.#verifyPassed = false;
+    this.#verifyScriptName = undefined;
+    this.#verifyUnavailableWarned = false;
+    this.#verifyReleased = false;
+    this.#verifyReleaseLogged = false;
     this.#buildFailure = undefined;
     // —— 任务边界切换（先于任务块落位）——
     this.#applyPendingSwitches();
@@ -3467,43 +3491,6 @@ export class SingleStreamDriver {
             this.#warn('交付构建校验执行异常', error);
           }
         }
-        // ---- P0-2（对齐 flash 0.3.4 delivery-gate）：工作区验收脚本 ----
-        // 与 flash 的差异（有意）：不 steer 额外消息，直接复用既有「tf-final 拒绝 + 事由注入」
-        // 通道——模型看到的就是"未通过 + 尾部输出"，重发 final 的前提是先修。
-        const vs = this.#cfg.verifyScript;
-        if (vs.enabled && this.#verifyRounds >= vs.maxRounds && this.#verifyFailure !== undefined) {
-          // 已达补验收上限：不再拦交付（与 flash 的 maxRounds 语义一致——拦不住的模型
-          // 不该被无限重灌）。这里显式清状态并记一次台账，避免"永久拒绝 + 无账可查"。
-          this.#ledgerWrite('plugin:tf-agent/final', {
-            verification: 'script', released: true, rounds: this.#verifyRounds, maxRounds: vs.maxRounds,
-          });
-          this.#verifyFailure = undefined;
-        }
-        if (vs.enabled && this.#verifyRounds < vs.maxRounds) {
-          const script = vs.names.find((n) => proj.existsFile?.(n) === true);
-          if (script === undefined) {
-            this.#ledgerWrite('plugin:tf-agent/final', {
-              verification: 'script', script: null, candidates: vs.names.join('/'),
-            });
-          } else {
-            const cmd = script.endsWith('.ps1') ? `& "./${script}"` : `bash "./${script}"`;
-            try {
-              const result = await runner([{ name: 'bash', cmd, cwd: proj.cwd, purpose: 'verify' }]);
-              this.#verifyRounds += 1;
-              this.#ledgerWrite('plugin:tf-agent/final', {
-                verification: 'script', script, ok: result.ok, rounds: this.#verifyRounds,
-                detail: result.detail.slice(0, 300),
-              });
-              this.#verifyFailure = result.ok
-                ? undefined
-                : `验收脚本 ${script} 未通过：${capText(result.detail, vs.tailChars)}`;
-            } catch (error) {
-              this.#verifyRounds += 1;
-              this.#verifyFailure = `验收脚本 ${script} 执行异常：${error instanceof Error ? error.message : String(error)}`;
-              this.#warn('验收脚本执行异常', error);
-            }
-          }
-        }
         // 1.2（审计 D1）：可运行脚本提示此前**只写台账、从不进上下文**——模型看不到，
         // 等于功能不存在。这里挂到下一请求的注入块（脚本清单是"该跑没跑"的事实）。
         const scripts = proj.runnableScripts?.() ?? [];
@@ -3533,13 +3520,17 @@ export class SingleStreamDriver {
       let prematureKey                    ;
       let rejectedFinal                    ;
       if (lastFinal !== undefined && level !== 'final-only' && this.#cfg.finalCheck) {
+        // P0-2（0.5.3 修复）：验收门必须在**交付尝试**处执行——每步出现 final 候选就跑一次，
+        // 而不是"每回合第 1 步跑一次"。旧位置在同一回合内只跑一次，模型修好也无从复验，
+        // maxRounds 与"达上限放行"都成了不可达代码。
+        await this.#checkDeliveryScript(proj, runner);
         const finalRec = this.#commands.get(lastFinal.cmdId);
         const unmetDeps = (finalRec?.cmd.depends_on ?? []).filter((d) => this.#commands.get(d)?.status !== 'ok');
         const unfinished = [...this.#commands.values()].filter((r) => r.cmd.name !== 'tf-final' && (r.status === 'pending' || r.status === 'dispatched'));
         prematureFinal = this.#buildFailure !== undefined
           ? `tf-final 过早：交付构建校验失败（${capText(this.#buildFailure, 200)}）——修复后重试`
           : this.#verifyFailure !== undefined
-            ? `tf-final 过早：${this.#verifyFailure.slice(0, 400)}——修好再重发 tf-final；确实无法修复就如实写明未完成项`
+            ? `tf-final 过早：${this.#verifyFailure}——修好再重发 tf-final；确实无法修复就如实写明未完成项`
             : unmetDeps.length > 0
             ? `tf-final 过早：depends_on 未满足（${unmetDeps.join(', ')}）`
             : unfinished.length > 0
@@ -3598,7 +3589,19 @@ export class SingleStreamDriver {
         const key = prematureKey ?? prematureFinal;
         const progress = this.#productiveOkCount();
         const injectedAt = this.#prematureInjected.get(key);
-        if (injectedAt !== undefined && progress <= injectedAt) {
+        // 0.5.3：验收门跑满上限后的这一次重复拒绝不算"无增量"——门已放行，交付继续。
+        // 否则：最后一次脚本失败 → 同一事由第二次出现 → 收敛闸抢先 blocked，maxRounds 白配。
+        if (injectedAt !== undefined && progress <= injectedAt && this.#verifyReleased && this.#verifyFailure !== undefined) {
+          this.#verifyFailure = undefined;
+          prematureFinal = undefined; // 门已放行：本次直接交付，不再注入重复事由
+          if (!this.#verifyReleaseLogged) {
+            this.#verifyReleaseLogged = true;
+            this.#ledgerWrite('plugin:tf-agent/final', {
+              verification: 'script', released: true, rounds: this.#verifyRounds,
+              maxRounds: this.#cfg.verifyScript.maxRounds,
+            });
+          }
+        } else if (injectedAt !== undefined && progress <= injectedAt) {
           finalRejectExhausted = true;
           rejectedFinal = prematureFinal;
           prematureFinal = undefined;
@@ -4482,7 +4485,10 @@ export class SingleStreamDriver {
       // P1-1：回灌同样受"任意工具结果"上限约束。此前只认 readFeedbackLimit（默认 0 = 不截断），
       // 于是幂等重发一条大输出命令会把原文整段重新灌回上下文——这是 tf-* 面最大的单块注入口。
       // 两个上限都在位时取较小值；都为 0 才是真的不限制。
-      const toolCap = this.#cfg.toolResultChars;
+      // 0.5.3 修复：tf-read 不叠加 toolResultChars——读取面有自己的双旋钮（maxReadChars /
+      // readFeedbackLimit），且 limits.md 的口径就是"非 tf-read"。旧写法让模型重读大文件时
+      // 只拿回 8192 字符却被告知"这是原结果"，据此改文件就会改错。
+      const toolCap = item.name === 'tf-read' ? 0 : this.#cfg.toolResultChars;
       const effectiveCap = limit > 0 && toolCap > 0 ? Math.min(limit, toolCap) : Math.max(limit, toolCap);
       const cappedReplay = capFeedbackText(content, effectiveCap);
       const body = cappedReplay.text;
@@ -6358,6 +6364,91 @@ export class SingleStreamDriver {
    * package.json**，每次收束都拿到 "unknown tool bash"，被判构建失败 → blocked。
    * 走映射还顺带尊重用户自定义 toolMapping（不同宿主方言）。
    */
+  /**
+   * P0-2（对齐 flash 0.3.4 `delivery-gate`）：工作区验收脚本交付门。
+   *
+   * 时序（0.5.3 修复）：只在**真正要交付时**（本步存在 final 候选）执行；每次交付尝试重跑
+   * 一次，最多 maxRounds 次，达到上限后放行并记台账（拦不住的模型不该被无限重灌）。
+   * 旧实现把这段塞进"每回合只跑一次"的构建校验块：同一回合内只跑第 1 步、之后再也不跑，
+   * 模型修好也照样被拒到 blocked，`maxRounds` 与"达上限放行"都是不可达代码。
+   */
+  async #checkDeliveryScript(
+    proj                                                                 ,
+    runner                                                                                                                                                     ,
+  )                {
+    const vs = this.#cfg.verifyScript;
+    if (!vs.enabled || this.#verifyPassed) return;
+    if (vs.maxRounds <= 0) return; // 0 = 显式回退点：不跑不拦
+    if (this.#verifyReleased) {
+      // 已达补验收上限：本次交付不再拦，但必须留账（否则"为什么放行了"无从查）。
+      if (this.#verifyFailure !== undefined) this.#verifyFailure = undefined;
+      if (!this.#verifyReleaseLogged) {
+        this.#verifyReleaseLogged = true;
+        this.#ledgerWrite('plugin:tf-agent/final', {
+          verification: 'script', released: true, rounds: this.#verifyRounds, maxRounds: vs.maxRounds,
+        });
+      }
+      return;
+    }
+    if (proj === undefined || proj.existsFile === undefined || runner === undefined) {
+      // 门开了却执行不了：告警 + 台账各一次，绝不静默失效。
+      if (!this.#verifyUnavailableWarned) {
+        this.#verifyUnavailableWarned = true;
+        this.#warn('验收脚本交付门已启用但无法执行：projectFacts.existsFile / runVerification 端口缺失（本任务不拦交付）');
+        this.#ledgerWrite('plugin:tf-agent/final', {
+          verification: 'script', skipped: 'no-project-ports', enabled: true,
+          hasProjectFacts: proj !== undefined, hasExistsFile: proj?.existsFile !== undefined,
+          hasRunner: runner !== undefined,
+        });
+      }
+      return;
+    }
+    if (this.#verifyScriptName === undefined) {
+      // 每个任务只探测一次（脚本清单是任务级事实；中途新建脚本要等下一个任务才被识别，
+      // 这是有意的——避免每步 stat 一遍工作区）。
+      let found                = null;
+      for (const name of vs.names) {
+        let has = false;
+        try {
+          has = proj.existsFile(name) === true;
+        } catch (error) {
+          // 宿主侧 IO 异常不该把整个回合打成 driver-error：降级为"没有这个脚本"并告警。
+          this.#warn(`验收脚本探测失败：${name}`, error);
+        }
+        if (has) { found = name; break; }
+      }
+      this.#verifyScriptName = found;
+      if (found === null) {
+        this.#ledgerWrite('plugin:tf-agent/final', {
+          verification: 'script', script: null, candidates: vs.names.join('/'),
+        });
+        return;
+      }
+    }
+    const script = this.#verifyScriptName;
+    const cmd = script.endsWith('.ps1') ? `& "./${script}"` : `bash "./${script}"`;
+    try {
+      const result = await runner([{ name: 'bash', cmd, cwd: proj.cwd, purpose: 'verify' }]);
+      this.#verifyRounds += 1;
+      this.#ledgerWrite('plugin:tf-agent/final', {
+        verification: 'script', script, ok: result.ok, rounds: this.#verifyRounds,
+        detail: result.detail.slice(-300),
+      });
+      if (result.ok) {
+        this.#verifyPassed = true;
+        this.#verifyFailure = undefined;
+      } else {
+        // 失败断言/build 错误几乎都在尾部：取尾部，头部只留前言对模型没用。
+        this.#verifyFailure = `验收脚本 ${script} 未通过：${capTextTail(result.detail, vs.tailChars)}`;
+        if (this.#verifyRounds >= vs.maxRounds) this.#verifyReleased = true;
+      }
+    } catch (error) {
+      this.#verifyRounds += 1;
+      this.#verifyFailure = `验收脚本 ${script} 执行异常：${error instanceof Error ? error.message : String(error)}`;
+      this.#warn('验收脚本执行异常', error);
+    }
+  }
+
   #hostVerificationRunner()                                                                                                                                                                            {
     if (this.#ports.executeTools === undefined) return undefined;
     return async (commands) => {
@@ -6613,9 +6704,11 @@ export class SingleStreamDriver {
         } else {
           // P1-1：非文件读取类结果（tf-bash / tf-grep / tf-glob / tf-call / tf-skill …）
           // 统一走注入上限。原文仍完整存在句柄里，这里只决定"这次请求付多少"。
-          // 骨架（skeleton）**不截断**：它是行锚索引，本身就是"按结构摘要"的有界形态，
-          // 砍掉尾部反而会丢掉定位锚点（P1-1 的真实漏洞在幂等回灌，见 #pendingReplays）。
-          const capHere = obs.payload.kind === 'skeleton' ? 0 : this.#cfg.toolResultChars;
+          // 0.5.3 修复：这段此前按 `kind !== 'skeleton'` 决定是否截断，而本循环上游已把
+          // 非 skeleton 全部 `continue`——即 capHere 恒为 0，上限是死分支（实测 39k 的
+          // bash 输出照样整块注入 45k 字符）。骨架**不是**有界形态：它把每条命中行的全文
+          // 都带上，全 error 的输出骨架比原文还大，所以骨架同样要截。
+          const capHere = this.#cfg.toolResultChars;
           const capped = capFeedbackText(obs.payload.rendered, capHere);
           body = capped.text;
           feedbackClass = 'handle';
@@ -8245,8 +8338,6 @@ export async function attachSessionLedger(
                              
                                                                  
                            
-                                                      
-                                                                                                 
                                                                 
                                                             
                                                     
@@ -8410,7 +8501,18 @@ const CONCURRENCY_HOOK = Symbol.for('dsh-stream-agent.tool-concurrency');
  * 定时扫描（扫描会漏掉会话第一轮）。只补"未声明过"的定义，原生声明过的原样保留。
  * 返回 null = 宿主没有这个入口（调用方降级并告警，绝不静默）。
  */
-export function installReadOnlyConcurrency(tools         , targets                   )                  {
+                                   
+                                          
+                              
+                                             
+                                                                           
+ 
+
+export function installReadOnlyConcurrency(
+  tools         ,
+  targets                   ,
+  hooks                   ,
+)                  {
   if (tools === null || tools === undefined) return null;
   const svc = tools                                                                                   ;
   if (typeof svc.executable !== 'function') return null;
@@ -8418,22 +8520,35 @@ export function installReadOnlyConcurrency(tools         , targets              
   const original = svc.executable.bind(svc);
   const wanted = new Set(targets);
   const marked           = [];
-  svc.executable = function patchedExecutable(               name         , ...rest           )          {
+  const patchedExecutable = function patchedExecutable(               name         , ...rest           )          {
     const def = original(name, ...rest);
     try {
       if (def !== null && typeof def === 'object' && wanted.has(String(name))) {
         const d = def                                   ;
         if (typeof d.isConcurrencySafe !== 'function') {
           d.isConcurrencySafe = () => true;
-          if (!marked.includes(String(name))) marked.push(String(name));
+          if (!marked.includes(String(name))) {
+            marked.push(String(name));
+            hooks?.onMark?.(String(name));
+          }
         }
       }
-    } catch {
-      /* 标记失败绝不影响调度：宿主保持自身 exclusive 判定 */
+    } catch (error) {
+      // 定义被冻结/只读：标记失败绝不影响调度（宿主保持自身 exclusive 判定），但要留痕。
+      hooks?.onFailure?.('mark', String(name), error);
     }
     return def;
   };
-  svc[CONCURRENCY_HOOK] = true;
+  // 0.5.3 修复：这两处赋值此前都在 try 之外。宿主服务被冻结（Object.freeze / 只读代理）时，
+  // ESM 严格模式下赋值抛 TypeError，异常一路冒到 apply → 整个 loop entry 挂载失败。
+  // 并发标记是纯优化，绝不能成为"插件装不上"的原因。
+  try {
+    svc.executable = patchedExecutable;
+    svc[CONCURRENCY_HOOK] = true;
+  } catch (error) {
+    hooks?.onFailure?.('install', 'executable', error);
+    return null;
+  }
   return marked;
 }
 
@@ -8467,11 +8582,19 @@ export default function apply(ctx
   {
     const concurrency = config.toolConcurrency ?? {};
     if (concurrency.enabled !== false) {
-      const marked = installReadOnlyConcurrency(tools, concurrency.targets ?? DEFAULT_CONCURRENCY_TARGETS);
+      // 标记发生在**取定义时**（第一次调度），安装返回时 marked 必然为空——旧代码在这里
+      // 判 `marked.length > 0` 是死分支，"已标记并发安全"的告警永远不会出现。改走回调。
+      let reportedFailure = false;
+      const marked = installReadOnlyConcurrency(tools, concurrency.targets ?? DEFAULT_CONCURRENCY_TARGETS, {
+        onMark: (name) => warning(`[stream-loop] 只读工具已标记并发安全：${name}（宿主调度器此后按 === true 并行）`),
+        onFailure: (site, name, error) => {
+          if (reportedFailure) return;
+          reportedFailure = true;
+          warning(`[stream-loop] 只读并发标记失败（${site}: ${name}）：服务或工具定义只读，glob/grep 仍按 exclusive 串行`, error);
+        },
+      });
       if (marked === null) {
-        warning('[stream-loop] 只读并发标记未安装：宿主 tools.executable 不可用（glob/grep 仍按 exclusive 串行）');
-      } else if (marked.length > 0) {
-        warning(`[stream-loop] 只读工具已标记并发安全：${marked.join(', ')}（宿主调度器此后按 === true 并行）`);
+        warning('[stream-loop] 只读并发标记未安装：宿主 tools.executable 不可用或只读（glob/grep 仍按 exclusive 串行）');
       }
     }
   }

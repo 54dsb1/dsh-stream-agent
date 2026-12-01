@@ -23,6 +23,15 @@
   name: '@deepseek-ai/dsh-agent-loop'
   disabled: true
 
+# P1-5（对齐 dsh-flash-presets 0.3.4）：插件装卸工具在任务内不可用。
+# 理由：模型中途停用/安装插件 = 装配面在会话内漂移，后续步骤的工具可能突然消失，
+# 而本驱动的回灌/句柄/前缀全部建立在"工具面稳定"之上。停用只影响"干活中途改装配"，
+# 不影响用户在装上插件前管理插件（那是宿主的命令面，不走模型工具）。
+# 宿主无此行时按 disabled 空操作；不引入悬空依赖（disabled 行不解析 name）。
+- id: tool-plugin-manager
+  name: '@deepseek-ai/dsh-plugin-manager/tools'
+  disabled: true
+
 - insert:
     # 装载顺序（07 号宿主冒烟实证）：sidecar entry 全部先行挂载，stream-agent（loop）最后——
     # loop 接管后单流若快速终止，进程退出会截断尚未挂载 entry 的激活。
