@@ -10,7 +10,7 @@
 > `0.6.0-beta` 各轮）。**正式发布把这条线的全部内容统一编号为 `0.5.0`**（本条目）；内部
 > 编号的条目保留在下方作为过程记录，不再单独发版。stable 线上一次发布是 `0.4.0`。
 
-## [0.5.1] - 2026-12-01
+## [Unreleased] — 0.5.1 方向（代码级核查 + 预设体系重构 + wire 传输面）
 
 **四件事：① 执行通道「代码」更名「PTC兼容模式」；② 移除 5 套行为预设，默认数值面对齐
 xuxiang-thinkflow 出厂预设，轮数上限（maxSteps）一律不预设；③ wire 传输面对齐 thinkflow
@@ -72,35 +72,6 @@ xuxiang-thinkflow 出厂预设，轮数上限（maxSteps）一律不预设；③
   `setChannel('code')` 在判据为空时实时补判，命中即更新缓存来源并放行；控制页状态面
   `codeSource` 同步 live 化。探测为空仍拒绝进入（不静默降级纪律不变）。
 
-### Fixed
-
-- **缓存命中率下降：压缩不再一次丢光全部可压缩旧段**。`maxInputTokens` 触顶后改为只丢弃
-  回到 `shouldCompact().targetTokens` 低水位所需的最少块；保留更多历史可减少后续冷请求与重复
-  cacheWrite。压缩台账新增 `droppableBlocks` / `targetTokens`，故障明细直接给出
-  `丢弃 x/y 个可压缩块`。新增离线回归用例 `test/v050-compact.test.ts` C4，钉死“部分丢弃”。
-- **文档口径纠错**：README（中英）与协议文档不再声称“任何情况下只追加、禁止压缩”或
-  “前缀违约一律 fail-closed”；明确压缩、切段、通道切换是显式缓存重置点，只有
-  `prefixPolicy: 'fail'` 保留拒发。`docs/limitations.md` 同步修正 reasoning 策略、预设移除
-  与旧 mode 别名描述。
-- **reasoning-channel fault 说明**：README、`PROTOCOL-v1.md` 与 `docs/limitations.md` 明确
-  `protocol-error:reasoning-channel` 是可恢复协议违规：思考区命令不执行，只记录一次并在下一
-  请求纠正；外部监控不得把单次 `plugin:tf-agent/fault` 当作插件崩溃并发送 SIGTERM。
-- **真机思考链复核后的三处收场放大修正（17 题台账取证，编号仍属 0.5.1）**：
-  ① **产出口径**——`#productiveOkCount()` 旧口径把只读探测一律算作产出（720 次 ok 命令里只有
-  120 次真正改动产物），使 premature-final 注入、missing-final nudge、停滞预算三把"零增量即
-  收场"的闸被 `tf-peek`/重复读取反复顶开（复算 720→529，去掉 191 项；15 次白扔注入分布在 9 题）。
-  新口径：声明类（`tf-final`/`tf-plan`/`tf-ask`/`tf-peek`）不计，写入/改写/回退类与落到写入族的
-  `tf-call` 计，其余仅在观测 `info_gain==='full'` 时计；三把闸统一改用该口径。只读/新信息与
-  实际文件修改分开计数，并新增可选 `requireDeliveryFileMutation`（默认关闭）：开启后至少一次
-  成功文件修改才可交付，只读 final/prose 均不放行。
-  ② **过期 final 的适用范围**——④ 面原本只看回合序，本条流根本没重发 final 时也每步复述
-  "答案已过期"（单题最多 15 次，11 例配对中 8 例期间零工作区改动）。改为仅在本流声明过 final 时
-  拒收；否则 `#retireStaleFinal()` 摘掉过期候选并记 `final-expired`，旧 summary 从此不可能被交付。
-  ③ **交付与评分点对齐**——收束提示改为"已有 N 项实质推进"，并在"立即用 tf-final 交付"之前
-  插入产物优先一行（要求产物文件时先写到要求路径，正文不能替代文件）；`checkFinalSummary`
-  补上真机出现过的占位形态 `pending`/`pending2`/`probe`/`wip`/`scratch`/`sample`/`dummy`
-  与中文"待补充/待填/待定/待完善"（仍放行 `done`/`已完成` 这类可能是真实短答案的形态）。
-
 ### Removed
 
 - **所有预设中的 maxSteps 上限**：轮数上限从 5 套预设（16/24/40）、参考档位
@@ -128,12 +99,7 @@ xuxiang-thinkflow 出厂预设，轮数上限（maxSteps）一律不预设；③
   `v060-switches.test.ts` A4/A5 系列显式 `prefixPolicy:'fail'`；
   `v050-channel.test.ts` 新增 R3（惰性探针：窗口后开 PTC → setChannel 放行）与
   R4（构造期探针命中 → 不回退）。
-- 收场放大修正的验收：新增 `test/v051-progress.test.ts`（P-1/P-2/P-6 只读探测不顶开拒绝闸、
-  P-3 nudge 只给一次且提示含"先落产物文件"、P-4/P-5 有实质推进或新事实仍正常收敛、
-  P-7 同流过期的 K2 语义保留、P-8 `final-expired` 且过期投诉只出现一次、P-9 占位词表、
-  P-10–P-13 可选交付文件门槛）。
-- 全量：637 用例 / 636 通过 / 0 失败 / 1 预置跳过；`npm run build` 38 个 dist 文件、
-  smoke import 与 client bundle OK；`npm run check` 7/7 全绿。
+- 全量：615 用例 / 614 通过 / 0 失败 / 1 预置跳过。
 
 ## [0.5.0] - 2026-11-27
 

@@ -1076,11 +1076,8 @@ describe('I. 驱动器杂项', () => {
     const peek = commands.get('p1')!;
     assert.deepEqual(DEFAULT_TOOL_MAPPING.toToolCall(write), { name: 'write', arguments: { file_path: 'x.txt', content: 'hi' } });
     assert.deepEqual(DEFAULT_TOOL_MAPPING.toToolCall(read), { name: 'read', arguments: { file_path: 'y.txt' } });
-    // shell 工具随宿主平台变化；两个平台都要求 command + description。
-    assert.deepEqual(DEFAULT_TOOL_MAPPING.toToolCall(bash), {
-      name: process.platform === 'win32' ? 'pwsh' : 'bash',
-      arguments: { command: 'ls', description: 'tf-bash: ls' },
-    });
+    // v0.2：宿主 shell 工具是 pwsh（command+description 双必填），不再是 'bash'
+    assert.deepEqual(DEFAULT_TOOL_MAPPING.toToolCall(bash), { name: 'pwsh', arguments: { command: 'ls', description: 'tf-bash: ls' } });
     assert.equal(DEFAULT_TOOL_MAPPING.toToolCall(peek), null);
   });
 

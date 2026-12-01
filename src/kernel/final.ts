@@ -25,12 +25,10 @@ export interface FinalSummaryIssue {
   detail: string;
 }
 
-/** 明确的占位形态（整串匹配；大小写不敏感，可带数字后缀）。故意不含 done/已完成/null/none——
- *  这些既可能是占位也可能是任务的真实短答案，判定权留给协议与人工。
- *  v0.5.1（真机 TF-final-on 取证）：补 pending/probe/wip/scratch/sample——模型把
- *  `summary="pending"` / `"pending2"` / `"probe"` 当答案交出来，旧词表全放过。 */
+/** 明确的占位形态（整串匹配；大小写不敏感）。故意不含 done/已完成/null/none——
+ *  这些既可能是占位也可能是任务的真实短答案，判定权留给协议与人工。 */
 const PLACEHOLDER_SUMMARY_RE =
-  /^(?:placeholder|placeholders|占位符?|todo|tbd|tba|n\/a|xxx+|pending|probe|wip|scratch|sample|dummy|待补充|待补|待填|待定|待完善|\.{2,}|…+|-+|—+|\?+|？+)\d*$/i;
+  /^(?:placeholder|placeholders|占位符?|todo|tbd|tba|n\/a|xxx+|待补充|待补|待填|待定|待完善|\.{2,}|…+|-+|—+|\?+|？+)$/i;
 
 /** 去掉包裹引号/括号与尾部标点，得到用于判定的规范形（不改动原 summary）。 */
 function normalizeSummary(summary: string): string {

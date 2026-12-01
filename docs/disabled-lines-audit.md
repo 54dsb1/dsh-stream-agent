@@ -27,7 +27,7 @@
 | `tool-todo` / `tool-ask-user` | 同上 | 同上 | 保留 |
 | `tool-subagent*` / `tool-agent-team` | delegation 族（宿主 isolate 组）；本驱动器不派发子代理 | 族内行同进同退，单停任一行会破坏 isolate 组挂点 | 保留（族） |
 | `plan-mode`（planning 组） | planMode isolate 组挂点 | 组拆散 = 装配面漂移 | 保留 |
-| `compaction-basic` / `command-compact` / `tool-result-pruner`（compaction 族） | compaction isolate 组挂点；驱动器的预算压缩由自身确定性管线完成，不依赖这些宿主行 | 若宿主在 `llm/stream` 层另挂压缩钩子可能双重改写历史；rc.3 实测挂点在 agent 层、本驱动器路径不触发 | 保留（族）+ 监控：宿主钩子若改历史，会形成前缀漂移并记缓存重置（显式 `prefixPolicy: 'fail'` 时拒发） |
+| `compaction-basic` / `command-compact` / `tool-result-pruner`（compaction 族） | compaction isolate 组挂点；本驱动器不触发压缩 | 若宿主在 `llm/stream` 层挂压缩钩子则须停用（否则改写历史破 C7 前缀）；rc.3 实测挂点在 agent 层、本驱动器路径不触发 | 保留（族）+ 监控：任何"历史被改写"都会被 preflight fail-closed 拦截 |
 | `workflow-ptc` / `tool-workflow` / `tool-executor-ptc` / `ptc-runtime`（PTC 族，四行） | PTC 四行同进同退（升级方案强制）；K1 后默认 `enableCode=false`（协议不声明 tf-code），四行**全保留**且不动 | 只停任一行会留下悬空依赖（启动期缺服务） | 保留（族，全进全退）；`tf-code` 通道由 `enableCode` 配置控制，不由装配禁行控制 |
 | `tool-pwsh` / `tool-bash`（平台二选一） | `tf-bash` 映射目标（preset 内按平台 disabled） | 全停 = tf-bash 无映射目标 | 保留其一 |
 | `tool-fs` / `tool-fs-search` | `tf-write/tf-read/tf-edit/tf-append` 与 `tf-grep/tf-glob` 的映射目标 | 全停 = 全部文件命令无映射 | 保留 |

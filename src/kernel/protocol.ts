@@ -1,8 +1,9 @@
 // kernel/protocol.ts —— 协议文本组件化（v0.4.1-beta.1）
 //
 // 把 DEFAULT_PROTOCOL_TEXT 拆成 7 个具名段，由 composeProtocolText 组装。三条红线：
-//   1. 缺省组装 composeProtocolText() 与 test/golden/v040-protocol.txt **逐字节一致**
-//      （金样是当前协议基线；有意变更必须同步更新金样并跑 test/v041-protocol.test.ts，
+//   1. 缺省组装 composeProtocolText() 与 0.4.0-beta.1 的 DEFAULT_PROTOCOL_TEXT **逐字节一致**
+//      （full 段文本由 v040 src 程序化切分注入：FULL_* 占位符替换，不手抄；
+//      test/v041-protocol.test.ts 用 test/golden/v040-protocol.txt 金样逐字节钉死——
 //      稳定前缀字节不漂移 = 缓存零回归）；
 //   2. 构造期冻结（O4）：组装在驱动器构造期完成，稳定前缀内无任何动态字段；
 //   3. 内核零依赖、无 IO（与 modes.ts 同层纪律）。
@@ -103,7 +104,9 @@ const FULL_TIMING = `## 时序与重发规则
 - 同流内后续命令自动等待先闭合的 tf-write 完成（写序保证：先写后读不会读到旧内容）。
 - tf-peek 的句柄由命令产出——同流内提前 peek 会被自动延迟到命令完成后重试，仍无此句柄才报错；
   要么给 peek 加 depends_on 挂到产出命令上（如 <tf-peek ... depends_on="r1"/>），
-  要么等下一请求（句柄会出现在句柄目录增量里）再 peek。`;
+  要么等下一请求（句柄会出现在句柄目录增量里）再 peek。
+- tf-bash 的命令在 Windows 宿主以 PowerShell（pwsh）执行：python3 通常不存在，优先 node -e 或
+  PowerShell 原生命令（Select-String / Get-Content）。`;
 
 /** full.finalSummary：tf-final 答案原文纪律。 */
 const FULL_FINALSUMMARY = `tf-final 的 summary 必须包含任务要求的最终答案原文（数字、行内容、路径、结论），
@@ -163,7 +166,8 @@ const LEAN_SELFREAD = `## 回验纪律（省 token 的关键）
 
 const LEAN_TIMING = `## 时序与重发规则
 - 同 id 同内容重复声明 = 幂等（返回原回执不重复执行）；同 id 不同内容被拒（换新 id）；被拒的命令可用原 id 修正后重发。
-- 后续命令自动等待先闭合的 tf-write（先写后读不会读到旧内容）；提前 tf-peek 会自动延迟到句柄产出，或加 depends_on 挂到产出命令上。`;
+- 后续命令自动等待先闭合的 tf-write（先写后读不会读到旧内容）；提前 tf-peek 会自动延迟到句柄产出，或加 depends_on 挂到产出命令上。
+- tf-bash 在 Windows 宿主以 PowerShell（pwsh）执行：python3 通常不存在，优先 node -e 或 PowerShell 原生命令。`;
 
 const LEAN_RULES = `规则：
 1. 写文件一律用 tf-write（正文在标签体内原样输出）；不要用原生工具写文件。

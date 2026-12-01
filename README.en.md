@@ -3,24 +3,22 @@
 ![ci](https://github.com/54dsb1/dsh-stream-agent/actions/workflows/ci.yml/badge.svg)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 
-[![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/54dsb1/dsh-stream-agent)
-
 [简体中文](./README.md) · English
 
 **A single-stream heart for the DeepSeek Harness.** It replaces turn-based tool calling with a
 single-stream protocol: the model writes every command in one request, commands dispatch as soon
 as they close, independent commands run in parallel; tool results return handles by default and
-details are fetched on demand by line range; context stays append-only until an explicit planned
-rebase, and compaction, segment drops and channel switches reset the cache with an audit record.
+details are fetched on demand by line range; the context is append-only and byte-for-byte
+prefix-asserted before each request.
 
 | Item | Value |
 | --- | --- |
-| Current version | `0.5.1` (protocol spec v1.5.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
+| Current version | `0.5.0` (protocol spec v1.5.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | Host | DeepSeek Harness ≥ `0.2.2-rc.1` (type anchor; runtime tested on rc.3) |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
-| Tests | 637 cases / 636 passed / 0 failed / 1 intentional skip (zero API) |
-| Build | `dist/` — 38 files (committed; patches reference `../dist/` directly) |
+| Tests | 623 cases / 622 passed / 0 failed / 1 intentional skip (zero API) |
+| Build | `dist/` — 39 files (committed; patches reference `../dist/` directly) |
 | License | Apache-2.0 (third-party notices in [NOTICE](./NOTICE)) |
 
 ---
@@ -85,12 +83,10 @@ via the host, covers only that one execution).
 **Context governance** (shared by both channels — the main increment over plain host PTC):
 handle-based observation (large results return a handle + summary; `tf-peek` fetches on demand),
 span-ledger dedup, line-anchor indexes, deterministic compaction, effect elision, planned rebases,
-and a byte-level prefix assertion. Since 0.5.1, budget-triggered compaction drops **only the oldest
-blocks needed to return to the low-water mark**, instead of discarding every compactable block,
-which reduces cold-request frequency and repeated cacheWrite. A non-monotonic prefix is **accepted
-pre-send as a cache reset point**: the same request goes out as-is (0 extra requests / 0 injected
-text), the baseline advances with it, and later requests are monotonic again (cache hits resume);
-only an explicit `prefixPolicy: 'fail'` keeps refuse-to-send + same-turn auto-continue (≤2 times).
+and a byte-level prefix assertion — a non-monotonic prefix is **accepted pre-send as a cache reset
+point**: the same request goes out as-is (0 extra requests / 0 injected text), the baseline
+advances with it, and later requests are monotonic again (cache hits resume); only an explicit
+`prefixPolicy: 'fail'` keeps refuse-to-send + same-turn auto-continue (≤2 times).
 
 **Wire transport surface** (thinkflow request-assembly semantics; the defaults are the thinkflow
 factory preset and are editable at any time):
@@ -115,11 +111,6 @@ the very next request.
 - `drop-stale`: keep the `source` shell but **strip `replayState`** — reasoning/replay state is
   never sent back; requests are plain text and stateless per request (thinkflow-equivalent:
   caching rides on prefix monotonicity, not provider session continuation).
-
-**Reasoning-channel boundary**: `reasoning-delta` is display-only and never participates in
-`tf-*` parsing or execution. If `<tf-` appears there, the plugin records one recoverable
-`protocol-error:reasoning-channel` fault and injects one correction into the next request; the
-command is not executed, and external monitors must not treat that single fault as a plugin crash.
 
 **Security**: secret protection denies reading `.env` / `*.pem` / `*.key` and 15 basename patterns
 (structured `[secret]` failure) and redacts model-visible output before registration
@@ -234,11 +225,6 @@ and falls back — never blocks loading):
   toggle. Writes go through the runtime back to the loop; concurrent windows get 409 with a
   refresh notice; assembly-locked controls are greyed; read-only when not taken over.
 
-**Delivery-file gate**: assembly config accepts `requireDeliveryFileMutation: true` (default
-`false`). When enabled, read/new-information progress and actual file mutations are counted
-separately; delivery requires at least one successful `tf-write` / `tf-edit` / `tf-append` /
-`tf-revert` or write-family `tf-call`. Read-only finals and read-only prose do not complete the task.
-
 **Explicit assembly config always beats panel choices.**
 
 ---
@@ -246,8 +232,8 @@ separately; delivery requires at least one successful `tf-write` / `tf-edit` / `
 ## Quality gates
 
 ```bash
-npm test          # 637 cases / 636 passed / 1 intentional skip (zero API; node --test native TS type stripping)
-npm run build     # dist/ — 38 files + full smoke import
+npm test          # 623 cases / 622 passed / 1 intentional skip (zero API; node --test native TS type stripping)
+npm run build     # dist/ — 39 files + full smoke import
 npm run check     # 7 assembly & doc consistency checks (entry set / inject / load order /
                   #   README command table / ≤17 command cap / preset ↔ matrix / NOTICE)
 npm run gate -- --offline   # three offline release gates (G1–G3); on-host items honestly marked pending

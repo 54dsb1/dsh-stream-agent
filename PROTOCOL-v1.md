@@ -88,10 +88,6 @@
 - **同轮交付**：标准通道下，无未验证验收项、无重入事由、且本回合有生产性命令时，
   流末正文即交付——不强制 `tf-final`（旧行为由 `requireFinal: true` 回退）。零产出回合
   不适用（不得把空转正文当交付）。
-- **进展分账（v0.5.1）**：只读/新信息进展与实际文件修改分开计数。声明、计划、提问与
-  `tf-peek` 不算推进；重复读取不算新事实；写入/改写/追加/回滚与写入族 `tf-call` 算实际修改。
-- **可选交付文件门槛**：`requireDeliveryFileMutation: true`（默认 `false`）时，本回合至少一次
-  成功文件修改才可交付；只读 `tf-final` 被判过早，只读 prose 不触发同轮交付。
 
 ### 2.5 效果压缩
 
@@ -188,8 +184,7 @@
 | `code-channel-yield` | 台账 | 代码通道下 tf-* 被让位丢弃 |
 | `peek-budget` | `[budget]` | 回合取回预算触顶 |
 | `task-budget-floor` | blocked 文案 | 预算下限保护（< 3×前缀估算，拒绝启动） |
-| `prefix-broken` / `prefix-reset` | 台账 | 显式 `prefixPolicy: 'fail'` 的 fail-closed / 默认接受为缓存重置点 |
-| `protocol-error:reasoning-channel` | 台账 + 下一请求一次纠正 | 思考区出现 `<tf-`；可恢复，不执行思考区命令 |
+| `prefix-broken` / `prefix-reset` | 台账 | 前缀破坏的 fail-closed / 受限换基 |
 | `cache-reset` | 台账 | 换基记账（cause / contextTokens / estimatedColdCost） |
 
 ## 5. 注入标记（模型可见）
@@ -230,14 +225,6 @@
 | stable-drift | 否 | 否 | 同上：接受为缓存重置点继续对话（`prefixPolicy: 'fail'` 时 fail + 诊断转储） |
 | shrink | 否 | 否 | 同上：接受为缓存重置点继续对话（`prefixPolicy: 'fail'` 时 fail） |
 
-### 6.1 确定性压缩与缓存重置
-
-`maxInputTokens` 触顶时，驱动器从追加区头部丢弃**回到低水位所需的最少旧块**，将原文句柄化，
-追加确定性摘要与 `[tf-stream:context-rebased]`，然后执行 planned-rebase。低水位目标由
-`shouldCompact().targetTokens` 给出（触发阈值 × `maxInputTokens` × 0.8）；不得一次丢光全部
-可压缩历史。压缩是显式缓存重置点，必须记录 `cache-reset cause='compaction'`，并在台账中
-记录 `droppedBlocks` / `droppableBlocks` / `targetTokens` 以便对账。
-
 ## 7. 宽松解析（迁移窗口）
 
 - `<tf-*` 命令名未知 → malformed（`unknown-command`），不作为 prose 透传。
@@ -251,13 +238,6 @@
 - **行内代码隔离**：单反引号行内代码（`` `…<tf-read …/>…` ``）里的 `<tf-*>` 同样只作散文。
   判据：本行内反引号计数为奇数即处于行内代码；行内代码不跨行（遇换行重置）。围栏内不适用本判据。
 - 宽松形态中属于上游习惯的（DSML 系列）转为纯记账丢弃——运行语义以本规范为准。
-
-### 7.1 思考通道边界
-
-`reasoning-delta` 只用于思考显示，不参与命令解析、不派发工具、不产生副作用。思考区出现
-字面量 `<tf-` 时，记录一次可恢复的 `protocol-error:reasoning-channel`，并在下一请求注入
-一次纠正说明；同一回合不重复注入。该 fault 不是插件崩溃或宿主兼容性失败，外部监控应继续
-观察后续请求，不得仅凭单次 `plugin:tf-agent/fault` 终止进程。
 
 ## 8. 变更记录
 

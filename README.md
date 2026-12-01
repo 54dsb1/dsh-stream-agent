@@ -3,22 +3,20 @@
 ![ci](https://github.com/54dsb1/dsh-stream-agent/actions/workflows/ci.yml/badge.svg)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 
-[![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/54dsb1/dsh-stream-agent)
-
 简体中文 · [English](./README.en.md)
 
 **给 DeepSeek Harness 换一颗单流的心。** 把"模型看到什么、何时被打断"从回合制改成单流协议：
 一次请求内写完全部命令、闭合即派发、独立命令并行；工具结果默认只回句柄，要细节按行段取回；
-上下文在计划性换基前只追加，压缩、切段与通道切换会显式重置缓存并记账。
+上下文只追加、不改写，发请求前做逐字节前缀断言。
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `0.5.1`（协议规范 v1.5.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
+| 当前版本 | `0.5.0`（协议规范 v1.5.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（类型锚点 / 运行时实测 rc.3） |
 | 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |
-| 测试 | 637 用例 / 636 通过 / 0 失败 / 1 预置跳过（零 API） |
-| 构建 | `dist/` 38 个文件（提交入库，patch 直接引用 `../dist/`） |
+| 测试 | 623 用例 / 622 通过 / 0 失败 / 1 预置跳过（零 API） |
+| 构建 | `dist/` 39 个文件（提交入库，patch 直接引用 `../dist/`） |
 | 许可 | Apache-2.0（第三方归属见 [NOTICE](./NOTICE)） |
 
 ---
@@ -76,11 +74,10 @@ A**（不静默降级）。`bridge` 来源支持 `sandbox_permissions` **单次�
 经宿主审批，只覆盖本次执行）。
 
 **上下文治理**（两条通道共用）：观测句柄化（大结果只回句柄 + 摘要，`tf-peek` 按需取回）、
-span 账本去重、行锚索引、确定性压缩、效果折叠、计划性换基、前缀逐字节断言。0.5.1 起触顶压缩
-**只丢弃回到低水位所需的最少旧块**，不再一次丢光全部可压缩历史，降低冷请求频率与重复
-cacheWrite；前缀不单调在发送前**接受为缓存重置点**继续对话：同一份请求照常发送（0 额外请求 /
-0 注入文本），基线随本请求推进，后续请求恢复单调、缓存恢复命中；仅显式
-`prefixPolicy: 'fail'` 保留拒发 + 同轮自动续跑 ≤2 次。
+span 账本去重、行锚索引、确定性压缩、效果折叠、计划性换基、前缀逐字节断言——前缀不单调在
+发送前**接受为缓存重置点**继续对话：同一份请求照常发送（0 额外请求 / 0 注入文本），基线随本
+请求推进，后续请求恢复单调、缓存恢复命中；仅显式 `prefixPolicy: 'fail'` 保留拒发 + 同轮自动
+续跑 ≤2 次。
 
 **wire 传输面**（对齐 thinkflow 的请求装配语义，数值默认即 thinkflow 出厂预设，随时可改）：
 
@@ -102,10 +99,6 @@ cacheWrite；前缀不单调在发送前**接受为缓存重置点**继续对话
 - `drop-stale`：保留 source 壳、**剥离 replayState**——推理/回放状态绝不回传，请求纯文本、
   每请求无状态（thinkflow 等价语义：靠前缀单调续缓存，不靠 provider 会话续传）。
 
-**思考通道边界**：`reasoning-delta` 只用于显示思考，不参与 `tf-*` 解析或执行。若思考区出现
-`<tf-`，插件记录一次可恢复的 `protocol-error:reasoning-channel`，并向下一请求注入一次纠正；
-命令不会在思考通道执行，外部监控不应把该单次 fault 当作插件崩溃并直接终止进程。
-
 **安全**：默认密钥保护拒读 `.env` / `*.pem` / `*.key` 等 15 类敏感文件（结构化失败 `[secret]`），
 模型可见输出在登记前脱敏（密钥类赋值 → `[REDACTED]`）；变更类命令写前落意图（fsync），
 强杀三时点语义明确，resume 发现"有意图无回执" → 回合 `blocked`，人工 `intents --ack` 闭合。
@@ -124,10 +117,6 @@ cacheWrite；前缀不单调在发送前**接受为缓存重置点**继续对话
 `contextFold`（上下文折叠，默认开）/ `finalCheck`（流末验收，默认开；PTC兼容模式置灰）/
 `contextRaw`（上下文原样 = 完全不处理，默认关；开启时强制停用压缩/折叠/去重/截断，预算类 limits 仍生效）。
 入口：终端 `f` / `v` / `x`，`dsh-stream-agent fold|final|raw on|off|toggle`，装配 config，桌面页。
-
-**交付文件门槛**：装配 config 可设 `requireDeliveryFileMutation: true`（默认 `false`）。开启后，
-只读/新信息进展与实际文件修改分开计数；只有至少一次成功的 `tf-write` / `tf-edit` /
-`tf-append` / `tf-revert` 或写入族 `tf-call` 才能满足交付门槛，只读 final 与只读 prose 都不会被当作完成。
 
 ### 用户上限（29 个键）
 
@@ -219,8 +208,8 @@ dsh-stream-agent protocol --level minimal --no-plan    # 预览瘦身
 ## 质量门禁
 
 ```bash
-npm test          # 637 用例 / 636 通过 / 1 预置跳过（零 API；node --test 原生 TS 类型擦除）
-npm run build     # dist/ 38 个文件 + 全量 smoke import
+npm test          # 623 用例 / 622 通过 / 1 预置跳过（零 API；node --test 原生 TS 类型擦除）
+npm run build     # dist/ 39 个文件 + 全量 smoke import
 npm run check     # 装配与文档一致性 7 项（entry 集 / inject / 装载顺序 / README 命令表 /
                   #   命令表 ≤17 上限 / preset ↔ 矩阵一致 / NOTICE 两栏制）
 npm run gate -- --offline   # 发布门禁离线三项（G1–G3）；真机项如实标待复测
