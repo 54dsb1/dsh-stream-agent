@@ -509,6 +509,10 @@ export class ObservationLedger {
     let dropped = 0;
     for (const spans of this.deliveredSpans.values()) dropped += spans.length;
     this.deliveredSpans.clear();
+    // 0.5.3r3b：**dedup 记忆也要清**。否则压缩丢了正文之后，模型重读同一文件仍被判
+    // dedup（hash 相同）→ 装配器 continue → 连一行 [unchanged] 都没有，模型零反馈、
+    // 只能继续猜。清掉后重读会作为新版本入库并完整注入一次。
+    this.lastHashByKey.clear();
     this.ledger.push({
       handle: '', key: `invalidate:${reason}`, family: 'read', version: 0,
       seq: ++this.seqCounter, info_gain: 'dedup', reason: `delivered-invalidated:${reason}:${dropped}`,

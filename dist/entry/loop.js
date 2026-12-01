@@ -3132,13 +3132,17 @@ export class SingleStreamDriver {
       await this.#drain();
       // v0.3.2：回合已结束但最后一步的易变尾还没轮到"下一请求"转正——在此收编，
       // 保证下个回合（或 resume 后的同会话）仍能看到最后一步的观测事实。
-      if (this.#deliveredTail !== null && this.#deliveredTail.turn === turn) {
-        this.#commitDeliveredTail();
-      }
-      // 0.5.3r3：转正只搬 durable 块，非 durable（error/nudge/closeout）仍留在易变尾里。
-      // 不清的话，下一回合首个请求会把上一回合的错误块/纠错块原样重发（且不计注入量），
-      // 模型看到过期错误；durable 块则会被"历史一份 + 尾一份"重复注入。
-      if (this.#deliveredTail === null) {
+      // 0.5.3r3/r3b：转正只搬 durable 块，非 durable（error/nudge/closeout）仍留在易变尾里。
+      // 不清的话，下一回合首个请求会把上一回合的错误块原样重发（且不计注入量），
+      // durable 块则会被"历史一份 + 尾一份"重复注入。
+      // 清尾必须**无条件**执行：commit 被跳过（turn 不匹配）或抛错时同样要清，
+      // 否则残留尾会跨回合复活（r3 的 `if (deliveredTail === null)` 条件过窄）。
+      try {
+        if (this.#deliveredTail !== null && this.#deliveredTail.turn === turn) {
+          this.#commitDeliveredTail();
+        }
+      } finally {
+        this.#deliveredTail = null;
         // 结构兼容：只实现 setTail 的装配/测试桩也要能清（clearTail === setTail([])）。
         const renderer = this.#renderer                                                ;
         if (typeof renderer.clearTail === 'function') renderer.clearTail();
@@ -6789,7 +6793,9 @@ export class SingleStreamDriver {
         } else if (rec.cmd.name === 'tf-code' && rec.output !== undefined) {
           // F3：code 结果可见性——上限内的首成功/变化值完整注入（省一次 tf-peek 往返）；
           // 句柄仍然有效，需要原文行段时照常 tf-peek。仅 tf-code 显式开启时此路径可达。
-          body = rec.output;
+          // 0.5.3r3b：代码输出同样可能带密钥（脚本打印 env / 连接串），此前原文直进请求
+          // 与台账——与工具失败/观测通道口径不一致。注入前统一脱敏。
+          body = redactSecrets(rec.output);
           feedbackClass = 'full';
         } else {
           // P1-1：非文件读取类结果（tf-bash / tf-grep / tf-glob / tf-call / tf-skill …）

@@ -89,9 +89,12 @@
 | S2 | 意图日志映射失败不回执 | 先写 intent → `mapped===null` 早退 → resume 见 pending 停机 | 早退前补 `onIntentReceipt({ok:false})` |
 | S3 | dedup 计 injected 但从不注入 | `obs.ts` dedup 分支 `injectedTotal++`，装配器 `continue` | 去掉计数，口径与 wire 一致 |
 | S3 | `#writtenPaths` 不随任务复位 | 回执文案"本任务"，实现是会话级 | `pushUserTask` 清空 |
+| S1 | tf-code 结果未脱敏（收尾复核） | `rec.output` → 注入块 | 注入前 `redactSecrets` |
+| S2 | 压缩后 dedup 记忆未失效（收尾复核） | 清 span 但 `lastHashByKey` 仍在 → 重读判 dedup → 零反馈 | `invalidateDelivered` 同时清 dedup 记忆 |
+| S2 | 清尾条件过窄（收尾复核） | commit 被跳过/抛错时不清 → 残留尾跨回合 | `finally` 里无条件清 |
 
 ### 三轮合计
 
-- 修复 26 处（S1 4 / S2 12 / S3 10）。
+- 修复 29 处（S1 5 / S2 14 / S3 10）。
 - 每条修复都带断言，且**在还原旧代码的副本上验证过断言会失败**（对照组），避免"测试跟着实现走"。
-- 三轮共新增 21 条用例（v070 +3、v071 +2、v072 +2、v073 +4，其余为改写既有用例）。
+- 三轮共新增 22 条用例（v070 +3、v071 +2、v072 +2、v073 +5，其余为改写既有用例）。

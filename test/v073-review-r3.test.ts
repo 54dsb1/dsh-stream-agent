@@ -128,3 +128,16 @@ test('R3/4. dedup 观测不计 injected（装配器从不注入该块，计数�
   obs.observe({ tool: 'tf-read', ok: true, key: 'k', content: 'same', callId: 'c2' });
   assert.equal(obs.counters().injected, before, 'dedup 不产生注入块，不得计 injected');
 });
+
+test('R3/5. 失效后 dedup 记忆同步清空：重读同一文件不得被判为 dedup（零反馈）', () => {
+  const obs = new ObservationLedger();
+  const first = obs.observe({ tool: 'tf-read', ok: true, key: 'k', content: 'same-content', callId: 'c1' });
+  assert.equal(first.info_gain, 'full');
+  const dup = obs.observe({ tool: 'tf-read', ok: true, key: 'k', content: 'same-content', callId: 'c2' });
+  assert.equal(dup.info_gain, 'dedup', '前置条件：未失效时判 dedup');
+
+  obs.invalidateDelivered('compaction');
+  const again = obs.observe({ tool: 'tf-read', ok: true, key: 'k', content: 'same-content', callId: 'c3' });
+  assert.equal(again.info_gain, 'full', '失效后必须重新完整投递（上下文里已经没有它了）');
+  assert.equal(again.payload.kind, 'skeleton');
+});

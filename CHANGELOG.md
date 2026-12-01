@@ -68,10 +68,13 @@
 - 意图日志：映射失败（如 tf-edit body 非法）补失败回执，否则该会话每次 resume 都 blocked。
 - `#writtenPaths` 随任务边界清空（回执文案明写"你本任务"，跨任务读旧产物被降级成回执）。
 - dedup 观测不再计 `injected`（装配器从不注入该块，计数与 wire 一致）。
+- tf-code 结果注入前过 `redactSecrets`（代码打印 env / 连接串同属模型可见输出）。
+- 历史收缩同时清 dedup 记忆：否则压缩丢正文后重读同一文件仍判 dedup，模型零反馈。
+- 清易变尾改为**无条件**执行（commit 被跳过或抛错时也要清，否则残留尾跨回合复活）。
 
 ### 验证
 
-win32 665 用例 664 pass / 1 skip / 0 fail；`npm run check` 7/7；`npm run gate -- --offline` 3/3；构建幂等。
+win32 / linux 仿真双跑 666 用例 665 pass / 1 skip / 0 fail；`npm run check` 7/7；`npm run gate -- --offline` 3/3；构建幂等。
 
 ## [0.5.2] - 2026-12-02
 
