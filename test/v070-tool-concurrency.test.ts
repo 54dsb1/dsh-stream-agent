@@ -115,3 +115,17 @@ test('P0-3/8. 标记成功走 onMark 回调（旧实现靠返回值判定，永�
   tools.executable('glob');
   assert.deepEqual(marks, ['glob'], '同一工具不重复回调');
 });
+
+test('P0-3/9. 服务被 seal（可改属性、不可加属性）→ 不得谎报"未安装"，包装已生效', () => {
+  const svc: { executable: (n: string) => { name: string } } = { executable: (n: string) => ({ name: n }) };
+  Object.seal(svc);
+  const failures: string[] = [];
+  let marked: string[] | null = [];
+  assert.doesNotThrow(() => {
+    marked = installReadOnlyConcurrency(svc, ['glob'], { onFailure: (site) => failures.push(site) });
+  });
+  assert.ok(marked !== null, 'executable 已换成功 → 必须返回数组（不能说"未安装"）');
+  assert.deepEqual(failures, ['install'], '幂等钩子写不进要留痕');
+  const def = svc.executable('glob');
+  assert.equal(typeof (def as { isConcurrencySafe?: unknown }).isConcurrencySafe, 'function', '标记仍然生效');
+});

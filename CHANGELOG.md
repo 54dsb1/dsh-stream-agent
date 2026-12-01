@@ -19,16 +19,22 @@
 ### Added
 
 - **P0-2 验收脚本交付门**（对齐 flash `lib/delivery-gate.js`）：装配 `verifyScript.enabled: true`
-  后，收束前若工作区存在 `verify.ps1` / `verify.sh`（按平台择优）就跑一次；不通过则以
-  「tf-final 过早 + 脚本名 + 尾部输出」拒绝交付，模型必须先修再发；同一任务最多补
-  `maxRounds`（默认 2）次，达到上限后放行并记台账（拦不住的模型不被无限重灌）。
-  **默认关闭**：它会执行工作区里的脚本。与 flash 的差异（有意）：不额外 steer 消息，
+  后，**每次交付尝试**（出现可交付的 tf-final，或 `requireFinal=false` 时的流末正文交付）都会
+  跑一次工作区验收脚本，取 `names` 里第一个存在的（默认按平台排序：Windows 先 `verify.ps1`，
+  POSIX 先 `verify.sh`）；不通过则以「tf-final 过早 + 脚本名 + **尾部** `tailChars` 输出」拒绝
+  交付，模型必须先修再发；同一任务最多跑 `maxRounds`（默认 2）次，跑满后放行并记 `released`
+  台账（拦不住的模型不被无限重灌）。占位/过期/构建失败等已拒的候选**不消耗**验收次数。
+  **默认关闭**：它会执行工作区里的脚本。脚本方言必须与宿主 shell 匹配，不匹配则跳过并记
+  `dialect-mismatch`（不会白烧 maxRounds）。与 flash 的差异（有意）：不额外 steer 消息，
   复用既有「final 拒绝 + 事由注入」通道。
 - **P1-1 任意工具结果注入上限**（对齐 flash `tool-result-pruner` 8192/4096/1024）：新增 limits 键
   `toolResultChars`（缺省 8192，0 = 不截断），头 50% + 尾 12.5%、中段省略并写明省略量，
   原文仍在观测句柄里可 `tf-peek` 取回。补齐了**幂等回灌**这一最大单块注入口（此前只认
-  `readFeedbackLimit`，默认 0 = 整段重灌）；骨架（行锚索引）不截断，避免砍掉定位锚点。
-  截断记台账 `tool-result-capped`（site/cmdId/omittedChars/cap）。
+  `readFeedbackLimit`，默认 0 = 整段重灌）。**骨架同样截断**：骨架并非有界形态，它把每条
+  命中行的全文都带上（400 行 error 的骨架 45025 字符 > 原文 38159），不截等于上限无效；
+  饥饿升格块走同一上限。句式 `tf-read` 的回灌不吃这个上限（读取面有自己的
+  `maxReadChars` / `readFeedbackLimit` 双旋钮）。截断记台账 `tool-result-capped`
+  （site/cmdId/omittedChars/cap）。
 
 ### Fixed
 
@@ -37,14 +43,26 @@
   现在在调度决策点（`tools.executable`）补标记，第一轮即生效；只补未声明过的定义，
   原生声明原样保留；入口缺失时告警并降级（不静默）。开关 `toolConcurrency.enabled/targets`。
 - **P1-5 停用 `tool-plugin-manager`**（对齐 flash）：模型不该在任务中途装卸插件（装配面漂移、
-  工具突然消失）。该行在 preset 内自声明并 `disabled: true`，宿主未装此包时不加载。
+  工具突然消失）。停用声明在**主 bundle** `cordis.patch.yml` 顶层（C4：停用只留 bundle 层，
+  preset 只 insert），宿主未装此包时为空操作。
   `session-log-deepseek` / `plugin-package-inventory-deepseek` 两条上报行的停用**未做**：
   本地没有 dsh ≥0.2.2 的装配清单可核对该两行 id，写死一个不存在的行只会在别的宿主版本上
   变成静默 no-op 甚至加载失败。
 
+### 审查修复（三轮独立审查，见 `docs/review-0.5.3-rounds.md`）
+
+- 验收门时序：只在交付尝试处执行、每次尝试复验、跑满 `maxRounds` 放行；`requireFinal=false`
+  的流末正文交付同样过门（此前完全绕过）。
+- P1-1 死分支：普通观测注入的上限此前恒为 0（循环只放行 skeleton 而骨架被豁免）。
+- P1-1 口径：tf-read 的幂等回灌不再被 8192 截断。
+- 失败事由改为尾部截断（构建/测试失败断言在末尾）。
+- P0-3：服务/定义被冻结时不抛（并发标记是纯优化，不得让 entry 挂载失败）；标记成功走回调
+  告警（返回值在安装时必然为空，旧告警是死分支）。
+- `check-consistency` 泛化：停用行不参与 entry 集比较；preset 出现任何 `disabled:` 即失败。
+
 ### 验证
 
-win32 / linux 仿真双跑 649 用例；`npm run check` 7/7；`npm run gate -- --offline` 3/3；构建幂等。
+win32 658 用例 657 pass / 1 skip / 0 fail；`npm run check` 7/7；`npm run gate -- --offline` 3/3；构建幂等。
 
 ## [0.5.2] - 2026-12-02
 

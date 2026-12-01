@@ -32,7 +32,7 @@ function readRows(file) {
     const idMatch = line.match(/^\s*-\s+id:\s*(\S+)\s*$/);
     if (idMatch !== null) {
       if (current !== null) rows.push(current);
-      current = { id: idMatch[1], name: undefined, inject: [], disabled: false };
+      current = { id: idMatch[1], name: undefined, inject: [], disabled: false, hasDisabledKey: false };
       continue;
     }
     if (current === null) continue;
@@ -46,7 +46,12 @@ function readRows(file) {
       current.inject = injectMatch[1].split(',').map((s) => s.trim()).filter((s) => s !== '');
       continue;
     }
-    if (/^\s*disabled:\s*true\s*$/.test(line)) current.disabled = true;
+    // disabled 的取值可能是字面 true，也可能是 `!!js <表达式>`（preset 里按平台二选一就用它）。
+    // 只看字面 true 会让"表达式形态的停用"逃过 C4 断言——这里按**键存在**记录。
+    if (/^\s*disabled:\s*/.test(line)) {
+      current.hasDisabledKey = true;
+      if (/^\s*disabled:\s*true\s*$/.test(line)) current.disabled = true;
+    }
   }
   if (current !== null) rows.push(current);
   return rows;
@@ -78,7 +83,7 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
     failures.push('检查1 agent-loop 停用行缺失或未 disabled（C4：停用必须留在 bundle 层）');
   }
   // C4 的推论：任何停用声明只允许出现在主 bundle patch，绝不进 preset（preset 只 insert）。
-  const presetDisables = presetRows.filter((r) => r.disabled === true);
+  const presetDisables = presetRows.filter((r) => r.hasDisabledKey === true);
   if (presetDisables.length > 0) {
     failures.push(`检查1 preset 出现停用行（C4：preset 只 insert）：${presetDisables.map((r) => r.id).join(', ')}`);
   }

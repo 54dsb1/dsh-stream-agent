@@ -190,3 +190,82 @@ test('P0-2/8. 失败事由取**尾部**（tailChars），前言不许挤掉失�
   assert.ok(!injected.includes('HEAD-FILLER-LINE'), '头部前言不该占满事由');
   assert.match(injected, /前 \d+ 字符已省略/, '截断必须写明省略量');
 });
+
+test('P0-2/9. 无脚本 + 多次交付尝试 → 不得 TypeError 打死回合（0.5.3r1 回归）', async () => {
+  // 第一次交付尝试走 prose 路径（只有失败命令，productiveOkCount=0 故不交付）→ 探测并缓存
+  // "没有脚本"；第二次交付尝试（tf-final）若再走 endsWith(null) 就会把整回合打成 driver-error。
+  const requests: StreamRequestOptions[] = [];
+  const steps = [
+    block('这步只有一条失败命令。\n<tf-bash cmd="nope" id="b0"/>\n'),
+    block('<tf-final id="f1" summary="完成：没有验收脚本时照常交付，答案原文 42，未验证项无。"/>\n'),
+  ];
+  let call = 0;
+  const ports: DriverPorts = {
+    stream: (options) => {
+      requests.push(options);
+      const chunks = steps[Math.min(call, steps.length - 1)]!;
+      call += 1;
+      return normalizeStreamShim((async function* () {
+        for (const c of chunks) yield c as never;
+      })()) as never;
+    },
+    executeTools: async (input: ToolBatchInputLike): Promise<ToolBatchResultLike> => ({
+      results: input.calls.map((c) => ({ callId: c.id, result: { content: [{ type: 'text', text: 'boom' }], isError: true } })),
+    }),
+    runVerification: async () => ({ ok: false, detail: 'unused' }),
+    projectFacts: {
+      cwd: 'C:/proj',
+      hasPackageJson: () => false,
+      hasNodeModules: () => false,
+      runnableScripts: () => [],
+      existsFile: () => false,
+    },
+  };
+  const driver = new SingleStreamDriver(ports, {
+    provider: 'mock', model: 'm', streamIdleTimeoutMs: 30_000, maxSteps: 6, requireFinal: true,
+    verifyScript: { enabled: true, maxRounds: 2, tailChars: 200 },
+  });
+  driver.pushUserTask('无脚本演练。');
+  const reason = await driver.runTurn();
+  assert.notEqual(reason.kind, 'error', `不得以 driver-error 收场：${JSON.stringify(reason)}`);
+  assert.equal(reason.kind, 'completed', JSON.stringify(reason));
+});
+
+test('P0-2/10. 构建失败不得被"验收门放行"顺手吞掉（伪造交付）', async () => {
+  const requests: StreamRequestOptions[] = [];
+  const steps = [
+    block('干活。\n<tf-bash cmd="work" id="b0"/>\n'),
+    block('<tf-final id="f1" summary="完成：构建挂了也交付，答案原文 42，未验证项无。"/>\n'),
+    block('<tf-final id="f2" summary="完成：再交付一次，答案原文 42，未验证项无。"/>\n'),
+  ];
+  let call = 0;
+  const ports: DriverPorts = {
+    stream: (options) => {
+      requests.push(options);
+      const chunks = steps[Math.min(call, steps.length - 1)]!;
+      call += 1;
+      return normalizeStreamShim((async function* () {
+        for (const c of chunks) yield c as never;
+      })()) as never;
+    },
+    executeTools: async (input: ToolBatchInputLike): Promise<ToolBatchResultLike> => ({
+      results: input.calls.map((c) => ({ callId: c.id, result: { content: [{ type: 'text', text: 'ok' }], isError: false } })),
+    }),
+    // 构建与验收都失败：构建失败优先级更高，绝不能被验收门的 released 顺带放行
+    runVerification: async () => ({ ok: false, detail: 'TS2304: Cannot find name \'foo\'' }),
+    projectFacts: {
+      cwd: 'C:/proj',
+      hasPackageJson: () => true,
+      hasNodeModules: () => true,
+      runnableScripts: () => [],
+      existsFile: (rel: string) => rel === SCRIPT,
+    },
+  };
+  const driver = new SingleStreamDriver(ports, {
+    provider: 'mock', model: 'm', streamIdleTimeoutMs: 30_000, maxSteps: 6, requireFinal: true,
+    verifyScript: { enabled: true, maxRounds: 2, tailChars: 400 },
+  });
+  driver.pushUserTask('构建失败演练。');
+  const reason = await driver.runTurn();
+  assert.notEqual(reason.kind, 'completed', `构建失败时不得判 completed：${JSON.stringify(reason)}`);
+});

@@ -1536,6 +1536,8 @@ export class SingleStreamDriver {
   #verifyPassed = false;
   /** P0-2：本任务探测到的脚本名（undefined=未探测，null=没有） */
   #verifyScriptName                           ;
+  /** P0-2：通过验收时的写入水位（此后有新写入则失效重验） */
+  #verifyPassedAtMutation = 0;
   /** P0-2：验收门已跑满 maxRounds —— 此后放行交付（拦不住的模型不被无限重灌） */
   #verifyReleased = false;
   /** P0-2：放行台账只记一次 */
@@ -2899,6 +2901,7 @@ export class SingleStreamDriver {
     this.#verifyFailure = undefined; // P0-2：验收脚本状态随任务重置
     this.#verifyRounds = 0;
     this.#verifyPassed = false;
+    this.#verifyPassedAtMutation = 0;
     this.#verifyScriptName = undefined;
     this.#verifyUnavailableWarned = false;
     this.#verifyReleased = false;
@@ -3430,12 +3433,17 @@ export class SingleStreamDriver {
       // 此前它无条件挂进 injections.blocks，只要本步有一条升格就必然 needsReentry=true：
       // 模型已经给出合法 tf-final，却被一块"补充观测"顶掉 completed，回合继续烧请求直到撞墙。
       const promoted = this.#obs.noteStep(injections.highInjected);
+      // 0.5.3r1：升格块此前直接拿骨架全文（实测 200 行 error 的骨架 41081 字符 > 原文），
+      // 是 P1-1 之外最后一个整块泄漏口。这里与普通观测走同一个注入上限。
+      const promotedText = promoted === null
+        ? ''
+        : capFeedbackText((promoted.payload                         ).rendered ?? '', this.#cfg.toolResultChars).text;
       const promotedBlock                       = promoted !== null
         && level !== 'final-only'
         && !this.#reportedObservations.has(promoted.seq)
         ? {
           role: 'user',
-          content: `[tf-stream:observation handle=${promoted.handle ?? ''} key=starvation-promoted]\n${(promoted.payload                         ).rendered ?? ''}\n（细节用 tf-peek handle="${promoted.handle}" from_line=.. to_line=.. 取回）`,
+          content: `[tf-stream:observation handle=${promoted.handle ?? ''} key=starvation-promoted]\n${promotedText}\n（细节用 tf-peek handle="${promoted.handle}" from_line=.. to_line=.. 取回）`,
         }
         : null;
       const promotedSeq = promotedBlock === null ? null : promoted.seq;
@@ -3520,18 +3528,14 @@ export class SingleStreamDriver {
       let prematureKey                    ;
       let rejectedFinal                    ;
       if (lastFinal !== undefined && level !== 'final-only' && this.#cfg.finalCheck) {
-        // P0-2（0.5.3 修复）：验收门必须在**交付尝试**处执行——每步出现 final 候选就跑一次，
-        // 而不是"每回合第 1 步跑一次"。旧位置在同一回合内只跑一次，模型修好也无从复验，
-        // maxRounds 与"达上限放行"都成了不可达代码。
-        await this.#checkDeliveryScript(proj, runner);
+        // 验收门不在这里跑：见本块之后的"交付门"段——门只对**可能被当成交付**的 final
+        // 计次，占位/过期/构建失败等已拒的候选不消耗真实验收机会。
         const finalRec = this.#commands.get(lastFinal.cmdId);
         const unmetDeps = (finalRec?.cmd.depends_on ?? []).filter((d) => this.#commands.get(d)?.status !== 'ok');
         const unfinished = [...this.#commands.values()].filter((r) => r.cmd.name !== 'tf-final' && (r.status === 'pending' || r.status === 'dispatched'));
         prematureFinal = this.#buildFailure !== undefined
           ? `tf-final 过早：交付构建校验失败（${capText(this.#buildFailure, 200)}）——修复后重试`
-          : this.#verifyFailure !== undefined
-            ? `tf-final 过早：${this.#verifyFailure}——修好再重发 tf-final；确实无法修复就如实写明未完成项`
-            : unmetDeps.length > 0
+          : unmetDeps.length > 0
             ? `tf-final 过早：depends_on 未满足（${unmetDeps.join(', ')}）`
             : unfinished.length > 0
               ? 'tf-final 过早：仍有命令未完成'
@@ -3578,6 +3582,17 @@ export class SingleStreamDriver {
         if (hardIssue !== undefined) {
           prematureFinal = hardIssue.detail;
           prematureKey = `hard:${hardIssue.kind}`;
+        }
+      }
+
+      // ---- 交付门（P0-2 / 0.5.3r1 定序）----
+      // 只对"否则就会被当成交付"的 final 跑脚本：
+      //  · 占位/过期/构建失败/依赖未满足已拒 → 不跑（不烧真实验收机会，也不掩盖更前面的问题）；
+      //  · 这样 maxRounds 计的是"真实交付尝试次数"，台账 rounds 与用户看到的重试次数一致。
+      if (lastFinal !== undefined && level !== 'final-only' && this.#cfg.finalCheck && prematureFinal === undefined) {
+        await this.#checkDeliveryScript(proj, runner, this.#ports.runVerification === undefined);
+        if (this.#verifyFailure !== undefined) {
+          prematureFinal = `tf-final 过早：${this.#verifyFailure}——修好再重发 tf-final；确实无法修复就如实写明未完成项`;
         }
       }
 
@@ -3650,6 +3665,18 @@ export class SingleStreamDriver {
       // ② 同轮交付：标准通道 + 无验收项（无计划或计划无未验证项）+ 本回合有生产性产出
       //    + 四类拒绝未触发 + 无重入事由 → 流末正文就是交付（不再为"缺 tf-final"烧一次 nudge）。
       //    零产出回合不适用（没有可交付内容；C4 的"不伪造交付"不变量优先）。
+      // 0.5.3r1：requireFinal=false 时"流末正文即交付"是**默认收束形态**，而验收门此前只挂在
+      // tf-final 上——不写 final 的回合完全绕过门（门形同不存在）。这里在交付判定前补一次；
+      // 不通过就不交付，事由挂进下一次请求（#pendingNotes 在 buildInjections 里消费）。
+      if (lastFinal === undefined && expectsFinal && this.#cfg.verifyScript.enabled
+        && !needsReentry && this.#streamProse.trim() !== '') {
+        await this.#checkDeliveryScript(proj, runner, this.#ports.runVerification === undefined);
+        if (this.#verifyFailure !== undefined) {
+          this.#pendingNotes.push(
+            `[tf-stream:error cmd=tf-final] tf-final 过早：${this.#verifyFailure}\n建议：修好后在流末给出最终答案（或重发 tf-final）。`,
+          );
+        }
+      }
       const acceptanceOpen = this.#cfg.enablePlan && this.#plan !== null
         && [...this.#plan.items.values()].some((item) => item.status !== 'verified');
       const deliveryProse = normalizeProse(this.#streamProse);
@@ -6375,9 +6402,16 @@ export class SingleStreamDriver {
   async #checkDeliveryScript(
     proj                                                                 ,
     runner                                                                                                                                                     ,
+    /** runner 是否就是"宿主 shell"通道（决定要不要做方言匹配；注入式 runner 由装配层负责） */
+    hostShell = false,
   )                {
     const vs = this.#cfg.verifyScript;
-    if (!vs.enabled || this.#verifyPassed) return;
+    if (!vs.enabled) return;
+    // 通过后又改过文件 → 旧结论作废（"先跑通再改坏"不能靠缓存蒙混）。
+    if (this.#verifyPassed && this.#mutationOkCount() > this.#verifyPassedAtMutation) {
+      this.#verifyPassed = false;
+    }
+    if (this.#verifyPassed) return;
     if (vs.maxRounds <= 0) return; // 0 = 显式回退点：不跑不拦
     if (this.#verifyReleased) {
       // 已达补验收上限：本次交付不再拦，但必须留账（否则"为什么放行了"无从查）。
@@ -6426,7 +6460,22 @@ export class SingleStreamDriver {
       }
     }
     const script = this.#verifyScriptName;
-    const cmd = script.endsWith('.ps1') ? `& "./${script}"` : `bash "./${script}"`;
+    // 上一次探测结论是"没有脚本"（缓存 null）：直接返回。此前会落到 endsWith → TypeError
+    // → 冒到 runTurn 变成 driver-error，把整回合打死（0.5.3r1 引入的回归）。
+    if (script === null) return;
+    // 方言必须与宿主 shell 匹配：win32 的宿主 shell 是 pwsh（tf-bash → pwsh），跑 bash 脚本
+    // 只会 ENOENT 并烧满 maxRounds；POSIX 上跑 ps1 同理。不匹配就跳过并留账。
+    const scriptIsPs = script.endsWith('.ps1');
+    if (hostShell && scriptIsPs !== (process.platform === 'win32')) {
+      this.#ledgerWrite('plugin:tf-agent/final', {
+        verification: 'script', skipped: 'dialect-mismatch', script,
+        platform: process.platform,
+        hint: scriptIsPs ? '本平台没有 PowerShell 方言的验收通道' : '本平台没有 bash 方言的验收通道',
+      });
+      this.#verifyPassed = true; // 不拦：本平台根本不具备执行该脚本的通道
+      return;
+    }
+    const cmd = scriptIsPs ? `& "./${script}"` : `bash "./${script}"`;
     try {
       const result = await runner([{ name: 'bash', cmd, cwd: proj.cwd, purpose: 'verify' }]);
       this.#verifyRounds += 1;
@@ -6436,6 +6485,8 @@ export class SingleStreamDriver {
       });
       if (result.ok) {
         this.#verifyPassed = true;
+        // 记水位：本任务后续若有新的成功写入（#mutationOkCount 增长），下次交付必须重验。
+        this.#verifyPassedAtMutation = this.#mutationOkCount();
         this.#verifyFailure = undefined;
       } else {
         // 失败断言/build 错误几乎都在尾部：取尾部，头部只留前言对模型没用。
@@ -6445,6 +6496,13 @@ export class SingleStreamDriver {
     } catch (error) {
       this.#verifyRounds += 1;
       this.#verifyFailure = `验收脚本 ${script} 执行异常：${error instanceof Error ? error.message : String(error)}`;
+      // 异常（没有 shell / 权限 / 被杀）与"脚本失败"同权：跑满上限也要放行并留账，
+      // 否则执行通道坏掉时回合永远 blocked，且台账里只有"发生过执行"的空白。
+      if (this.#verifyRounds >= vs.maxRounds) this.#verifyReleased = true;
+      this.#ledgerWrite('plugin:tf-agent/final', {
+        verification: 'script', script, error: this.#verifyFailure.slice(0, 300),
+        rounds: this.#verifyRounds, released: this.#verifyReleased,
+      });
       this.#warn('验收脚本执行异常', error);
     }
   }
@@ -8542,12 +8600,20 @@ export function installReadOnlyConcurrency(
   // 0.5.3 修复：这两处赋值此前都在 try 之外。宿主服务被冻结（Object.freeze / 只读代理）时，
   // ESM 严格模式下赋值抛 TypeError，异常一路冒到 apply → 整个 loop entry 挂载失败。
   // 并发标记是纯优化，绝不能成为"插件装不上"的原因。
+  // 两处赋值必须**分开** try：服务被 Object.seal / 只读代理时可能出现"executable 换成功、
+  // 幂等钩子写不进"的半安装态。合在一个 try 里会返回 null（调用方告警"未安装"），
+  // 但包装其实已经装上 —— 下一次安装再包一层，热重载场景会无界嵌套。
   try {
     svc.executable = patchedExecutable;
-    svc[CONCURRENCY_HOOK] = true;
   } catch (error) {
     hooks?.onFailure?.('install', 'executable', error);
     return null;
+  }
+  try {
+    svc[CONCURRENCY_HOOK] = true;
+  } catch (error) {
+    // 包装已生效，只是无法去重：如实告警（不影响本轮并发标记），后续重复安装会多包一层。
+    hooks?.onFailure?.('install', 'CONCURRENCY_HOOK', error);
   }
   return marked;
 }
