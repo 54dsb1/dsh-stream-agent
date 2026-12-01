@@ -63,4 +63,35 @@
 
 ## 第 2 轮
 
-（见下节，随审查推进补充）
+复查的重点是"第 1 轮修复本身的错"。发现的问题全部集中在**定序**与**状态机**上：
+
+| 级别 | 问题 | 处置 |
+|---|---|---|
+| S1 | 空脚本缓存 `null` → `null.endsWith` TypeError | 加守卫（定序调整后该路径已不可达，保留为防御） |
+| S1 | 收敛闸把构建失败当交付 | 门移到 ③④ 之后；`prematureFinal` 已存在时不跑门 |
+| S2 | `requireFinal=false` 的正文交付完全绕过门（默认形态） | prose 交付前补门 |
+| S2 | 无效 final 消耗 `maxRounds` | 同上（门后移） |
+| S2 | 脚本执行异常不放行、不记账 | 与失败分支对齐 |
+| S2 | `#verifyPassed` 无失效钩子 | 记写入水位 |
+| S3 | 饥饿升格块不走注入上限 | 同上限 |
+| S3 | `Object.seal` 半安装 | 两处赋值分开 try |
+| S3 | 脚本方言与平台不匹配 | 仅宿主 shell 通道做匹配 |
+
+## 第 3 轮
+
+这一轮跳出新功能，审**跨模块不变量**（前缀单调 / 账本预算 / 恢复 / 错误与脱敏）。
+
+| 级别 | 问题 | 数据流 | 处置 |
+|---|---|---|---|
+| S1 | 交付校验输出未脱敏 | runVerification → `#buildFailure` / `#verifyFailure` / 台账 → 下一请求 | 三处 `redactSecrets`（含台账 detail） |
+| S2 | 回合边界不清易变尾 | `setTail` → finally 只 commit 不 clear → 下一回合首请求 | commit 后 `clearTail()`（兼容只有 setTail 的桩） |
+| S2 | 压缩丢块后 span 账本不失效 | `dropAppendHead` → 账本仍记"已投递" → `tf-peek` 回 `[unchanged]` | 新增 `invalidateDelivered()`，压缩/段边界各调一次并记台账 |
+| S2 | 意图日志映射失败不回执 | 先写 intent → `mapped===null` 早退 → resume 见 pending 停机 | 早退前补 `onIntentReceipt({ok:false})` |
+| S3 | dedup 计 injected 但从不注入 | `obs.ts` dedup 分支 `injectedTotal++`，装配器 `continue` | 去掉计数，口径与 wire 一致 |
+| S3 | `#writtenPaths` 不随任务复位 | 回执文案"本任务"，实现是会话级 | `pushUserTask` 清空 |
+
+### 三轮合计
+
+- 修复 26 处（S1 4 / S2 12 / S3 10）。
+- 每条修复都带断言，且**在还原旧代码的副本上验证过断言会失败**（对照组），避免"测试跟着实现走"。
+- 三轮共新增 21 条用例（v070 +3、v071 +2、v072 +2、v073 +4，其余为改写既有用例）。

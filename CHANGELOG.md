@@ -59,10 +59,19 @@
 - P0-3：服务/定义被冻结时不抛（并发标记是纯优化，不得让 entry 挂载失败）；标记成功走回调
   告警（返回值在安装时必然为空，旧告警是死分支）。
 - `check-consistency` 泛化：停用行不参与 entry 集比较；preset 出现任何 `disabled:` 即失败。
+- 交付校验输出脱敏：build / verify 的 detail 与异常信息此前原样进请求与台账（工具失败通道
+  一直是脱敏的，这两条漏了）。
+- 回合边界清易变尾：转正只搬 durable 块，非 durable 与已转正的块会留在尾里，下一回合
+  被重复注入 / 复活过期错误。
+- 历史收缩（压缩、段边界）后失效投递账本：否则 `tf-peek` 对已丢内容回 `[unchanged]
+  与 req#N 一致`，模型据此不再取回。
+- 意图日志：映射失败（如 tf-edit body 非法）补失败回执，否则该会话每次 resume 都 blocked。
+- `#writtenPaths` 随任务边界清空（回执文案明写"你本任务"，跨任务读旧产物被降级成回执）。
+- dedup 观测不再计 `injected`（装配器从不注入该块，计数与 wire 一致）。
 
 ### 验证
 
-win32 658 用例 657 pass / 1 skip / 0 fail；`npm run check` 7/7；`npm run gate -- --offline` 3/3；构建幂等。
+win32 665 用例 664 pass / 1 skip / 0 fail；`npm run check` 7/7；`npm run gate -- --offline` 3/3；构建幂等。
 
 ## [0.5.2] - 2026-12-02
 

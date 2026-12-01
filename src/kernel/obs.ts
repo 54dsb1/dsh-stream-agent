@@ -498,6 +498,24 @@ export class ObservationLedger {
     this.deliveredSpans.set(handle, spans);
   }
 
+  /**
+   * 0.5.3r3：历史被收缩（压缩 / 段边界）后，**已投递**的区间不再在上下文里。
+   * 不清账会让 `peekWithLedger` 对已丢内容回 `[unchanged] "与 req#N 投递内容一致"`——
+   * 模型据此以为内容还在，实际要靠 request:N 冷门通道才取得回。这里整体失效（保守：
+   * 宁可重新投递一次，也不谎报"已在上下文"）。
+   * 返回清掉的记录条数，供台账记账（不静默）。
+   */
+  invalidateDelivered(reason: string): number {
+    let dropped = 0;
+    for (const spans of this.deliveredSpans.values()) dropped += spans.length;
+    this.deliveredSpans.clear();
+    this.ledger.push({
+      handle: '', key: `invalidate:${reason}`, family: 'read', version: 0,
+      seq: ++this.seqCounter, info_gain: 'dedup', reason: `delivered-invalidated:${reason}:${dropped}`,
+    });
+    return dropped;
+  }
+
   /** 查询某句柄的已投递区间（账本只读视图；测试/审计用）。 */
   deliveredSpanList(handle: string): readonly DeliveredSpan[] {
     return this.deliveredSpans.get(handle) ?? [];
@@ -665,7 +683,9 @@ export class ObservationLedger {
     const seq = ++this.seqCounter;
 
     if (cls.info_gain === 'dedup') {
-      // none：连句柄目录都不更新，只记 ledger。回灌字面量计入 injected（占请求体积）。
+      // none：连句柄目录都不更新，只记 ledger。
+      // 0.5.3r3：**不计 injected**——装配器对 dedup 一律 `continue`（不注入任何块），
+      // 计入会让 injected_ratio 虚高（实测 1.5 > 验收线 0.2），统计口径与 wire 相反。
       this.ledger.push({
         handle: this.handleByKey.get(input.key) ?? '',
         key: input.key,
@@ -675,7 +695,6 @@ export class ObservationLedger {
         info_gain: 'dedup',
         reason: cls.reason,
       });
-      this.injectedTotal++;
       return {
         handle: this.handleByKey.get(input.key) ?? null,
         info_gain: 'dedup',

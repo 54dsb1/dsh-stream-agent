@@ -2445,6 +2445,12 @@ export class SingleStreamDriver {
     const { dropped } = this.#renderer.dropAppendHead(dropCount, {
       reason: `maxInputTokens 触顶压缩（estimated≈${estimated} tokens ≥ ${decision.triggerRatio} × ${maxInput}；target≤${decision.targetTokens}；turn ${turn} 装配前）`,
     });
+    // 0.5.3r3：被压缩掉的正文已不在上下文里——投递账本必须失效，否则 tf-read/tf-peek
+    // 会回 `[unchanged] 与 req#N 投递内容一致`（谎报"还在"），模型据此不再取回。
+    if (dropped.length > 0) {
+      const invalidated = this.#obs.invalidateDelivered('compaction');
+      this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'delivered-invalidated', cause: 'compaction', spans: invalidated });
+    }
     // 原文句柄化（§7.6：原文去向 = OutputStore + handle）+ request:N 别名登记
     for (const [i, text] of dropped.entries()) {
       const observation = this.#obs.observe({
@@ -2898,6 +2904,9 @@ export class SingleStreamDriver {
    */
   pushUserTask(text        , message          )       {
     this.#buildVerifiedTask = -1; // 1.2：新任务重置交付构建校验状态
+    // 0.5.3r3：自写路径是**任务级**事实（回执文案明写"你本任务的 tf-write"）。
+    // 不清会让下一个任务读上文产物时只拿回执、没有正文，且被误判为"无产出"。
+    this.#writtenPaths.clear();
     this.#verifyFailure = undefined; // P0-2：验收脚本状态随任务重置
     this.#verifyRounds = 0;
     this.#verifyPassed = false;
@@ -3078,6 +3087,10 @@ export class SingleStreamDriver {
       });
       // v0.4.3（P0-7①）：段边界 = 显式缓存重置点，重置纪元 +1（request 记录携带 resetSeq/resetCause）；
       // wire 全文基线同步作废（dropAppendHead 是唯一合法的历史收缩通道，不走断言）。
+      if (dropped.length > 0) {
+        const invalidated = this.#obs.invalidateDelivered('segment-drop');
+        this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'delivered-invalidated', cause: 'segment-drop', spans: invalidated });
+      }
       this.#resetSeq += 1;
       this.#resetCause = 'segment-drop';
       this.#lastRequest = null;
@@ -3121,6 +3134,15 @@ export class SingleStreamDriver {
       // 保证下个回合（或 resume 后的同会话）仍能看到最后一步的观测事实。
       if (this.#deliveredTail !== null && this.#deliveredTail.turn === turn) {
         this.#commitDeliveredTail();
+      }
+      // 0.5.3r3：转正只搬 durable 块，非 durable（error/nudge/closeout）仍留在易变尾里。
+      // 不清的话，下一回合首个请求会把上一回合的错误块/纠错块原样重发（且不计注入量），
+      // 模型看到过期错误；durable 块则会被"历史一份 + 尾一份"重复注入。
+      if (this.#deliveredTail === null) {
+        // 结构兼容：只实现 setTail 的装配/测试桩也要能清（clearTail === setTail([])）。
+        const renderer = this.#renderer                                                ;
+        if (typeof renderer.clearTail === 'function') renderer.clearTail();
+        else renderer.setTail([]);
       }
       if (this.#turnController === controller) this.#turnController = null;
     }
@@ -3492,10 +3514,13 @@ export class SingleStreamDriver {
         if (plan.length > 0) {
           try {
             const result = await runner(plan);
-            this.#ledgerWrite('plugin:tf-agent/final', { verification: 'build', ok: result.ok, detail: result.detail.slice(0, 300), steps: plan.map((p) => p.cmd) });
-            if (!result.ok) this.#buildFailure = result.detail;
+            this.#ledgerWrite('plugin:tf-agent/final', { verification: 'build', ok: result.ok, detail: redactSecrets(result.detail).slice(0, 300), steps: plan.map((p) => p.cmd) });
+            // 0.5.3r3：构建输出可能带密钥（.env、CI 日志、错误栈里的连接串）。
+            // 工具失败通道一直过 redactSecrets，交付校验这两条漏了——同一份 detail 会被
+            // 注入下一请求、并写进会话台账。
+            if (!result.ok) this.#buildFailure = redactSecrets(result.detail);
           } catch (error) {
-            this.#buildFailure = `verify-delivery-error: ${error instanceof Error ? error.message : String(error)}`;
+            this.#buildFailure = `verify-delivery-error: ${redactSecrets(error instanceof Error ? error.message : String(error))}`;
             this.#warn('交付构建校验执行异常', error);
           }
         }
@@ -6111,6 +6136,13 @@ export class SingleStreamDriver {
         this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
         this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail.slice(0, 200) });
         this.#settleChange(cmd, false);
+        // 0.5.3r3：意图已落盘（pending），但这条命令永远不会派发——必须补一条失败回执，
+        // 否则 resume 时 pendingIntents>0 会永久停机（实测：一条 body 非法的 tf-edit 卡死会话）。
+        try {
+          this.#ports.onIntentReceipt?.({ cmdId: cmd.id, ok: false, detail: 'no-tool-mapping' });
+        } catch (receiptError) {
+          this.#warn('意图回执写入失败（fail-open）', receiptError);
+        }
         return;
       }
       // v0.3.0（会话格式修复）：先广告 tool-call 生命周期，再让宿主工具管线落 tool/call。
@@ -6481,7 +6513,7 @@ export class SingleStreamDriver {
       this.#verifyRounds += 1;
       this.#ledgerWrite('plugin:tf-agent/final', {
         verification: 'script', script, ok: result.ok, rounds: this.#verifyRounds,
-        detail: result.detail.slice(-300),
+        detail: redactSecrets(result.detail).slice(-300),
       });
       if (result.ok) {
         this.#verifyPassed = true;
@@ -6490,12 +6522,12 @@ export class SingleStreamDriver {
         this.#verifyFailure = undefined;
       } else {
         // 失败断言/build 错误几乎都在尾部：取尾部，头部只留前言对模型没用。
-        this.#verifyFailure = `验收脚本 ${script} 未通过：${capTextTail(result.detail, vs.tailChars)}`;
+        this.#verifyFailure = `验收脚本 ${script} 未通过：${capTextTail(redactSecrets(result.detail), vs.tailChars)}`;
         if (this.#verifyRounds >= vs.maxRounds) this.#verifyReleased = true;
       }
     } catch (error) {
       this.#verifyRounds += 1;
-      this.#verifyFailure = `验收脚本 ${script} 执行异常：${error instanceof Error ? error.message : String(error)}`;
+      this.#verifyFailure = `验收脚本 ${script} 执行异常：${redactSecrets(error instanceof Error ? error.message : String(error))}`;
       // 异常（没有 shell / 权限 / 被杀）与"脚本失败"同权：跑满上限也要放行并留账，
       // 否则执行通道坏掉时回合永远 blocked，且台账里只有"发生过执行"的空白。
       if (this.#verifyRounds >= vs.maxRounds) this.#verifyReleased = true;
