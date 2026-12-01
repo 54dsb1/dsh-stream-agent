@@ -7993,6 +7993,10 @@ export async function attachSessionLedger(
 // ---------------------------------------------------------------------------
 
                                   
+                                                                 
+                                                                 
+                                                               
+                                                              
                     
                  
                            
@@ -8282,6 +8286,46 @@ export const inject = ['llm', 'tools', 'agents', 'sessions'];
  * 驱动器端口在 createDriver 闭包里从 ctx 现取（ctx.llm.stream / ctx.tools.execute），
  * 会话事件写入器按 session 构造（探针 C 定案的 surface 事件形状）。
  */
+/** P0-3：只读工具并发标记的默认目标（宿主 dsh-tool-fs-search 的 glob/grep 未声明并发安全）。 */
+const DEFAULT_CONCURRENCY_TARGETS                    = ['glob', 'grep'];
+const CONCURRENCY_HOOK = Symbol.for('dsh-stream-agent.tool-concurrency');
+
+/**
+ * P0-3（对齐 dsh-flash-presets 0.3.4 `lib/tool-concurrency.js`）：在**调度决策点**上给只读工具
+ * 补 `isConcurrencySafe`。宿主调度器只认 `=== true`（未声明/隐藏/抛错一律按 exclusive 串行），
+ * 而 `dsh-tool-fs-search` 至今没有声明 → glob/grep 名义并行、实际串行。
+ *
+ * 做法是包住 `tools.executable(name, scope, toolSet)`：调度器取定义必然经过它，因此不依赖
+ * 定时扫描（扫描会漏掉会话第一轮）。只补"未声明过"的定义，原生声明过的原样保留。
+ * 返回 null = 宿主没有这个入口（调用方降级并告警，绝不静默）。
+ */
+export function installReadOnlyConcurrency(tools         , targets                   )                  {
+  if (tools === null || tools === undefined) return null;
+  const svc = tools                                                                                   ;
+  if (typeof svc.executable !== 'function') return null;
+  if (svc[CONCURRENCY_HOOK] === true) return [];
+  const original = svc.executable.bind(svc);
+  const wanted = new Set(targets);
+  const marked           = [];
+  svc.executable = function patchedExecutable(               name         , ...rest           )          {
+    const def = original(name, ...rest);
+    try {
+      if (def !== null && typeof def === 'object' && wanted.has(String(name))) {
+        const d = def                                   ;
+        if (typeof d.isConcurrencySafe !== 'function') {
+          d.isConcurrencySafe = () => true;
+          if (!marked.includes(String(name))) marked.push(String(name));
+        }
+      }
+    } catch {
+      /* 标记失败绝不影响调度：宿主保持自身 exclusive 判定 */
+    }
+    return def;
+  };
+  svc[CONCURRENCY_HOOK] = true;
+  return marked;
+}
+
 export default function apply(ctx   
                                                                               
                                                                                   
@@ -8307,6 +8351,18 @@ export default function apply(ctx
   }
   if (tools === undefined || typeof tools.execute !== 'function') {
     throw new Error('[stream-loop] ctx.tools.execute 不可用：entry 挂载失败（需要 dsh-tools 服务在位）');
+  }
+  // P0-3（对齐 dsh-flash-presets 0.3.4 lib/tool-concurrency.js）：只读工具补并发安全标记。
+  {
+    const concurrency = config.toolConcurrency ?? {};
+    if (concurrency.enabled !== false) {
+      const marked = installReadOnlyConcurrency(tools, concurrency.targets ?? DEFAULT_CONCURRENCY_TARGETS);
+      if (marked === null) {
+        warning('[stream-loop] 只读并发标记未安装：宿主 tools.executable 不可用（glob/grep 仍按 exclusive 串行）');
+      } else if (marked.length > 0) {
+        warning(`[stream-loop] 只读工具已标记并发安全：${marked.join(', ')}（宿主调度器此后按 === true 并行）`);
+      }
+    }
   }
 
   // 默认模型三级回退：agentOptions（宿主 agentDefaultModel 惰性 getter）→ entry config →
