@@ -1170,3 +1170,22 @@ export function readFeedbackPlan(
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
+
+/**
+ * P1-1（对齐 dsh-flash-presets 0.3.4 `tool-result-pruner` 的 8192/4096/1024）：
+ * 工具结果注入上限。头 50% + 尾 12.5%，中段省略并写明省略量——原文仍在观测句柄里
+ * （`observe()` 存的是全文，截断只发生在**注入**这一步），所以信息不丢、只是不重复付费。
+ * cap <= 0 = 不截断（回退点，与 maxReadChars/nativeResultLimit 的 0 语义一致）。
+ */
+export function capFeedbackText(text: string, cap: number): { text: string; truncated: boolean; omitted: number } {
+  if (cap <= 0 || text.length <= cap) return { text, truncated: false, omitted: 0 };
+  const head = Math.max(1, Math.floor(cap * 0.5));
+  const tail = Math.max(1, Math.floor(cap * 0.125));
+  const omitted = text.length - head - tail;
+  if (omitted <= 0) return { text, truncated: false, omitted: 0 };
+  return {
+    text: `${text.slice(0, head)}\n…（中段省略 ${omitted} 字符：注入上限 ${cap}，只保留头尾；原文用 tf-peek 取回）…\n${text.slice(text.length - tail)}`,
+    truncated: true,
+    omitted,
+  };
+}

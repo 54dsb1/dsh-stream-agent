@@ -129,10 +129,10 @@ cacheWrite；前缀不单调在发送前**接受为缓存重置点**继续对话
 只读/新信息进展与实际文件修改分开计数；只有至少一次成功的 `tf-write` / `tf-edit` /
 `tf-append` / `tf-revert` 或写入族 `tf-call` 才能满足交付门槛，只读 final 与只读 prose 都不会被当作完成。
 
-### 用户上限（29 个键）
+### 用户上限（30 个键）
 
 ```bash
-dsh-stream-agent limits                                   # 列出 29 个键与当前值
+dsh-stream-agent limits                                   # 列出 30 个键与当前值
 dsh-stream-agent limits --set maxTokens=8192,maxRetries=3
 dsh-stream-agent limits --replace codeMaxWallMs=120000    # 整组替换
 dsh-stream-agent limits --reset
@@ -144,7 +144,7 @@ STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...   # 一次性试跑�
 | 组 | 键（未设时行为） |
 | --- | --- |
 | 预算 | `maxSteps` / `maxInputTokens`（触顶压缩）/ `observeBudgetTokens`（只观测） |
-| 取回 | `peekBudgetChars` / `peekAnchorEvery`（未设 200）/ `maxReadChars` / `readFeedbackLimit` / `readFeedbackBudgetPerRequest` / `codeValueInjectLimit` / `nativeResultLimit` |
+| 取回 | `peekBudgetChars` / `peekAnchorEvery`（未设 200）/ `maxReadChars` / `readFeedbackLimit` / `readFeedbackBudgetPerRequest` / `codeValueInjectLimit` / `nativeResultLimit` / `toolResultChars`（缺省 8192） |
 | 压缩 | `keepRecent` / `maxSummaryChars` / `segmentMaxChars`（未设不切段）/ `effectElisionKeepRecent` |
 | 换基/重入 | `maxRebasesPerTurn` / `maxRebasesPerSession`（`0` = 禁止换基）/ `maxReentries` / `stallReentries` / `closeOutRequests` |
 | 执行 | `maxParallelToolCalls`（未设 3，调度常量非任务上限）/ `maxParallelBindings` |
@@ -209,7 +209,7 @@ dsh-stream-agent protocol --level minimal --no-plan    # 预览瘦身
   `lang` / `limits` / `intents` / `protocol` / `status --json` / `help`。
   例：`dsh-stream-agent channel code && dsh-stream-agent status --json`。
 - **桌面控制页**：左侧栏「控制栏」——接管状态、通道与来源、生效参数、通道/档位卡、
-  29 键编辑区（留空 = 未设，含传输组）、开关区块（PTC兼容模式验收闸置灰）、宿主 preset 名册只读展示、中英切换。
+  30 键编辑区（留空 = 未设，含传输组）、开关区块（PTC兼容模式验收闸置灰）、宿主 preset 名册只读展示、中英切换。
   写路径经 runtime 回 loop，多窗口并发 409 冲突提示刷新，装配锁定的控件置灰，未接管时只读降级。
 
 **装配里显式写的配置永远压过面板选择。**
@@ -265,7 +265,7 @@ profiles/ preset/ patches/ eval/ docs/ scripts/ test/
 | --- | --- |
 | [PROTOCOL-v1.md](PROTOCOL-v1.md) | 协议规范（命令 / 属性 / 增强段，含 `sandbox_permissions`） |
 | [docs/protocol.md](docs/protocol.md) | 协议语法与闭环语义 |
-| [docs/limits.md](docs/limits.md) | 29 键全表、三级来源、结构性收敛、开关 |
+| [docs/limits.md](docs/limits.md) | 30 键全表、三级来源、结构性收敛、开关 |
 | [docs/channel-matrix.md](docs/channel-matrix.md) | 通道 × 档位能力矩阵 |
 | [docs/porting-matrix.md](docs/porting-matrix.md) | thinkflow 47 模块处置 + PTC 契约对齐 |
 | [docs/architecture.md](docs/architecture.md) | 分层与装配（kernel 零 IO / sidecar 顺序） |
@@ -310,7 +310,7 @@ Apache-2.0。第三方归属与派生声明见 [NOTICE](./NOTICE)（thinkflow �
 单次提权（与 `justification` 成对，经宿主审批）。其余参与面同 A。
 
 **控制面（两通道共用，不参与对话内容）**：控制栏 / CLI / 桌面控制页只读写控制状态——
-执行通道、上下文档位（仅参考值）、语言、29 键上限（含 wire 传输组）、三个行为开关——
+执行通道、上下文档位（仅参考值）、语言、30 键上限（含 wire 传输组）、三个行为开关——
 经 `control.json` 落盘，装配 config / 环境变量 / 文件三层合并，插件不往对话里注入任何
 控制面文本。
 

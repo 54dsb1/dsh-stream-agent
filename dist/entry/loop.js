@@ -29,7 +29,7 @@ import { TfStreamParser, splitEditBody } from '../kernel/parser.js';
                                                                   
 import { ContextRenderer, assertRequestPrefix, PrefixBrokenError, renderHash, contextRebasedLine } from '../kernel/render.js';
                                                                           
-import { ObservationLedger, classifyTool, renderReadIndex, isBindingStale, queryCandidates as queryCandidateLines, staleLine } from '../kernel/obs.js';
+import { ObservationLedger, classifyTool, capFeedbackText, renderReadIndex, isBindingStale, queryCandidates as queryCandidateLines, staleLine } from '../kernel/obs.js';
                                                                        
 import { checkFinalSummary } from '../kernel/final.js';
 import { MAX_DECLARED_TOOLS, budgetContributions, budgetRefusal, projectAssembly } from '../kernel/assembly.js';
@@ -391,6 +391,9 @@ export const DEFAULT_TOOL_MAPPING              = {
                       
                                                            
                         
+                                                    
+                                                                        
+                           
                                                        
                                       
                              
@@ -1288,6 +1291,8 @@ export class SingleStreamDriver {
                        
                                        
                          
+                                      
+                            
                               
                                              
                                       
@@ -1817,6 +1822,7 @@ export class SingleStreamDriver {
       peekIndex: config.peekIndex !== false,
       // 0.5.2：单次读取上限不预设（0 = 不限制，只投全文）；参考 32000（旧默认）。
       maxReadChars: pickLimit(config.maxReadChars, 'maxReadChars'),
+      toolResultChars: pickLimit(config.toolResultChars, 'toolResultChars'),
       prefixPolicy: config.prefixPolicy ?? 'auto',
       reasoningStrategy: config.reasoningStrategy === 'drop-stale' ? 'drop-stale' : 'provider-required',
       thinkingMode: typeof config.thinkingMode === 'string' && config.thinkingMode.trim() !== '' ? config.thinkingMode.trim() : 'disabled',
@@ -2132,6 +2138,7 @@ export class SingleStreamDriver {
     cfg.effectElisionKeepRecent = cfg.contextFold ? pick(config.effectElisionKeepRecent, 'effectElisionKeepRecent') : 0;
     // 0.6.0 正式版：原样档 = 读取/回灌/注入截断全部停用（内容原样进请求）。
     cfg.maxReadChars = cfg.contextRaw ? 0 : pick(config.maxReadChars, 'maxReadChars');
+    cfg.toolResultChars = cfg.contextRaw ? 0 : pick(config.toolResultChars, 'toolResultChars');
     cfg.segmentMaxChars = cfg.contextFold ? pick(config.segmentMaxChars, 'segmentMaxChars') : 0;
     cfg.maxRebasesPerTurn = config.maxRebasesPerTurn
       ?? (values.maxRebasesPerTurn !== undefined ? limitOf(values, 'maxRebasesPerTurn') : -1);
@@ -4411,14 +4418,24 @@ export class SingleStreamDriver {
       const content = this.#obs.peek(item.handle, 1, Number.MAX_SAFE_INTEGER);
       if (content === null || content === '') continue;
       this.#replays += 1;
-      const body = limit <= 0 || content.length <= limit
-        ? content
-        : `${content.slice(0, limit)}\n……（原结果超长，已截断 ${content.length - limit} 字符；用 tf-peek handle="${item.handle}" from_line=.. to_line=.. 精确取回）`;
+      // P1-1：回灌同样受"任意工具结果"上限约束。此前只认 readFeedbackLimit（默认 0 = 不截断），
+      // 于是幂等重发一条大输出命令会把原文整段重新灌回上下文——这是 tf-* 面最大的单块注入口。
+      // 两个上限都在位时取较小值；都为 0 才是真的不限制。
+      const toolCap = this.#cfg.toolResultChars;
+      const effectiveCap = limit > 0 && toolCap > 0 ? Math.min(limit, toolCap) : Math.max(limit, toolCap);
+      const cappedReplay = capFeedbackText(content, effectiveCap);
+      const body = cappedReplay.text;
       const replayContent = `[tf-stream:replay id=${item.cmdId} name=${item.name} handle=${item.handle}]\n`
         + '这条命令与之前完全相同（幂等）：没有重复执行，以下回灌它的原结果。\n'
         + `${body}\n（需要其它行段用 tf-peek handle="${item.handle}" from_line=.. to_line=..）`;
       // v0.4.3（P0-7①）：原结果完整回灌 = full；超限截断形态 = handle（头 + 句柄）。
-      this.#noteFeedback(content.length <= limit ? 'full' : 'handle', replayContent);
+      this.#noteFeedback(cappedReplay.truncated ? 'handle' : 'full', replayContent);
+      if (cappedReplay.truncated) {
+        this.#ledgerWrite('plugin:tf-agent/cache', {
+          cause: 'tool-result-capped', cmdId: item.cmdId, tool: item.name, site: 'replay',
+          omittedChars: cappedReplay.omitted, cap: effectiveCap,
+        });
+      }
       out.push({
         role: 'user',
         content: replayContent,
@@ -6533,8 +6550,20 @@ export class SingleStreamDriver {
           body = rec.output;
           feedbackClass = 'full';
         } else {
-          body = obs.payload.rendered;
+          // P1-1：非文件读取类结果（tf-bash / tf-grep / tf-glob / tf-call / tf-skill …）
+          // 统一走注入上限。原文仍完整存在句柄里，这里只决定"这次请求付多少"。
+          // 骨架（skeleton）**不截断**：它是行锚索引，本身就是"按结构摘要"的有界形态，
+          // 砍掉尾部反而会丢掉定位锚点（P1-1 的真实漏洞在幂等回灌，见 #pendingReplays）。
+          const capHere = obs.payload.kind === 'skeleton' ? 0 : this.#cfg.toolResultChars;
+          const capped = capFeedbackText(obs.payload.rendered, capHere);
+          body = capped.text;
           feedbackClass = 'handle';
+          if (capped.truncated) {
+            this.#ledgerWrite('plugin:tf-agent/cache', {
+              cause: 'tool-result-capped', cmdId: rec.cmd.id, tool: rec.cmd.name,
+              omittedChars: capped.omitted, cap: this.#cfg.toolResultChars,
+            });
+          }
         }
         const observationContent = `[tf-stream:observation handle=${obs.handle ?? ''} key=${observationKey(rec.cmd)}]\n${body}\n（细节用 tf-peek handle="${obs.handle}" from_line=.. to_line=.. 取回）`;
         blocks.push({
@@ -8146,6 +8175,8 @@ export async function attachSessionLedger(
                                                                  
                                    
                              
+                                                                 
+                           
                                                                
                        
                                                           
@@ -8621,6 +8652,7 @@ export default function apply(ctx
         codeQuota: config.codeQuota,
         codeValueInjectLimit: config.codeValueInjectLimit,
         nativeResultLimit: config.nativeResultLimit,
+        toolResultChars: config.toolResultChars,
         enablePlan: config.enablePlan,
         contextFold: control.contextFold,
         finalCheck: control.finalCheck,

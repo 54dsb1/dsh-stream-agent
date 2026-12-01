@@ -144,10 +144,10 @@ out on the PTC-compat channel) / `contextRaw` (no processing at all, default off
 compaction/folding/dedup/truncation off — budget-type limits still apply). Entries: terminal
 `f` / `v` / `x`, `dsh-stream-agent fold|final|raw on|off|toggle`, assembly config, desktop page.
 
-### User limits (29 keys)
+### User limits (30 keys)
 
 ```bash
-dsh-stream-agent limits                                   # list all 29 keys and current values
+dsh-stream-agent limits                                   # list all 30 keys and current values
 dsh-stream-agent limits --set maxTokens=8192,maxRetries=3
 dsh-stream-agent limits --replace codeMaxWallMs=120000    # whole-set replace
 dsh-stream-agent limits --reset
@@ -159,7 +159,7 @@ Grouped digest (full table in [docs/limits.md](docs/limits.md)):
 | Group | Keys (unset behavior) |
 | --- | --- |
 | Budget | `maxSteps` / `maxInputTokens` (compacts when hit) / `observeBudgetTokens` (observe only) |
-| Retrieval | `peekBudgetChars` / `peekAnchorEvery` (unset 200) / `maxReadChars` / `readFeedbackLimit` / `readFeedbackBudgetPerRequest` / `codeValueInjectLimit` / `nativeResultLimit` |
+| Retrieval | `peekBudgetChars` / `peekAnchorEvery` (unset 200) / `maxReadChars` / `readFeedbackLimit` / `readFeedbackBudgetPerRequest` / `codeValueInjectLimit` / `nativeResultLimit` / `toolResultChars` (default 8192) |
 | Compaction | `keepRecent` / `maxSummaryChars` / `segmentMaxChars` (unset: no segmenting) / `effectElisionKeepRecent` |
 | Rebase/re-entry | `maxRebasesPerTurn` / `maxRebasesPerSession` (`0` = forbid rebasing) / `maxReentries` / `stallReentries` / `closeOutRequests` |
 | Execution | `maxParallelToolCalls` (unset 3, a scheduling constant — not a task cap) / `maxParallelBindings` |
@@ -229,7 +229,7 @@ and falls back — never blocks loading):
 - **CLI subcommands**: `channel` / `tier` / `fold` / `final` / `raw` / `lang` / `limits` /
   `intents` / `protocol` / `status --json` / `help`.
 - **Desktop page**: sidebar "Control bar" — takeover state, channel & source, effective params,
-  channel/tier cards, the 29-key editor (blank = unset, includes the transport group), switch
+  channel/tier cards, the 30-key editor (blank = unset, includes the transport group), switch
   section (acceptance greyed out on the PTC-compat channel), read-only host preset roster, zh/en
   toggle. Writes go through the runtime back to the loop; concurrent windows get 409 with a
   refresh notice; assembly-locked controls are greyed; read-only when not taken over.

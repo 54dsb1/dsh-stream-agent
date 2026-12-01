@@ -31,6 +31,7 @@ export const LIMIT_KEYS = [
   'readFeedbackBudgetPerRequest',
   'codeValueInjectLimit',
   'nativeResultLimit',
+  'toolResultChars',
   // —— 压缩 ——
   'keepRecent',
   'maxSummaryChars',
@@ -84,6 +85,7 @@ export const LIMIT_SPECS                       = [
   { key: 'readFeedbackBudgetPerRequest', unit: 'chars', group: 'retrieval', zh: '单请求回灌预算', en: 'Per-request feedback budget' },
   { key: 'codeValueInjectLimit', unit: 'chars', group: 'retrieval', zh: 'tf-code 结果注入上限', en: 'tf-code value inject cap' },
   { key: 'nativeResultLimit', unit: 'chars', group: 'retrieval', zh: '原生工具结果注入上限', en: 'Native tool result cap' },
+  { key: 'toolResultChars', unit: 'chars', group: 'retrieval', zh: '任意工具结果注入上限（0 = 不截断）', en: 'Tool result inject cap (0 = none)' },
   { key: 'keepRecent', unit: 'count', group: 'compaction', zh: '压缩保留最近条数', en: 'Kept recent messages when compacting' },
   { key: 'maxSummaryChars', unit: 'chars', group: 'compaction', zh: '摘要总长上限', en: 'Summary length cap' },
   { key: 'segmentMaxChars', unit: 'chars', group: 'compaction', zh: '段投影字符上限', en: 'Segment projection cap' },
@@ -319,6 +321,10 @@ export function publicLimitCatalog(values                         ) {
 
 export const THINKFLOW_ALIGNED_LIMITS              = {
   keepRecent: 30,
+  // P1-1（对齐 dsh-flash-presets 0.3.4 tool-result-pruner 8192/4096/1024）：非文件读取类工具
+  // 结果（tf-bash / tf-grep / tf-glob / tf-call …）的注入上限。之前这类结果全量进上下文，
+  // 单次 bash 跑测试就能灌进几十 KB，靠压缩事后补救。原文仍在句柄里，tf-peek 可取回。
+  toolResultChars: 8_192,
   maxSummaryChars: 16_000,
   maxReadChars: 200_000,
   maxReentries: 8,

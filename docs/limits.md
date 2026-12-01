@@ -23,7 +23,7 @@
 
 ---
 
-## 2. 全部键（29 个）
+## 2. 全部键（30 个）
 
 | 键 | 单位 | 说明 |
 |----|------|------|
@@ -42,6 +42,7 @@
 | `readFeedbackBudgetPerRequest` | 字符 | 单请求读回灌预算 |
 | `codeValueInjectLimit` | 字符 | tf-code 的 logs 注入上限（值恒注入，超限只截 logs） |
 | `nativeResultLimit` | 字符 | 原生 tool_call 结果单块注入上限 |
+| `toolResultChars` | 字符 | 任意工具结果（非 tf-read）注入上限；缺省 8192，0 = 不截断（P1-1） |
 | `keepRecent` | 条 | 压缩保留最近条数（不压） |
 | `maxSummaryChars` | 字符 | 压缩摘要总长上限（`0` = 不设上限） |
 | `segmentMaxChars` | 字符 | 追加区段边界阈值（超出在新回合边界整块丢弃） |

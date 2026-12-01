@@ -46,6 +46,9 @@ test('L1. 档位不再预设任何行为上限：生效值全为 0（不限制�
   assert.deepEqual(THINKFLOW_ALIGNED_LIMITS, {
     keepRecent: 30,
     maxSummaryChars: 16_000,
+    // P1-1：非读取类工具结果的注入上限（对齐 flash 0.3.4 tool-result-pruner 8192/4096/1024）。
+    // 属于"省 token 的注入口径"，不是轮数/预算类行为上限，因此与 maxReadChars 同列。
+    toolResultChars: 8_192,
     maxReadChars: 200_000,
     maxReentries: 8,
     maxTokens: 0,
