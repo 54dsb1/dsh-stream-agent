@@ -34,7 +34,7 @@ export interface VerificationCommand {
   cmd: string;
   cwd?: string;
   /** 该步的目的，供 ledger/注入说明。 */
-  purpose: 'install' | 'build';
+  purpose: 'install' | 'build' | 'verify';
 }
 
 export interface PredicateResult {

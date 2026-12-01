@@ -588,7 +588,7 @@ export const DEFAULT_TOOL_MAPPING              = {
                    
                                                                                                    
                                                           
-                                                                                                                                                                   
+                                                                                                                                                                              
     
                                                                          
                                                             
@@ -597,9 +597,16 @@ export const DEFAULT_TOOL_MAPPING              = {
                                                  
                                                                     
                                                    
-                                                                                                                                                                     
+                                                                                                                                                                                
                                                                          
-                                                                                                                      
+                  
+                 
+                              
+                              
+                                 
+                                                
+                                      
+    
                                                                            
                                                 
                                                            
@@ -1293,6 +1300,8 @@ export class SingleStreamDriver {
                          
                                       
                             
+                            
+                                                                                              
                               
                                              
                                       
@@ -1510,6 +1519,10 @@ export class SingleStreamDriver {
   #buildVerifiedTask = -1;
   /** 1.2：构建校验失败状态——持久化到任务结束，防止"重发 final"绕过闸（再评估修正）。 */
   #buildFailure                    ;
+  /** P0-2：验收脚本未通过的原因（尾部输出）；undefined = 通过或未启用 */
+  #verifyFailure                    ;
+  /** P0-2：本任务已补验收的次数（上限见 verifyScript.maxRounds） */
+  #verifyRounds = 0;
   #taskId = 'task';
   #sessionId                    ;
   /** 已上报的结构化问题（同一失败只注入一次） */
@@ -1823,6 +1836,12 @@ export class SingleStreamDriver {
       // 0.5.2：单次读取上限不预设（0 = 不限制，只投全文）；参考 32000（旧默认）。
       maxReadChars: pickLimit(config.maxReadChars, 'maxReadChars'),
       toolResultChars: pickLimit(config.toolResultChars, 'toolResultChars'),
+      verifyScript: {
+        enabled: config.verifyScript?.enabled === true,
+        names: config.verifyScript?.names ?? DEFAULT_VERIFY_SCRIPTS(),
+        maxRounds: Math.max(0, config.verifyScript?.maxRounds ?? 2),
+        tailChars: Math.max(0, config.verifyScript?.tailChars ?? 1_200),
+      },
       prefixPolicy: config.prefixPolicy ?? 'auto',
       reasoningStrategy: config.reasoningStrategy === 'drop-stale' ? 'drop-stale' : 'provider-required',
       thinkingMode: typeof config.thinkingMode === 'string' && config.thinkingMode.trim() !== '' ? config.thinkingMode.trim() : 'disabled',
@@ -2858,6 +2877,8 @@ export class SingleStreamDriver {
    */
   pushUserTask(text        , message          )       {
     this.#buildVerifiedTask = -1; // 1.2：新任务重置交付构建校验状态
+    this.#verifyFailure = undefined; // P0-2：验收脚本状态随任务重置
+    this.#verifyRounds = 0;
     this.#buildFailure = undefined;
     // —— 任务边界切换（先于任务块落位）——
     this.#applyPendingSwitches();
@@ -3446,6 +3467,43 @@ export class SingleStreamDriver {
             this.#warn('交付构建校验执行异常', error);
           }
         }
+        // ---- P0-2（对齐 flash 0.3.4 delivery-gate）：工作区验收脚本 ----
+        // 与 flash 的差异（有意）：不 steer 额外消息，直接复用既有「tf-final 拒绝 + 事由注入」
+        // 通道——模型看到的就是"未通过 + 尾部输出"，重发 final 的前提是先修。
+        const vs = this.#cfg.verifyScript;
+        if (vs.enabled && this.#verifyRounds >= vs.maxRounds && this.#verifyFailure !== undefined) {
+          // 已达补验收上限：不再拦交付（与 flash 的 maxRounds 语义一致——拦不住的模型
+          // 不该被无限重灌）。这里显式清状态并记一次台账，避免"永久拒绝 + 无账可查"。
+          this.#ledgerWrite('plugin:tf-agent/final', {
+            verification: 'script', released: true, rounds: this.#verifyRounds, maxRounds: vs.maxRounds,
+          });
+          this.#verifyFailure = undefined;
+        }
+        if (vs.enabled && this.#verifyRounds < vs.maxRounds) {
+          const script = vs.names.find((n) => proj.existsFile?.(n) === true);
+          if (script === undefined) {
+            this.#ledgerWrite('plugin:tf-agent/final', {
+              verification: 'script', script: null, candidates: vs.names.join('/'),
+            });
+          } else {
+            const cmd = script.endsWith('.ps1') ? `& "./${script}"` : `bash "./${script}"`;
+            try {
+              const result = await runner([{ name: 'bash', cmd, cwd: proj.cwd, purpose: 'verify' }]);
+              this.#verifyRounds += 1;
+              this.#ledgerWrite('plugin:tf-agent/final', {
+                verification: 'script', script, ok: result.ok, rounds: this.#verifyRounds,
+                detail: result.detail.slice(0, 300),
+              });
+              this.#verifyFailure = result.ok
+                ? undefined
+                : `验收脚本 ${script} 未通过：${capText(result.detail, vs.tailChars)}`;
+            } catch (error) {
+              this.#verifyRounds += 1;
+              this.#verifyFailure = `验收脚本 ${script} 执行异常：${error instanceof Error ? error.message : String(error)}`;
+              this.#warn('验收脚本执行异常', error);
+            }
+          }
+        }
         // 1.2（审计 D1）：可运行脚本提示此前**只写台账、从不进上下文**——模型看不到，
         // 等于功能不存在。这里挂到下一请求的注入块（脚本清单是"该跑没跑"的事实）。
         const scripts = proj.runnableScripts?.() ?? [];
@@ -3480,7 +3538,9 @@ export class SingleStreamDriver {
         const unfinished = [...this.#commands.values()].filter((r) => r.cmd.name !== 'tf-final' && (r.status === 'pending' || r.status === 'dispatched'));
         prematureFinal = this.#buildFailure !== undefined
           ? `tf-final 过早：交付构建校验失败（${capText(this.#buildFailure, 200)}）——修复后重试`
-          : unmetDeps.length > 0
+          : this.#verifyFailure !== undefined
+            ? `tf-final 过早：${this.#verifyFailure.slice(0, 400)}——修好再重发 tf-final；确实无法修复就如实写明未完成项`
+            : unmetDeps.length > 0
             ? `tf-final 过早：depends_on 未满足（${unmetDeps.join(', ')}）`
             : unfinished.length > 0
               ? 'tf-final 过早：仍有命令未完成'
@@ -3593,6 +3653,7 @@ export class SingleStreamDriver {
       const proseDelivery = expectsFinal && this.#cfg.requireFinal !== true
         && !finalSeen && !needsReentry && !awaitingUser && !acceptanceOpen
         && rejectedFinal === undefined && prematureFinal === undefined && this.#buildFailure === undefined
+        && this.#verifyFailure === undefined
         && this.#productiveOkCount() > 0 && deliveryProse !== ''
         && (!this.#cfg.requireDeliveryFileMutation || this.#mutationOkCount() > 0);
       if (proseDelivery) {
@@ -6297,7 +6358,7 @@ export class SingleStreamDriver {
    * package.json**，每次收束都拿到 "unknown tool bash"，被判构建失败 → blocked。
    * 走映射还顺带尊重用户自定义 toolMapping（不同宿主方言）。
    */
-  #hostVerificationRunner()                                                                                                                                                                 {
+  #hostVerificationRunner()                                                                                                                                                                            {
     if (this.#ports.executeTools === undefined) return undefined;
     return async (commands) => {
       const details           = [];
@@ -8053,9 +8114,16 @@ export async function attachSessionLedger(
                                                                                         
                        
                                                      
-                                                                                                                                                                     
+                                                                                                                                                                                
                                                          
-                                                                                                                      
+                  
+                 
+                              
+                              
+                                 
+                                                
+                                      
+    
                                                      
                       
                             
@@ -8177,6 +8245,13 @@ export async function attachSessionLedger(
                              
                                                                  
                            
+                                                      
+                                                                                                 
+                                                                
+                                                            
+                                                    
+                             
+                                                                                                 
                                                                
                        
                                                           
@@ -8317,6 +8392,11 @@ export const inject = ['llm', 'tools', 'agents', 'sessions'];
  * 驱动器端口在 createDriver 闭包里从 ctx 现取（ctx.llm.stream / ctx.tools.execute），
  * 会话事件写入器按 session 构造（探针 C 定案的 surface 事件形状）。
  */
+/** P0-2：验收脚本候选名（按平台排序；两个都写了按序取第一个存在的）。 */
+function DEFAULT_VERIFY_SCRIPTS()           {
+  return process.platform === 'win32' ? ['verify.ps1', 'verify.sh'] : ['verify.sh', 'verify.ps1'];
+}
+
 /** P0-3：只读工具并发标记的默认目标（宿主 dsh-tool-fs-search 的 glob/grep 未声明并发安全）。 */
 const DEFAULT_CONCURRENCY_TARGETS                    = ['glob', 'grep'];
 const CONCURRENCY_HOOK = Symbol.for('dsh-stream-agent.tool-concurrency');
@@ -8653,6 +8733,7 @@ export default function apply(ctx
         codeValueInjectLimit: config.codeValueInjectLimit,
         nativeResultLimit: config.nativeResultLimit,
         toolResultChars: config.toolResultChars,
+        verifyScript: config.verifyScript,
         enablePlan: config.enablePlan,
         contextFold: control.contextFold,
         finalCheck: control.finalCheck,
@@ -9255,9 +9336,17 @@ function createProjectFacts(root        )
                             
                             
                               
+                                   
   {
   return {
     cwd: root,
+    existsFile: (rel        ) => {
+      try {
+        return statSync(join(root, rel)).isFile();
+      } catch {
+        return false;
+      }
+    },
     hasPackageJson: () => existsSync(join(root, 'package.json')),
     hasNodeModules: () => existsSync(join(root, 'node_modules')),
     runnableScripts: () => {

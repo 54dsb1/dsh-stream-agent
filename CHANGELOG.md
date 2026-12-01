@@ -10,6 +10,42 @@
 > `0.6.0-beta` 各轮）。**正式发布把这条线的全部内容统一编号为 `0.5.0`**（本条目）；内部
 > 编号的条目保留在下方作为过程记录，不再单独发版。stable 线上一次发布是 `0.4.0`。
 
+## [Unreleased] - 2026-12-02（研发支线 wip/0.5.3-hardening）
+
+> 对照 `dsh-flash-presets@0.3.4`（npm 包 `lib/*.js` 6907 行 + `cordis.patch.yml`）逐项核对后，
+> 按优先级落地的四项。**其余项未动**（P0-1 行为纪律层、P0-4 Windows bash 兼容层、P1-2 preset id
+> 别名、P1-3 版本上界、P1-4 PTC 常驻、P1-6 技能目录截断、P2-* 工程项）。
+
+### Added
+
+- **P0-2 验收脚本交付门**（对齐 flash `lib/delivery-gate.js`）：装配 `verifyScript.enabled: true`
+  后，收束前若工作区存在 `verify.ps1` / `verify.sh`（按平台择优）就跑一次；不通过则以
+  「tf-final 过早 + 脚本名 + 尾部输出」拒绝交付，模型必须先修再发；同一任务最多补
+  `maxRounds`（默认 2）次，达到上限后放行并记台账（拦不住的模型不被无限重灌）。
+  **默认关闭**：它会执行工作区里的脚本。与 flash 的差异（有意）：不额外 steer 消息，
+  复用既有「final 拒绝 + 事由注入」通道。
+- **P1-1 任意工具结果注入上限**（对齐 flash `tool-result-pruner` 8192/4096/1024）：新增 limits 键
+  `toolResultChars`（缺省 8192，0 = 不截断），头 50% + 尾 12.5%、中段省略并写明省略量，
+  原文仍在观测句柄里可 `tf-peek` 取回。补齐了**幂等回灌**这一最大单块注入口（此前只认
+  `readFeedbackLimit`，默认 0 = 整段重灌）；骨架（行锚索引）不截断，避免砍掉定位锚点。
+  截断记台账 `tool-result-capped`（site/cmdId/omittedChars/cap）。
+
+### Fixed
+
+- **P0-3 只读工具并发**（对齐 flash `lib/tool-concurrency.js`）：宿主调度器只认
+  `isConcurrencySafe === true`，而 `dsh-tool-fs-search` 的 glob/grep 从未声明 → "并行批"实际串行。
+  现在在调度决策点（`tools.executable`）补标记，第一轮即生效；只补未声明过的定义，
+  原生声明原样保留；入口缺失时告警并降级（不静默）。开关 `toolConcurrency.enabled/targets`。
+- **P1-5 停用 `tool-plugin-manager`**（对齐 flash）：模型不该在任务中途装卸插件（装配面漂移、
+  工具突然消失）。该行在 preset 内自声明并 `disabled: true`，宿主未装此包时不加载。
+  `session-log-deepseek` / `plugin-package-inventory-deepseek` 两条上报行的停用**未做**：
+  本地没有 dsh ≥0.2.2 的装配清单可核对该两行 id，写死一个不存在的行只会在别的宿主版本上
+  变成静默 no-op 甚至加载失败。
+
+### 验证
+
+win32 / linux 仿真双跑 649 用例；`npm run check` 7/7；`npm run gate -- --offline` 3/3；构建幂等。
+
 ## [0.5.2] - 2026-12-02
 
 > **编号说明**：`0.5.1` 是内部编号（2026-12-01 曾发布到 npm 后撤回：Ubuntu CI 未通过，

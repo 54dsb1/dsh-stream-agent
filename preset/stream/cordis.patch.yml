@@ -96,3 +96,9 @@
             name: '@deepseek-ai/dsh-tool-present'
           - id: tool-office
             name: '@deepseek-ai/dsh-tool-office'
+          # P1-5（对齐 dsh-flash-presets 0.3.4）：插件管理工具在任务内不可用——模型不该在
+          # 干活中途装卸插件（装配面漂移、依赖消失、会话状态不可预期）。宿主未安装该包时
+          # 本行按 disabled 不加载，因此不会引入悬空依赖。
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: true

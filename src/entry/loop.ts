@@ -588,7 +588,7 @@ export interface DriverPorts {
   deliveryFacts?: {
     stat(path: string): { exists: boolean; bytes?: number; sha256?: string; text?: string } | null;
     /** 交付构建执行：按 buildVerificationPlan 产出顺序调用；返回是否全部成功。 */
-    runVerification?(commands: ReadonlyArray<{ name: 'bash'; cmd: string; cwd?: string; purpose: 'install' | 'build' }>): Promise<{ ok: boolean; detail: string }>;
+    runVerification?(commands: ReadonlyArray<{ name: 'bash'; cmd: string; cwd?: string; purpose: 'install' | 'build' | 'verify' }>): Promise<{ ok: boolean; detail: string }>;
   };
   /** 4.1：文件 revision 守卫的事实面（宿主 = fs sha256 只读）。缺省 = 不做版本检查（0.4.x 回退）。 */
   revisionFacts?: { revision(path: string): string | null };
@@ -597,9 +597,16 @@ export interface DriverPorts {
   onChangeReceipt?: (entry: ChangeEntry) => void;
   /** 1.2：交付构建执行端口（对齐 [TF]/delivery.py verify_delivery）。缺省 = 不做构建校验。
    *  实现由宿主提供（真实 spawn/沙箱）；插件只产出命令序列与解释结果，不自建进程。 */
-  runVerification?: (commands: ReadonlyArray<{ name: 'bash'; cmd: string; cwd?: string; purpose: 'install' | 'build' }>) => Promise<{ ok: boolean; detail: string }>;
+  runVerification?: (commands: ReadonlyArray<{ name: 'bash'; cmd: string; cwd?: string; purpose: 'install' | 'build' | 'verify' }>) => Promise<{ ok: boolean; detail: string }>;
   /** 项目根目录探测（供 buildVerificationPlan 判断 package.json / node_modules）。 */
-  projectFacts?: { cwd?: string; hasPackageJson(): boolean; hasNodeModules(): boolean; runnableScripts?(): string[] };
+  projectFacts?: {
+    cwd?: string;
+    hasPackageJson(): boolean;
+    hasNodeModules(): boolean;
+    runnableScripts?(): string[];
+    /** P0-2：验收脚本存在性探测（相对项目根；宿主侧做 IO，内核零 IO）。 */
+    existsFile?(rel: string): boolean;
+  };
   /** b 通道 PTC 对齐（第 2 轮）：把 tf-code sandbox 属性名解析为宿主 SandboxExecutionPolicy。
    *  缺省 = 不传 sandboxPolicy（宿主保持自身默认；不自行构造策略对象）。
    *  0.5.3：无参调用 = 取会话的**常驻**策略（单次提权的 effectiveMode 判据）。 */
@@ -1293,6 +1300,8 @@ export class SingleStreamDriver {
     maxReadChars: number;
     /** P1-1：任意工具结果注入上限（字符；0 = 不截断） */
     toolResultChars: number;
+    /** P0-2：验收脚本交付门（默认关） */
+    verifyScript: { enabled: boolean; names: string[]; maxRounds: number; tailChars: number };
     /** 0.5.0：前缀策略（默认 auto） */
     prefixPolicy: 'auto' | 'rebase' | 'fail';
     /** 0.5.0：允许自动换基的剩余预算倍率（默认 1.5） */
@@ -1510,6 +1519,10 @@ export class SingleStreamDriver {
   #buildVerifiedTask = -1;
   /** 1.2：构建校验失败状态——持久化到任务结束，防止"重发 final"绕过闸（再评估修正）。 */
   #buildFailure: string | undefined;
+  /** P0-2：验收脚本未通过的原因（尾部输出）；undefined = 通过或未启用 */
+  #verifyFailure: string | undefined;
+  /** P0-2：本任务已补验收的次数（上限见 verifyScript.maxRounds） */
+  #verifyRounds = 0;
   #taskId = 'task';
   #sessionId: string | undefined;
   /** 已上报的结构化问题（同一失败只注入一次） */
@@ -1823,6 +1836,12 @@ export class SingleStreamDriver {
       // 0.5.2：单次读取上限不预设（0 = 不限制，只投全文）；参考 32000（旧默认）。
       maxReadChars: pickLimit(config.maxReadChars, 'maxReadChars'),
       toolResultChars: pickLimit(config.toolResultChars, 'toolResultChars'),
+      verifyScript: {
+        enabled: config.verifyScript?.enabled === true,
+        names: config.verifyScript?.names ?? DEFAULT_VERIFY_SCRIPTS(),
+        maxRounds: Math.max(0, config.verifyScript?.maxRounds ?? 2),
+        tailChars: Math.max(0, config.verifyScript?.tailChars ?? 1_200),
+      },
       prefixPolicy: config.prefixPolicy ?? 'auto',
       reasoningStrategy: config.reasoningStrategy === 'drop-stale' ? 'drop-stale' : 'provider-required',
       thinkingMode: typeof config.thinkingMode === 'string' && config.thinkingMode.trim() !== '' ? config.thinkingMode.trim() : 'disabled',
@@ -2858,6 +2877,8 @@ export class SingleStreamDriver {
    */
   pushUserTask(text: string, message?: unknown): void {
     this.#buildVerifiedTask = -1; // 1.2：新任务重置交付构建校验状态
+    this.#verifyFailure = undefined; // P0-2：验收脚本状态随任务重置
+    this.#verifyRounds = 0;
     this.#buildFailure = undefined;
     // —— 任务边界切换（先于任务块落位）——
     this.#applyPendingSwitches();
@@ -3446,6 +3467,43 @@ export class SingleStreamDriver {
             this.#warn('交付构建校验执行异常', error);
           }
         }
+        // ---- P0-2（对齐 flash 0.3.4 delivery-gate）：工作区验收脚本 ----
+        // 与 flash 的差异（有意）：不 steer 额外消息，直接复用既有「tf-final 拒绝 + 事由注入」
+        // 通道——模型看到的就是"未通过 + 尾部输出"，重发 final 的前提是先修。
+        const vs = this.#cfg.verifyScript;
+        if (vs.enabled && this.#verifyRounds >= vs.maxRounds && this.#verifyFailure !== undefined) {
+          // 已达补验收上限：不再拦交付（与 flash 的 maxRounds 语义一致——拦不住的模型
+          // 不该被无限重灌）。这里显式清状态并记一次台账，避免"永久拒绝 + 无账可查"。
+          this.#ledgerWrite('plugin:tf-agent/final', {
+            verification: 'script', released: true, rounds: this.#verifyRounds, maxRounds: vs.maxRounds,
+          });
+          this.#verifyFailure = undefined;
+        }
+        if (vs.enabled && this.#verifyRounds < vs.maxRounds) {
+          const script = vs.names.find((n) => proj.existsFile?.(n) === true);
+          if (script === undefined) {
+            this.#ledgerWrite('plugin:tf-agent/final', {
+              verification: 'script', script: null, candidates: vs.names.join('/'),
+            });
+          } else {
+            const cmd = script.endsWith('.ps1') ? `& "./${script}"` : `bash "./${script}"`;
+            try {
+              const result = await runner([{ name: 'bash', cmd, cwd: proj.cwd, purpose: 'verify' }]);
+              this.#verifyRounds += 1;
+              this.#ledgerWrite('plugin:tf-agent/final', {
+                verification: 'script', script, ok: result.ok, rounds: this.#verifyRounds,
+                detail: result.detail.slice(0, 300),
+              });
+              this.#verifyFailure = result.ok
+                ? undefined
+                : `验收脚本 ${script} 未通过：${capText(result.detail, vs.tailChars)}`;
+            } catch (error) {
+              this.#verifyRounds += 1;
+              this.#verifyFailure = `验收脚本 ${script} 执行异常：${error instanceof Error ? error.message : String(error)}`;
+              this.#warn('验收脚本执行异常', error);
+            }
+          }
+        }
         // 1.2（审计 D1）：可运行脚本提示此前**只写台账、从不进上下文**——模型看不到，
         // 等于功能不存在。这里挂到下一请求的注入块（脚本清单是"该跑没跑"的事实）。
         const scripts = proj.runnableScripts?.() ?? [];
@@ -3480,7 +3538,9 @@ export class SingleStreamDriver {
         const unfinished = [...this.#commands.values()].filter((r) => r.cmd.name !== 'tf-final' && (r.status === 'pending' || r.status === 'dispatched'));
         prematureFinal = this.#buildFailure !== undefined
           ? `tf-final 过早：交付构建校验失败（${capText(this.#buildFailure, 200)}）——修复后重试`
-          : unmetDeps.length > 0
+          : this.#verifyFailure !== undefined
+            ? `tf-final 过早：${this.#verifyFailure.slice(0, 400)}——修好再重发 tf-final；确实无法修复就如实写明未完成项`
+            : unmetDeps.length > 0
             ? `tf-final 过早：depends_on 未满足（${unmetDeps.join(', ')}）`
             : unfinished.length > 0
               ? 'tf-final 过早：仍有命令未完成'
@@ -3593,6 +3653,7 @@ export class SingleStreamDriver {
       const proseDelivery = expectsFinal && this.#cfg.requireFinal !== true
         && !finalSeen && !needsReentry && !awaitingUser && !acceptanceOpen
         && rejectedFinal === undefined && prematureFinal === undefined && this.#buildFailure === undefined
+        && this.#verifyFailure === undefined
         && this.#productiveOkCount() > 0 && deliveryProse !== ''
         && (!this.#cfg.requireDeliveryFileMutation || this.#mutationOkCount() > 0);
       if (proseDelivery) {
@@ -6297,7 +6358,7 @@ export class SingleStreamDriver {
    * package.json**，每次收束都拿到 "unknown tool bash"，被判构建失败 → blocked。
    * 走映射还顺带尊重用户自定义 toolMapping（不同宿主方言）。
    */
-  #hostVerificationRunner(): ((commands: ReadonlyArray<{ name: 'bash'; cmd: string; cwd?: string; purpose: 'install' | 'build' }>) => Promise<{ ok: boolean; detail: string }>) | undefined {
+  #hostVerificationRunner(): ((commands: ReadonlyArray<{ name: 'bash'; cmd: string; cwd?: string; purpose: 'install' | 'build' | 'verify' }>) => Promise<{ ok: boolean; detail: string }>) | undefined {
     if (this.#ports.executeTools === undefined) return undefined;
     return async (commands) => {
       const details: string[] = [];
@@ -8053,9 +8114,16 @@ export interface LoopEntryConfig {
     context: { agent?: unknown; callId: string; toolName: string; signal: AbortSignal },
   ) => Promise<string>;
   /** 1.2：交付构建校验执行器；缺省用宿主 tools.execute 的 bash 工具。 */
-  runVerification?: (commands: ReadonlyArray<{ name: 'bash'; cmd: string; cwd?: string; purpose: 'install' | 'build' }>) => Promise<{ ok: boolean; detail: string }>;
+  runVerification?: (commands: ReadonlyArray<{ name: 'bash'; cmd: string; cwd?: string; purpose: 'install' | 'build' | 'verify' }>) => Promise<{ ok: boolean; detail: string }>;
   /** 1.2：项目事实探测（package.json / node_modules / 可运行脚本）。 */
-  projectFacts?: { cwd?: string; hasPackageJson(): boolean; hasNodeModules(): boolean; runnableScripts?(): string[] };
+  projectFacts?: {
+    cwd?: string;
+    hasPackageJson(): boolean;
+    hasNodeModules(): boolean;
+    runnableScripts?(): string[];
+    /** P0-2：验收脚本存在性探测（相对项目根；宿主侧做 IO，内核零 IO）。 */
+    existsFile?(rel: string): boolean;
+  };
   /** 1.2：项目根目录（提供时自动派生 projectFacts；不提供则构建校验不启用）。 */
   projectDir?: string;
   // ---- 0.5.0 两轴（§4.2）----
@@ -8177,6 +8245,13 @@ export interface LoopEntryConfig {
   nativeResultLimit?: number;
   /** P1-1：任意工具结果（非 tf-read）注入上限（字符；0 = 不截断，缺省取 limits 层 8192） */
   toolResultChars?: number;
+  /** P0-2：工作区验收脚本交付门（默认关闭——会执行工作区里的脚本，必须显式 opt-in） */
+  verifyScript?: { enabled?: boolean; names?: string[]; maxRounds?: number; tailChars?: number };
+  /** P0-2（对齐 dsh-flash-presets 0.3.4 delivery-gate）：工作区验收脚本交付门。
+   *  开启后，收束前若工作区存在 `verify.ps1` / `verify.sh` 就跑一次；不通过则拒绝交付
+   *  并把尾部输出注入给模型（最多 maxRounds 次，之后放行）。**默认关闭**：它会执行
+   *  工作区里的脚本，必须显式 opt-in。 */
+  verifyScript?: { enabled?: boolean; names?: string[]; maxRounds?: number; tailChars?: number };
   /** F5：计划与验收开关（默认 true；false 关闭 tf-plan/accepts/验收拦截——回退点） */
   enablePlan?: boolean;
   /** 0.5.1（1.1）：true = 0.4.x 收束旧行为（流末无 tf-final 必 nudge）；
@@ -8317,6 +8392,11 @@ export const inject = ['llm', 'tools', 'agents', 'sessions'];
  * 驱动器端口在 createDriver 闭包里从 ctx 现取（ctx.llm.stream / ctx.tools.execute），
  * 会话事件写入器按 session 构造（探针 C 定案的 surface 事件形状）。
  */
+/** P0-2：验收脚本候选名（按平台排序；两个都写了按序取第一个存在的）。 */
+function DEFAULT_VERIFY_SCRIPTS(): string[] {
+  return process.platform === 'win32' ? ['verify.ps1', 'verify.sh'] : ['verify.sh', 'verify.ps1'];
+}
+
 /** P0-3：只读工具并发标记的默认目标（宿主 dsh-tool-fs-search 的 glob/grep 未声明并发安全）。 */
 const DEFAULT_CONCURRENCY_TARGETS: readonly string[] = ['glob', 'grep'];
 const CONCURRENCY_HOOK = Symbol.for('dsh-stream-agent.tool-concurrency');
@@ -8653,6 +8733,7 @@ export default function apply(ctx: {
         codeValueInjectLimit: config.codeValueInjectLimit,
         nativeResultLimit: config.nativeResultLimit,
         toolResultChars: config.toolResultChars,
+        verifyScript: config.verifyScript,
         enablePlan: config.enablePlan,
         contextFold: control.contextFold,
         finalCheck: control.finalCheck,
@@ -9255,9 +9336,17 @@ function createProjectFacts(root: string): {
   hasPackageJson(): boolean;
   hasNodeModules(): boolean;
   runnableScripts(): string[];
+  existsFile(rel: string): boolean;
 } {
   return {
     cwd: root,
+    existsFile: (rel: string) => {
+      try {
+        return statSync(join(root, rel)).isFile();
+      } catch {
+        return false;
+      }
+    },
     hasPackageJson: () => existsSync(join(root, 'package.json')),
     hasNodeModules: () => existsSync(join(root, 'node_modules')),
     runnableScripts: () => {

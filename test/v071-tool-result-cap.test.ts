@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 
 import { capFeedbackText } from '../src/kernel/obs.ts';
 import { SingleStreamDriver, normalizeStreamShim } from '../src/entry/loop.ts';
-import type { DriverPorts, StreamRequestOptions, ToolBatchInputLike, ToolBatchResultLike } from '../src/entry/loop.ts';
+import type { DriverPorts, LedgerSink, StreamRequestOptions, ToolBatchInputLike, ToolBatchResultLike } from '../src/entry/loop.ts';
 
 test('P1-1/1. 上限内原样返回；0 = 不截断（回退点）', () => {
   const short = 'x'.repeat(100);
@@ -64,6 +64,8 @@ test('P1-1/3. 驱动层：幂等重发的大输出回灌被截断，台账记 to
     provider: 'mock', model: 'm', streamIdleTimeoutMs: 30_000, maxSteps: 8, requireFinal: true,
     effectElision: false,
   });
+  const ledger: Array<{ type: string; data: unknown }> = [];
+  driver.attachLedger({ record: (type, data) => ledger.push({ type, data }) } as LedgerSink);
   driver.pushUserTask('大输出回灌上限演练。');
   const reason = await driver.runTurn();
   assert.equal(reason.kind, 'completed', JSON.stringify(reason));
@@ -75,4 +77,8 @@ test('P1-1/3. 驱动层：幂等重发的大输出回灌被截断，台账记 to
   assert.match(replay!, /中段省略 \d+ 字符/, '回灌块必须带截断提示');
   assert.ok(!replay!.includes('z'.repeat(20_000)), '原文中段不得整段重灌');
   assert.ok(replay!.length < 20_000, `回灌块应显著小于原文（实际 ${replay!.length}）`);
+  assert.ok(
+    ledger.some((e) => JSON.stringify(e).includes('tool-result-capped') && JSON.stringify(e).includes('replay')),
+    '台账必须记 tool-result-capped（site=replay），不静默丢上下文',
+  );
 });
