@@ -201,6 +201,16 @@ export function finishMessage(finish                  )         {
 // 驱动器配置与端口
 // ---------------------------------------------------------------------------
 
+/**
+ * 宿主的 shell 工具名。DSH 宿主用 `tool-pwsh` / `tool-bash` 两个原生工具，preset 内按平台
+ * 二选一（见 docs/disabled-lines-audit.md「平台二选一」行）——写死任何一个，都会在另一平台
+ * 落到 "unknown tool"（v0.1.0 写死 `bash` 的真连故障即此）。
+ *
+ * 单一来源：映射与测试都从这里取值，避免字面量在四处各写一遍而漂移（0.5.1 曾因测试侧仍写死
+ * Windows 名，导致 Ubuntu CI 红）。
+ */
+export const HOST_SHELL_TOOL                  = process.platform === 'win32' ? 'pwsh' : 'bash';
+
 /** tf-* 命令 → 原生工具的映射（信息型 read/bash 走原生阻塞通道，写类走单流通道） */
                               
                                                              
@@ -277,10 +287,10 @@ export const DEFAULT_TOOL_MAPPING              = {
         return { name: 'glob', arguments: args };
       }
       case 'tf-bash':
-        // shell 工具随宿主平台变化：Windows 为 pwsh，POSIX/Linux 为 bash；两者都要求
-        // command + description。只按进程平台选择，不向模型暴露平台特定工具名。
+        // shell 工具名由宿主平台决定（Windows = tool-pwsh，POSIX = tool-bash），取单一来源
+        // HOST_SHELL_TOOL；两个工具的入参同形：command + description 双必填。
         return {
-          name: process.platform === 'win32' ? 'pwsh' : 'bash',
+          name: HOST_SHELL_TOOL,
           arguments: {
             command: cmd.attrs['cmd'] ?? '',
             description: `tf-bash: ${(cmd.attrs['cmd'] ?? '').slice(0, 80)}`,
@@ -504,8 +514,10 @@ export const DEFAULT_TOOL_MAPPING              = {
                        
                                                                  
                                                        
-                                                                               
-                                                                                                    
+                                                       
+                         
+                                                             
+                                        
                                                  
                                                                        
                            
@@ -1321,7 +1333,10 @@ export class SingleStreamDriver {
                       
                                                                      
                       
-                                                                                                                                        
+                                                                           
+                        
+                                                              
+                                       
                                  
                           
                            
@@ -2342,28 +2357,36 @@ export class SingleStreamDriver {
     });
     // 0.5.1：只丢到低水位所需的最少块，而不是一次丢光所有可压缩旧段。旧实现会把
     // keepRecent 之前的全部历史移出，缓存只能保住 system；若丢后体积仍偏高，下一轮很
-    // 快再次触顶，形成“冷请求／命中请求”交替。先无上限地产出摘要行预算，再按真实块序
-    // 找第一个能把投影压回 decision.targetTokens 的前缀长度；maxSummaryChars 只会让实际
-    // 摘要更小，因此该选择保守且不会多丢。
+    // 快再次触顶，形成“冷请求／命中请求”交替。
+    // 审查修复（0.5.1-FP1）：代价函数必须把**保留下来的那些块**算进去。原写法用「全部可
+    // 压缩块都已丢」的底座 + 摘要行做判定，漏掉了 d+1..droppable 仍留在上下文里的部分，
+    // 于是几乎任一 d 都能"通过"，dropCount 恒为 1：只丢一块、体积几乎不动、下一步立刻再触顶
+    //（正是这段注释想避免的抖动）。这里按真实投影算：底座 + 保留块 + 摘要行。
+    const rebasedLine = contextRebasedLine('压缩');
+    const fixedNoAppend = estimatePromptTokens([before[0] , ...pendingTail], toolsChars)
+      + estimatePromptTokens([{ role: 'user'         , content: rebasedLine }]);
     const unbounded = compactItems(allItems, {
       keepRecent: 0,
-      maxSummaryChars: 0,
+      maxSummaryChars: 0, // 无上限：先拿到"最全摘要"，真实摘要只会更短 → 估算保守
       aggressiveness: this.#cfg.compactAggressiveness,
     });
     const summaryLines = unbounded.summaryText === '' ? [] : unbounded.summaryText.split('\n').slice(1);
-    const rebasedLine = contextRebasedLine('压缩');
-    const fixedTokens = estimatePromptTokens([
-      before[0] ,
-      ...appendMessages.slice(droppable),
-      ...pendingTail,
-    ], toolsChars) + estimatePromptTokens([{ role: 'user', content: rebasedLine }]);
     const headerUpper = `[tf-stream:summary] 已压缩 ${droppable} 条旧消息（原文已句柄化，可 tf-peek 取回；只做提取截断拼接，无语义归纳）：（全部条目超出摘要上限；原文按句柄取回）`;
-    let summaryTokens = estimatePromptTokens([{ role: 'user', content: headerUpper }]);
+    // 逐块 / 逐行 token（estimatePromptTokens 逐字符累加，逐块求和的误差仅来自取整）
+    const blockPrefix           = [0];
+    for (const m of appendMessages.slice(0, droppable)) {
+      blockPrefix.push(blockPrefix[blockPrefix.length - 1]  + estimatePromptTokens([m]));
+    }
+    const totalBlockTokens = blockPrefix[blockPrefix.length - 1] ;
+    let summaryTokens = estimatePromptTokens([{ role: 'user'         , content: headerUpper }]);
     let dropCount = droppable;
-    for (let i = 0; i < summaryLines.length; i += 1) {
-      summaryTokens += estimatePromptTokens([{ role: 'user', content: summaryLines[i]  }]);
-      if (fixedTokens + summaryTokens <= decision.targetTokens) {
-        dropCount = i + 1;
+    for (let d = 1; d <= droppable; d += 1) {
+      const line = summaryLines[d - 1];
+      if (line === undefined) break; // 摘要行不足以覆盖更多块：停在"全丢"的保守选择上
+      summaryTokens += estimatePromptTokens([{ role: 'user'         , content: line }]);
+      const keptTokens = totalBlockTokens - blockPrefix[d] ;
+      if (fixedNoAppend + keptTokens + summaryTokens <= decision.targetTokens) {
+        dropCount = d;
         break;
       }
     }
@@ -8122,8 +8145,10 @@ export async function attachSessionLedger(
                                                                
                        
                                                           
-                                                                     
-                                                                                       
+                                             
+                         
+                                                
+                                        
                                                            
                           
                                                                  

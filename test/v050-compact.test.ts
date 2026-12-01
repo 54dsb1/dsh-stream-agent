@@ -15,7 +15,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { SingleStreamDriver, normalizeStreamShim } from '../src/entry/loop.ts';
+import { SingleStreamDriver, normalizeStreamShim, HOST_SHELL_TOOL } from '../src/entry/loop.ts';
 import type { DriverPorts, StreamDriverConfig, StreamRequestOptions, ToolBatchInputLike, ToolBatchResultLike } from '../src/entry/loop.ts';
 import {
   compactItems,
@@ -298,6 +298,15 @@ describe('0.5.0 压缩：driver E2E（maxInputTokens 触顶）', () => {
         const droppable = Number(match[2]);
         assert.ok(dropped > 0 && dropped < droppable, `应只丢最少块而非丢光：${match[0]}`);
       }
+      // 0.5.1 审查回归（FP1）：低水位必须真的把投影压回去。原实现的代价函数漏算了
+      // "保留下来的块"，判定几乎恒通过 → dropCount=1，只丢一块体积不动，下一步立刻再触顶。
+      const sizes = h.wireRequests.map((r) => r.contentTexts.join('\n').length);
+      const rebasedAt = h.wireRequests.findIndex((r) => r.contentTexts.some((t) => t.includes('[tf-stream:context-rebased')));
+      assert.ok(rebasedAt > 0, '前置条件：换基后的下一请求存在');
+      assert.ok(
+        sizes[rebasedAt]! < sizes[rebasedAt - 1]! * 0.75,
+        `压缩后请求应显著变小（前 ${sizes[rebasedAt - 1]} → 后 ${sizes[rebasedAt]} 字符）`,
+      );
     } finally {
       h.cleanup();
     }
@@ -464,7 +473,7 @@ describe('0.5.0 压缩：效果压缩（§5.6(1)）', () => {
       const allTexts = wireRequests.flatMap((r) => r.contentTexts);
       assert.ok(!allTexts.some((t) => t.includes('[applied p1]')), '关闭后不得出现 [applied pN] 效果行');
       assert.ok(
-        allTexts.some((t) => t.includes('[tf-stream:replay') && t.includes('以下回灌它的原结果') && t.includes('pwsh:ok')),
+        allTexts.some((t) => t.includes('[tf-stream:replay') && t.includes('以下回灌它的原结果') && t.includes(`${HOST_SHELL_TOOL}:ok`)),
         '关闭后重发仍回灌原始结果正文（等价 0.4.x）',
       );
     } finally {

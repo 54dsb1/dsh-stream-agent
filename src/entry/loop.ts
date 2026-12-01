@@ -201,6 +201,16 @@ export interface ToolBatchResultLike {
 // 驱动器配置与端口
 // ---------------------------------------------------------------------------
 
+/**
+ * 宿主的 shell 工具名。DSH 宿主用 `tool-pwsh` / `tool-bash` 两个原生工具，preset 内按平台
+ * 二选一（见 docs/disabled-lines-audit.md「平台二选一」行）——写死任何一个，都会在另一平台
+ * 落到 "unknown tool"（v0.1.0 写死 `bash` 的真连故障即此）。
+ *
+ * 单一来源：映射与测试都从这里取值，避免字面量在四处各写一遍而漂移（0.5.1 曾因测试侧仍写死
+ * Windows 名，导致 Ubuntu CI 红）。
+ */
+export const HOST_SHELL_TOOL: 'pwsh' | 'bash' = process.platform === 'win32' ? 'pwsh' : 'bash';
+
 /** tf-* 命令 → 原生工具的映射（信息型 read/bash 走原生阻塞通道，写类走单流通道） */
 export interface ToolMapping {
   /** 返回原生工具名与参数；返回 null = 该命令由驱动器内部处理（tf-peek / tf-final） */
@@ -277,10 +287,10 @@ export const DEFAULT_TOOL_MAPPING: ToolMapping = {
         return { name: 'glob', arguments: args };
       }
       case 'tf-bash':
-        // shell 工具随宿主平台变化：Windows 为 pwsh，POSIX/Linux 为 bash；两者都要求
-        // command + description。只按进程平台选择，不向模型暴露平台特定工具名。
+        // shell 工具名由宿主平台决定（Windows = tool-pwsh，POSIX = tool-bash），取单一来源
+        // HOST_SHELL_TOOL；两个工具的入参同形：command + description 双必填。
         return {
-          name: process.platform === 'win32' ? 'pwsh' : 'bash',
+          name: HOST_SHELL_TOOL,
           arguments: {
             command: cmd.attrs['cmd'] ?? '',
             description: `tf-bash: ${(cmd.attrs['cmd'] ?? '').slice(0, 80)}`,
@@ -504,8 +514,10 @@ export interface StreamDriverConfig {
   enablePlan?: boolean;
   /** 0.5.1（1.1，0.4.x 回退开关）：true = 旧行为——标准通道流末无 tf-final 一律 nudge
    *  （"回合必须以 tf-final 收尾"）；false（默认）= 无验收项且本回合有生产性产出时，
-   *  流末正文即交付（同轮收束，0 额外请求）。设 true 可逐字节回到 0.4.x 收束语义。 */ requireFinal?: boolean;
-  /** v0.5.1：true = 交付前必须至少成功修改一次文件（写入/改写/回滚或写入族 tf-call）。 */ requireDeliveryFileMutation?: boolean;
+   *  流末正文即交付（同轮收束，0 额外请求）。设 true 可逐字节回到 0.4.x 收束语义。 */
+  requireFinal?: boolean;
+  /** v0.5.1：true = 交付前必须至少成功修改一次文件（写入/改写/回滚或写入族 tf-call）。 */
+  requireDeliveryFileMutation?: boolean;
   /** F7 长会话段边界：追加区超过该字符数时，在新回合开始处整块丢弃旧段（保留当前任务块起
    *  的所有块），被丢弃原文句柄化可回取。0/负数 = 关闭（回退点）。缺省 DEFAULT_SEGMENT_MAX_CHARS。 */
   segmentMaxChars?: number;
@@ -1321,7 +1333,10 @@ export class SingleStreamDriver {
   enablePlan: boolean;
   /** 0.6.0：流末验收闸（tf-final / accepts / premature-final / 收束 nudge） */
   finalCheck: boolean;
-  /** 0.5.1（1.1）：true = 0.4.x 旧收束（流末无 tf-final 必 nudge）；false = 流末正文即交付。 */ requireFinal: boolean; requireDeliveryFileMutation: boolean;
+  /** 0.5.1（1.1）：true = 0.4.x 旧收束（流末无 tf-final 必 nudge）；false = 流末正文即交付。 */
+  requireFinal: boolean;
+  /** v0.5.1：true = 交付门槛要求本回合至少成功改一次文件（见 #mutationOkCount）。 */
+  requireDeliveryFileMutation: boolean;
   /** F7：段边界阈值（追加区字符数；≤0 = 关闭） */
   segmentMaxChars: number;
   toolMapping: ToolMapping;
@@ -2342,28 +2357,36 @@ export class SingleStreamDriver {
     });
     // 0.5.1：只丢到低水位所需的最少块，而不是一次丢光所有可压缩旧段。旧实现会把
     // keepRecent 之前的全部历史移出，缓存只能保住 system；若丢后体积仍偏高，下一轮很
-    // 快再次触顶，形成“冷请求／命中请求”交替。先无上限地产出摘要行预算，再按真实块序
-    // 找第一个能把投影压回 decision.targetTokens 的前缀长度；maxSummaryChars 只会让实际
-    // 摘要更小，因此该选择保守且不会多丢。
+    // 快再次触顶，形成“冷请求／命中请求”交替。
+    // 审查修复（0.5.1-FP1）：代价函数必须把**保留下来的那些块**算进去。原写法用「全部可
+    // 压缩块都已丢」的底座 + 摘要行做判定，漏掉了 d+1..droppable 仍留在上下文里的部分，
+    // 于是几乎任一 d 都能"通过"，dropCount 恒为 1：只丢一块、体积几乎不动、下一步立刻再触顶
+    //（正是这段注释想避免的抖动）。这里按真实投影算：底座 + 保留块 + 摘要行。
+    const rebasedLine = contextRebasedLine('压缩');
+    const fixedNoAppend = estimatePromptTokens([before[0]!, ...pendingTail], toolsChars)
+      + estimatePromptTokens([{ role: 'user' as const, content: rebasedLine }]);
     const unbounded = compactItems(allItems, {
       keepRecent: 0,
-      maxSummaryChars: 0,
+      maxSummaryChars: 0, // 无上限：先拿到"最全摘要"，真实摘要只会更短 → 估算保守
       aggressiveness: this.#cfg.compactAggressiveness,
     });
     const summaryLines = unbounded.summaryText === '' ? [] : unbounded.summaryText.split('\n').slice(1);
-    const rebasedLine = contextRebasedLine('压缩');
-    const fixedTokens = estimatePromptTokens([
-      before[0]!,
-      ...appendMessages.slice(droppable),
-      ...pendingTail,
-    ], toolsChars) + estimatePromptTokens([{ role: 'user', content: rebasedLine }]);
     const headerUpper = `[tf-stream:summary] 已压缩 ${droppable} 条旧消息（原文已句柄化，可 tf-peek 取回；只做提取截断拼接，无语义归纳）：（全部条目超出摘要上限；原文按句柄取回）`;
-    let summaryTokens = estimatePromptTokens([{ role: 'user', content: headerUpper }]);
+    // 逐块 / 逐行 token（estimatePromptTokens 逐字符累加，逐块求和的误差仅来自取整）
+    const blockPrefix: number[] = [0];
+    for (const m of appendMessages.slice(0, droppable)) {
+      blockPrefix.push(blockPrefix[blockPrefix.length - 1]! + estimatePromptTokens([m]));
+    }
+    const totalBlockTokens = blockPrefix[blockPrefix.length - 1]!;
+    let summaryTokens = estimatePromptTokens([{ role: 'user' as const, content: headerUpper }]);
     let dropCount = droppable;
-    for (let i = 0; i < summaryLines.length; i += 1) {
-      summaryTokens += estimatePromptTokens([{ role: 'user', content: summaryLines[i]! }]);
-      if (fixedTokens + summaryTokens <= decision.targetTokens) {
-        dropCount = i + 1;
+    for (let d = 1; d <= droppable; d += 1) {
+      const line = summaryLines[d - 1];
+      if (line === undefined) break; // 摘要行不足以覆盖更多块：停在"全丢"的保守选择上
+      summaryTokens += estimatePromptTokens([{ role: 'user' as const, content: line }]);
+      const keptTokens = totalBlockTokens - blockPrefix[d]!;
+      if (fixedNoAppend + keptTokens + summaryTokens <= decision.targetTokens) {
+        dropCount = d;
         break;
       }
     }
@@ -8122,8 +8145,10 @@ export interface LoopEntryConfig {
   /** F5：计划与验收开关（默认 true；false 关闭 tf-plan/accepts/验收拦截——回退点） */
   enablePlan?: boolean;
   /** 0.5.1（1.1）：true = 0.4.x 收束旧行为（流末无 tf-final 必 nudge）；
-   *  false（默认）= 无验收项且有产出时流末正文即交付。装配级回退开关。 */ requireFinal?: boolean;
-  /** v0.5.1：true = 交付前必须至少成功修改一次文件；默认 false。 */ requireDeliveryFileMutation?: boolean;
+   *  false（默认）= 无验收项且有产出时流末正文即交付。装配级回退开关。 */
+  requireFinal?: boolean;
+  /** v0.5.1：true = 交付前必须至少成功修改一次文件；默认 false。 */
+  requireDeliveryFileMutation?: boolean;
   /** F6：写前意图日志开关（默认 true；false = 不落盘、不做 resume 核对——回退点） */
   enableIntents?: boolean;
   /** F6：resume 时"有意图无回执"的策略：'halt'（默认，停机核对）/ 'ignore'（只告警不阻断） */

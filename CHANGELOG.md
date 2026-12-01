@@ -74,6 +74,21 @@ xuxiang-thinkflow 出厂预设，轮数上限（maxSteps）一律不预设；③
 
 ### Fixed
 
+- **审查修复（0.5.1 出厂前）：压缩低水位的代价函数漏算“保留下来的块”**。原实现用“全部可压缩
+  块都已丢弃”的底座加摘要行做判定，`d+1..droppable` 这些仍留在上下文里的块没有计入，于是几乎
+  任一 `d` 都能通过判定、`dropCount` 恒为 1：只丢一块、体积几乎不动，下一步立刻再次触顶——
+  正是低水位想消除的抖动。实测（`test/v050-compact.test.ts` C1 剧本）：压缩后请求从 18854
+  字符**涨到 26712 字符**（多了一条换基行与摘要行，只丢了一块）。修复：按“底座 + 保留块 +
+  摘要行”的真实投影线性扫描，取第一个 ≤ `targetTokens` 的前缀；摘要行不足以覆盖更多块时退回
+  “全丢”的保守选择。C1 新增回归断言——压缩后首个请求须 < 压缩前 0.75 倍（旧实现必失败）。
+- **审查修复（0.5.1 出厂前）：Ubuntu CI 红（run 46650837602）**。`tf-bash` 映射改成按平台取
+  宿主工具名后，测试侧仍写死 Windows 名：`v050-compact` E2 断言回灌正文含 `pwsh:ok`、
+  `v060-security` 的 mock 工具面只声明 `pwsh`，Linux 上映射成 `bash` 后两例断言失败（Windows
+  上恰好取 `pwsh` 而全绿，缺陷被掩盖）。修复：抽出 `HOST_SHELL_TOOL` 作为单一来源（映射与三处
+  测试共用），并保留 `process.platform` 判定——宿主本就是 `tool-pwsh` / `tool-bash` 按平台
+  二选一（见 `docs/disabled-lines-audit.md`），写死任何一个都会在另一平台落到 unknown tool。
+- **代码格式还原**：`StreamDriverConfig` / `SingleStreamDriver` / `LoopEntryConfig` 三处
+  `requireFinal` 与 `requireDeliveryFileMutation` 的字段声明被挤在同一行，已恢复分行 + 各自 JSDoc。
 - **缓存命中率下降：压缩不再一次丢光全部可压缩旧段**。`maxInputTokens` 触顶后改为只丢弃
   回到 `shouldCompact().targetTokens` 低水位所需的最少块；保留更多历史可减少后续冷请求与重复
   cacheWrite。压缩台账新增 `droppableBlocks` / `targetTokens`，故障明细直接给出

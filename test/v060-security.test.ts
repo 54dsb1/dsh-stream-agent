@@ -15,7 +15,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, existsSync
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 
-import { SingleStreamDriver, normalizeStreamShim } from '../src/entry/loop.ts';
+import { SingleStreamDriver, normalizeStreamShim, HOST_SHELL_TOOL } from '../src/entry/loop.ts';
 import type { DriverPorts, StreamChunkLike, StreamDriverConfig, ToolBatchInputLike, ToolBatchResultLike } from '../src/entry/loop.ts';
 import { isSecretPath, redactSecrets, hasSensitiveContent } from '../src/kernel/security.ts';
 import { samePath } from '../src/kernel/change-store.ts';
@@ -64,7 +64,7 @@ const secTools = {
   resolve: async () => ({ ok: true }),
   schemas: () => [
     { name: 'read', description: 'd', parameters: { type: 'object' } },
-    { name: 'pwsh', description: 'd', parameters: { type: 'object' } },
+    { name: HOST_SHELL_TOOL, description: 'd', parameters: { type: 'object' } },
   ],
 } as unknown as DriverPorts['toolsService'];
 
@@ -96,7 +96,7 @@ function makeHarness(responses: ReadonlyArray<readonly Chunk[]>, config: Partial
           const content = readFileSync(join(root, String(args['file_path'])), 'utf8');
           return { callId: c.id, result: { content: [{ type: 'text', text: content }], isError: false } };
         }
-        if (c.name === 'pwsh') {
+        if (c.name === HOST_SHELL_TOOL) {
           return { callId: c.id, result: { content: [{ type: 'text', text: 'api_key=sk-live-SECRET123\n普通输出行' }], isError: false } };
         }
         return { callId: c.id, result: { content: [{ type: 'text', text: `ok:${c.name}` }], isError: false } };

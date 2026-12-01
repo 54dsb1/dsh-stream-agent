@@ -25,6 +25,7 @@ import {
   normalizeStreamShim,
   createSessionEventWriter,
   DEFAULT_TOOL_MAPPING,
+  HOST_SHELL_TOOL,
 } from '../src/entry/loop.ts';
 import applyLoopEntry from '../src/entry/loop.ts';
 import { TfStreamParser } from '../src/kernel/parser.ts';
@@ -1076,9 +1077,9 @@ describe('I. 驱动器杂项', () => {
     const peek = commands.get('p1')!;
     assert.deepEqual(DEFAULT_TOOL_MAPPING.toToolCall(write), { name: 'write', arguments: { file_path: 'x.txt', content: 'hi' } });
     assert.deepEqual(DEFAULT_TOOL_MAPPING.toToolCall(read), { name: 'read', arguments: { file_path: 'y.txt' } });
-    // shell 工具随宿主平台变化；两个平台都要求 command + description。
+    // shell 工具名随宿主平台二选一，取映射同一来源；两个平台都要求 command + description。
     assert.deepEqual(DEFAULT_TOOL_MAPPING.toToolCall(bash), {
-      name: process.platform === 'win32' ? 'pwsh' : 'bash',
+      name: HOST_SHELL_TOOL,
       arguments: { command: 'ls', description: 'tf-bash: ls' },
     });
     assert.equal(DEFAULT_TOOL_MAPPING.toToolCall(peek), null);
