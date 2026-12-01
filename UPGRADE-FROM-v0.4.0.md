@@ -20,7 +20,7 @@ V0.4.0 是"单流协议 + 四模式数值预设 + tf-code 可选窄桥"；本版
 | wire 传输 | 宿主决定（插件只有 provider/model/messages/tools） | max_tokens / thinking / stream_options / tool_choice / 建连重试，请求前逐项组装 |
 | 推理回传 | 宿主原样续传 | `provider-required` / `drop-stale`（剥离 replayState）双策略 |
 | tf-* 命令 | 14 条 | 17 条（新增变更回执三命令） |
-| 测试规模 | 388 用例全绿 | 623 用例 / 622 通过 / 0 失败 / 1 预置跳过 |
+| 测试规模 | 388 用例全绿 | 637 用例 / 636 通过 / 0 失败 / 1 预置跳过 |
 
 ## 1. 执行通道：从"单通道 + 开关"到"双通道双来源"
 
