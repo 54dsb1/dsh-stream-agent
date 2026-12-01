@@ -3,3 +3,6 @@
 *.png   binary
 *.jpg   binary
 *.ico   binary
+
+# 协议金样参与逐字节比较，必须保持 LF
+test/golden/*.txt text eol=lf

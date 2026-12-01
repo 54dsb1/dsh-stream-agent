@@ -261,6 +261,48 @@ describe('0.5.0 压缩：driver E2E（maxInputTokens 触顶）', () => {
     }
   });
 
+  it('C4. 0.5.1：触顶只丢到低水位所需的最少块，不再一次丢弃全部可压缩旧段', async () => {
+    const readStream = (id: string) => [
+      blockStart,
+      { type: 'text-delta', index: 0, text: `继续读取。\n<tf-read path="f-${id}.txt" id="r-${id}"/>\n` },
+      { type: 'finish', reason: { kind: 'stop' } },
+    ];
+    const finalStream = [
+      blockStart,
+      { type: 'text-delta', index: 0, text: '<tf-final id="f10" summary="完成：部分压缩保留了更多可命中历史。"/>\n' },
+      { type: 'finish', reason: { kind: 'stop' } },
+    ];
+    const h = makeBigHarness({
+      task: '缓存命中演练：连续读取六个大文件后收尾。',
+      streams: [readStream('a'), readStream('b'), readStream('c'), readStream('d'), readStream('e'), readStream('f'), finalStream],
+      files: {
+        'f-a.txt': bigFile('a'),
+        'f-b.txt': bigFile('b'),
+        'f-c.txt': bigFile('c'),
+        'f-d.txt': bigFile('d'),
+        'f-e.txt': bigFile('e'),
+        'f-f.txt': bigFile('f'),
+      },
+      config: { maxInputTokens: 9_000, compactAggressiveness: 'balanced', keepRecent: 2, maxSummaryChars: 4_000, surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0 },
+    });
+    try {
+      const reason = await h.driver.runTurn();
+      assert.equal(reason.kind, 'completed', JSON.stringify(reason));
+      const compactions = h.driver.snapshot().records
+        .filter((r) => r.kind === 'fault' && r.fault === 'compaction')
+        .map((r) => r.detail.match(/丢弃 (\d+)\/(\d+) 个可压缩块/))
+        .filter((m): m is RegExpMatchArray => m !== null);
+      assert.ok(compactions.length > 0, '前置条件：确实发生压缩');
+      for (const match of compactions) {
+        const dropped = Number(match[1]);
+        const droppable = Number(match[2]);
+        assert.ok(dropped > 0 && dropped < droppable, `应只丢最少块而非丢光：${match[0]}`);
+      }
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it('C2. 压缩后 handle 可取回（G2）：压缩段按 request:N 别名 tf-peek 回取', async () => {
     const streams: Array<Array<unknown>> = [
       [blockStart, { type: 'text-delta', index: 0, text: '读 A。\n<tf-read path="a.txt" id="ra"/>\n' }, { type: 'finish', reason: { kind: 'stop' } }],

@@ -78,10 +78,12 @@ test('C7. fail-fast：未知段 id / 未知档位抛错，不静默', () => {
 });
 
 test('C8. 字符数回归护栏：full/lean/minimal 实测值钉死（改文本必须显式更新金样与本断言）', () => {
-  // 0.5.0：新增 peek 段（§7.3(4) 协议引导，302 字符）——金样随 PROTOCOL-v1 更新（有意变更）
-  assert.equal(composeProtocolText().length, 3138);
-  assert.equal(composeProtocolText({ level: 'lean' }).length, 2626);
+  // 0.5.1 Linux 兼容修补：移除 protocol 中的 Windows/PowerShell 硬编码提示。
+  assert.equal(composeProtocolText().length, 3017);
+  assert.equal(composeProtocolText({ level: 'lean' }).length, 2539);
   assert.equal(composeProtocolText({ level: 'minimal' }).length, 1748);
+  assert.ok(!composeProtocolText().includes('PowerShell'), '协议不得硬编码 Windows/PowerShell 平台提示');
+  assert.ok(!composeProtocolText({ level: 'lean' }).includes('PowerShell'), 'lean 档同样不得硬编码平台提示');
   // 关键语义锚点在三个档位里都必须存活
   for (const level of ['full', 'lean', 'minimal'] as const) {
     const text = composeProtocolText({ level });
@@ -101,8 +103,8 @@ test('C9. asProtocolLevel：未知值归一 full（fail-open）；lean/minimal �
 test('C10. protocolPreview：逐段统计与来源如实标注（同文段标 full）', () => {
   const preview = protocolPreview({ level: 'minimal' });
   assert.equal(preview.chars, 1748);
-  assert.equal(preview.fullChars, 3138);
-  assert.equal(preview.savedChars, 1390);
+  assert.equal(preview.fullChars, 3017);
+  assert.equal(preview.savedChars, 1269);
   assert.equal(preview.sections.length, PROTOCOL_SECTION_IDS.length);
   const plan = preview.sections.find((s) => s.id === 'plan');
   assert.equal(plan!.source, 'full', 'minimal 的 plan 与 full 同文 → 如实标 full');
@@ -258,7 +260,6 @@ test('D4. E2E：sections={timing:false} 落进首请求；其余缺省行为逐�
     const expected = GOLDEN.replace('\n\n## 时序与重发规则\n- 同 id 同内容重复声明 = 幂等：直接返回原回执（含句柄），不重复执行；同 id 不同内容会被\n  拒绝（换新 id）；被拒绝（无副作用）的命令可用原 id 修正后重发。', '')
       .replace('\n\n- 同流内后续命令自动等待先闭合的 tf-write 完成（写序保证：先写后读不会读到旧内容）。', '')
       .replace('\n\n- tf-peek 的句柄由命令产出——同流内提前 peek 会被自动延迟到命令完成后重试，仍无此句柄才报错；\n  要么给 peek 加 depends_on 挂到产出命令上（如 <tf-peek ... depends_on="r1"/>），\n  要么等下一请求（句柄会出现在句柄目录增量里）再 peek。', '')
-      .replace('\n\n- tf-bash 的命令在 Windows 宿主以 PowerShell（pwsh）执行：python3 通常不存在，优先 node -e 或\n  PowerShell 原生命令（Select-String / Get-Content）。', '')
       .replace('\n\n- 上一请求若报告', '\n\n## tf-call 通用调用（映射面之外的一切宿主工具）占位');
     void expected; // 结构断言在上方；此处只确保 GOLDEN 与组装器口径一致（见 C1）
   } finally {
@@ -299,7 +300,7 @@ test('E2. protocolCommand：stats 与 --json；--stats-only 不含组装全文',
   assert.equal(zh.code, 0);
   // 0.5.0：minimal 基座 1748（含 peek 段）+ call 段 535（含连接符）
   assert.ok(zh.lines.some((l) => l.includes('合计 2283 字符')), 'minimal 基座 1748 + call 段 535（含连接符）');
-  assert.ok(zh.lines.some((l) => l.includes('省 1390 / 37.8%')), '对 full 缺省装配基准（3673）的节省实测');
+  assert.ok(zh.lines.some((l) => l.includes('省 1269 / 35.7%')), '对 full 缺省装配基准（3552）的节省实测');
   assert.ok(!zh.lines.some((l) => l.includes('—— 组装全文 ——')), 'stats-only 不出全文');
 
   const noPlan = protocolCommand(['--level', 'minimal', '--no-plan', '--stats-only'], 'zh');
@@ -312,7 +313,7 @@ test('E2. protocolCommand：stats 与 --json；--stats-only 不含组装全文',
   // v1.3.0（0.5.2）不新增段：它修正的是既有命令语义（沙箱白名单/release/receipt:N），无需新块。
   // v1.5.0（0.6.0 正式版）：changes 缺口修复新增 v15 可选段（默认不进装配），11 → 12。
   assert.equal(payload.sections.length, 12);
-  assert.equal(payload.totalChars, 2626 + 535, 'lean 基座 + call 段（含连接符）');
+  assert.equal(payload.totalChars, 2539 + 535, 'lean 基座 + call 段（含连接符）');
 });
 
 test('E3. protocolCommand：错误档位/错误段开关 → code=2', () => {

@@ -128,7 +128,7 @@
 - **代价（如实陈述）**：丢弃后的第一条请求是缓存冷请求（cacheWrite 重新计费）——这是
   "整块丢弃"路线的固有代价；阈值越高重置越少。发生时 policyLog + 台账显式记录，不是静默修复。
 - **边界纪律**：丢弃只落在完整回合边界（当前回合的块永不丢弃，工具调用与结果不被拆开）；
-  preflight 对"未记录的"前缀不一致仍然 fail-closed。
+  未记录的前缀不一致默认接受为缓存重置点，只有显式 `prefixPolicy: 'fail'` 才 fail-closed。
 - 取证：`docs/adr-001-segment-boundary.md`、`src/kernel/render.ts` 的 `dropAppendHead`、
   `test/f7-segment.test.ts`（50 回合 × 2 请求，0 前缀违规）。
 
@@ -184,14 +184,23 @@
   `events.restart()` 整窗重建（比"提前收束"更伤体验）。
 - **取证**：`src/entry/loop.ts` 的 `#frameEndAbandonedIfOpen`；`test/v031-display.test.ts` R3。
 
+### 11b. `protocol-error:reasoning-channel` 是可恢复协议违规
+
+- **现象**：模型偶尔在 `reasoning-delta` 中写出 `<tf-...>` 字面量；插件记录
+  `protocol-error:reasoning-channel`，并向下一请求注入一次纠正说明。
+- **边界**：思考通道不参与 parser、不执行命令；该 fault 不是插件崩溃，也不是 Linux/Harbor
+  兼容性失败。外部评测监控不要把每条 `plugin:tf-agent/fault` 都当终态并发送 SIGTERM。
+- **取证**：`src/entry/loop.ts` 的 `#reasoningHit` / `#reasoningNudge` 与
+  `REASONING_CHANNEL_NUDGE`；`test/v051-fence.test.ts` F8。
+
 ## 七、协议组件化的边界（0.4.1-beta.1）
 
 ### 12. 档位/段配置是构造期冻结，改配置要新会话
 
 - **现象**：`protocolLevel` / `protocolSections` / `protocolAppend` / `invariants` 改动只对
   **新建会话**生效；已开回合的会话继续用构造时的协议文本。
-- **原因**：协议文本进稳定前缀（O4），会话内突变会触发前缀断言 fail-closed（宁可拒发
-  不烧缓存）。这与 `toolSurface` 档位（§8.1）同一语义。
+- **原因**：协议文本进稳定前缀（O4），会话内突变会形成缓存重置点；默认接受继续并记账，
+  显式 `prefixPolicy: 'fail'` 才拒绝发送。这与工具面档位的构造期冻结语义一致。
 - **缓解**：装配/模式级配置，新会话即生效；CLI `dsh-stream-agent protocol` 可先预览效果
   再写进装配。
 
@@ -204,13 +213,12 @@
 - **取证**：`test/v041-protocol.test.ts` C8（字符数护栏）+ `npm run check` 6/6；真机数字
   待 `eval/tools/summarize.cjs` 同批双臂产出。
 
-### 14. `protocolLevel` 不进模式目录（四模式输出逐字节不变）
+### 14. 旧 `mode` 别名只作兼容，不改变协议档位
 
-- **现象**：`balanced/lean/compat/power` 四模式的行为与 0.4.0-beta.1 完全一致——协议档位
-  只在显式装配配置时改变输出。
-- **原因**：把 lean 档绑进 lean 模式是行为变更（旧用户的稳定前缀会变），不属于"只追加"
-  的版本纪律；待评审后再做。
-- **取证**：`test/v041-protocol.test.ts` D5（缺省构造的前缀与 0.4.0-beta.1 一致）。
+- **现象**：`balanced/lean/compat/power` 等旧 mode 值仍可读取，但不再驱动行为预设；
+  显式 `channel` / `tier` 与 `protocolLevel` 才是当前入口。
+- **原因**：避免兼容别名在用户不知情时整组替换 limits 或改写稳定前缀。
+- **取证**：`test/v061-defaults.test.ts`（旧预设痕迹迁移告警）与 `test/v041-protocol.test.ts` D5。
 
 ### 15. 计划与命令记录不跨 resume 持久化（0.5.2 如实声明）
 
@@ -249,15 +257,17 @@
 
 - **结论**：`unsupported`。适配层契约里没有 `surfaceOp` 字段（0.5.0 已决议不使用该通道）。
 - **影响**：插件无法表达"替换历史"；RA-2 的载荷去重只能"不产生第二份"，不能"事后删除已发内容"。
-- **路线判定**：`system-tools-only`——只做 system / tools 投影；messages 保持 append-only。
+- **路线判定**：`system-tools-only`——只做 system / tools 投影；messages 在插件显式压缩、
+  切段或通道换基之外保持 append-only。
 - **取证**：`eval/runs/ra0/U5-surface-replace.json`；`src/entry/loop.ts` 的 `StreamRequestOptions` 无该字段。
 
 ### 19. U3 reasoning 必需性未确认（unknown）
 
-- **结论**：`unknown`。本插件走文本协议，请求里从无 reasoning 块，因此"provider 是否要求原样回传"
-  离线无法判定；`reasoningPolicy` 固定 `provider-required`，不尝试丢弃旧推理。
+- **结论**：`unknown`。本插件走文本协议，但 assistant 消息的 `source.replayState` 是否必须按
+  provider 语义原样回传，离线无法判定。当前 `reasoningStrategy` 默认 `provider-required`；
+  `drop-stale` 会保留 source 壳并剥离 `replayState`，供明确需要无状态请求的装配选择。
 - **待确认**：真机 DeepSeek thinking 通道下补一次探针（计划 §2.2 U3）。
-- **取证**：`eval/runs/ra0/U3-reasoning.json`。
+- **取证**：`eval/runs/ra0/U3-reasoning.json`、`test/v062-wire.test.ts` W5/W5b。
 
 ### 20. RA-0 全部结论待宿主侧复核（hostVerification: pending）
 
@@ -294,12 +304,12 @@
 - `allowSensitivePaths: true` / `redactOutput: false` 是显式回退点（装配级）。
 - 宿主工具自身的日志/显示面不在插件管辖（插件只保证**进模型请求的内容**脱敏）。
 
-### 23. 预设与开关的生效时机
+### 23. limits 与开关的生效时机
 
-- 预设应用 = 整组替换 limits + 设置开关 + 落盘标记。**limits 立即对当前会话生效**
-  （setLimits replace）；**开关（fold/final/raw）在下一次创建 agent 时生效**——
-  它们进稳定前缀/观测管线，构造期冻结，会话内不突变（与 0.6.0-beta 的 fold/final 同口径）。
-- 任何手工修改 limits/开关把预设标记清为"自定义"；通道/档位切换不清标记。
+- **limits 立即对当前会话生效**（`setLimits` / `setLimitsFor`）；显式 `0` 表示不限制。
+- **开关（fold/final/raw）在下一次创建 agent 时生效**——它们进稳定前缀/观测管线，
+  构造期冻结，会话内不突变。
+- 0.5.1 已移除行为预设入口；旧 `control.json` 的 `preset` 标记只告警并忽略，不再整组覆盖 limits。
 
 ### 24. 上下文"完全不处理"（contextRaw）的精确语义
 
