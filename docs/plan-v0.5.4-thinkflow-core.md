@@ -274,8 +274,8 @@ decode），见 §5.3。
 | P2 | impl-p2 | **通过（降级基线）** | 6/6 | 0 | 按 §0.1 论文公式 `1+G+F`：3 读 = 2 次，达标；"绝对 1 次"需换通道，不在本轮 |
 | P3 | impl-p3 | **通过** | 5/5 | 0（1 项待议） | 段序在末尾；lean 也含 flow；"同批后续命令跳过"改为"等回执再继续"（实现不跳过，不能写假话）。待议：自写回验默认 full 与协议 receipt 漂移 |
 | P4 | impl-p4 | **通过** | 4/4 | 0（1 项待真机） | 修复：命令步（无正文）思考整块丢失；reasoning 不回灌请求是设计 |
-| 审查 R1 | audit-1 | 待开始（P6 后） | — | — | 全维度完整审查（见 §6 修订日程） |
-| 审查 R2 | audit-2 | 待开始 | — | — | 全维度完整审查 |
+| 审查 R1 | audit-r1 / fix-r1 | **完成**（1S1/6S2/4S3，全修复，`edd3699`） | — | 0（3 项口径说明见 §5.1） | S1=批内 tf-read 绕过密钥闸（已 fail-closed）；修复后 823 tests/822 pass/0 fail/1 skip、check 7/7、gate 3/3 |
+| 审查 R2 | audit-2 | 进行中 | — | — | 全维度完整审查 |
 | 审查 R3 | audit-3 | 待开始 | — | — | 全维度完整审查 + 发布就绪 |
 | P5 | impl-p5 | **通过** | 5/5 | 0（3 项已知限制） | 大结果落文档 + 预览 + 按需读；文件生命周期/命名碰撞未做 |
 | P6 | impl-p6 | **通过** | 7/7 | 0（4 项已知限制） | N 调用→1 次 + 投影 + forEach + 落盘；HEAD `78433e2`；主控复跑 738 tests/737 pass/0 fail/1 skip、check 7/7、gate 3/3 |
@@ -286,6 +286,12 @@ decode），见 §5.3。
 
 ### 5.1 变更记录（追加式，最新在下）
 
+- 2026-12-03 **R1 审查 + 修复**：audit-r1 报 1S1（tf-batch 批内 tf-read 绕过密钥闸，fail-closed 补齐）/
+  6S2（预取新鲜度、范围读、forEach 硬编码、预取源死路径、指针块档位丢弃）/4S3（drain step、批次去重、
+  窗口白烧、key 解析截断）。fix-r1 全修：823 tests / 822 pass / 0 fail / 1 skip（+11），提交 `edd3699`。
+  口径说明：S3-7 drain 为防御路径不可达（真实步号 + phase:'drain' 双保险）；S2-6 deferred hits 跨回合
+  留置至下一 normal 发送装配（budgetLevel 单调不回落，同任务 normal 不可构造）；S2-4 默认映射下
+  forEach 产物逐字节不变故 v079 断言未改。对照组：旧副本上 v084 全 0/9 红、E3/E4 红。
 - 2026-12-03 **P7a/P7b 验收通过**：提交 `d586727`。812 tests / 811 pass / 0 fail / 1 skip（+29）；
   check 7/7；gate 3/3。新增 `kernel/prefetch.ts`、`kernel/result-lifecycle.ts`；历史内容改写唯一合法
   入口 `ContextRenderer.rewriteAppendContents`（前缀基线未重置即抛错 + policyLog 显式记账）。
