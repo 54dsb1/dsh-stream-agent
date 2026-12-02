@@ -329,6 +329,23 @@ decode），见 §5.3。
   已知限制：span 去重的 [unchanged]/partial 路径不套投影（重读已投递文件时投影属性静默让位）；
   P7d 相邻请求公共前缀在所有可构造场景与现状相等（≥ 成立）——现状二分已保证 durable 前置，
   P7d 的增量是层内排序 + 规则会话内恒定的硬保证 + 可回退开关。
+- 2026-12-03 P7a/P7b（impl-p7-2）：P7a 投机预取——新增 `kernel/prefetch.ts`（import 提取/候选
+  解析/指针块渲染，纯函数）+ loop 接线：批次落定（#closeBatch）后从命中 tf-read（及 tf-batch
+  聚合正文 best-effort）的 import/require 目标预取（≤4 文件/批硬上限、单文件 ≤ maxCharsPerFile
+  2000=resultStore 预览量级；密钥路径拒读同 isSecretPath；`../` 逃逸候选放弃）；结果进投机缓存
+  （内存、会话生命周期，每条目一次消费窗口）；置信门控 = 模型下一消息**真的声明**读被预取文件
+  → 命中读取取自缓存（不走 executeTools，省一次执行）+ 下一请求尾部固定位置（tail-order 层 2）
+  给 <200 字符 `[tf-stream:prefetch` 指针块（按 handle 类计字节，不虚报）；门控不命中 → 零注入，
+  条目落 drop 台账；投机失败静默（`plugin:tf-agent/prefetch` 台账，不进 [tf-stream:error]）。
+  开关 `speculativePrefetch`（默认 disabled；关闭零代码路径逐字节现状，v082 A5 双装配逐字节断言）。
+  P7b 结果生命周期——新增 `kernel/result-lifecycle.ts`（冷指针行/龄期判定，纯函数）+
+  `render.rewriteAppendContents`（**唯一**历史内容改写口：基线未重置即抛错，policyLog 显式记账）；
+  只在压缩边界（dropAppendHead 后、rebase 前）执行：存活 ≥ coldAfterCompactions（默认 2）的
+  观测结果块降冷为指针行（handle/key/store 保留 + tf-peek 指引；原文在 obs store/P5 文件不动，
+  tf-peek 恒可取回；cold=1 幂等无字节抖动）。开关 `resultLifecycle`（默认 disabled = 与 P5 现状
+  逐字节等价）。测试 v082（5）/v083（3）/kernel 两个纯函数文件；全量 812/811 pass/0 fail/1 skip、
+  check 7/7、gate 3/3、build 44 files。对照组：v082 A1（关闭副本 executedReads=2 使命中断言失败）、
+  v083 B3（关闭副本同边界仍带全预览）。
 
 ### 5.2 范围修订记录
 

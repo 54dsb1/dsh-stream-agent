@@ -72,6 +72,23 @@ import {
                                                                                                                 
 // P7d（0.5.4）：缓存感知装配——注入尾块按「稳定 → 易变」分层的纯函数半边。
 import { orderTailBlocksForCache } from '../kernel/tail-order.js';
+// P7a（0.5.4）：投机预取 + 置信门控——import 目标解析 / 指针块渲染的纯函数半边（默认关）。
+import {
+  extractImportSpecifiers,
+  normalizePrefetchKey,
+  normalizePrefetchOptions,
+  renderPrefetchPointer,
+  resolvePrefetchCandidates,
+} from '../kernel/prefetch.js';
+                                                                        
+// P7b（0.5.4）：结果生命周期分层——冷指针行 / 降冷判定的纯函数半边（默认关）。
+import {
+  extractObservationFields,
+  isColdResultLine,
+  lifecycleColdRewrites,
+  normalizeResultLifecycleOptions,
+} from '../kernel/result-lifecycle.js';
+                                                                            
 import {
   compactItems,
   renderStateDigest,
@@ -441,6 +458,27 @@ export const DEFAULT_TOOL_MAPPING              = {
                                                 
                                                         
                                
+                                                 
+                                                             
+                                                              
+                                             
+                                                  
+                                                     
+                                     
+                         
+                      
+                      
+                             
+    
+                                                            
+                                                        
+                                                              
+                                                    
+                            
+                     
+                      
+                                  
+    
                                                                     
                       
                                                            
@@ -818,7 +856,7 @@ export const DEFAULT_TOOL_MAPPING              = {
                                                              
 
 /** plugin record 通道（真实宿主）。类型语法 plugin:tf-agent/<record>（dsh-session types.d.ts:527）。 */
-                                                                                                                                                                                                                                                                                                        
+                                                                                                                                                                                                                                                                                                                                     
 
                              
                                                        
@@ -1406,6 +1444,10 @@ export class SingleStreamDriver {
                                   
                                                                
                                 
+                                                  
+                                                    
+                                                       
+                                            
                                                      
                        
                                        
@@ -1680,6 +1722,16 @@ export class SingleStreamDriver {
   #resumeHalt                = null;
   /** F7：当前任务块在追加区的起始下标（pushUserTask 时刻的块数）——段丢弃只丢它之前的旧段。 */
   #segmentKeepFrom = 0;
+  /** 0.5.4（P7a）：投机预取缓存（内存、会话生命周期；key = 归一相对路径）。
+   *  每个条目只给一次消费窗口（两个装配边界之间）：第一次装配标 seenAssembly，
+   *  第二次装配仍未被消费 → 静默丢弃 + 台账（零干扰判定：门控不命中零注入零开销）。 */
+  #prefetchCache = new Map                                                                  ();
+  /** 0.5.4（P7a）：本步被预取命中的读取路径（置信门控命中 → 指针块；装配时消费并清空）。 */
+  #prefetchHits           = [];
+  /** 0.5.4（P7b）：已执行的压缩边界序号（lifecycle 龄期计数的时钟；只在压缩边界内推进）。 */
+  #compactionSeq = 0;
+  /** 0.5.4（P7b）：handle → 首次存活压缩边界的序号（降冷龄期表；P7b 关闭时不增长）。 */
+  #lifecycleMarks = new Map                ();
   /** ok 的 tf-final 候选（解析序）；任务最终答案取最后一个（过早 final 可被后继覆盖） */
   #finalCandidates                                                                        = [];
   /** v0.3.1 截断修复：回合级命令序（跨请求单调递增）。
@@ -1947,6 +1999,18 @@ export class SingleStreamDriver {
       const warn = ports.onWarning ?? (() => {});
       for (const message of projectionOptions.warnings) warn(`[stream-loop] ${message}`);
     }
+    // 0.5.4（P7a）：投机预取配置归一（默认 disabled——实验特性必须显式 opt-in）。
+    const prefetchOptions = normalizePrefetchOptions(config.speculativePrefetch);
+    if (prefetchOptions.warnings.length > 0) {
+      const warn = ports.onWarning ?? (() => {});
+      for (const message of prefetchOptions.warnings) warn(`[stream-loop] ${message}`);
+    }
+    // 0.5.4（P7b）：结果生命周期配置归一（默认 disabled——默认分层不比现状更激进）。
+    const lifecycleOptions = normalizeResultLifecycleOptions(config.resultLifecycle);
+    if (lifecycleOptions.warnings.length > 0) {
+      const warn = ports.onWarning ?? (() => {});
+      for (const message of lifecycleOptions.warnings) warn(`[stream-loop] ${message}`);
+    }
     this.#cfg = {
       provider: config.provider,
       model: config.model,
@@ -2000,6 +2064,11 @@ export class SingleStreamDriver {
     // 0.5.4（P7d）：缓存感知装配（默认 true；显式 false 才回 v0.4.0 二分现状——半开状态
     // 比整体回退更糟，与 mergeBatchFeedback 同纪律：只有显式 false 才关）。
     cacheAwareAssembly: config.cacheAwareAssembly !== false,
+    // 0.5.4（P7a）：投机预取（默认 disabled；只有显式 { enabled: true } 才开——关闭时
+    // 零代码路径，逐字节现状）。
+    speculativePrefetch: prefetchOptions.options,
+    // 0.5.4（P7b）：结果生命周期分层（默认 disabled；默认值下行为与 P5 现状等价）。
+    resultLifecycle: lifecycleOptions.options,
       peekIndex: config.peekIndex !== false,
       // 0.5.2：单次读取上限不预设（0 = 不限制，只投全文）；参考 32000（旧默认）。
       maxReadChars: pickLimit(config.maxReadChars, 'maxReadChars'),
@@ -2620,6 +2689,10 @@ export class SingleStreamDriver {
       this.#renderer.appendHistory({ role: 'user', content: compacted.summaryText });
       this.#summaryBlocks += 1;
     }
+    // 0.5.4（P7b）：结果生命周期分层——冷结果只留指针（默认关 = 本调用零改写）。
+    // 只在**本压缩边界**内改写存活块（dropAppendHead 已重置基线、rebase 尚未 render——
+    // 前缀不变量的唯一合法重写点）；未压缩请求的历史逐字节不变。
+    this.#applyResultLifecycleCold();
     // 计划性换基（§8.3）：基线重置 + 模型可见一行 + 记账
     this.#renderer.rebase({ reason: '上下文压缩（maxInputTokens 触顶）', contextTokens: estimated });
     this.#renderer.appendHistory({ role: 'user', content: rebasedLine });
@@ -2637,6 +2710,41 @@ export class SingleStreamDriver {
       detail: `${decision.reason} → 丢弃 ${dropped.length}/${droppable} 个可压缩块（target≤${decision.targetTokens} tokens；原文句柄化 obs:read:cmp-t${turn}-*，可 tf-peek/request:${turn} 取回）；摘要 ${compacted.summaryChars} 字符；换基记账 planned-rebase`,
     });
     this.#ledgerWrite('plugin:tf-agent/cache', { cause: 'compaction', turn, droppedBlocks: dropped.length, droppableBlocks: droppable, targetTokens: decision.targetTokens, summaryChars: compacted.summaryChars, estimated, triggerRatio: decision.triggerRatio });
+  }
+
+  /**
+   * 0.5.4（P7b）：结果生命周期降冷（只在压缩边界内被调用）。
+   *
+   * 龄期判定（kernel/result-lifecycle.ts 纯函数）：历史观测结果块每存活一次压缩边界
+   * 记一次龄期；存活 ≥ coldAfterCompactions → 历史中改写为冷指针行（handle/key +
+   * tf-peek 取回指引，不保留任何预览）。原文在 obs store / P5 落盘文件里原样保留——
+   * 降冷只动历史字节，tf-peek 恒可取回。冷行幂等（cold=1 标记），无字节抖动。
+   * 默认 enabled=false → 本方法立即返回（与 P5 现状逐字节等价）。
+   */
+  #applyResultLifecycleCold()       {
+    const cfg = this.#cfg.resultLifecycle;
+    if (!cfg.enabled) return;
+    this.#compactionSeq += 1;
+    const before = this.#renderer.stableMessages().slice(1); // 追加区（去 system 前缀）
+    const rewrites = lifecycleColdRewrites(
+      before.map((m) => m.content),
+      this.#lifecycleMarks,
+      this.#compactionSeq,
+      cfg.coldAfterCompactions,
+    );
+    const saved = this.#renderer.rewriteAppendContents((_block, index) => {
+      const next = rewrites[index];
+      return next ?? null;
+    });
+    const coldedHandles = rewrites
+      .map((r, i) => (r !== null ? extractObservationFields(before[i] .content)?.handle ?? '' : ''))
+      .filter((h) => h !== '');
+    this.#ledgerWrite('plugin:tf-agent/cache', {
+      cause: 'result-lifecycle-cold', compactionSeq: this.#compactionSeq,
+      coldBlocks: saved.rewritten, savedChars: saved.savedChars,
+      coldAfterCompactions: cfg.coldAfterCompactions,
+      ...(coldedHandles.length > 0 ? { handles: coldedHandles } : {}),
+    });
   }
 
   /** 生效的双旋钮值（任务指令 > 用户上限 > 0=不限制；§4.6）。 */
@@ -5648,6 +5756,129 @@ export class SingleStreamDriver {
       maxParallel: batch.maxParallel,
       waitedMs: settledAtMs - batch.dispatchedAtMs,
     });
+    // 0.5.4（P7a）：批次读落定 → 按置信源预取下一步高概率读取（默认关；关闭时零代码路径）。
+    this.#maybePrefetchBatch(batch);
+  }
+
+  /**
+   * 0.5.4（P7a）：批次读（tf-batch 或带 tf-read 的批次）落定后的投机预取。
+   *
+   * 置信源：本波成功 tf-read 的命中文件正文（tf-batch 则扫其聚合投影正文——best-effort，
+   * 投影可能滤掉 import 行，扫不到就放弃，不强求）。提取 import/require 目标
+   * （相对路径与 `@/` 别名；裸包名不收），解析成 projectDir 相对候选，存在且非密钥路径
+   * 才读（上限 maxFiles ≤4 / 批、单文件 ≤ maxCharsPerFile）。
+   *
+   * 投机失败**静默丢弃**（记 `plugin:tf-agent/prefetch` 台账，不进 [tf-stream:error]——
+   * 预取不是模型声明的命令，不违反不变量 3 的"失败可见"）。读到的内容进 `#prefetchCache`。
+   */
+  #maybePrefetchBatch(batch               )       {
+    const cfg = this.#cfg.speculativePrefetch;
+    if (!cfg.enabled) return;
+    const projectDir = this.#configRef.projectDir;
+    if (projectDir === undefined || projectDir === '') return;
+    const sources                                           = [];
+    for (const cmdId of batch.cmdIds) {
+      const rec = this.#commands.get(cmdId);
+      if (rec === undefined || rec.status !== 'ok') continue;
+      if (rec.cmd.name !== 'tf-read' && rec.cmd.name !== 'tf-batch') continue;
+      const handle = rec.observation?.handle ?? null;
+      if (handle === null) continue;
+      const content = this.#obs.contentOf(handle);
+      if (content === null) continue;
+      sources.push({ path: rec.cmd.name === 'tf-read' ? rec.cmd.attrs['path'] ?? '' : '', content });
+    }
+    let stored = 0;
+    const storedPaths           = [];
+    let attempted = 0;
+    for (const src of sources) {
+      if (stored >= cfg.maxFiles) break;
+      for (const spec of extractImportSpecifiers(src.content)) {
+        if (stored >= cfg.maxFiles) break;
+        for (const rel of resolvePrefetchCandidates(spec, src.path)) {
+          if (stored >= cfg.maxFiles) break;
+          const key = normalizePrefetchKey(rel);
+          if (key === '' || this.#prefetchCache.has(key) || storedPaths.includes(key)) continue;
+          attempted += 1;
+          // 密钥路径拒读（与 tf-read 同一套 isSecretPath；预取不豁免安全面——静默跳过并记台账）
+          if (this.#configRef.allowSensitivePaths !== true && isSecretPath(key)) {
+            this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'miss', path: key, reason: 'secret-path', batchId: batch.batchId });
+            continue;
+          }
+          try {
+            const abs = resolve(projectDir, rel);
+            // 工作区边界（硬约束）：解析结果必须仍在 projectDir 内（`../` 逃逸候选直接放弃）
+            const relCheck = relative(resolve(projectDir), abs);
+            if (relCheck.startsWith('..') || isAbsolute(relCheck)) continue;
+            const stat = statSync(abs);
+            if (!stat.isFile()) continue;
+            let text = readFileSync(abs, 'utf8');
+            if (text.length > cfg.maxCharsPerFile) text = text.slice(0, cfg.maxCharsPerFile);
+            this.#prefetchCache.set(key, { path: key, content: text, seenAssembly: false });
+            storedPaths.push(key);
+            stored += 1;
+          } catch {
+            // 解析不到/读不到就放弃（plan §3-P7a：不强求）；候选继续
+            continue;
+          }
+        }
+      }
+    }
+    if (stored > 0 || attempted > 0) {
+      this.#ledgerWrite('plugin:tf-agent/prefetch', {
+        event: 'batch', batchId: batch.batchId, turn: batch.turn, step: batch.step,
+        stored, paths: storedPaths, capFiles: cfg.maxFiles, capCharsPerFile: cfg.maxCharsPerFile,
+      });
+    }
+  }
+
+  /**
+   * 0.5.4（P7a）：置信门控命中消费——模型声明的 tf-read 命中投机缓存时，结果直接取自
+   * 预取内容（**不走宿主工具执行**，省一次 executeTools），观测/句柄/文件绑定/revision
+   * 事实全部按正常 tf-read 同口径登记（注入面零特判）。命中记 `plugin:tf-agent/prefetch
+   * event=hit` 并入 `#prefetchHits`（下一请求装配时出指针块）。未命中返回 false（照常执行）。
+   */
+  #consumePrefetch(rec               )          {
+    const raw = rec.cmd.attrs['path'] ?? '';
+    if (raw === '') return false;
+    const key = normalizePrefetchKey(raw);
+    const entry = this.#prefetchCache.get(key);
+    if (entry === undefined) return false;
+    this.#prefetchCache.delete(key);
+    this.#prefetchHits.push(entry.path);
+    const observation = this.#obs.observe({
+      tool: 'tf-read',
+      ok: true,
+      key: observationKey(rec.cmd),
+      content: entry.content,
+      callId: rec.cmd.id,
+    });
+    rec.observation = observation;
+    if (observation.handle !== null) this.#registerFileBinding(rec.cmd, observation.handle);
+    // revision 事实镜像（与正常 tf-read 同口径——后续 tf-edit/append 的守卫语义不因预取而缺位）
+    if (this.#ports.revisionFacts !== undefined) {
+      const readPath = rec.cmd.attrs['path'] ?? '';
+      const rev = this.#ports.revisionFacts.revision(readPath);
+      if (rev !== null) {
+        const off = rec.cmd.attrs['offset'];
+        const lim = rec.cmd.attrs['limit'];
+        const hasRange = off !== undefined || lim !== undefined;
+        const start = off !== undefined && /^\d+$/.test(off) ? Number(off) : 1;
+        const end = lim !== undefined && /^\d+$/.test(lim) ? start + Number(lim) : Number.MAX_SAFE_INTEGER;
+        this.#revisionGuard.observeRead(readPath, rev, hasRange ? { start, end } : undefined);
+      }
+    }
+    rec.status = 'ok';
+    rec.handle = observation.handle ?? undefined;
+    rec.detail = `prefetch ${entry.content.length} chars（投机预取命中，未执行宿主工具）`;
+    this.#record({
+      seq: ++DRIVER_SEQ, kind: 'observation',
+      handle: observation.handle, key: observationKey(rec.cmd),
+      infoGain: observation.info_gain, reason: observation.reason,
+    });
+    this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: rec.cmd.id, name: rec.cmd.name, status: 'ok', handle: observation.handle ?? undefined, detail: rec.detail });
+    this.#ledgerWrite('plugin:tf-agent/command', { cmdId: rec.cmd.id, name: rec.cmd.name, status: 'ok', handle: observation.handle ?? undefined, prefetch: true });
+    this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'hit', cmdId: rec.cmd.id, path: entry.path, chars: entry.content.length });
+    return true;
   }
 
   async #executeCommand(rec               , turn        , step        )                {
@@ -5709,6 +5940,13 @@ export class SingleStreamDriver {
         this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', kind: 'bad-select-regex', detail: rec.detail.slice(0, 200) });
         return;
       }
+    }
+
+    // ---- 0.5.4（P7a）：投机预取消费（默认关 = 零代码路径）。模型声明的 tf-read 命中
+    // 投机缓存 → 结果直接取自预取（不走宿主工具执行），观测/句柄按正常 tf-read 同口径
+    // 登记；未命中返回 false，照常执行。开关关时不进本分支（回退点：逐字节现状）。----
+    if (cmd.name === 'tf-read' && this.#cfg.speculativePrefetch.enabled) {
+      if (this.#consumePrefetch(rec)) return;
     }
 
     // ---- 0.6.0 正式版（changes 缺口）：tf-changes / tf-diff / tf-revert（插件侧执行，
@@ -7489,6 +7727,34 @@ export class SingleStreamDriver {
     blocks.push(...this.#pendingNativeBlocks);
     this.#pendingNativeBlocks = [];
 
+    // 6. 0.5.4（P7a）：投机预取指针块 + 过期条目清账（默认关 = 本段整体不存在）。
+    //  - 指针块：**只有置信门控命中**（上一消息确实声明了读被预取文件、读取已取自缓存）
+    //    才注入，固定在易变尾最后（tail-order 层 2——观测块层 0 恒在其前，"上方观测块"
+    //    的指涉恒成立）。<200 字符；不灌全文；字节按 handle 类计（#noteFeedback），
+    //    不虚报 injected（不变量 4）。final-only 档不注入（预算枯竭档停止一切注入）。
+    //  - 零干扰判定：门控不命中 → 无任何注入；缓存条目给**一次**消费窗口——上一装配
+    //    边界已见过、至今未被消费的条目在本装配边界静默丢弃，只落
+    //    `plugin:tf-agent/prefetch event=drop` 台账（指针块不进请求，台账零污染语义
+    //    相反：留痕可复核，见验收报告选型依据）。
+    if (this.#cfg.speculativePrefetch.enabled) {
+      const hits = this.#prefetchHits;
+      this.#prefetchHits = [];
+      if (hits.length > 0 && level === 'normal') {
+        const pointer = renderPrefetchPointer(hits);
+        blocks.push({ role: 'user', content: pointer });
+        this.#noteFeedback('handle', pointer);
+        this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'pointer', hits, chars: pointer.length });
+      }
+      for (const [key, entry] of this.#prefetchCache) {
+        if (!entry.seenAssembly) {
+          entry.seenAssembly = true;
+          continue;
+        }
+        this.#prefetchCache.delete(key);
+        this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'drop', path: key, reason: 'gating-miss（模型未声明读取，零干扰丢弃）' });
+      }
+    }
+
     return { blocks, highInjected };
   }
 
@@ -9184,6 +9450,23 @@ export async function attachSessionLedger(
                                                 
                                                         
                                
+                                                          
+                                                                
+                                                          
+                                                  
+                                                 
+                         
+                      
+                      
+                             
+    
+                                                         
+                                                           
+                                        
+                     
+                      
+                                  
+    
                                                   
                       
                                       
@@ -9771,6 +10054,10 @@ export default function apply(ctx
         projection: config.projection,
         // 0.5.4（P7d）：缓存感知装配（默认开；false = v0.4.0 二分现状，逐字节一致）
         cacheAwareAssembly: config.cacheAwareAssembly,
+        // 0.5.4（P7a）：投机预取（默认关；显式 { enabled: true } 才开）
+        speculativePrefetch: config.speculativePrefetch,
+        // 0.5.4（P7b）：结果生命周期分层（默认关；默认值下与 P5 现状等价）
+        resultLifecycle: config.resultLifecycle,
         peekIndex: config.peekIndex,
         maxReadChars: config.maxReadChars,
         readFeedbackLimit: config.readFeedbackLimit,

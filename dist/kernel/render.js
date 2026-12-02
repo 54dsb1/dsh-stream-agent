@@ -576,6 +576,48 @@ export class ContextRenderer {
   }
 
   /**
+   * 0.5.4（P7b）：追加区块内容改写——结果生命周期分层（cold）的**唯一合法入口**。
+   *
+   * 纪律（不变量 1：前缀单调）：
+   *  - 只能在**压缩边界**调用（dropAppendHead / rebase 已把基线重置为 null 之后、
+   *    render 之前）。基线在位（已对模型承诺的前缀未被重置）时直接抛错——那等于
+   *    在已发送请求的 stable 段上改写，前缀违约，绝不静默放行；
+   *  - 改写是**显式记账**的：逐块变更写 policyLog（kind='compress-history-request'、
+   *    accepted:true），绝不静默；
+   *  - 回调返回 null 或与原文相同的字节 → 块原样保留（不产生变更记录）。
+   */
+  rewriteAppendContents(
+    fn                                                                                               ,
+  )                                            {
+    if (this.#lastStable !== null) {
+      throw new Error('rewriteAppendContents 只能在压缩边界（前缀基线已重置）调用——在已承诺前缀上改写历史是前缀违约');
+    }
+    let rewritten = 0;
+    let savedChars = 0;
+    this.#appendBlocks = this.#appendBlocks.map((b, index) => {
+      const next = fn(b, index);
+      if (next === null || next === b.content) return b;
+      rewritten += 1;
+      savedChars += b.content.length - next.length;
+      return { ...b, content: next };
+    });
+    if (rewritten > 0) {
+      const record                        = {
+        at: this.#clock.now(),
+        kind: 'compress-history-request',
+        request: 'result-lifecycle-cold（P7b 压缩边界内的结果生命周期降冷）',
+        accepted: true,
+        degradedTo: 'none',
+        droppedBlocks: 0,
+        detail: `P7b 结果生命周期分层：本压缩边界内降冷 ${rewritten} 个结果块（省 ${savedChars} 字符；原文句柄保留，tf-peek 可取回）——显式记账，非静默`,
+      };
+      this.#policyLog.push(record);
+      if (this.#policySink) this.#policySink(record);
+    }
+    return { rewritten, savedChars };
+  }
+
+  /**
    * 模型请求"压缩历史"：0.4.x 一律拒绝（红线 4 禁止智能压缩/摘要/改写中间内容），
    * 降级为整块尾部截断并记录。绝不静默。
    * 0.5.0 P3：合法压缩走 dropAppendHead + kernel/compaction.ts 的确定性摘要——
