@@ -276,11 +276,11 @@ decode），见 §5.3。
 | P4 | impl-p4 | **通过** | 4/4 | 0（1 项待真机） | 修复：命令步（无正文）思考整块丢失；reasoning 不回灌请求是设计 |
 | 审查 R1 | audit-r1 / fix-r1 | **完成**（1S1/6S2/4S3，全修复，`edd3699`） | — | 0（3 项口径说明见 §5.1） | S1=批内 tf-read 绕过密钥闸（已 fail-closed）；修复后 823 tests/822 pass/0 fail/1 skip、check 7/7、gate 3/3 |
 | 审查 R2 | audit-r2 / fix-r2 | **完成**（3S2/6S3，全修复，`e5ba63c`） | — | 0 | R1 修复复核无回归；修复后 834 tests/833 pass/0 fail/1 skip、check 7/7、gate 3/3；对照组旧副本 9/11 红 |
-| 审查 R3 | audit-3 | 进行中 | — | — | 全维度完整审查 + 发布就绪 |
+| 审查 R3 | audit-r3 / fix-r3 | **完成**（GO；2S2/5S3 全修复 + 连带回执撞号 bug，`3fed28b`） | — | 0 | 修复后 842 tests/841 pass/0 fail/1 skip、check 7/7、gate 3/3、build 后 dist 干净；R2 修复复核无回归 |
 | P5 | impl-p5 | **通过** | 5/5 | 0（3 项已知限制） | 大结果落文档 + 预览 + 按需读；文件生命周期/命名碰撞未做 |
 | P6 | impl-p6 | **通过** | 7/7 | 0（4 项已知限制） | N 调用→1 次 + 投影 + forEach + 落盘；HEAD `78433e2`；主控复跑 738 tests/737 pass/0 fail/1 skip、check 7/7、gate 3/3 |
 | P7 | impl-p7-1 / impl-p7-2 | **全部通过**（P7c/P7d `7589131`；P7a/P7b `d586727`） | 4/4+4/4+4/4 | 0（6 项如实申报） | 主控复跑 812 tests/811 pass/0 fail/1 skip、check 7/7、gate 3/3；P7a 指针块进请求的选型=账本与 wire 一致（命中读取不走执行是模型可见事实） |
-| 发布 0.5.4 | — | 待开始 | — | — | R1-R3 全绿后 |
+| 发布 0.5.4 | — | 待用户确认 | — | — | 三轮审查全绿（R1 1S1/6S2/4S3、R2 3S2/6S3、R3 2S2/5S3 全修复）；待办：版本号 0.5.2→0.5.4、CHANGELOG、CI、npm publish + GitHub release（发布前需用户拍板）；真机项：G4/G5/G6、win32/linux 双跑 |
 
 状态取值：`待开始 / 进行中 / 待验收 / 通过 / 退回重修 / 阻塞`。
 
