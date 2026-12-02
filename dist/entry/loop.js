@@ -395,6 +395,11 @@ export const DEFAULT_TOOL_MAPPING              = {
                                                         
                                            
                           
+                                                                          
+                                                          
+                                                                                      
+                                              
+                               
                                                                     
                       
                                                            
@@ -760,7 +765,7 @@ export const DEFAULT_TOOL_MAPPING              = {
                                                              
 
 /** plugin record 通道（真实宿主）。类型语法 plugin:tf-agent/<record>（dsh-session types.d.ts:527）。 */
-                                                                                                                                                                                                                                                                              
+                                                                                                                                                                                                                                                                                                        
 
                              
                                                        
@@ -1149,6 +1154,31 @@ function composeChannelTexts(
                   
                                
                                   
+                                           
+                   
+ 
+
+/**
+ * 0.5.4（P2）：派发波（批次台账的内存形态）。落 `plugin:tf-agent/batch` 时补 settledAtMs/waitedMs。
+ */
+                         
+                  
+               
+               
+                   
+                         
+                      
+ 
+
+/**
+ * 0.5.4（P2）：观测注入的中间形态（#buildInjections 第 2 段先收集、再决定逐条发还是合批发）。
+ * `merge` 只在"标准观测块"上出现——回执/去重/部分重叠这三种特殊形态没有统一的
+ * handle/key/body 结构，保持逐条（合并只改变块的组织方式，不改变任何一条的语义）。
+ */
+                            
+                  
+                                    
+                                                                                         
  
 
 /** F5：验收项（计划状态放驱动器=宿主侧；请求只注差分）。 */
@@ -1313,6 +1343,8 @@ export class SingleStreamDriver {
                         
                                                                    
                            
+                                                    
+                                
                                                      
                        
                                        
@@ -1478,6 +1510,13 @@ export class SingleStreamDriver {
   #streamWrites                                     = [];
   /** unknown-handle 的 peek（同流乐观 peek）：流末 drain 后重试一次，仍无此句柄才失败 */
   #deferredPeeks                                                            = [];
+  /** 0.5.4（P2）：批次台账序号（单调；batchId = b<turn>-<step>-<n>）。 */
+  #batchSeq = 0;
+  /** 0.5.4（P2）：当前"派发波"——在途命令从 0 → 1 开波，回到 0 闭波并落台账。
+   *  这不是"一次 #dispatchReady 调用"：流内逐条解析时同一段里的命令由多次 #dispatchReady
+   *  （#onCommand 逐条触发 + settle 后补派发）陆续进入**同一个在途窗口**，语义上的"同一批"
+   *  就是这窗口。maxParallel 取窗口内实际同时在途的峰值（不是配置值）。 */
+  #currentBatch                       = null;
   /** 0.5.2（审计 C-6）：回执引用空间——receipt:N → 回执正文（`tf-peek handle="receipt:N"`）。 */
   #receipts = new Map                ();
   #receiptSeq = 0;
@@ -1866,6 +1905,9 @@ export class SingleStreamDriver {
       // 0.5.4（P1）：三态分流开关。显式 'barrier-all' 才回退到 0.5.3 语义；
       // 其余任何取值（含未定义/拼错）一律 'auto'——与其它布尔开关同纪律（不静默改语义）。
       toolFlow: config.toolFlow === 'barrier-all' ? 'barrier-all' : 'auto',
+      // 0.5.4（P2）：批次反馈合并。只有显式 true 才开——其余（未定义/拼错）一律关闭，
+      // 保证"默认逐字节等于 P1"（半开状态比不合并更糟，宁可整体回退）。
+      mergeBatchFeedback: config.mergeBatchFeedback === true,
       peekIndex: config.peekIndex !== false,
       // 0.5.2：单次读取上限不预设（0 = 不限制，只投全文）；参考 32000（旧默认）。
       maxReadChars: pickLimit(config.maxReadChars, 'maxReadChars'),
@@ -5442,6 +5484,12 @@ export class SingleStreamDriver {
         : [];
       if (pendingWrites.length > 0) continue;
       rec.status = 'dispatched';
+      // 0.5.4（P2）：登记本命令所属派发波（批次台账 + 合批反馈分组）。
+      // 峰值在 task 入 #inFlight 之前算 → +1 即"此刻同时在途"。
+      const batch = this.#openBatch(turn, step);
+      batch.cmdIds.push(rec.cmd.id);
+      batch.maxParallel = Math.max(batch.maxParallel, this.#inFlight.size + 1);
+      rec.batchId = batch.batchId;
       this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: rec.cmd.id, name: rec.cmd.name, status: 'dispatched' });
       const task                = this.#executeCommand(rec, turn, step)
         .catch((error) => {
@@ -5454,10 +5502,53 @@ export class SingleStreamDriver {
         .finally(() => {
           this.#inFlight.delete(task);
           this.#ports.onToolSettled?.();
+          // 0.5.4（P2）：窗口归零 = 本派发波落定 → 落批次台账（再派发开新波）。
+          if (this.#inFlight.size === 0) this.#closeBatch();
           this.#dispatchReady(turn, step);
         });
       this.#inFlight.add(task);
     }
+  }
+
+  /**
+   * 0.5.4（P2）：开一个派发波（若已有则复用）。batchId 形如 `b<turn>-<step>-<n>`，n 单调。
+   * 只做记账，不改变派发/并发/写序任何语义。
+   */
+  #openBatch(turn        , step        )                {
+    if (this.#currentBatch !== null) return this.#currentBatch;
+    this.#currentBatch = {
+      batchId: `b${turn}-${step}-${++this.#batchSeq}`,
+      turn,
+      step,
+      cmdIds: [],
+      dispatchedAtMs: Date.now(),
+      maxParallel: 0,
+    };
+    return this.#currentBatch;
+  }
+
+  /**
+   * 0.5.4（P2）：关波并落 `plugin:tf-agent/batch` 台账。
+   * 记录的是**实测**：cmdIds 为波内命令，maxParallel 为同时 in-flight 的峰值，
+   * waitedMs = 落定时刻 - 首次派发时刻（含非工具等待，只作观测，不作 SLA）。
+   * 空波不记（批内 ≥1 条才记）。
+   */
+  #closeBatch()       {
+    const batch = this.#currentBatch;
+    if (batch === null) return;
+    this.#currentBatch = null;
+    if (batch.cmdIds.length === 0) return;
+    const settledAtMs = Date.now();
+    this.#ledgerWrite('plugin:tf-agent/batch', {
+      batchId: batch.batchId,
+      turn: batch.turn,
+      step: batch.step,
+      cmdIds: [...batch.cmdIds],
+      dispatchedAtMs: batch.dispatchedAtMs,
+      settledAtMs,
+      maxParallel: batch.maxParallel,
+      waitedMs: settledAtMs - batch.dispatchedAtMs,
+    });
   }
 
   async #executeCommand(rec               , turn        , step        )                {
@@ -6244,10 +6335,7 @@ export class SingleStreamDriver {
     // ---- 观测登记（O1 三档返回；失败一律 full）。v0.4.0：tf-call 按宿主工具名分族
     // （familyHint 语义：web/skill/agent/ask → high 候选，office/goal → 低增益回执）----
     const observation = this.#obs.observe({
-      tool: cmd.name === 'tf-call' ? (cmd.attrs['name'] ?? 'tf-call')
-        : cmd.name === 'tf-ask' ? 'ask_user_question'
-        : cmd.name === 'tf-skill' ? 'skill'
-        : cmd.name,
+      tool: observationToolName(cmd),
       ok: !isError,
       key: observationKey(cmd),
       content: contentText,
@@ -6753,6 +6841,8 @@ export class SingleStreamDriver {
       let readBudget = this.#cfg.readFeedbackBudgetPerRequest > 0
         ? this.#cfg.readFeedbackBudgetPerRequest
         : Number.POSITIVE_INFINITY;
+      // 0.5.4（P2）：先收集、后发块——关闭合批时逐条原样发（逐字节 = P1）。
+      const entries                     = [];
       for (const rec of this.#commands.values()) {
         const obs = rec.observation;
         if (obs === undefined || obs.info_gain !== 'full') continue;
@@ -6795,14 +6885,11 @@ export class SingleStreamDriver {
               + `写入正文不回灌（回验纪律）——若它是在更早的流步骤写的，你当前上下文里没有原文。`
               + `需要原文（全量或行段）用 tf-peek handle="${obs.handle}" 取回；需要复读本回执用 tf-peek handle="receipt:${receiptNo}"。`;
             this.#receipts.set(receiptNo, receiptContent);
-            blocks.push({
-              role: 'user',
-              // v0.4.2 文案修正：写入正文不回灌——跨流步骤后"全文已在你的上下文中"是假的
-              // （真机 session-8f22c7a0：模型自述 "I don't have the exact text visible"，被迫全量重写）。
-              content: receiptContent,
-            });
+            // v0.4.2 文案修正：写入正文不回灌——跨流步骤后"全文已在你的上下文中"是假的
+            // （真机 session-8f22c7a0：模型自述 "I don't have the exact text visible"，被迫全量重写）。
             // v0.4.3（P0-7①）：回执 = handle 类反馈（指针，不是全文；dedup 语义 P0-4 再分）
-            this.#noteFeedback('handle', receiptContent);
+            // 0.5.4（P2）：回执是独立形态，不参与合批（逐字节 = P1）。
+            entries.push({ content: receiptContent, kind: 'handle' });
             highInjected = true;
             continue;
           }
@@ -6810,8 +6897,7 @@ export class SingleStreamDriver {
           //（跨回合工作集，§5.6(3)）；部分重叠 → 只补新增区间（spanView.text 已是新增部分）。
           if (spanView !== null && spanView.kind === 'unchanged') {
             const unchanged = `[tf-stream:observation handle=${obs.handle ?? ''} key=${observationKey(rec.cmd)}]\n${spanView.line}`;
-            blocks.push({ role: 'user', content: unchanged });
-            this.#noteFeedback('dedup', unchanged);
+            entries.push({ content: unchanged, kind: 'dedup' });
             highInjected = true;
             continue;
           }
@@ -6819,11 +6905,10 @@ export class SingleStreamDriver {
             // 部分重叠：只补新增区间（span 账本剪掉已投递部分），原文按句柄仍可取回
             const partialBody = `${spanView.text}\n（${spanView.note}）`;
             const partialContent = `[tf-stream:observation handle=${obs.handle ?? ''} key=${observationKey(rec.cmd)}]\n${partialBody}\n（细节用 tf-peek handle="${obs.handle}" from_line=.. to_line=.. 取回）`;
-            blocks.push({ role: 'user', content: partialContent });
             if (obs.handle !== null) {
               this.#obs.recordDelivered(obs.handle, spanView.from, spanView.to, this.#requestCount);
             }
-            this.#noteFeedback('dedup', partialContent);
+            entries.push({ content: partialContent, kind: 'dedup' });
             highInjected = true;
             continue;
           }
@@ -6893,14 +6978,18 @@ export class SingleStreamDriver {
           }
         }
         const observationContent = `[tf-stream:observation handle=${obs.handle ?? ''} key=${observationKey(rec.cmd)}]\n${body}\n（细节用 tf-peek handle="${obs.handle}" from_line=.. to_line=.. 取回）`;
-        blocks.push({
-          role: 'user',
+        // 0.5.4（P2）：标准观测块 = 唯一可合批形态（块头/正文/尾指引可无损重组）。
+        // v0.4.3（P0-7①）：按整块实发字节计入其分类（关闭合批时逐条计，开启时按合并块计一次）。
+        entries.push({
           content: observationContent,
+          kind: feedbackClass,
+          ...(rec.batchId === undefined
+            ? {}
+            : { merge: { batchId: rec.batchId, family: classifyTool(observationToolName(rec.cmd)), handle: obs.handle ?? '', key: observationKey(rec.cmd), body } }),
         });
-        // v0.4.3（P0-7①）：按整块实发字节计入其分类。
-        this.#noteFeedback(feedbackClass, observationContent);
         highInjected = true;
       }
+      this.#emitObservationEntries(blocks, entries);
     }
 
     // 3. tf-peek 结果（need_result 通道；high-only/final-only 档暂停——预算紧张先保失败通道）
@@ -6976,6 +7065,66 @@ export class SingleStreamDriver {
     this.#pendingNativeBlocks = [];
 
     return { blocks, highInjected };
+  }
+
+  /**
+   * 0.5.4（P2）：把观测中间形态发成块。
+   *
+   * - `mergeBatchFeedback=false`（默认）：逐条 push + 逐条 `#noteFeedback`——与 P1 **逐字节一致**
+   *   （块的顺序、块头、尾指引全部原样）。
+   * - `true`：同批（batchId 相同）+ 同 family + 都成功 + 都要注入的**标准观测块**（≥2 条）
+   *   合成一块，块内含逐条 `handle=`/`key=` 与正文，末尾一条统一 tf-peek 指引；
+   *   合并块整体字符按**一次** `#noteFeedback` 计入（块的分类：成员同类取该类，混合记 handle）。
+   *   非标准形态（回执 / [unchanged] / 部分重叠 / peek / changes）保持逐条，位置不变。
+   *
+   * 为什么按 batchId 而不按"本条流"：批次 = 实测同批（同一在途窗口），跨流步骤的同族命令
+   * 本来就不该被拼成一块（那是两个请求两次反馈，模型已经看过了）。
+   *
+   * 读注入预算（readFeedbackBudgetPerRequest）**不受合并影响**：成员正文在收集阶段就按原预算
+   * 逐个累减（合并只省掉块头/尾的包装字符），所以预算口径 = "合并块正文一次计入"，既不少扣
+   * （不会超发）也不虚增（合并块实发字符 ≤ 已扣字符）。
+   */
+  #emitObservationEntries(blocks                                          , entries                             )       {
+    if (!this.#cfg.mergeBatchFeedback) {
+      for (const entry of entries) {
+        blocks.push({ role: 'user', content: entry.content });
+        this.#noteFeedback(entry.kind, entry.content);
+      }
+      return;
+    }
+    const consumed = new Set        ();
+    for (let i = 0; i < entries.length; i += 1) {
+      if (consumed.has(i)) continue;
+      const entry = entries[i] ;
+      const group           = [i];
+      const merge = entry.merge;
+      if (merge !== undefined) {
+        for (let j = i + 1; j < entries.length; j += 1) {
+          if (consumed.has(j)) continue;
+          const other = entries[j] .merge;
+          if (other === undefined) continue;
+          if (other.batchId !== merge.batchId || other.family !== merge.family) continue;
+          group.push(j);
+        }
+      }
+      if (group.length <= 1) {
+        blocks.push({ role: 'user', content: entry.content });
+        this.#noteFeedback(entry.kind, entry.content);
+        continue;
+      }
+      for (const idx of group) consumed.add(idx);
+      const members = group.map((idx) => entries[idx] .merge );
+      const first = members[0] ;
+      const parts = members.map((m) => `--- handle=${m.handle} key=${m.key} ---\n${m.body}`);
+      const merged = `[tf-stream:observation batch=${first.batchId} family=${first.family} count=${members.length}]\n`
+        + `${parts.join('\n')}\n`
+        + '（细节用 tf-peek handle="<上列任一句柄>" from_line=.. to_line=.. 取回）';
+      blocks.push({ role: 'user', content: merged });
+      // 分类口径：成员同类取该类；混合（部分是全文、部分被截断/预算降级）记 handle
+      // ——合并块里只要有一条是"指针形态"，整块就不能吹成全量回灌（字节口径可复算）。
+      const kinds = new Set(group.map((idx) => entries[idx] .kind));
+      this.#noteFeedback(kinds.size === 1 ? entry.kind : 'handle', merged);
+    }
   }
 
   /**
@@ -7238,6 +7387,17 @@ function suggestFor(cmd           )         {
     return '请按错误诊断修复程序体（语法/绑定参数/超时），换新 id 重发；简单场景可改道 tf-bash 或 tf-write。';
   }
   return '请根据失败原因修正后重发该命令（可换新 id）。';
+}
+
+/**
+ * 0.5.4（P2）：命令 → 观测登记用的工具名（tf-call/tf-ask/tf-skill 是透传/别名，按宿主工具名归类）。
+ * 与 #executeCommand 的 observe({tool}) 同一口径；合批反馈的 family 标签取它的 classifyTool。
+ */
+function observationToolName(cmd           )         {
+  return cmd.name === 'tf-call' ? (cmd.attrs['name'] ?? 'tf-call')
+    : cmd.name === 'tf-ask' ? 'ask_user_question'
+      : cmd.name === 'tf-skill' ? 'skill'
+        : cmd.name;
 }
 
 function observationKey(cmd           )         {
@@ -8453,6 +8613,9 @@ export async function attachSessionLedger(
                                                            
                                                        
                     
+                                                
+                                                                  
+                               
                                                   
                       
                                       
@@ -9022,6 +9185,8 @@ export default function apply(ctx
         spanLedger: config.spanLedger,
         // 0.5.4（P1）：工具三态分流（auto 默认 / barrier-all = 0.5.3 语义）
         toolFlow,
+        // 0.5.4（P2）：批次反馈合并（默认关；显式 true 才合）
+        mergeBatchFeedback: config.mergeBatchFeedback,
         peekIndex: config.peekIndex,
         maxReadChars: config.maxReadChars,
         readFeedbackLimit: config.readFeedbackLimit,
