@@ -350,8 +350,24 @@ decode），见 §5.3。
   观测结果块降冷为指针行（handle/key/store 保留 + tf-peek 指引；原文在 obs store/P5 文件不动，
   tf-peek 恒可取回；cold=1 幂等无字节抖动）。开关 `resultLifecycle`（默认 disabled = 与 P5 现状
   逐字节等价）。测试 v082（5）/v083（3）/kernel 两个纯函数文件；全量 812/811 pass/0 fail/1 skip、
-  check 7/7、gate 3/3、build 44 files。对照组：v082 A1（关闭副本 executedReads=2 使命中断言失败）、
+  check 7/7、gate 3/3、build 44 files。  对照组：v082 A1（关闭副本 executedReads=2 使命中断言失败）、
   v083 B3（关闭副本同边界仍带全预览）。
+- 2026-12-03 **R1 修复轮（fix-r1，11 项，HEAD 400e7f4 工作区脏状态未提交）**：S1-1 批内
+  tf-read（单 op + forEach 展开）补 isSecretPath 拒读闸；S2-2 写族成功落定 → 预取缓存
+  同路径条目失效（event=invalidated）+ #consumePrefetch 写记录兜底闸；S2-3 范围读
+  （offset/limit）不走预取；S2-4 forEach 展开改走 toolMapping（默认映射行为逐字节不变，
+  v079 断言无需更新）；S2-5 tf-batch 预取源改为批内成功 tf-read op 真实路径
+  （rec.batchReadSources，修前恒零候选死路径）；S2-6/S3-9 预取窗口消费移出 #buildInjections、
+  改在实际发请求的装配路径（#consumePrefetchWindow）——非 normal 档 deferred reason=level
+  留置、回合收尾缓存条目 dropped reason=ended 清空、deferred hits 留到下一次 normal 发送
+  装配注入指针块（档位任务内单调不回落，跨任务基数重置后注入——与主控来文口径的差异见
+  修复报告）；S3-7 #drain 传真实步号（runTurn 收尾清理无步号上下文维持 0）+ drain 开仓
+  波在批次台账补 phase='drain'；S3-8 tf-batch 同内容重声明注入面压成 dedup 引用块
+  （指纹→首注入批次索引，数据可变照常执行）；S3-10 extractObservationFields 头界取首行、
+  key 贪婪到最后一个 `]` 再回推尾随属性。测试 823/822 pass/0 fail/1 skip（+11：
+  v084 七套 9 断言 + result-lifecycle E3/E4）；check 7/7；gate --offline 3/3；build 44 files。
+  对照组：HEAD 副本（还原旧行为）上 v084 全 7 套失败（0/9）、result-lifecycle 恰好
+  E3/E4 失败（既有 9 断言仍绿）。
 
 ### 5.2 范围修订记录
 

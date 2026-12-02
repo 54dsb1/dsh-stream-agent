@@ -1249,6 +1249,9 @@ function composeChannelTexts(
                                   
                                            
                    
+                                                                 
+                                                              
+                                                              
  
 
 /**
@@ -1261,6 +1264,8 @@ function composeChannelTexts(
                    
                          
                       
+                                                              
+                            
  
 
 /**
@@ -1726,8 +1731,19 @@ export class SingleStreamDriver {
    *  每个条目只给一次消费窗口（两个装配边界之间）：第一次装配标 seenAssembly，
    *  第二次装配仍未被消费 → 静默丢弃 + 台账（零干扰判定：门控不命中零注入零开销）。 */
   #prefetchCache = new Map                                                                  ();
-  /** 0.5.4（P7a）：本步被预取命中的读取路径（置信门控命中 → 指针块；装配时消费并清空）。 */
+  /** 0.5.4（P7a）：本步被预取命中的读取路径（置信门控命中 → 指针块；装配时消费并清空）。
+   *  S2-6/S3-9：窗口消费移到**实际发请求**的装配路径（#consumePrefetchWindow）——
+   *  非 normal 档与不发请求的收束装配不再白烧窗口；跨回合收尾仍留存的缓存**条目**
+   *  记 dropped reason=ended 清空，deferred 的 hits 留到下一次 normal 发送装配注入。 */
   #prefetchHits           = [];
+  /** S2-2：本任务内已成功写入（tf-write/tf-edit/tf-append/tf-revert 成功落定）的路径
+   *  （normalizePrefetchKey 集合）——#consumePrefetch 的兜底闸：命中缓存但本任务内
+   *  该路径已有写记录 → 跳过预取照常执行（写序不破，不变量 2 的第二道防线）。 */
+  #prefetchWritten = new Set        ();
+  /** S3-8：tf-batch 聚合正文指纹（cmdId → sha256）；注入面据此把"同内容重声明"压成引用块。 */
+  #batchFingerprints = new Map                ();
+  /** S3-8：聚合正文哈希 → 首次全文注入的批次 id（dedup 引用块的指涉目标）。 */
+  #batchDedupIndex = new Map                ();
   /** 0.5.4（P7b）：已执行的压缩边界序号（lifecycle 龄期计数的时钟；只在压缩边界内推进）。 */
   #compactionSeq = 0;
   /** 0.5.4（P7b）：handle → 首次存活压缩边界的序号（降冷龄期表；P7b 关闭时不增长）。 */
@@ -3163,6 +3179,8 @@ export class SingleStreamDriver {
     // 0.5.3r3：自写路径是**任务级**事实（回执文案明写"你本任务的 tf-write"）。
     // 不清会让下一个任务读上文产物时只拿回执、没有正文，且被误判为"无产出"。
     this.#writtenPaths.clear();
+    // S2-2：写记录面随任务边界清空（口径与 #writtenPaths 一致：任务级）。
+    this.#prefetchWritten.clear();
     this.#verifyFailure = undefined; // P0-2：验收脚本状态随任务重置
     this.#verifyRounds = 0;
     this.#verifyPassed = false;
@@ -3385,7 +3403,8 @@ export class SingleStreamDriver {
       }
     } finally {
       // K4：回合收束前等待在途命令清理完成（0 后置写），再释放回合 signal。
-      await this.#drain();
+      // S3-7：此处无步号上下文（回合已收束），维持 0（批次台账 phase='drain' 可区分）。
+      await this.#drain(0);
       // v0.3.2：回合已结束但最后一步的易变尾还没轮到"下一请求"转正——在此收编，
       // 保证下个回合（或 resume 后的同会话）仍能看到最后一步的观测事实。
       // 0.5.3r3/r3b：转正只搬 durable 块，非 durable（error/nudge/closeout）仍留在易变尾里。
@@ -3658,7 +3677,7 @@ export class SingleStreamDriver {
       if (streamOutcome.finish.kind === 'error' && NON_RETRYABLE_STREAM_CODES.has(finishCode(streamOutcome.finish))) {
         // v0.3.0：step/end 之前必须等在途工具落定——流中途已派发的 tool/call 若在
         // step/end 之后才写 tool/result，v4 校验会判"tool/call 不在打开的 step 内"→ corrupt。
-        await this.#drain();
+        await this.#drain(step);
         try {
           this.#ports.events?.stepEnd(turn, step);
         } catch (error) {
@@ -3671,7 +3690,7 @@ export class SingleStreamDriver {
       }
 
       // ---- 等 drain（F8 普通异步等待）----
-      await this.#drain();
+      await this.#drain(step);
       await this.#resolveDeferredPeeks(turn, step);
       // v0.3.0：step/end 推迟到"收束判定"之后——final 答案是 assistant/message，
       // v4 格式要求它落在打开的 turn+step 内；此前在 step/end 之后写会被判
@@ -4194,7 +4213,10 @@ export class SingleStreamDriver {
       this.#deltaCursor = maxSeq;
       this.#renderer.appendHandleDelta(delta);
 
-      let tail = injections.blocks;
+      // S2-6/S3-9：预取窗口消费只在**实际发请求**的装配路径执行（上面所有收束 break
+      // 分支都到不了这里）——不发请求的装配不再白烧一次消费窗口。
+      const prefetchBlocks = this.#consumePrefetchWindow(level);
+      let tail = [...injections.blocks, ...prefetchBlocks];
       // v0.3.1：重复命令的原结果回灌。只在此处（确实要发下一请求）才物化——
       // 上面所有收敛/阻断分支都已 break，不会白记账、也不会白读内容。
       const replays = this.#materializeReplays();
@@ -4264,6 +4286,8 @@ export class SingleStreamDriver {
       this.#reentryCount += 1;
     }
 
+    // S2-6：回合收尾——仍留存的预取缓存条目记 dropped reason=ended 后清空（不跨回合滞留）。
+    this.#dropPrefetchAtTurnEnd();
     this.#record({ seq: ++DRIVER_SEQ, kind: 'turn-end', reason });
     try {
       this.#ports.events?.turnEnd(turn, reason);
@@ -5356,6 +5380,8 @@ export class SingleStreamDriver {
       if (this.#ports.onChangeReceipt !== undefined) this.#ports.onChangeReceipt(undo);
       if (this.#ports.revisionFacts !== undefined) this.#revisionGuard.noteWrite(entry.path, restored.hash);
       rec.status = 'ok';
+      // S2-2（不变量 2）：回滚成功 = 该路径被改写 → 预取缓存同路径条目失效。
+      this.#invalidatePrefetchForWrite(entry.path);
       rec.output = `reverted ${entry.path} → ${entry.beforeHash.slice(0, 12)}（undo 回执 ${undoId}；原回执 ${entry.id}）`;
       rec.detail = rec.output;
       this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: rec.detail });
@@ -5679,7 +5705,7 @@ export class SingleStreamDriver {
   /** 派发所有就绪命令（依赖全部 ok、未派发），并发上限 maxParallelToolCalls。
    *  隐式写序（上游 ThinkFlow 语义）：任何命令隐式等待同流内先闭合且尚未 ok 的 tf-write——
    *  先写后读不会读到旧内容；写族自身按 FIFO 排队（同流多写不再并发竞态）。 */
-  #dispatchReady(turn        , step        )       {
+  #dispatchReady(turn        , step        , phase                     = 'inline')       {
     if (this.#aborted) return;
     for (const rec of this.#commands.values()) {
       if (rec.status !== 'pending') continue;
@@ -5693,7 +5719,7 @@ export class SingleStreamDriver {
       rec.status = 'dispatched';
       // 0.5.4（P2）：登记本命令所属派发波（批次台账 + 合批反馈分组）。
       // 峰值在 task 入 #inFlight 之前算 → +1 即"此刻同时在途"。
-      const batch = this.#openBatch(turn, step);
+      const batch = this.#openBatch(turn, step, phase);
       batch.cmdIds.push(rec.cmd.id);
       batch.maxParallel = Math.max(batch.maxParallel, this.#inFlight.size + 1);
       rec.batchId = batch.batchId;
@@ -5721,7 +5747,7 @@ export class SingleStreamDriver {
    * 0.5.4（P2）：开一个派发波（若已有则复用）。batchId 形如 `b<turn>-<step>-<n>`，n 单调。
    * 只做记账，不改变派发/并发/写序任何语义。
    */
-  #openBatch(turn        , step        )                {
+  #openBatch(turn        , step        , phase                     = 'inline')                {
     if (this.#currentBatch !== null) return this.#currentBatch;
     this.#currentBatch = {
       batchId: `b${turn}-${step}-${++this.#batchSeq}`,
@@ -5730,6 +5756,7 @@ export class SingleStreamDriver {
       cmdIds: [],
       dispatchedAtMs: Date.now(),
       maxParallel: 0,
+      phase,
     };
     return this.#currentBatch;
   }
@@ -5755,6 +5782,8 @@ export class SingleStreamDriver {
       settledAtMs,
       maxParallel: batch.maxParallel,
       waitedMs: settledAtMs - batch.dispatchedAtMs,
+      // S3-7：drain 兜底派发开的波补 phase 标记（inline 波不带，台账面保持现状字节）。
+      ...(batch.phase === 'drain' ? { phase: 'drain' } : {}),
     });
     // 0.5.4（P7a）：批次读落定 → 按置信源预取下一步高概率读取（默认关；关闭时零代码路径）。
     this.#maybePrefetchBatch(batch);
@@ -5763,8 +5792,10 @@ export class SingleStreamDriver {
   /**
    * 0.5.4（P7a）：批次读（tf-batch 或带 tf-read 的批次）落定后的投机预取。
    *
-   * 置信源：本波成功 tf-read 的命中文件正文（tf-batch 则扫其聚合投影正文——best-effort，
-   * 投影可能滤掉 import 行，扫不到就放弃，不强求）。提取 import/require 目标
+   * 置信源：本波成功 tf-read 的命中文件正文；tf-batch 则取**批内成功 tf-read op 的
+   * 路径集合**（S2-5 修正：此前取聚合观测的 `src.path` 恒空 → posixDirname('') →
+   * 恒零候选，best-effort 是死路径），每个成功 path 独立做一次 best-effort import
+   * 提取（仍受 ≤4 文件/批总上限）。提取 import/require 目标
    * （相对路径与 `@/` 别名；裸包名不收），解析成 projectDir 相对候选，存在且非密钥路径
    * 才读（上限 maxFiles ≤4 / 批、单文件 ≤ maxCharsPerFile）。
    *
@@ -5780,12 +5811,17 @@ export class SingleStreamDriver {
     for (const cmdId of batch.cmdIds) {
       const rec = this.#commands.get(cmdId);
       if (rec === undefined || rec.status !== 'ok') continue;
-      if (rec.cmd.name !== 'tf-read' && rec.cmd.name !== 'tf-batch') continue;
+      if (rec.cmd.name === 'tf-batch') {
+        // S2-5：批内成功 tf-read op 的真实路径集合作候选源（含 forEach 展开的每个文件）
+        for (const src of rec.batchReadSources ?? []) sources.push(src);
+        continue;
+      }
+      if (rec.cmd.name !== 'tf-read') continue;
       const handle = rec.observation?.handle ?? null;
       if (handle === null) continue;
       const content = this.#obs.contentOf(handle);
       if (content === null) continue;
-      sources.push({ path: rec.cmd.name === 'tf-read' ? rec.cmd.attrs['path'] ?? '' : '', content });
+      sources.push({ path: rec.cmd.attrs['path'] ?? '', content });
     }
     let stored = 0;
     const storedPaths           = [];
@@ -5840,9 +5876,18 @@ export class SingleStreamDriver {
   #consumePrefetch(rec               )          {
     const raw = rec.cmd.attrs['path'] ?? '';
     if (raw === '') return false;
+    // S2-3：范围读（offset/limit）不走预取——缓存条目是**全文**快照，行段语义必须
+    // 真实执行（声明形状 > 投机快照；否则行段结果会被全文冒充）。
+    if (rec.cmd.attrs['offset'] !== undefined || rec.cmd.attrs['limit'] !== undefined) return false;
     const key = normalizePrefetchKey(raw);
     const entry = this.#prefetchCache.get(key);
     if (entry === undefined) return false;
+    // S2-2 兜底闸（不变量 2）：本任务内该路径已有成功写记录 → 缓存条目必然过期，
+    // 删除并照常执行（写序不破；主闸是写成功落定处的 #invalidatePrefetchForWrite）。
+    if (this.#prefetchWritten.has(key)) {
+      this.#prefetchCache.delete(key);
+      return false;
+    }
     this.#prefetchCache.delete(key);
     this.#prefetchHits.push(entry.path);
     const observation = this.#obs.observe({
@@ -5879,6 +5924,38 @@ export class SingleStreamDriver {
     this.#ledgerWrite('plugin:tf-agent/command', { cmdId: rec.cmd.id, name: rec.cmd.name, status: 'ok', handle: observation.handle ?? undefined, prefetch: true });
     this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'hit', cmdId: rec.cmd.id, path: entry.path, chars: entry.content.length });
     return true;
+  }
+
+  /**
+   * S2-2（不变量 2）：写族命令成功落定 → 预取缓存中"解析后同路径"的条目立即失效。
+   * 缓存条目是落定时刻的正文快照；写之后它的内容不再是文件事实，继续被置信门控命中
+   * 会让"后声明的读"读到旧文（写序被预取破坏）。逐条 resolve 后相等才删（大小写/
+   * 相对/绝对形态等价），并写 `plugin:tf-agent/prefetch event=invalidated reason=written`
+   * 台账；同时登记 #prefetchWritten 供 #consumePrefetch 兜底。
+   */
+  #invalidatePrefetchForWrite(rawPath        )       {
+    if (!this.#cfg.speculativePrefetch.enabled) return;
+    if (rawPath === '') return;
+    this.#prefetchWritten.add(normalizePrefetchKey(rawPath));
+    if (this.#prefetchCache.size === 0) return;
+    const base = this.#configRef.projectDir !== undefined && this.#configRef.projectDir !== '' ? this.#configRef.projectDir : process.cwd();
+    let absTarget        ;
+    try {
+      absTarget = resolve(base, rawPath);
+    } catch {
+      return;
+    }
+    for (const [key, entry] of this.#prefetchCache) {
+      let absEntry        ;
+      try {
+        absEntry = resolve(base, entry.path);
+      } catch {
+        continue;
+      }
+      if (absEntry !== absTarget) continue;
+      this.#prefetchCache.delete(key);
+      this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'invalidated', reason: 'written', path: key });
+    }
   }
 
   async #executeCommand(rec               , turn        , step        )                {
@@ -6779,6 +6856,10 @@ export class SingleStreamDriver {
       // 修复限制 1：登记本任务自写路径（tf-read 命中时只注入回执，掐断"写→读回验"循环）
       this.#writtenPaths.add(normalizeTaskPath(cmd.attrs['path']));
     }
+    // S2-2（不变量 2）：写族成功落定 → 预取缓存同路径条目立即失效（写序不破）。
+    if (cmd.name === 'tf-write' || cmd.name === 'tf-edit' || cmd.name === 'tf-append') {
+      this.#invalidatePrefetchForWrite(cmd.attrs['path'] ?? '');
+    }
     // F6 写后回执（成功路径）
     if (intentOp !== null) {
       try {
@@ -6888,11 +6969,30 @@ export class SingleStreamDriver {
         }
         // 0 命中不是失败：op ok、正文为空（"未命中文件不产生正文"）
         for (const rel of files) {
+          const callId = `${cmd.id}#op${i}#${items.length}`;
+          // S1-1：forEach 展开的每个文件与顶层 tf-read 同一套密钥拒读闸（默认拒读；
+          // 命中 → 该文件项 failed 带拒读原因，其余文件照常，无正文泄漏）。
+          if (this.#configRef.allowSensitivePaths !== true && isSecretPath(rel)) {
+            items.push({
+              opIndex: i, tool: 'tf-read', target: rel,
+              callId, mapped: null, error: secretReadRefusalDetail(rel), projection: op,
+            });
+            continue;
+          }
+          // S2-4：与单 op tf-read 同款——经 toolMapping（synth attrs.path=rel），不再硬编码
+          // `{name:'read'}`（自定义映射宿主的 forEach 此前被绕过）。
+          const synth            = { name: 'tf-read', id: callId, attrs: { ...op.attrs, path: rel }, depends_on: [], seq: 0 };
+          const mapped = this.#cfg.toolMapping.toToolCall(synth);
+          if (mapped === null) {
+            items.push({
+              opIndex: i, tool: 'tf-read', target: rel,
+              callId, mapped: null, error: 'no-tool-mapping:tf-read', projection: op,
+            });
+            continue;
+          }
           items.push({
             opIndex: i, tool: 'tf-read', target: rel,
-            callId: `${cmd.id}#op${i}#${items.length}`,
-            mapped: { name: 'read', arguments: { file_path: rel } },
-            projection: op,
+            callId, mapped, projection: op,
           });
         }
         continue;
@@ -6919,6 +7019,15 @@ export class SingleStreamDriver {
         continue;
       }
       // tf-read / tf-grep / tf-glob：走既有 toolMapping（同一映射，零新参数面）
+      // S1-1：批内 tf-read op 与顶层 tf-read 同一套密钥拒读闸（此前批内绕过 isSecretPath，
+      // `{"ops":[{"tool":"tf-read","path":".env"}]}` 可读密钥文件——fail-closed 补上）。
+      if (op.tool === 'tf-read' && this.#configRef.allowSensitivePaths !== true) {
+        const opPath = op.attrs['path'] ?? '';
+        if (opPath !== '' && isSecretPath(opPath)) {
+          pushErr(secretReadRefusalDetail(opPath));
+          continue;
+        }
+      }
       const synth            = { name: op.tool                 , id: `${cmd.id}#op${i}`, attrs: op.attrs, depends_on: [], seq: 0 };
       const mapped = this.#cfg.toolMapping.toToolCall(synth);
       if (mapped === null) {
@@ -6977,6 +7086,9 @@ export class SingleStreamDriver {
     const sections           = [];
     let okCount = 0;
     let lastByOp = new Map                         ();
+    // S2-5：批内成功 tf-read op 的候选源（path + 脱敏正文；截 20k 字符——import 提取
+    // 是 best-effort，正文头部足够；避免 rec 长期持有超大副本）。
+    const batchReadSources                                           = [];
     for (const it of items) {
       const label = `op=${it.opIndex} tool=${it.tool}${it.target !== '' ? ` target=${it.target}` : ''}`;
       const failSection = (reason        )       => {
@@ -6995,6 +7107,9 @@ export class SingleStreamDriver {
       this.#reportedObservations.add(itemObs.seq);
       okCount += 1;
       lastByOp.set(it.opIndex, 'ok');
+      if (it.tool === 'tf-read') {
+        batchReadSources.push({ path: it.target, content: redacted.length > 20_000 ? redacted.slice(0, 20_000) : redacted });
+      }
       sections.push(`--- ${label} status=ok lines=${proj.matched}${it.projection.count === true ? ' count=true' : ''} ---\n${proj.text === '' ? '（无输出/无命中行）' : proj.text}`);
     }
 
@@ -7004,6 +7119,11 @@ export class SingleStreamDriver {
     this.#reportedObservations.add(aggObs.seq);
     rec.observation = aggObs;
     rec.handle = aggObs.handle ?? undefined;
+    // S2-5：预取候选源挂到 rec（#maybePrefetchBatch 在批次落定时消费）。
+    rec.batchReadSources = batchReadSources.length > 0 ? batchReadSources : undefined;
+    // S3-8：聚合正文指纹入册（注入面据此把同内容重声明压成引用块；数据可能已变，
+    // 命令本身照常执行，这里只影响注入面）。
+    this.#batchFingerprints.set(cmd.id, contentFingerprint(aggregate));
 
     if (okCount === 0) {
       // 全失败（不变量 3）：结构化错误块，不得静默。inline 原因摘要进 detail。
@@ -7301,7 +7421,7 @@ export class SingleStreamDriver {
 
   // ------------------------------------------------------------------ drain / 收束
 
-  async #drain()                {
+  async #drain(step        )                {
     // 0.5.4（P1）纪律：**必须等全部在途命令落定**（含 delayed 的写/改/追加/回滚），
     // 下一个请求才允许构造。delayed 省掉的是"成功回执"，不是"落定"——不等待就构造下一
     // 请求，会把未落定的写当成成功（写可能晚些失败），违反"失败可见"（不变量 3）。
@@ -7309,7 +7429,9 @@ export class SingleStreamDriver {
     while (this.#inFlight.size > 0) {
       await Promise.allSettled([...this.#inFlight]);
       // 全部落定后再开一轮派发（依赖在 drain 期间满足的命令）
-      this.#dispatchReady(this.#turnCounter, 0);
+      // S3-7：传 drain 时刻的真实步号（此前恒 0）；runTurn 的收尾清理无步号上下文，传 0。
+      // drain 兜底轮开的波在批次台账补 phase:'drain'（#closeBatch），与 inline 波可区分。
+      this.#dispatchReady(this.#turnCounter, step, 'drain');
     }
   }
 
@@ -7678,6 +7800,21 @@ export class SingleStreamDriver {
           // 字节口径：投影正文是"模型声明形状"的部分回灌，按 handle 类计一次（不虚报 full）。
           if (this.#reportedPeeks.has(rec.cmd.id)) continue;
           this.#reportedPeeks.add(rec.cmd.id);
+          // S3-8：同内容重声明去重——聚合正文哈希与**已全文注入过的**批次一致 → 注入面
+          // 改为紧凑引用块（handle + 指涉首注入批次），不重灌全文；命令照常执行（数据
+          // 可能已变），哈希不同（内容真变了）照常全文。复用 0.5.3r3 dedup 记忆同款模式
+          //（指纹 → 首注入 id 的索引表）。
+          const fp = this.#batchFingerprints.get(rec.cmd.id);
+          const prevId = fp !== undefined ? this.#batchDedupIndex.get(fp) : undefined;
+          if (fp !== undefined && prevId !== undefined && prevId !== rec.cmd.id) {
+            const refContent = `[tf-stream:observation batch=${rec.cmd.id} dedup=${prevId}]`
+              + ` 与批次 ${prevId} 的聚合结果相同（sha256 一致，不重灌全文）；`
+              + `原文行段用 tf-peek handle="${rec.handle ?? ''}" 取回`;
+            blocks.push({ role: 'user', content: refContent });
+            this.#noteFeedback('handle', refContent);
+            continue;
+          }
+          if (fp !== undefined) this.#batchDedupIndex.set(fp, rec.cmd.id);
           const stored = rec.observation !== undefined ? this.#storeResultIfLarge(rec, rec.observation) : null;
           const batchContent = stored ?? rec.output ?? '';
           blocks.push({ role: 'user', content: batchContent });
@@ -7727,35 +7864,65 @@ export class SingleStreamDriver {
     blocks.push(...this.#pendingNativeBlocks);
     this.#pendingNativeBlocks = [];
 
-    // 6. 0.5.4（P7a）：投机预取指针块 + 过期条目清账（默认关 = 本段整体不存在）。
-    //  - 指针块：**只有置信门控命中**（上一消息确实声明了读被预取文件、读取已取自缓存）
-    //    才注入，固定在易变尾最后（tail-order 层 2——观测块层 0 恒在其前，"上方观测块"
-    //    的指涉恒成立）。<200 字符；不灌全文；字节按 handle 类计（#noteFeedback），
-    //    不虚报 injected（不变量 4）。final-only 档不注入（预算枯竭档停止一切注入）。
-    //  - 零干扰判定：门控不命中 → 无任何注入；缓存条目给**一次**消费窗口——上一装配
-    //    边界已见过、至今未被消费的条目在本装配边界静默丢弃，只落
-    //    `plugin:tf-agent/prefetch event=drop` 台账（指针块不进请求，台账零污染语义
-    //    相反：留痕可复核，见验收报告选型依据）。
-    if (this.#cfg.speculativePrefetch.enabled) {
-      const hits = this.#prefetchHits;
-      this.#prefetchHits = [];
-      if (hits.length > 0 && level === 'normal') {
-        const pointer = renderPrefetchPointer(hits);
-        blocks.push({ role: 'user', content: pointer });
-        this.#noteFeedback('handle', pointer);
-        this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'pointer', hits, chars: pointer.length });
-      }
-      for (const [key, entry] of this.#prefetchCache) {
-        if (!entry.seenAssembly) {
-          entry.seenAssembly = true;
-          continue;
-        }
-        this.#prefetchCache.delete(key);
-        this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'drop', path: key, reason: 'gating-miss（模型未声明读取，零干扰丢弃）' });
-      }
-    }
+    // 6. 0.5.4（P7a）：投机预取指针块 —— S2-6/S3-9：窗口消费已移出 #buildInjections，
+    // 改在**实际发请求**的装配路径执行（#consumePrefetchWindow，#turnLoop 重入段调用）。
+    // 理由：#buildInjections 的装配结果会被不发请求的收束分支（final/awaiting/blocked）
+    // 与非 normal 档白烧——hits 被清、缓存条目被标 seenAssembly，指针块却从未进请求。
 
     return { blocks, highInjected };
+  }
+
+  /**
+   * S2-6/S3-9：投机预取窗口消费（指针块 + 一次消费窗口记账）。
+   * **只在实际要发下一请求的装配路径调用**（#turnLoop 重入段；所有 break 收束分支
+   * 都到不了那里）——装配不再白烧窗口。
+   *  - 非 normal 档：**不消耗窗口**（不标记 seenAssembly、不清 hits），写台账
+   *    `event=deferred reason=level`，留到下一次 normal 发送装配注入（S2-6）；
+   *  - normal 档：hits → 指针块（tail-order 层 2 排序由装配面统一处理）+ 台账
+   *    `event=pointer`；缓存条目按"一次消费窗口"标记/丢弃（与 P7a 验收口径一致）。
+   * 返回要拼进易变尾的指针块（可为空数组）。
+   */
+  #consumePrefetchWindow(level             )                                           {
+    if (!this.#cfg.speculativePrefetch.enabled) return [];
+    if (level !== 'normal') {
+      if (this.#prefetchHits.length > 0 || this.#prefetchCache.size > 0) {
+        this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'deferred', reason: 'level', level });
+      }
+      return [];
+    }
+    const blocks                                           = [];
+    const hits = this.#prefetchHits;
+    this.#prefetchHits = [];
+    if (hits.length > 0) {
+      const pointer = renderPrefetchPointer(hits);
+      blocks.push({ role: 'user', content: pointer });
+      this.#noteFeedback('handle', pointer);
+      this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'pointer', hits, chars: pointer.length });
+    }
+    for (const [key, entry] of this.#prefetchCache) {
+      if (!entry.seenAssembly) {
+        entry.seenAssembly = true;
+        continue;
+      }
+      this.#prefetchCache.delete(key);
+      this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'drop', path: key, reason: 'gating-miss（模型未声明读取，零干扰丢弃）' });
+    }
+    return blocks;
+  }
+
+  /**
+   * S2-6：回合收尾（final/awaiting/blocked/error——所有 break 收束分支的汇合点）：
+   * 仍留存的预取缓存**条目**写台账 `event=dropped reason=ended` 后清空——条目不再跨
+   * 回合滞留（一次消费窗口以回合为最长期限）。deferred 的 **hits** 不在此清空（S2-6：
+   * 留到下一次 normal 发送装配注入指针块——同一任务内档位单调不回落，下一 normal
+   * 装配在收束后的后续发送点出现）；它们在指针注入时消费。
+   */
+  #dropPrefetchAtTurnEnd()       {
+    if (!this.#cfg.speculativePrefetch.enabled) return;
+    for (const [key] of this.#prefetchCache) {
+      this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'dropped', reason: 'ended', path: key });
+    }
+    this.#prefetchCache.clear();
   }
 
   /**

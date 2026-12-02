@@ -53,6 +53,33 @@ describe('P7b 结果生命周期：观测块字段提取', () => {
   it('E2. 无句柄的观测块不可降冷（tf-peek 无取回地址）→ null', () => {
     assert.equal(extractObservationFields('[tf-stream:observation key=orphan]\n正文'), null);
   });
+
+  it('E3. S3-10：key 值含 `]` 不截断（头界取首行、key 贪婪到最后一个 `]` 再回推尾随属性）', () => {
+    // 多行块：key 含 `]`（tf-peek 的 symbol/行段签名形态）
+    const bracketed = '[tf-stream:observation handle=obs:read:r1@v1 key=tf-peek a[0] from 1]\n正文行';
+    assert.deepEqual(extractObservationFields(bracketed), { handle: 'obs:read:r1@v1', key: 'tf-peek a[0] from 1' });
+    // 旧实现（头界=第一个 `]`）会把 key 截成 `tf-peek a[0`——修复后完整保留
+  });
+
+  it('E4. S3-10：落盘块与冷行的 key 含 `]`——store/lines/bytes/cold 属性完整回推不丢', () => {
+    const stored = '[tf-stream:observation handle=obs:bash:b1@v1 key=npm run build[all] store=.dsh-stream/obs/x.txt lines=3 bytes=9]\n预览';
+    assert.deepEqual(
+      extractObservationFields(stored),
+      { handle: 'obs:bash:b1@v1', key: 'npm run build[all]', store: '.dsh-stream/obs/x.txt' },
+    );
+    const cold = coldResultLine('obs:bash:b1@v1', 'npm run build[all]', '.dsh-stream/obs/x.txt');
+    const fields = extractObservationFields(cold);
+    assert.ok(fields !== null);
+    assert.equal(fields.handle, 'obs:bash:b1@v1');
+    assert.equal(fields.key, 'npm run build[all]');
+    assert.equal(fields.store, '.dsh-stream/obs/x.txt');
+    // 含 `]` 的 key 参与降冷龄期判定端到端不变形（两次存活 → 冷）
+    const marks = new Map<string, number>();
+    lifecycleColdRewrites([stored], marks, 1, 2);
+    const r = lifecycleColdRewrites([stored], marks, 2, 2);
+    assert.ok(r[0] !== null && r[0]!.includes('cold=1'));
+    assert.ok(r[0]!.includes('handle=obs:bash:b1@v1'));
+  });
 });
 
 describe('P7b 结果生命周期：冷指针行', () => {

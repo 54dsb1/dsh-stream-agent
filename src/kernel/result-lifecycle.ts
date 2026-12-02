@@ -94,19 +94,33 @@ export interface ObservationBlockFields {
 /**
  * 从历史观测块提取 handle/key（无句柄的观测块不可安全降冷——tf-peek 无取回地址，
  * 返回 null 调用方保持原样）。
+ *
+ * S3-10：头界与 key 解析不再以**第一个** `]` 截断——key 值（命令签名，如 tf-peek 的
+ * symbol/行段签名）可含 `]`。改为：头界取**首行**（块头恒在第一行；单行形态的冷行
+ * 描述尾注不含 `]`），key 取 `key=` 之后**贪婪到最后一个 `]`**、再从段尾回推已知的
+ * 尾随属性（store/lines/bytes=<token>、cold=1）——属性值均不含空白，回推是确定的。
  */
+const TRAILING_ATTR_RE = /\s+(?:store|lines|bytes)=\S+$|\s+cold=1$/;
+
 export function extractObservationFields(content: string): ObservationBlockFields | null {
   if (!content.startsWith('[tf-stream:observation')) return null;
-  const head = content.slice(0, content.indexOf(']') + 1);
+  const nl = content.indexOf('\n');
+  const head = nl === -1 ? content : content.slice(0, nl);
   const handle = /\bhandle=([^\s\]]+)/.exec(head)?.[1];
   if (handle === undefined || handle === '') return null;
-  // key 值可含空格（命令签名）：取 `key=` 之后、` store=` 或块头 `]` 之前的整段
+  // key 值可含空格（命令签名）：取 `key=` 之后到最后一个 `]` 的整段，回推尾随属性
   const keyAt = head.indexOf('key=');
   let key = '';
   if (keyAt !== -1) {
     const rest = head.slice(keyAt + 4);
-    const end = rest.search(/\s+store=|\]/);
-    key = (end === -1 ? rest : rest.slice(0, end)).trim();
+    const lastBracket = rest.lastIndexOf(']');
+    let seg = lastBracket === -1 ? rest : rest.slice(0, lastBracket);
+    for (;;) {
+      const t = TRAILING_ATTR_RE.exec(seg);
+      if (t === null) break;
+      seg = seg.slice(0, t.index);
+    }
+    key = seg.trim();
   }
   const store = /\bstore=([^\s\]]+)/.exec(head)?.[1];
   return store !== undefined ? { handle, key, store } : { handle, key };
