@@ -7600,7 +7600,22 @@ export function createSessionEventWriter(session         , modelInfo            
         return appendSettling('assistant/attempt', { turn, step, stream: [] });
       }
       if (text.length === 0 && toolCalls.length === 0) {
-        // 成功终止但无文本也无原生调用：assistant/attempt（镜像内建 :906-915 的空内容分支）
+        // 成功终止、无文本也无原生调用：先看**思考块**是否为空，再决定空内容分支。
+        // 0.5.4（P4 推理连续性）：内建 :906-915 的"空内容 → attempt"判据是**整条 content
+        // 为空**（内建把 reasoning 也算进 content）；本插件 reasoning 是独立参数，只按
+        // prose 判空会把"只思考、然后只发 tf-* 命令"的步骤（最常见形态：命令被 parser
+        // 抽走后 prose 为空）整块抹掉思考——桌面端思考区空白、回放无据，正是"工具回环
+        // 打断/弱化思考"的一种。思考非空 → 落 assistant/message（content=[reasoning]，
+        // 形状仍是"content 非空数组 + model source"，过宿主 assertMessageEventShape）。
+        if (reasoning !== undefined && reasoning.trim() !== '') {
+          return appendSettling('assistant/message', {
+            turn, step,
+            message: makeAssistantMessage('', [], reasoning, modelInfo?.()),
+            ...usageField,
+            stream: [],
+          }, { surfaceOp: 'append' });
+        }
+        // 真的空内容（无正文/无思考/无调用）：assistant/attempt（镜像内建 :906-915）
         return appendSettling('assistant/attempt', { turn, step, stream: [] });
       }
       return appendSettling('assistant/message', {
