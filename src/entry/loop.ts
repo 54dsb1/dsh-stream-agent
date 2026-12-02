@@ -1627,7 +1627,12 @@ export class SingleStreamDriver {
    *  （#onCommand 逐条触发 + settle 后补派发）陆续进入**同一个在途窗口**，语义上的"同一批"
    *  就是这窗口。maxParallel 取窗口内实际同时在途的峰值（不是配置值）。 */
   #currentBatch: DispatchBatch | null = null;
-  /** 0.5.2（审计 C-6）：回执引用空间——receipt:N → 回执正文（`tf-peek handle="receipt:N"`）。 */
+  /**
+   * 0.5.2（审计 C-6）：回执引用空间——receipt:N → 回执正文（`tf-peek handle="receipt:N"`）。
+   * S3-E（R3）：会话级有界——超过 RECEIPT_TABLE_MAX 条淘汰最旧（Map 插入序）并落台账
+   * `plugin:tf-agent/cache cause=receipt-table-trimmed`；被淘汰的 receipt:N 取回时给
+   * 「不存在或已被淘汰」文案（与实际行为一致）。
+   */
   #receipts = new Map<number, string>();
   #receiptSeq = 0;
   /** 本任务内 tf-write 已成功写过的路径（规范化分隔符；修复限制 1 的自写回验判定） */
@@ -1705,7 +1710,7 @@ export class SingleStreamDriver {
   #verifyUnavailableWarned = false;
   #taskId = 'task';
   #sessionId: string | undefined;
-  /** 已上报的结构化问题（同一失败只注入一次） */
+  /** 已上报的结构化问题（同一失败只注入一次；S2-A：登记随确认发送延迟，collect 只收集） */
   #reportedIssues = new Set<string>();
   /** 已注入骨架的观测 key（driver seq 空间，避免重复注入） */
   #reportedObservations = new Set<number>();
@@ -1714,8 +1719,14 @@ export class SingleStreamDriver {
   /** 0.5.4（P5）：无 projectDir 的跳过只记一次台账（headless 下每条大结果都记会刷屏；
    *  事实不变，一次足以说明"落盘面整体未生效"）。 */
   #resultStoreSkipNoted = false;
-  /** S3-5（R2）：已落盘句柄 → 注入块正文缓存（跨装配幂等：不重复写盘/台账，块字节一致）。 */
-  #resultStoreBlocks = new Map<string, string>();
+  /**
+   * S3-F（R3）：已落盘句柄 → **小字段引用**（跨装配幂等：不重复写盘/台账）。不再整块
+   * 驻留内存（旧缓存存完整注入块，含 40 行预览，会话级无界）；缓存命中时按需从落盘
+   * 文件重读原文并用同一 renderStoredResult 重渲染——参数相同 + 文件内容 = 写入原文
+   * → 块字节与首存完全一致。落盘文件不可读（被外部删除等）→ 引用失效回到既有裁剪面
+   * （台账 `cause=result-store-reread-failed` 可见）。
+   */
+  #resultStoreBlocks = new Map<string, { key: string; store: string; file: string; previewLines: number; previewChars: number }>();
   /** 当前 agent 引用（executeTools 带上 agent；fs 工具 session 解析依赖，见 ToolBatchInputLike） */
   #agentRef: unknown = undefined;
   /** 0.5.2：PTC 运行时描述符（language / programFormat / sandboxMode / 超时上限）——
@@ -1739,8 +1750,8 @@ export class SingleStreamDriver {
    *  记 dropped reason=ended 清空，deferred 的 hits 留到下一次 normal 发送装配注入。 */
   #prefetchHits: string[] = [];
   /** S2-2：本任务内已成功写入（tf-write/tf-edit/tf-append/tf-revert 成功落定）的路径
-   *  （normalizePrefetchKey 集合）——#consumePrefetch 的兜底闸：命中缓存但本任务内
-   *  该路径已有写记录 → 跳过预取照常执行（写序不破，不变量 2 的第二道防线）。 */
+   *  （S3-G：归一绝对路径集合，win32 case 归一）——#consumePrefetch 的兜底闸：命中缓存
+   *  但本任务内该路径已有写记录 → 跳过预取照常执行（写序不破，不变量 2 的第二道防线）。 */
   #prefetchWritten = new Set<string>();
   /** S3-8：tf-batch 聚合正文指纹（cmdId → sha256）；注入面据此把"同内容重声明"压成引用块。 */
   #batchFingerprints = new Map<string, string>();
@@ -3463,8 +3474,8 @@ export class SingleStreamDriver {
     this.#replayCapped = false;
     this.#truncationRetries = 0;
     this.#truncation = null;
-    // 0.5.1（2.1）：思考通道纠正每回合最多注入一次
-    this.#reasoningNudge = null;
+    // 0.5.1（2.1）：思考通道纠正一次性（#reasoningHit 回合级防重）。S3-D（R3）：
+    // #reasoningNudge 不在回合边界强制置空——收束 break 未消费的纠错块留到下一发送装配。
     this.#reasoningHit = false;
     this.#reasoningProbeTail = '';
     this.#askPending = null;
@@ -3721,10 +3732,10 @@ export class SingleStreamDriver {
 
       // ---- 收束判定（仅三种重入事由：失败/拒绝、full 观测、peek 需求）----
       const issues = this.#collectIssues();
-      // S3-5（R2）：装配以 willSend=false 只读组装——本步若以收束分支结束（final 成功/
+      // S3-5（R2）/S3-C（R3）：装配为只读组装——本步若以收束分支结束（final 成功/
       // blocked/aborted/awaiting），装配结果被丢弃且**不消费任何状态**；确认发下一请求
       // 时才 commit（见重入路径的 injections.commit()）。
-      const injections = this.#buildInjections(issues, level, false);
+      const injections = this.#buildInjections(issues, level);
       // v0.3.2 截断修复：输出在命令中途被截断（max-tokens / 流异常终止 / DSML 块未闭合）时，
       // 0.3.1 只记一条 truncated 台账、不产生任何重入事由——模型以为任务结束，用户看到
       // 半截输出。这里强制一次续写注入（带上已生成内容尾部，便于从断点续写）；
@@ -3740,12 +3751,15 @@ export class SingleStreamDriver {
       // 场景里"纯 prose 残片 + 无命令无 final"的流也会因此重入一次，模型拿到纠错信号后继续干活。
       if (this.#strayCloseNudge !== null && level !== 'final-only') {
         injections.blocks.push({ role: 'user', content: this.#strayCloseNudge });
-        this.#strayCloseNudge = null;
+        // S3-D（R3）：置 null 延迟到确认发送（与 notes/native 同纪律）——收束 break 时
+        // 纠错块留到下一发送装配，不再被不发请求的装配吞掉。
+        injections.stage(() => { this.#strayCloseNudge = null; });
       }
       // 0.5.1（2.1）：思考通道协议违规的定向纠错（一次性；final-only 档不注入）。
       if (this.#reasoningNudge !== null && level !== 'final-only') {
         injections.blocks.push({ role: 'user', content: this.#reasoningNudge });
-        this.#reasoningNudge = null;
+        // S3-D（R3）：同上——置 null 随确认发送延迟。
+        injections.stage(() => { this.#reasoningNudge = null; });
       }
       // 饥饿防线（07 号结果 §3.6 上报的断链，08 号评测前按其建议修复）：
       // 升格骨架接入注入通路（按 full 观测同款格式；final-only 档不注入——预算已枯竭）。
@@ -4214,7 +4228,7 @@ export class SingleStreamDriver {
       //（成功路径已在上面 break，不会再被补充块顶掉）。
       // S3-5（R2）：升格块的状态消费移到 ending 判定**之后**——blocked/aborted 收束分支
       // 拿不到这些块，不得白烧 #reportedObservations / 反馈字节（与 #buildInjections 的
-      // willSend=false 同一纪律）。tail 装配顺序不变（promoted 块仍在收束指令之前）。
+      // 延迟提交纪律同一口径）。tail 装配顺序不变（promoted 块仍在收束指令之前）。
       if (promotedBlock !== null && promotedSeq !== null) {
         this.#reportedObservations.add(promotedSeq);
         injections.blocks.push(promotedBlock);
@@ -4230,9 +4244,9 @@ export class SingleStreamDriver {
       }
 
       // S3-5（R2）：走到这里 = 确认要发下一请求——提交装配期延迟的状态消费
-      //（#reportedObservations / #reportedPeeks / planAnnounced / 反馈字节 / span 投递 /
-      // 原生结果与 note 出队等，见 #buildInjections willSend=false 契约）。
-      injections.commit?.();
+      //（#reportedIssues / #reportedObservations / #reportedPeeks / planAnnounced /
+      // 反馈字节 / span 投递 / 原生结果与 note 出队 / 纠错块置空等）。
+      injections.commit();
 
       // ---- INJECTING：O3 句柄目录差分（追加区）+ 易变尾注入，发下一请求 ----
       const delta = this.#obs.directoryDelta(this.#deltaCursor);
@@ -5915,6 +5929,13 @@ export class SingleStreamDriver {
    * 预取内容（**不走宿主工具执行**，省一次 executeTools），观测/句柄/文件绑定/revision
    * 事实全部按正常 tf-read 同口径登记（注入面零特判）。命中记 `plugin:tf-agent/prefetch
    * event=hit` 并入 `#prefetchHits`（下一请求装配时出指针块）。未命中返回 false（照常执行）。
+   *
+   * S2-B（R3）：命中判定与 #invalidatePrefetchForWrite 同款——两侧 resolve 成绝对路径后
+   * 比较（声明路径按**工具解析根** `#sessionCwd ?? projectDir` resolve；缓存键按
+   * projectDir 根 resolve）。此前只 normalizePrefetchKey(声明路径) 字符串比较、未对齐根：
+   * sessionCwd ≠ projectDir 时声明 `path="a.ts"`（语义 sessionCwd/a.ts）会假命中缓存键
+   * `'a.ts'`（= projectDir/a.ts），把错文件当 tf-read 结果注入（R2 修了写侧失效，消费侧漏了）。
+   * S3-G（R3）：win32 两侧统一 case 归一（NTFS 不区分大小写），posix 保持敏感。
    */
   #consumePrefetch(rec: CommandRecord): boolean {
     const raw = rec.cmd.attrs['path'] ?? '';
@@ -5922,17 +5943,39 @@ export class SingleStreamDriver {
     // S2-3：范围读（offset/limit）不走预取——缓存条目是**全文**快照，行段语义必须
     // 真实执行（声明形状 > 投机快照；否则行段结果会被全文冒充）。
     if (rec.cmd.attrs['offset'] !== undefined || rec.cmd.attrs['limit'] !== undefined) return false;
-    const key = normalizePrefetchKey(raw);
-    const entry = this.#prefetchCache.get(key);
-    if (entry === undefined) return false;
-    // S2-2 兜底闸（不变量 2）：本任务内该路径已有成功写记录 → 缓存条目必然过期，
-    // 删除并照常执行（写序不破；主闸是写成功落定处的 #invalidatePrefetchForWrite）。
-    if (this.#prefetchWritten.has(key)) {
-      this.#prefetchCache.delete(key);
+    const projectDir = this.#configRef.projectDir !== undefined && this.#configRef.projectDir !== '' ? this.#configRef.projectDir : process.cwd();
+    const toolBase = this.#sessionCwd ?? projectDir;
+    let declaredAbs: string;
+    try {
+      declaredAbs = resolve(toolBase, raw);
+    } catch {
       return false;
     }
-    this.#prefetchCache.delete(key);
-    this.#prefetchHits.push(entry.path);
+    const declaredKey = prefetchAbsKey(declaredAbs);
+    let matchedKey: string | undefined;
+    let matched: { path: string; content: string; seenAssembly: boolean } | undefined;
+    for (const [key, entry] of this.#prefetchCache) {
+      let entryAbs: string;
+      try {
+        entryAbs = resolve(projectDir, entry.path);
+      } catch {
+        continue;
+      }
+      if (prefetchAbsKey(entryAbs) !== declaredKey) continue;
+      matchedKey = key;
+      matched = entry;
+      break;
+    }
+    if (matched === undefined || matchedKey === undefined) return false;
+    // S2-2 兜底闸（不变量 2）：本任务内该路径已有成功写记录 → 缓存条目必然过期，
+    // 删除并照常执行（写序不破；主闸是写成功落定处的 #invalidatePrefetchForWrite）。
+    if (this.#prefetchWritten.has(declaredKey)) {
+      this.#prefetchCache.delete(matchedKey);
+      return false;
+    }
+    this.#prefetchCache.delete(matchedKey);
+    this.#prefetchHits.push(matched.path);
+    const entry = matched;
     const observation = this.#obs.observe({
       tool: 'tf-read',
       ok: true,
@@ -6001,12 +6044,13 @@ export class SingleStreamDriver {
    * （工具相对路径实际按它解析）；缓存键在存入侧已统一为 projectDir 相对（#prefetchRelPathOf）
    * → 按 projectDir 解析。此前两侧都用 projectDir：sessionCwd ≠ projectDir 时写后预取
    * 漏失效（写序可被预取破坏）。
+   * S3-G（R3）：两侧比较前统一 case 归一（win32 lowercase——NTFS 不区分大小写；
+   * posix 保持敏感）。#prefetchWritten 键空间同步改为归一绝对路径，与 #consumePrefetch
+   * 的兜底闸同基准。
    */
   #invalidatePrefetchForWrite(rawPath: string): void {
     if (!this.#cfg.speculativePrefetch.enabled) return;
     if (rawPath === '') return;
-    this.#prefetchWritten.add(normalizePrefetchKey(rawPath));
-    if (this.#prefetchCache.size === 0) return;
     const projectDir = this.#configRef.projectDir !== undefined && this.#configRef.projectDir !== '' ? this.#configRef.projectDir : process.cwd();
     const toolBase = this.#sessionCwd ?? projectDir;
     let absTarget: string;
@@ -6015,6 +6059,9 @@ export class SingleStreamDriver {
     } catch {
       return;
     }
+    const targetKey = prefetchAbsKey(absTarget);
+    this.#prefetchWritten.add(targetKey);
+    if (this.#prefetchCache.size === 0) return;
     for (const [key, entry] of this.#prefetchCache) {
       let absEntry: string;
       try {
@@ -6022,7 +6069,7 @@ export class SingleStreamDriver {
       } catch {
         continue;
       }
-      if (absEntry !== absTarget) continue;
+      if (prefetchAbsKey(absEntry) !== targetKey) continue;
       this.#prefetchCache.delete(key);
       this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'invalidated', reason: 'written', path: key });
     }
@@ -6155,7 +6202,9 @@ export class SingleStreamDriver {
         const stored = this.#receipts.get(Number(receiptRef[1]));
         if (stored === undefined) {
           rec.status = 'ok';
-          rec.output = `receipt:${receiptRef[1]} 不在本会话回执表中（回执表只保留本任务发出的回执；可能序号超范围或已被任务边界清空）`;
+          // S3-E（R3）：文案与实际行为一致——回执表会话级有界（保留最近 RECEIPT_TABLE_MAX
+          // 条，超限淘汰最旧），不存在或已被淘汰都落在这条消息里。
+          rec.output = `receipt:${receiptRef[1]} 不存在或已被淘汰（回执表保留最近 ${RECEIPT_TABLE_MAX} 条；可能序号超范围或已被淘汰）`;
           rec.detail = 'unknown-receipt';
           this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: rec.detail });
           return;
@@ -7570,14 +7619,18 @@ export class SingleStreamDriver {
 
   /**
    * 结构化重入事由收集（仅三种：失败/拒绝、依赖未满足）。
-   * 收集即上报：同一命令只注入一次（模型修复与否由它自己负责，tf-final 是最终裁决）。
+   * S2-A（R3）：**只收集、不登记**——「收集即上报」改为「确认发送才上报」：#reportedIssues
+   * 的登记随注入块进 #buildInjections 的 commit（与 #pendingNotes/#reportedObservations 同纪律）。
+   * 此前收集时即登记：本步有新失败且撞 hardCap 且收束期不可用 → ending break 不发请求，
+   * 错误块从未进请求但已被标记 → 该失败本会话后续永不可见（不变量 3 边缘）。
+   * 同一命令只注入一次的语义不变（登记发生在确认发送点；未发送的装配丢弃后，
+   * 失败在下一装配重新收集并注入）。
    */
   #collectIssues(): StructuredIssue[] {
     const issues: StructuredIssue[] = [];
     for (const rec of this.#commands.values()) {
       if (rec.status === 'failed' || rec.status === 'rejected') {
         if (this.#reportedIssues.has(rec.cmd.id)) continue;
-        this.#reportedIssues.add(rec.cmd.id);
         issues.push({
           cmdId: rec.cmd.id,
           name: rec.cmd.name,
@@ -7595,7 +7648,6 @@ export class SingleStreamDriver {
           rec.status = 'failed';
           rec.detail = `依赖未满足：${missing.join(', ')}`;
           if (this.#reportedIssues.has(rec.cmd.id)) continue;
-          this.#reportedIssues.add(rec.cmd.id);
           this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: rec.cmd.id, name: rec.cmd.name, status: 'failed', detail: rec.detail });
           issues.push({
             cmdId: rec.cmd.id,
@@ -7670,30 +7722,34 @@ export class SingleStreamDriver {
   /**
    * 组装易变尾注入块（结构化错误 / high 骨架 / peek 结果 / 原生工具结果）。
    *
-   * S3-5（R2）：`willSend=false` = 只做**只读视图组装**——全部状态消费副作用
-   * （#reportedObservations / #reportedPeeks / #pendingNativeBlocks / #pendingNotes /
-   * #planAnnounced / #noteFeedback 反馈字节 / span 投递记账 / 回执编号入册 /
+   * S3-5（R2）/ S3-C（R3）：本方法**只做只读视图组装**——全部状态消费副作用
+   * （#reportedIssues / #reportedObservations / #reportedPeeks / #pendingNativeBlocks /
+   * #pendingNotes / #planAnnounced / #noteFeedback 反馈字节 / span 投递记账 / 回执编号入册 /
    * #lastDigestInjected / S5 快照推送）延迟进返回的 `commit()`，由调用方在
    * **确认发送下一请求**时执行一次。块字节两种模式逐字节一致。
    * 背景：装配结果会被不发请求的收束分支（final 成功/blocked/aborted/awaiting）丢弃——
    * 此前状态在装配时即被消费，块却从未进请求（跨回合续跑时 plan 差分 / 原生结果 /
    * 观测反馈可能永不注入；反馈字节虚报，账本与 wire 不一致——不变量 4）。
+   * S3-C（R3）：`willSend` 参数已删——确认发送点 commit 是**唯一**路径（唯一调用点
+   * 恒传 false，willSend=true 分支为死代码）。不删 commit 机制本身。
+   * S2-A（R3）：#reportedIssues 的登记同样随 commit 延迟（collect 只收集）。
    * 唯一例外：#storeResultIfLarge（P5 落盘）保持装配时执行——它是内容物化而非一次性
    * 状态消费（落盘文件按句柄幂等，且延迟提交会让块正文在装配期不可知）；已加
-   * handle 级缓存防跨装配重复写盘/重复台账。
+   * handle 级缓存防跨装配重复写盘/重复台账（S3-F：缓存只存小字段引用，块经文件重渲染）。
    */
-  #buildInjections(issues: readonly StructuredIssue[], level: BudgetLevel, willSend: boolean): {
+  #buildInjections(issues: readonly StructuredIssue[], level: BudgetLevel): {
     blocks: Array<{ role: 'user'; content: string }>;
     highInjected: boolean;
-    /** willSend=false 时返回：确认发送时执行一次的延迟状态提交（按装配序）。 */
-    commit?: () => void;
+    /** 确认发送时执行一次的延迟状态提交（按装配序）。 */
+    commit: () => void;
+    /** 供调用方（纠错块等装配期追加）把状态消费登记进同一 commit。 */
+    stage: (fn: () => void) => void;
   } {
     const blocks: Array<{ role: 'user'; content: string }> = [];
     let highInjected = false;
     const staged: Array<() => void> = [];
     const stage = (fn: () => void): void => {
-      if (willSend) fn();
-      else staged.push(fn);
+      staged.push(fn);
     };
 
     // 1. 结构化失败/拒绝/依赖错误（三种重入事由之一；final-only 档除外——预算已枯竭）
@@ -7703,6 +7759,9 @@ export class SingleStreamDriver {
           role: 'user',
           content: `[tf-stream:error id=${issue.cmdId} cmd=${issue.name}${issue.target ? ` target=${issue.target}` : ''}] ${issue.reason}\n建议：${issue.suggestion}`,
         });
+        // S2-A（R3）：登记随确认发送延迟（collect 不再即登记）——不发请求的收束装配
+        // 丢弃块时，失败在下一装配重新收集并注入（不变量 3：失败必须可见）。
+        stage(() => this.#reportedIssues.add(issue.cmdId));
       }
     }
 
@@ -7719,6 +7778,10 @@ export class SingleStreamDriver {
         : Number.POSITIVE_INFINITY;
       // 0.5.4（P2）：先收集、后发块——关闭合批时逐条原样发（逐字节 = P1）。
       const entries: ObservationEntry[] = [];
+      // S3-E（R3）：回执编号计数器提升到装配级——同一装配内多条自写回验各自递增编号
+      //（此前每条都重置为 receiptSeq+1：同装配多条回执撞号，#receipts 同键覆盖只剩
+      // 一条，S3-E 的有界上限永不触发，模型按编号复读取错回执）。
+      let receiptAlloc = this.#receiptSeq;
       for (const rec of this.#commands.values()) {
         const obs = rec.observation;
         if (obs === undefined || obs.info_gain !== 'full') continue;
@@ -7736,8 +7799,9 @@ export class SingleStreamDriver {
         // S3-5（R2）：状态消费延迟到确认发送（willSend=false 时只组装，不标记）。
         stage(() => this.#reportedObservations.add(obs.seq));
         // 回执编号：装配期用本地计数器定号（块字节确定），提交时统一落 #receiptSeq。
-        const receiptBase = this.#receiptSeq;
-        let receiptAlloc = receiptBase;
+        // S3-E（R3）：计数器提升到**装配级**——同一装配内多条自写回验各自递增编号。
+        // 此前 `receiptAlloc` 每条命令重置为 receiptSeq+1：同装配多条回执全部撞同一编号
+        //（#receipts 同键覆盖只剩一条，S3-E 的有界上限永不触发，模型按编号复读取错回执）。
         let body: string;
         if (rec.cmd.name === 'tf-read') {
           // 0.5.0：读取统一走 span 感知取回（一次取回一个计数——口径与 0.4.x 的"自动 peek
@@ -7768,6 +7832,13 @@ export class SingleStreamDriver {
             stage(() => {
               this.#receiptSeq = receiptAlloc;
               this.#receipts.set(receiptNo, receiptContent);
+              // S3-E（R3）：回执表有界——超限淘汰最旧（插入序），台账可见。
+              while (this.#receipts.size > RECEIPT_TABLE_MAX) {
+                const oldest = this.#receipts.keys().next().value;
+                if (oldest === undefined) break;
+                this.#receipts.delete(oldest);
+                this.#ledgerWrite('plugin:tf-agent/cache', { cause: 'receipt-table-trimmed', receipt: oldest, kept: RECEIPT_TABLE_MAX });
+              }
             });
             // v0.4.2 文案修正：写入正文不回灌——跨流步骤后"全文已在你的上下文中"是假的
             // （真机 session-8f22c7a0：模型自述 "I don't have the exact text visible"，被迫全量重写）。
@@ -8037,13 +8108,13 @@ export class SingleStreamDriver {
     // 理由：#buildInjections 的装配结果会被不发请求的收束分支（final/awaiting/blocked）
     // 与非 normal 档白烧——hits 被清、缓存条目被标 seenAssembly，指针块却从未进请求。
 
-    if (willSend) return { blocks, highInjected };
     return {
       blocks,
       highInjected,
       commit: () => {
         for (const fn of staged) fn();
       },
+      stage,
     };
   }
 
@@ -8119,10 +8190,29 @@ export class SingleStreamDriver {
     const handle = obs.handle ?? '';
     if (handle === '') return null;
     // S3-5（R2）：装配期执行（物化面，非一次性状态消费）+ 句柄级幂等缓存——同一句柄
-    // 跨装配重复命中时直接复用已落盘块（不再重复写盘 / 重复 tool-result-stored 台账），
-    // 块字节与首存完全一致。
+    // 跨装配重复命中时直接复用已落盘块（不再重复写盘 / 重复 tool-result-stored 台账）。
+    // S3-F（R3）：缓存只存小字段引用，块正文按需从落盘文件重读重渲染（字节与首存一致），
+    // 会话级内存占用不再随落盘块数线性膨胀。
     const cached = this.#resultStoreBlocks.get(handle);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      try {
+        const raw = readFileSync(cached.file, 'utf8');
+        return renderStoredResult({
+          handle,
+          key: cached.key,
+          store: cached.store,
+          text: raw,
+          previewLines: cached.previewLines,
+          previewChars: cached.previewChars,
+        });
+      } catch {
+        this.#resultStoreBlocks.delete(handle);
+        this.#ledgerWrite('plugin:tf-agent/cache', {
+          cause: 'result-store-reread-failed', cmdId: rec.cmd.id, tool: rec.cmd.name, store: cached.store,
+        });
+        return null;
+      }
+    }
     const raw = this.#obs.contentOf(handle);
     if (raw === null) return null;
     if (cfg.thresholdChars <= 0 || raw.length <= cfg.thresholdChars) return null;
@@ -8178,7 +8268,13 @@ export class SingleStreamDriver {
       previewLines: cfg.previewLines,
       previewChars: cfg.previewChars,
     });
-    this.#resultStoreBlocks.set(handle, storedBlock);
+    this.#resultStoreBlocks.set(handle, {
+      key: observationKey(rec.cmd),
+      store: relPath,
+      file: join(storeDir, fileName),
+      previewLines: cfg.previewLines,
+      previewChars: cfg.previewChars,
+    });
     return storedBlock;
   }
 
@@ -8337,6 +8433,17 @@ function safeToolLog(ports: DriverPorts, turn: number, step: number): { turn: nu
 }
 
 /** 任务内路径规范化（自写回验判定用）：统一分隔符；大小写保留（不做平台猜测试）。 */
+/**
+ * S3-G（R3）：预取路径比较的 case 归一键——win32 文件系统（NTFS）不区分大小写，
+ * 两侧绝对路径统一 lowercase 后比较；posix 保持大小写敏感。
+ */
+function prefetchAbsKey(abs: string): string {
+  return process.platform === 'win32' ? abs.toLowerCase() : abs;
+}
+
+/** S3-E（R3）：回执引用表（receipt:N → 正文）的会话级条目上限——超限淘汰最旧并落台账。 */
+const RECEIPT_TABLE_MAX = 200;
+
 function normalizeTaskPath(path: string): string {
   return path.replace(/\\/g, '/');
 }

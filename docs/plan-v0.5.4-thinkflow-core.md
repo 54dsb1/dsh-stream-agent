@@ -286,6 +286,21 @@ decode），见 §5.3。
 
 ### 5.1 变更记录（追加式，最新在下）
 
+- 2026-12-03 **R3 收口审查 + 修复**：audit-r3 报 1S2/6S3。fix-r3 全修：842 tests / 841 pass /
+  0 fail / 1 skip（+8，test/v086-r3-fixes.test.ts）。要点：S2-A #collectIssues 不再「收集即上报」，
+  #reportedIssues 登记随 #buildInjections commit 延迟（不发请求的收束装配不再吞错误块，不变量 3）；
+  S2-B #consumePrefetch 命中判定两侧 resolve 后比较（声明路径按工具解析根、缓存键按 projectDir 根），
+  #prefetchWritten 键空间同步改为归一绝对路径；S3-C 删 willSend 死参数（commit 延迟机制成为唯一
+  路径，机制本身保留）；S3-D #strayCloseNudge/#reasoningNudge 置空随 commit（回合级 #reasoningNudge
+  重置同步移除：未消费的纠错块跨回合保留到下一发送装配）；S3-E #receipts 有界 200 条（超限淘汰最旧
+  + `plugin:tf-agent/cache cause=receipt-table-trimmed` 台账）+ unknown-receipt 文案改「不存在或已被
+  淘汰」；**连带修复（S3-E 生效前提）**：回执编号计数器提升到装配级——此前同装配多条自写回验全部
+  撞 receiptSeq+1 同号（#receipts 同键覆盖只剩一条、上限永不触发、按编号复读取错回执）；S3-F
+  #resultStoreBlocks 改小字段引用（key/store/file/preview 参数），块经落盘文件重读重渲染，字节与
+  首存一致（行为保持型：F1 新旧副本双绿，内存面上限差不可黑盒观测，同 R2 S3-3 口径）；S3-G
+  #invalidatePrefetchForWrite/#consumePrefetch 两侧比较前 win32 case 归一（posix 保持敏感）。对照组：
+  旧副本（cb0c77d）上 v086 七套红于目标断言（A1/B1/D1/D2/E1/G1/G2），F1 行为保持型双绿。check 7/7、
+  gate --offline 3/3、build 后 dist 同步干净。未提交。
 - 2026-12-03 **R2 审查 + 修复**：audit-r2 报 3S2（forEach 0 命中误判全批失败、tf-batch 异常修复 id
   与广告 id 不一致、预取失效基准与 sessionCwd 不一致）/6S3（批次台账 opStatus 覆盖、任务边界状态清理、
   预取全量读、.finally 后续波 phase、收束装配白烧注入状态、forEach 子目录 batchReadSources 错根）。
