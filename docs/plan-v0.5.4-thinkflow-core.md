@@ -286,6 +286,18 @@ decode），见 §5.3。
 
 ### 5.1 变更记录（追加式，最新在下）
 
+- 2026-12-03 **R2 审查 + 修复**：audit-r2 报 3S2（forEach 0 命中误判全批失败、tf-batch 异常修复 id
+  与广告 id 不一致、预取失效基准与 sessionCwd 不一致）/6S3（批次台账 opStatus 覆盖、任务边界状态清理、
+  预取全量读、.finally 后续波 phase、收束装配白烧注入状态、forEach 子目录 batchReadSources 错根）。
+  fix-r2 全修：834 tests / 833 pass / 0 fail / 1 skip（+11，test/v085-r2-fixes.test.ts）。要点：
+  预取键统一 projectDir 相对（#prefetchRelPathOf），失效比较两侧各按真实根 resolve；S3-5 改
+  #buildInjections(issues, level, willSend) 只读装配 + 确认发送 commit（promoted 消费同步移到
+  ending 判定后；#storeResultIfLarge 保持装配期执行 + 句柄级幂等缓存）；S3-2 任务边界清
+  prefetchCache/hits/fingerprints/dedupIndex 并落 dropped task-boundary 台账（#lifecycleMarks 不清，
+  键为句柄、龄期跨任务累积）。口径：S3-3 行为保持型（黑盒不可观测资源上限差），S3-4 的 drain
+  后续波与 R1 S3-7 同口径为防御路径（inline 波台账字节不变）。v084 F1 按 S3-2 口径修订（deferred
+  hits 跨任务交付让位于泄漏清除，S2-6 同任务语义不涉及）。对照组：旧副本（b6bfbcb）上 v085
+  9/11 红（F1/G1 为行为保持型双绿）。check 7/7、gate 3/3、build 44 files。未提交。
 - 2026-12-03 **R1 审查 + 修复**：audit-r1 报 1S1（tf-batch 批内 tf-read 绕过密钥闸，fail-closed 补齐）/
   6S2（预取新鲜度、范围读、forEach 硬编码、预取源死路径、指针块档位丢弃）/4S3（drain step、批次去重、
   窗口白烧、key 解析截断）。fix-r1 全修：823 tests / 822 pass / 0 fail / 1 skip（+11），提交 `edd3699`。

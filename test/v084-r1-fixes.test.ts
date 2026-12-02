@@ -364,7 +364,12 @@ describe('R1 修复 S2-5：tf-batch 批内成功 tf-read op 作预取候选源',
 // ---------------------------------------------------------------------------
 
 describe('R1 修复 S2-6/S3-9：预取窗口不在非 normal 档与收束装配白烧', () => {
-  it('F1. high-only 档命中 → 无指针块 + 台账 deferred；不发请求的收束装配不清 hits；下一 normal 发送装配出现指针块', async () => {
+  // R2 S3-2 口径修订：pushUserTask 现已清空 #prefetchHits 并落 dropped task-boundary 台账
+  //（跨任务旧 hits 指针块 = 泄漏）。预算档位单调不回落 → deferred hits 不再有跨任务
+  // normal 交付点，S2-6 的"同任务下一次 normal 发送装配"交付形态随之收敛为"任务边界
+  // 如实落台账丢弃"；本用例验证：非 normal 档零指针注入、收束装配不清窗口、任务边界
+  // 落台账丢弃、新任务零旧指针块。跨任务泄漏专测见 test/v085-r2-fixes.test.ts E2。
+  it('F1. high-only 档命中 → 无指针块 + 台账 deferred；收束装配不清 hits；任务边界落台账丢弃', async () => {
     const h = makeHarness({
       task: '预算档演练：读 index 后读 helper。',
       files: FILES,
@@ -378,7 +383,6 @@ describe('R1 修复 S2-6/S3-9：预取窗口不在非 normal 档与收束装配�
       },
     });
     try {
-      // 任务一
       const reason1 = await h.driver.runTurn();
       assert.equal(reason1.kind, 'completed');
       const records1 = prefetchLedger(h);
@@ -388,25 +392,21 @@ describe('R1 修复 S2-6/S3-9：预取窗口不在非 normal 档与收束装配�
       assert.deepEqual(h.executedReads, ['src/index.ts'], 'high-only 档的读取仍被预取服务（不执行宿主工具）');
       // S3-9：任务一以 final 收束（最后的装配不发请求）——hits 不被白烧
       assert.ok(!records1.some((d) => d['event'] === 'drop'), '窗口未被消耗（无 drop；S3-9：收束装配不清 hits）');
-      // 任务二（新任务差值从 0 起算 → normal）
-      driver_pushSecondTask(h);
+      // R2 S3-2：任务边界如实落台账丢弃 deferred hits（不再跨任务滞留/泄漏）
+      h.driver.pushUserTask('任务二：预算已重置，再核对一次 helper。');
+      assert.ok(prefetchLedger(h).some((d) => d['event'] === 'dropped' && d['reason'] === 'task-boundary'),
+        '任务边界必须落 dropped task-boundary 台账');
       const reason2 = await h.driver.runTurn();
       assert.equal(reason2.kind, 'completed');
-      const pointerReq = h.prompts.slice().reverse().find((p) => p.includes('[tf-stream:prefetch hits='));
-      assert.ok(pointerReq !== undefined, '下一次 normal 发送装配必须注入 deferred 的指针块（S2-6）');
-      assert.ok(pointerReq!.includes('src/helper.ts'), '指针块含 deferred 的命中路径');
-      assert.ok(prefetchLedger(h).some((d) => d['event'] === 'pointer'), '指针注入落台账（与 wire 一致）');
-      assert.deepEqual(h.executedReads, ['src/index.ts', 'src/helper.ts'], '任务二的读取正常执行（缓存条目已在任务一消费）');
+      assert.ok(!h.prompts.some((p) => p.includes('[tf-stream:prefetch')),
+        '任务二不得出现旧任务的指针块（S3-2：跨任务泄漏已修）');
+      assert.deepEqual(h.executedReads, ['src/index.ts', 'src/helper.ts'],
+        '任务二的 helper 读取正常执行（旧 hits 已在任务边界如实丢弃）');
     } finally {
       h.cleanup();
     }
   });
 });
-
-/** 任务二的推进（B1 场景：同驱动器第二个任务）。 */
-function driver_pushSecondTask(h: Harness): void {
-  h.driver.pushUserTask('任务二：预算已重置，再核对一次 helper。');
-}
 
 // ---------------------------------------------------------------------------
 // S3-8：tf-batch 无去重（同内容重声明整块重注入）
