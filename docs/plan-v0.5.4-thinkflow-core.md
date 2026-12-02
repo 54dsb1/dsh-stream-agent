@@ -311,6 +311,19 @@ decode），见 §5.3。
   逐操作 select/head/lines/count 投影合成一个观测块；forEach glob 展开（maxItems 64）；超阈值走
   P5 落盘给指针；全失败才走结构化错误块；ledger 只记 1 条 command；开关 `toolBatch.enabled`
   （默认 true）。`maxOps` 缺省 16、可配（验收 1 的 50-op 场景测试里显式放宽到 64）。
+- 2026-12-02 P7c/P7d（impl-p7-1）：P7c 单命令投影——tf-read/tf-peek 增加 select/head/lines/count
+  属性（复用 tool-batch.ts 的 projectOutput，同一固定次序；tf-read 的 `lines` 无既有消费者由投影
+  接管，tf-peek 的 `lines` 沿用 from_line/to_line 行段语义不二次切片）；投影在注入面应用，原文仍可
+  tf-peek 取回（投影形态不登记 span 投递、反馈按 handle 类计）；非法 `re:` 在执行入口结构化失败；
+  开关 `projection.enabled`（默认 true；false = 属性忽略逐字节现状）。协议 flow 段 tf-batch 要点
+  纯追加一句（full 4108 / lean 3163；关段 sha256 回退面不变）。P7d 缓存感知装配——新增
+  `kernel/tail-order.ts`（三层「稳定→易变」：观测/回执 → peek/结果/计划 → 错误/交互；纯内容层判定
+  会话内恒定，同层保序）；开关 `cacheAwareAssembly`（默认 true；false = v0.4.0 二分现状逐字节）；
+  层 0/1 前缀集合与 DURABLE_TAIL_PREFIXES 漂移闸等价（v081 双向断言）。测试：v080（14）/v081（8）/
+  kernel 两个纯函数文件；全量 783/782 pass/0 fail/1 skip、check 7/7、gate 3/3、build 42 files。
+  已知限制：span 去重的 [unchanged]/partial 路径不套投影（重读已投递文件时投影属性静默让位）；
+  P7d 相邻请求公共前缀在所有可构造场景与现状相等（≥ 成立）——现状二分已保证 durable 前置，
+  P7d 的增量是层内排序 + 规则会话内恒定的硬保证 + 可回退开关。
 
 ### 5.2 范围修订记录
 

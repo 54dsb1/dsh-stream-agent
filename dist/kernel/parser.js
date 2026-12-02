@@ -97,7 +97,12 @@ const COMMON_ATTRS                    = ['id', 'depends_on', 'accepts'];
 
 const COMMAND_SCHEMAS                                                 = {
   'tf-write': { required: ['path'], optional: [], hasBody: true },
-  'tf-read': { required: ['path'], optional: ['offset', 'limit'], hasBody: false },
+  // 0.5.4（P7c）：投影属性 select/head/lines/count——复用 kernel/tool-batch.ts 的 projectOutput，
+  // 在结果进入注入面前应用（与 tf-batch 逐操作投影同一算子、同一固定次序）。
+  // `lines="a-b"` 仍同时按下方既有规则归一为 from_line/to_line（tf-peek 的行段读取语义）；
+  // tf-read 上 from_line/to_line 无消费者，`lines` 由驱动器投影算子接管（P7c 行段投影）。
+  // 属性值都是字符串；归一与校验（re: 正则合法性）在驱动器（kernel/tool-batch.ts）。
+  'tf-read': { required: ['path'], optional: ['offset', 'limit', 'select', 'head', 'lines', 'count'], hasBody: false },
   // F1：精确替换（body 用 OLD/NEW 标记行分隔两段字面量）与追加（body = 追加正文；
   // anchor 给出插入锚点字面量，缺省 = 追加到文件末尾）。两者都映射宿主 edit/apply_patch，
   // 不自建文件 IO。
@@ -110,7 +115,8 @@ const COMMAND_SCHEMAS                                                 = {
   'tf-bash': { required: ['cmd'], optional: [], hasBody: false },
   // v1.1.0（2.3）：offset=字符级起点、query=字面续搜串（对齐 thinkflow recall.py:34）。
   // from_line/to_line/symbol 仍为行/符号定位；offset/query 为字符级，二者可共存但以 offset 优先。
-  'tf-peek': { required: ['handle'], optional: ['from_line', 'to_line', 'symbol', 'offset', 'query'], hasBody: false },
+  // 0.5.4（P7c）：select/head/count 投影属性（行段取回结果的形状声明；同 tf-read，见上）。
+  'tf-peek': { required: ['handle'], optional: ['from_line', 'to_line', 'symbol', 'offset', 'query', 'select', 'head', 'count'], hasBody: false },
   'tf-final': { required: [], optional: ['summary'], hasBody: false },
   // F5：计划与验收——body 按行声明验收项（`- [id] 描述`）；计划状态在驱动器（宿主侧）持有，
   // 请求只注差分；tf-final 在存在未验证验收项时判定为过早。

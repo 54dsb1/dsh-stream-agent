@@ -322,7 +322,11 @@ const FULL_FLOW = `## 批处理与边界（关键）
   只回投影结果——如 <tf-batch id="b1">{"ops":[{"tool":"tf-read","path":"a.ts","select":"ERROR"},{"tool":"tf-grep","pattern":"TODO","path":"src"}],"head":40}</tf-batch>；
   逐操作投影 select（命中行）/ head（前 N 行）/ lines（行段）/ count（计数），
   {"tool":"tf-read","forEach":{"glob":"src/**/*.ts"},"select":"ERROR","head":5} 一个声明覆盖一批文件；
-  写类与需单独声明的命令不得进批（进批的 op 报错，其余照常）。`;
+  写类与需单独声明的命令不得进批（进批的 op 报错，其余照常）。
+  单条读命令也支持投影属性（与 tf-batch 同一算子、同一固定次序，P7c）：
+  <tf-read path="a.ts" select="ERROR" head="20" count="true"/>、<tf-peek handle="obs:read:c3@v1" select="re:ERROR"/>——
+  select（字面子串或 re: 前缀正则，只回命中行）/ head（前 N 行）/ count（只回命中数）；
+  只取声明的形状，不整文件回灌（原文仍可 tf-peek 按行段取回）。`;
 
 /** lean 档的 flow 段：六条要点一条不落，只压掉换行与重复措辞（lean 章程：关键语义不减）。 */
 const LEAN_FLOW = `## 批处理与边界（关键）
@@ -332,7 +336,8 @@ const LEAN_FLOW = `## 批处理与边界（关键）
 - 需结果才能定下一步（tf-bash / tf-code / tf-ask）单独声明，等回执再继续。
 - 反例：先读 a.ts 再按内容改 a.ts（依赖）→ 分两次声明。
 - 正例：同时读 a.ts / b.ts / c.ts，或同时写 3 个互不依赖的文件 → 一次声明。
-- 大批独立读取用 tf-batch（读类可同批声明的批量形态）：N 个只读操作合成 1 次调用，只回投影结果（select 命中行 / head 前 N 行 / lines 行段 / count 计数；forEach 一个声明覆盖一批文件）；写类与需单独声明的命令不得进批。`;
+- 大批独立读取用 tf-batch（读类可同批声明的批量形态）：N 个只读操作合成 1 次调用，只回投影结果（select 命中行 / head 前 N 行 / lines 行段 / count 计数；forEach 一个声明覆盖一批文件）；写类与需单独声明的命令不得进批。
+  单条读命令（tf-read / tf-peek）也支持投影属性 select（字面或 re: 正则）/ head / count（与 tf-batch 同一算子同一固定次序）：只取声明的形状，不整文件回灌。`;
 
 /** 各档各段文本；缺项回退 full（composeProtocolText 负责回退）。 */
 export const SECTION_TEXTS                                                                    = {

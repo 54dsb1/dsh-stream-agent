@@ -201,6 +201,89 @@ export function projectOutput(text        , spec                , defaultHead   
 }
 
 // ---------------------------------------------------------------------------
+// P7c：单命令投影配置归一 + 属性 → 投影规格（tf-read / tf-peek 的 select/head/count）
+// ---------------------------------------------------------------------------
+
+/** P7c 生效常量（normalize 后的形态）。 */
+                                    
+                                                           
+                   
+ 
+
+export const PROJECTION_DEFAULTS                              = Object.freeze({ enabled: true });
+
+                                       
+                             
+                     
+ 
+
+/**
+ * P7c 配置归一（与 normalizeToolBatchOptions 同纪律：非法值回默认 + 告警，不抛错不静默）。
+ * 接受 `projection: { enabled: boolean }`；`false` 是显式关断的简写；其余非法形态回默认。
+ */
+export function normalizeProjectionOptions(raw         )                       {
+  const warnings           = [];
+  const out                    = { ...PROJECTION_DEFAULTS };
+  if (raw === undefined) return { options: out, warnings };
+  if (raw === false) {
+    out.enabled = false;
+    return { options: out, warnings };
+  }
+  if (raw === true) return { options: out, warnings };
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    warnings.push(`projection 必须是对象、true 或 false，实际 ${Array.isArray(raw) ? 'array' : String(raw)}；已按默认值处理`);
+    return { options: out, warnings };
+  }
+  const enabled = (raw                           )['enabled'];
+  if (enabled === undefined) return { options: out, warnings };
+  if (typeof enabled === 'boolean') out.enabled = enabled;
+  else warnings.push(`projection.enabled 必须是布尔值，实际 ${fmt(enabled)}；已按默认 ${PROJECTION_DEFAULTS.enabled} 处理`);
+  return { options: out, warnings };
+}
+
+                                        
+                                              
+                              
+                                                       
+                       
+ 
+
+/**
+ * P7c：把单命令的投影属性（属性值都是字符串，解析时归一）转成投影规格。
+ *  - select：字面子串，或 `re:` 前缀正则（正则源非法 → error，不静默）；
+ *  - head：正整数字符串；非法值忽略（与协议属性"未知降级丢弃"同纪律）；
+ *  - lines："a-b" 1 基闭区间行段；非法格式忽略；
+ *  - count：仅字面 "true" 生效。
+ * 无任何投影属性 → spec=null（行为与现状逐字节一致）。
+ *
+ * 注意（tf-read / tf-peek 的 `lines` 例外）：这两条命令的 `lines="a-b"` 由 parser 归一为
+ * from_line/to_line 行段读取（0.4.2 修复，现状语义）——调用方在接线时必须先剔除 lines
+ * 再调本函数，否则同一行段会被宿主读取和投影各切一次（双重切片 = 读错行）。
+ */
+export function projectionSpecFromAttrs(attrs                                  , enabled         )                        {
+  if (!enabled) return { spec: null, error: null };
+  const spec                 = {};
+  const select = attrs['select'];
+  if (typeof select === 'string' && select !== '') {
+    if (select.startsWith('re:')) {
+      try {
+        new RegExp(select.slice(3));
+      } catch (error) {
+        return { spec: null, error: `bad-select-regex: ${error instanceof Error ? error.message : String(error)}` };
+      }
+    }
+    spec.select = select;
+  }
+  const head = attrs['head'];
+  if (head !== undefined && /^\d+$/.test(head) && Number(head) > 0) spec.head = Number(head);
+  const lines = attrs['lines'];
+  if (lines !== undefined && /^\d+\s*-\s*\d+$/.test(lines)) spec.lines = lines;
+  if (attrs['count'] === 'true') spec.count = true;
+  const hasAny = spec.select !== undefined || spec.head !== undefined || spec.lines !== undefined || spec.count === true;
+  return hasAny ? { spec, error: null } : { spec: null, error: null };
+}
+
+// ---------------------------------------------------------------------------
 // glob 匹配（forEach 展开；目录遍历 IO 在调用方，这里只做纯字符串匹配）
 // ---------------------------------------------------------------------------
 

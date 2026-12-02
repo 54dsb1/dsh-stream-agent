@@ -102,3 +102,7 @@ tf-final 的 summary 必须包含任务要求的最终答案原文（数字、�
   逐操作投影 select（命中行）/ head（前 N 行）/ lines（行段）/ count（计数），
   {"tool":"tf-read","forEach":{"glob":"src/**/*.ts"},"select":"ERROR","head":5} 一个声明覆盖一批文件；
   写类与需单独声明的命令不得进批（进批的 op 报错，其余照常）。
+  单条读命令也支持投影属性（与 tf-batch 同一算子、同一固定次序，P7c）：
+  <tf-read path="a.ts" select="ERROR" head="20" count="true"/>、<tf-peek handle="obs:read:c3@v1" select="re:ERROR"/>——
+  select（字面子串或 re: 前缀正则，只回命中行）/ head（前 N 行）/ count（只回命中数）；
+  只取声明的形状，不整文件回灌（原文仍可 tf-peek 按行段取回）。

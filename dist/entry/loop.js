@@ -63,11 +63,15 @@ import {
   BATCHABLE_TOOLS,
   globToRegExp,
   nonBatchableReason,
+  normalizeProjectionOptions,
   normalizeToolBatchOptions,
   parseBatchBody,
   projectOutput,
+  projectionSpecFromAttrs,
 } from '../kernel/tool-batch.js';
-                                                                             
+                                                                                                                
+// P7d（0.5.4）：缓存感知装配——注入尾块按「稳定 → 易变」分层的纯函数半边。
+import { orderTailBlocksForCache } from '../kernel/tail-order.js';
 import {
   compactItems,
   renderStateDigest,
@@ -428,6 +432,15 @@ export const DEFAULT_TOOL_MAPPING              = {
                       
                          
     
+                                                                             
+                                                    
+                                                                         
+                                                          
+                                     
+                                                    
+                                                
+                                                        
+                               
                                                                     
                       
                                                            
@@ -989,7 +1002,9 @@ export const DEFAULT_PEEK_ANCHOR_EVERY = 200;
  *  必须跨请求可见——真机取证（session-6b61cb4d）：计划只在创建那一步出现一次，随后
  *  彻底消失，模型丢上下文后反复 premature-final（连续 6 步被拒）直到重入上限，任务中断；
  *  同时每请求重看计划区全是 cache miss（命中率被压到 ~64%）。 */
-const DURABLE_TAIL_PREFIXES                    = [
+// 0.5.4（P7d）：导出供漂移闸测试使用——kernel/tail-order.ts 的层 0/1 前缀集合必须与本集合
+// 等价（durable 前置性是转正不破前缀的前提；test/v081-cache-assembly.test.ts 挡住漂移）。
+export const DURABLE_TAIL_PREFIXES                    = [
   '[tf-stream:observation',
   '[tf-stream:peek',
   '[tf-stream:tool-result',
@@ -1386,6 +1401,10 @@ export class SingleStreamDriver {
                                                     
                                 
                                                                    
+                                
+                                                                                            
+                                  
+                                                               
                                 
                                                      
                        
@@ -1922,6 +1941,12 @@ export class SingleStreamDriver {
       const warn = ports.onWarning ?? (() => {});
       for (const message of toolBatchOptions.warnings) warn(`[stream-loop] ${message}`);
     }
+    // 0.5.4（P7c）：单命令投影配置归一（同纪律：非法值回默认 + 告警）。
+    const projectionOptions = normalizeProjectionOptions(config.projection);
+    if (projectionOptions.warnings.length > 0) {
+      const warn = ports.onWarning ?? (() => {});
+      for (const message of projectionOptions.warnings) warn(`[stream-loop] ${message}`);
+    }
     this.#cfg = {
       provider: config.provider,
       model: config.model,
@@ -1970,6 +1995,11 @@ export class SingleStreamDriver {
     mergeBatchFeedback: config.mergeBatchFeedback === true,
     // 0.5.4（P6）：tf-batch 归一（enabled 默认 true；非法值回默认 + 告警，与 resultStore 同纪律）。
     toolBatch: toolBatchOptions.options,
+    // 0.5.4（P7c）：单命令投影归一（enabled 默认 true；false = 属性忽略，逐字节现状）。
+    projection: projectionOptions.options,
+    // 0.5.4（P7d）：缓存感知装配（默认 true；显式 false 才回 v0.4.0 二分现状——半开状态
+    // 比整体回退更糟，与 mergeBatchFeedback 同纪律：只有显式 false 才关）。
+    cacheAwareAssembly: config.cacheAwareAssembly !== false,
       peekIndex: config.peekIndex !== false,
       // 0.5.2：单次读取上限不预设（0 = 不限制，只投全文）；参考 32000（旧默认）。
       maxReadChars: pickLimit(config.maxReadChars, 'maxReadChars'),
@@ -4100,7 +4130,13 @@ export class SingleStreamDriver {
       // 就在那一处与上一请求的 prompt 分叉——其后所有 durable 块（一次读注入可达上万字符）
       // 全部退化成未缓存输入。两组内部保持原有相对顺序，durable 子序列单调不破（P0-6 的
       // promised 承诺只覆盖该子序列，排序不影响其逐字节一致性）。
-      tail = [...tail.filter(isDurableBlock), ...tail.filter((b) => !isDurableBlock(b))];
+      // 0.5.4（P7d）：cacheAwareAssembly=true（默认）时升级为三层「稳定 → 易变」排序
+      // （kernel/tail-order.ts：批次观测/合并块/回执 → 取回/结果面/计划 → 错误/交互块）；
+      // 层判定是纯内容函数（块头前缀），会话内恒定——装配顺序一旦确立不在后继请求改变
+      // （设计约束，不是副作用）。false = 保留上面这行 v0.4.0 二分现状（逐字节一致的回退点）。
+      tail = this.#cfg.cacheAwareAssembly
+        ? orderTailBlocksForCache(tail)
+        : [...tail.filter(isDurableBlock), ...tail.filter((b) => !isDurableBlock(b))];
       this.#renderer.setTail(tail);
       // v0.3.2：这批尾块会随下一请求发出；发出后由 #commitDeliveredTail 转正为历史。
       this.#deliveredTail = {
@@ -5661,6 +5697,20 @@ export class SingleStreamDriver {
       return;
     }
 
+    // ---- 0.5.4（P7c）：投影属性预校验（tf-read / tf-peek）。非法 `re:` 正则在这里就结构化失败
+    // （不变量 3：失败可见；与 tf-batch 逐操作投影的 bad-select-regex 同口径），而不是等注入面
+    // 才发现。开关关（projection.enabled=false）= 属性忽略，不校验不报错（逐字节现状）。
+    if (cmd.name === 'tf-read' || cmd.name === 'tf-peek') {
+      const verdict = projectionSpecFromAttrs(this.#projectionAttrsOf(cmd), this.#cfg.projection.enabled);
+      if (verdict.error !== null) {
+        rec.status = 'failed';
+        rec.detail = `${verdict.error}（投影属性来自本 ${cmd.name} 的 select/head/count 声明；修正或去掉 select 后重发）`;
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', kind: 'bad-select-regex', detail: rec.detail.slice(0, 200) });
+        return;
+      }
+    }
+
     // ---- 0.6.0 正式版（changes 缺口）：tf-changes / tf-diff / tf-revert（插件侧执行，
     // 不经宿主工具映射；对齐 [TF]/changes.py list_changes/diff/revert）----
     if (cmd.name === 'tf-changes') {
@@ -5888,8 +5938,19 @@ export class SingleStreamDriver {
       // （它本身就是省正文的产物——再拿它扣预算等于惩罚去重）。
       const unchangedSpan = spanResult !== null && spanResult.kind === 'unchanged';
       rec.status = 'ok';
-      rec.output = content ?? '';
-      rec.detail = `${(content ?? '').length} chars${spanResult?.kind === 'unchanged' ? '（span 命中：不重发正文）' : spanResult?.kind === 'partial' ? `（${spanResult.note}）` : ''}`;
+      // 0.5.4（P7c）：投影属性在结果进入注入面前应用（复用 tf-batch 的 projectOutput，同一
+      // 固定次序）。投影生效时：正文 = 投影结果（count=true 时纯数字）；预算与台账按**实际
+      // 注入字节**计（判定与记账同一个数——PE-4 口径）；且**不登记 span 投递**（过滤行 ≠ 原文
+      // 行区间，登记会污染 span 账本）。bad-select-regex 已在执行入口结构化失败，此处防御性
+      // 回退为原文。
+      const peekProjSpec = this.#projectionSpecFor(cmd);
+      const peekProjAttempt = peekProjSpec !== null && content !== null && content !== '' && !unchangedSpan
+        ? projectOutput(content, peekProjSpec, this.#cfg.toolBatch.defaultHead)
+        : null;
+      const peekProjected = peekProjAttempt !== null && !('error' in peekProjAttempt);
+      const peekBody = peekProjAttempt !== null && !('error' in peekProjAttempt) ? peekProjAttempt.text : (content ?? '');
+      rec.output = peekBody;
+      rec.detail = `${(peekBody ?? '').length} chars${spanResult?.kind === 'unchanged' ? '（span 命中：不重发正文）' : spanResult?.kind === 'partial' ? `（${spanResult.note}）` : ''}`;
       // 0.6.0（PE-4）：判定与记账用**同一个数**（实际注入块长度）——此前判定看正文、
       // 记账看整块，会出现"判定放行、记账超限"的口径漂移。
       if (!unchangedSpan && this.#cfg.peekBudgetChars > 0 && rec.output.length > 0) {
@@ -5903,8 +5964,9 @@ export class SingleStreamDriver {
           return;
         }
       }
-      if (content !== null && spanResult !== undefined && spanResult !== null && spanResult.kind !== 'unchanged') {
-        // 投递记账（span 账本）：本次正文进入上下文，登记已投递区间
+      if (content !== null && spanResult !== undefined && spanResult !== null && spanResult.kind !== 'unchanged' && !peekProjected) {
+        // 投递记账（span 账本）：本次正文进入上下文，登记已投递区间。
+        // P7c：投影形态不登记（进入上下文的是过滤行，不是 from-to 区间的原文）。
         this.#obs.recordDelivered(spanResult.handle, spanResult.from, spanResult.to, this.#requestCount);
       }
       if (content !== null && !unchangedSpan) this.#peekBudgetUsed += rec.output.length;
@@ -7118,6 +7180,27 @@ export class SingleStreamDriver {
     return false;
   }
 
+  /**
+   * 0.5.4（P7c）：tf-read / tf-peek 的投影属性面。
+   *  - tf-read：四个投影属性全量进入规格。`lines="a-b"` 在 tf-read 上没有其它消费者
+   *    （DEFAULT_TOOL_MAPPING 只透传 offset/limit；parser 归一出的 from_line/to_line 无人读），
+   *    由投影算子接管 = 行段投影生效，无双重切片。
+   *  - tf-peek：剔除 `lines`——它的行段语义由 parser 归一为 from_line/to_line 消费
+   *    （0.4.2 修复，现状语义）；若再进投影规格，同一窗口会被取回与投影各切一次（读错行）。
+   *    select/head/count 不与任何既有属性冲突，原样进入规格。
+   */
+  #projectionAttrsOf(cmd           )                         {
+    const attrs = { ...(cmd.attrs                          ) };
+    if (cmd.name === 'tf-peek') delete attrs['lines'];
+    return attrs;
+  }
+
+  /** 0.5.4（P7c）：本命令的投影规格（开关关或无投影属性 → null = 行为与现状逐字节一致）。 */
+  #projectionSpecFor(cmd           )                        {
+    if (this.#cfg.projection.enabled !== true) return null;
+    return projectionSpecFromAttrs(this.#projectionAttrsOf(cmd), true).spec;
+  }
+
   /** 组装易变尾注入块（结构化错误 / high 骨架 / peek 结果 / 原生工具结果）。 */
   #buildInjections(issues                            , level             )                                                                              {
     const blocks                                           = [];
@@ -7218,38 +7301,57 @@ export class SingleStreamDriver {
           // 0.5.0（§7.3(1) + §7.5 双旋钮）：读取侧超上限（maxReadChars）→ 行锚索引 +
           // 未投递区间（D4 修复：头部截断策略本身制造取回）；peekIndex=false（回退点）→
           // 回到 0.4.x 头部截断形态。
-          if (this.#cfg.peekIndex && this.#cfg.maxReadChars > 0 && full !== null && full.length > this.#cfg.maxReadChars) {
+          // 0.5.4（P7c）：投影属性在读取上限判定之前应用（模型声明形状 > 宿主上限；投影后
+          // 正文通常已收敛）。复用 tf-batch 的 projectOutput——同一算子、同一固定次序
+          //（lines → select → head → count），不重写第二份投影逻辑。投影生效时：
+          //  - 正文 = 投影结果（count=true 时纯数字；无命中 = 空正文）；
+          //  - 原文不进上下文 → 反馈按 handle 类计（可 tf-peek 取原文），不虚报 full；
+          //  - **不登记 span 投递**（投的是过滤行/计数，不是原文行区间——登记会污染 span
+          //    账本，使后续整读被误判 [unchanged]）。
+          //  - bad-select-regex 已在执行入口结构化失败（#executeCommand），此处投影不会出错；
+          //    万一出错（防御性）按未投影原文走，不让失败静默变形。
+          const projSpec = this.#projectionSpecFor(rec.cmd);
+          const projAttempt = projSpec !== null && full !== null
+            ? projectOutput(full, projSpec, this.#cfg.toolBatch.defaultHead)
+            : null;
+          const projected = projAttempt !== null && !('error' in projAttempt);
+          const effectiveFull = projAttempt !== null && !('error' in projAttempt) ? projAttempt.text : full;
+          if (this.#cfg.peekIndex && this.#cfg.maxReadChars > 0 && effectiveFull !== null && effectiveFull.length > this.#cfg.maxReadChars) {
             const spans = this.#obs.deliveredSpanList(obs.handle ?? '')
               .map((s) => ({ from: s.from, to: s.to }));
-            const indexText = renderReadIndex(full, { delivered: spans, anchorEvery: this.#cfg.peekAnchorEvery });
+            const indexText = renderReadIndex(effectiveFull, { delivered: spans, anchorEvery: this.#cfg.peekAnchorEvery });
             body = `${indexText}\n（正文超过读取上限 ${this.#cfg.maxReadChars} 字符：只投索引；用 tf-peek handle="${obs.handle}" from_line=.. to_line=.. 按窗口取回）`;
             feedbackClass = 'handle';
           } else {
             const readLimit = this.#cfg.readFeedbackLimit;
-            body = full !== null && readLimit > 0
-              ? readFeedbackBody(full, obs.payload.rendered, readLimit)
-              : (full ?? obs.payload.rendered);
+            body = effectiveFull !== null && readLimit > 0
+              ? readFeedbackBody(effectiveFull, obs.payload.rendered, readLimit)
+              : (effectiveFull ?? obs.payload.rendered);
             // v0.4.0（自 0.3.3 回流）单请求读注入预算：一次读多文件时不再把每个文件的全文都
             // 塞进同一请求（真机 13 步会话 step 3：单请求 5916 个未缓存 token，占全会话未缓存
             // 输入的 47%）。预算内给全文，超出给"头 800 字符 + 句柄"，下一请求用 tf-peek 精确
             // 补全——把大块新内容摊平到多个请求，每个请求只新增它这一步真正要看的那份。
             let previewed = false;
             if (body.length > readBudget) {
-              body = readPreviewBody(full, obs.payload.rendered, READ_PREVIEW_CHARS);
+              body = readPreviewBody(effectiveFull, obs.payload.rendered, READ_PREVIEW_CHARS);
               previewed = true;
             }
             readBudget = Math.max(0, readBudget - body.length);
             // v0.4.3（P0-7①）：与 readFeedbackBody 同分支的分类——全文 ≤ 上限且未因预算降级
             // = full；取不到原文（骨架）、超限截断或预算降级 = handle（指针 + 句柄）。
-            feedbackClass = !previewed && full !== null && (readLimit <= 0 || full.length <= readLimit) ? 'full' : 'handle';
+            // P7c：投影形态恒为 handle（进入上下文的是声明形状，不是原文——不虚报 full）。
+            feedbackClass = projected
+              ? 'handle'
+              : (!previewed && effectiveFull !== null && (readLimit <= 0 || effectiveFull.length <= readLimit) ? 'full' : 'handle');
             // 投递记账（span 账本）：只登记**实际进入上下文**的行区间——预算降级（preview）
             // 只投了头部，账本不得把整个文件记为已投递（否则未投递部分的 peek 会被误判
             // [unchanged]）。0.4.x 截断形态（readFeedbackLimit>0 且超限）同理只记实际发送的头尾？——
             // 头尾保留是"中段省略"，区间不连续，span 账本按区间记账不适用（不登记，回退点行为）。
-            if (full !== null && obs.handle !== null && !previewed && (readLimit <= 0 || full.length <= readLimit)) {
-              this.#obs.recordDelivered(obs.handle, 1, full.split('\n').length, this.#requestCount);
-            } else if (full !== null && obs.handle !== null && previewed) {
-              const deliveredLines = full.slice(0, READ_PREVIEW_CHARS).split('\n').length - 1;
+            // P7c：投影形态不登记（过滤行 ≠ 原文行区间；原文仍可 tf-peek 按行段取回）。
+            if (!projected && effectiveFull !== null && obs.handle !== null && !previewed && (readLimit <= 0 || effectiveFull.length <= readLimit)) {
+              this.#obs.recordDelivered(obs.handle, 1, effectiveFull.split('\n').length, this.#requestCount);
+            } else if (!projected && effectiveFull !== null && obs.handle !== null && previewed) {
+              const deliveredLines = effectiveFull.slice(0, READ_PREVIEW_CHARS).split('\n').length - 1;
               if (deliveredLines > 0) {
                 this.#obs.recordDelivered(obs.handle, 1, deliveredLines, this.#requestCount);
               }
@@ -9073,6 +9175,15 @@ export async function attachSessionLedger(
                       
                          
     
+                                                                             
+                                                    
+                                                                         
+                                                          
+                                     
+                                                    
+                                                
+                                                        
+                               
                                                   
                       
                                       
@@ -9656,6 +9767,10 @@ export default function apply(ctx
         mergeBatchFeedback: config.mergeBatchFeedback,
         // 0.5.4（P6）：tf-batch 声明式批量执行（默认开；toolBatch=false 关）
         toolBatch: config.toolBatch,
+        // 0.5.4（P7c）：单命令投影（tf-read / tf-peek 的 select/head/count；默认开；projection=false 关）
+        projection: config.projection,
+        // 0.5.4（P7d）：缓存感知装配（默认开；false = v0.4.0 二分现状，逐字节一致）
+        cacheAwareAssembly: config.cacheAwareAssembly,
         peekIndex: config.peekIndex,
         maxReadChars: config.maxReadChars,
         readFeedbackLimit: config.readFeedbackLimit,

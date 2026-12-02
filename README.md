@@ -167,13 +167,13 @@ STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...   # 一次性试跑�
 | 命令 | 作用 | 结果去向 |
 | --- | --- | --- |
 | `tf-write` | 写文件（body = 正文原文） | 成功只记台账；失败注入 `[tf-stream:error]` |
-| `tf-read` | 读文件（可 `offset`/`limit`） | 首次/变化完整注入；自写路径默认同样全文注入 |
+| `tf-read` | 读文件（可 `offset`/`limit`；投影属性 `select`/`head`/`count`） | 首次/变化完整注入（有投影属性时只注入声明形状：命中行/前 N 行/计数）；自写路径默认同样全文注入 |
 | `tf-edit` | 精确替换（`OLD`/`NEW` 三段式） | 成功只记台账；匹配失败结构化报错，不模糊匹配 |
 | `tf-append` | 只追加（可选 `anchor`） | 成功只记台账 |
 | `tf-grep` | 内容搜索，只回匹配行（带行号） | 首次/变化完整注入；超限句柄化 |
 | `tf-glob` | 文件名搜索，只回路径 | 同上 |
 | `tf-bash` | 执行命令（Windows → `pwsh`） | 成功只记台账；要看输出用 `tf-peek` |
-| `tf-peek` | 按句柄取回（行段 / 符号 / `offset` / `query`） | 按需注入；未命中给 top-3 候选 |
+| `tf-peek` | 按句柄取回（行段 / 符号 / `offset` / `query`；投影属性 `select`/`head`/`count`） | 按需注入（有投影属性时只注入声明形状）；未命中给 top-3 候选 |
 | `tf-plan` | 声明/修订计划与验收项（`- [id] 描述`） | 状态在驱动器侧，请求只注差分 |
 | `tf-final` | 收尾（`summary` 含答案原文） | 有未验证验收项时判过早；流末正文即可同轮交付 |
 | `tf-code` | 程序化工具调用（A 模式默认关闭；B 模式主要入口） | 上限内值完整注入；超限骨架 + 句柄 |
@@ -189,8 +189,8 @@ STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...   # 一次性试跑�
 两条协议纪律：**不要读自己刚写过的文件**、**不要用 `tf-bash` 做搜索**。
 `tf-write` / `tf-edit` / `tf-append` 成功后自动登记可回滚的变更回执（快照持久化在模型输入之外）。
 
-**协议注入成本**（源文本实测字符数，非 token 折算）：`protocolLevel: 'full'`（默认）3,673 →
-`lean` 3,161 → `minimal` 2,283 → `minimal` + 关计划段 1,998。三个可选增强段（v11/v12/v14/v15）
+**协议注入成本**（源文本实测字符数，非 token 折算）：`protocolLevel: 'full'`（默认）4,108 →
+`lean` 3,163 → `minimal` 2,283 → `minimal` + 关计划段 1,998。三个可选增强段（v11/v12/v14/v15）
 默认不进装配。预览与统计：
 
 ```bash
