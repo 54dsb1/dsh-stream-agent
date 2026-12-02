@@ -15,7 +15,7 @@ import { SingleStreamDriver, normalizeStreamShim } from '../src/entry/loop.ts';
 import type { DriverPorts, StreamChunkLike, StreamDriverConfig, ToolBatchInputLike, ToolBatchResultLike } from '../src/entry/loop.ts';
 import { ChangeStore, planRevert, receiptMetadata, snapshotReason, unifiedDiff } from '../src/kernel/change-store.ts';
 import type { ChangeEntry } from '../src/kernel/change-store.ts';
-import { composeProtocolText } from '../src/kernel/protocol.ts';
+import { composeProtocolText, SECTION_TEXTS } from '../src/kernel/protocol.ts';
 import { createHash } from 'node:crypto';
 
 const sha = (s: string): string => createHash('sha256').update(Buffer.from(s, 'utf8')).digest('hex');
@@ -372,10 +372,16 @@ test('C3-1. 任务起点原文登记 request:N：未压缩回合 tf-peek handle=
 
 test('C4-1. v15 段默认不进装配（金样不变）；显式开启后 tf-revert 语法模型可见', () => {
   const base = composeProtocolText();
-  assert.ok(!base.includes('tf-revert'), '默认装配不得含 v15（前缀缓存零回归）');
+  // 0.5.4（P3）：默认装配现在会**点名** tf-revert / tf-changes / tf-diff——那是批处理纪律的分类
+  // （P1 的 delayed/blocking 轴），不是 v15 的语法段。判据改为"v15 段标题不在缺省装配里"。
+  assert.ok(!base.includes('## v1.5 变更回执与守卫回滚'), '默认装配不得含 v15 段（前缀缓存零回归）');
+  assert.ok(!base.includes('expected="after哈希"'), 'v15 语法属性不得进缺省装配');
   const enhanced = composeProtocolText({ sections: { v15: true } });
+  assert.ok(enhanced.includes('## v1.5 变更回执与守卫回滚'));
   assert.ok(enhanced.includes('tf-revert'));
   assert.ok(enhanced.includes('tf-changes'));
   assert.ok(enhanced.includes('tf-diff'));
-  assert.ok(enhanced.startsWith(base), 'v15 是追加段，不改默认 8 段');
+  // 插在 canonical 段序里（v15 在 flow 之前），不改动任何既有段的字节
+  assert.ok(!enhanced.startsWith(base), 'v15 不是尾部追加（canonical 段序里在 flow 之前）');
+  assert.equal(enhanced.replace('\n\n' + SECTION_TEXTS.full.v15!, ''), base, '去掉 v15 段即回到缺省装配');
 });

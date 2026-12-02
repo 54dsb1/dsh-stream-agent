@@ -79,8 +79,9 @@ test('C7. fail-fast：未知段 id / 未知档位抛错，不静默', () => {
 
 test('C8. 字符数回归护栏：full/lean/minimal 实测值钉死（改文本必须显式更新金样与本断言）', () => {
   // 0.5.1 Linux 兼容修补：移除 protocol 中的 Windows/PowerShell 硬编码提示。
-  assert.equal(composeProtocolText().length, 3017);
-  assert.equal(composeProtocolText({ level: 'lean' }).length, 2539);
+  // 0.5.4（P3）：full/lean 各 +2（连接符）+ flow 段（full 431 / lean 377 字符）。
+  assert.equal(composeProtocolText().length, 3450);
+  assert.equal(composeProtocolText({ level: 'lean' }).length, 2918);
   assert.equal(composeProtocolText({ level: 'minimal' }).length, 1748);
   assert.ok(!composeProtocolText().includes('PowerShell'), '协议不得硬编码 Windows/PowerShell 平台提示');
   assert.ok(!composeProtocolText({ level: 'lean' }).includes('PowerShell'), 'lean 档同样不得硬编码平台提示');
@@ -103,8 +104,8 @@ test('C9. asProtocolLevel：未知值归一 full（fail-open）；lean/minimal �
 test('C10. protocolPreview：逐段统计与来源如实标注（同文段标 full）', () => {
   const preview = protocolPreview({ level: 'minimal' });
   assert.equal(preview.chars, 1748);
-  assert.equal(preview.fullChars, 3017);
-  assert.equal(preview.savedChars, 1269);
+  assert.equal(preview.fullChars, 3450);
+  assert.equal(preview.savedChars, 1702);
   assert.equal(preview.sections.length, PROTOCOL_SECTION_IDS.length);
   const plan = preview.sections.find((s) => s.id === 'plan');
   assert.equal(plan!.source, 'full', 'minimal 的 plan 与 full 同文 → 如实标 full');
@@ -115,8 +116,8 @@ test('C10. protocolPreview：逐段统计与来源如实标注（同文段标 fu
   assert.equal(selfread!.chars, null);
   const peek = preview.sections.find((s) => s.id === 'peek');
   assert.equal(peek!.included, true, '0.5.0：peek 段三档都在（取回纪律）');
-  // LEVEL_SECTIONS 口径：full/lean 全 8 段，minimal 6 段
-  assert.equal(LEVEL_SECTIONS.full.length, 8);
+  // LEVEL_SECTIONS 口径：full/lean 全 9 段（0.5.4 起含 flow），minimal 6 段
+  assert.equal(LEVEL_SECTIONS.full.length, 9);
   assert.equal(LEVEL_SECTIONS.minimal.length, 6);
 });
 
@@ -300,7 +301,7 @@ test('E2. protocolCommand：stats 与 --json；--stats-only 不含组装全文',
   assert.equal(zh.code, 0);
   // 0.5.0：minimal 基座 1748（含 peek 段）+ call 段 535（含连接符）
   assert.ok(zh.lines.some((l) => l.includes('合计 2283 字符')), 'minimal 基座 1748 + call 段 535（含连接符）');
-  assert.ok(zh.lines.some((l) => l.includes('省 1269 / 35.7%')), '对 full 缺省装配基准（3552）的节省实测');
+  assert.ok(zh.lines.some((l) => l.includes('省 1702 / 42.7%')), '对 full 缺省装配基准（3985）的节省实测');
   assert.ok(!zh.lines.some((l) => l.includes('—— 组装全文 ——')), 'stats-only 不出全文');
 
   const noPlan = protocolCommand(['--level', 'minimal', '--no-plan', '--stats-only'], 'zh');
@@ -312,8 +313,9 @@ test('E2. protocolCommand：stats 与 --json；--stats-only 不含组装全文',
   // v1.1/v1.2/v1.4：新增 v11/v12/v14 三个可选段（默认不进装配，金样不变），故预览段数 8 → 11。
   // v1.3.0（0.5.2）不新增段：它修正的是既有命令语义（沙箱白名单/release/receipt:N），无需新块。
   // v1.5.0（0.6.0 正式版）：changes 缺口修复新增 v15 可选段（默认不进装配），11 → 12。
-  assert.equal(payload.sections.length, 12);
-  assert.equal(payload.totalChars, 2539 + 535, 'lean 基座 + call 段（含连接符）');
+  // v0.5.4（P3）：新增 flow 段（默认进 full/lean），预览段数 12 → 13。
+  assert.equal(payload.sections.length, 13);
+  assert.equal(payload.totalChars, 2918 + 535, 'lean 基座 + call 段（含连接符）');
 });
 
 test('E3. protocolCommand：错误档位/错误段开关 → code=2', () => {

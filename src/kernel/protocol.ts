@@ -14,8 +14,13 @@
 //   - enablePlan: false 硬联动去 plan 段（协议不声明一个会被拒的命令；sections.plan: true
 //     不能复活——命令级失败兜底仍在驱动器里，构成防御纵深）。
 //   - 某段在某档没有专属文本时回退用 full 文本（如 lean/minimal 的 plan、lean 的 finalSummary）。
+//
+// 0.5.4（P3）：新增 `flow` 段（同批声明纪律：批处理与边界）。它是**行为性**段落——
+//   写类成功不回执（P1 delayed）、读类同批一次反馈、barrier 单独声明。默认对 full/lean 开启
+//   （minimal 是"语法铁律面"、解释性散文一律落选，故不含；需 `sections: { flow: true }` 显式加回）。
+//   回退面：`sections: { flow: false }` 的输出与 0.5.3 逐字节一致（见 test/v076-protocol-flow.test.ts）。
 
-export const PROTOCOL_SECTION_IDS = ['syntax', 'plan', 'results', 'selfread', 'timing', 'finalSummary', 'rules', 'peek', 'v11', 'v12', 'v14', 'v15'] as const;
+export const PROTOCOL_SECTION_IDS = ['syntax', 'plan', 'results', 'selfread', 'timing', 'finalSummary', 'rules', 'peek', 'v11', 'v12', 'v14', 'v15', 'flow'] as const;
 export type ProtocolSectionId = (typeof PROTOCOL_SECTION_IDS)[number];
 
 export const PROTOCOL_LEVELS = ['full', 'lean', 'minimal'] as const;
@@ -28,8 +33,8 @@ export function asProtocolLevel(value: string | undefined): ProtocolLevel {
 
 /** 各档默认含哪些段（canonical 段序以 PROTOCOL_SECTION_IDS 为准，与这里排列无关）。 */
 export const LEVEL_SECTIONS: Record<ProtocolLevel, readonly ProtocolSectionId[]> = {
-  full: ['syntax', 'plan', 'results', 'selfread', 'timing', 'finalSummary', 'rules', 'peek'],
-  lean: ['syntax', 'plan', 'results', 'selfread', 'timing', 'finalSummary', 'rules', 'peek'],
+  full: ['syntax', 'plan', 'results', 'selfread', 'timing', 'finalSummary', 'rules', 'peek', 'flow'],
+  lean: ['syntax', 'plan', 'results', 'selfread', 'timing', 'finalSummary', 'rules', 'peek', 'flow'],
   minimal: ['syntax', 'plan', 'results', 'finalSummary', 'rules', 'peek'],
 };
 
@@ -288,6 +293,41 @@ const FULL_V15 = `## v1.5 变更回执与守卫回滚（显式开启；对齐 th
 - 新建文件（before 不存在）不可回滚删除（new_file_requires_manual_recovery）；
   超大/二进制/含密钥内容的变更只存元数据（快照不可用原因如实给出）。`;
 
+/**
+ * flow 段（0.5.4 / P3）：同批声明纪律——"工具边界最小化"的**模型可见面**。
+ *
+ * 与 kernel/tool-flow.ts 的 `TOOL_FLOW_TABLE` 是同一事实的两面（权威在表，文本在这里）；
+ * 漂移由 test/v076-protocol-flow.test.ts 的 C 组（表驱动一致性断言）挡住。
+ * 三条纪律对应三态：写类 delayed（成功不回执）/ 读类 blocking（同批、批次结束一次反馈）/
+ * tf-bash、tf-code、tf-ask 为 barrier（单独声明，自成边界）。
+ * barrier 里另外两条（tf-final / tf-plan）**不在这里点名**：tf-plan 会被 enablePlan=false 拒绝，
+ * 协议不得声明一个会被拒的命令（同一口径见 file 头"enablePlan 硬联动"）；tf-final 由 rules 段负责。
+ *
+ * 与旧段的边界（不改旧段，避免破坏"关段即 0.5.3 逐字节"的回退面）：
+ * "结果获取"说"成功只记台账（回执）不回灌"——本段把它讲清楚：连回执块也不会有；
+ * "回验纪律"禁止"为确认写成功而 tf-read 自己刚写的路径"——本段给出**为什么**（不回执）。
+ */
+const FULL_FLOW = `## 批处理与边界（关键）
+
+- 判据：参数已知、且不依赖其它调用的结果 → **同一段里连续声明**；
+  某条命令的结果决定下一步 → 单独声明，等回执再继续。
+- 写类（tf-write / tf-edit / tf-append / tf-revert）成功**不回执**：写完直接继续，
+  不要为"确认写入"再读一遍；写失败会以 [tf-stream:error] 明确告知。
+- 读类（tf-read / tf-grep / tf-glob / tf-peek / tf-changes / tf-diff）可同批声明，
+  结果在批次结束后一次性给回。
+- 需要结果才能决定下一步（tf-bash / tf-code / tf-ask）→ 单独声明，等回执再继续。
+- 反例：先读 a.ts、再按内容改 a.ts（依赖）→ 必须分成两次声明。
+- 正例：同时读 a.ts / b.ts / c.ts；或同时写 3 个互不依赖的文件 → 一次声明。`;
+
+/** lean 档的 flow 段：六条要点一条不落，只压掉换行与重复措辞（lean 章程：关键语义不减）。 */
+const LEAN_FLOW = `## 批处理与边界（关键）
+- 判据：参数已知且不依赖其它结果 → 同一段里连续声明；结果决定下一步 → 单独声明等回执。
+- 写类（tf-write / tf-edit / tf-append / tf-revert）成功不回执：写完直接继续，别为确认再读；失败以 [tf-stream:error] 告知。
+- 读类（tf-read / tf-grep / tf-glob / tf-peek / tf-changes / tf-diff）同批声明，批次结束一次性给回。
+- 需结果才能定下一步（tf-bash / tf-code / tf-ask）单独声明，等回执再继续。
+- 反例：先读 a.ts 再按内容改 a.ts（依赖）→ 分两次声明。
+- 正例：同时读 a.ts / b.ts / c.ts，或同时写 3 个互不依赖的文件 → 一次声明。`;
+
 /** 各档各段文本；缺项回退 full（composeProtocolText 负责回退）。 */
 export const SECTION_TEXTS: Record<ProtocolLevel, Partial<Record<ProtocolSectionId, string>>> = {
   full: {
@@ -303,6 +343,7 @@ export const SECTION_TEXTS: Record<ProtocolLevel, Partial<Record<ProtocolSection
     v12: FULL_V12,
     v14: FULL_V14,
     v15: FULL_V15,
+    flow: FULL_FLOW,
   },
   lean: {
     syntax: LEAN_SYNTAX,
@@ -313,6 +354,7 @@ export const SECTION_TEXTS: Record<ProtocolLevel, Partial<Record<ProtocolSection
     finalSummary: FULL_FINALSUMMARY,
     rules: LEAN_RULES,
     peek: FULL_PEEK,
+    flow: LEAN_FLOW,
   },
   minimal: {
     syntax: MINIMAL_SYNTAX,
