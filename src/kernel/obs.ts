@@ -762,6 +762,18 @@ export class ObservationLedger {
   }
 
   /**
+   * 0.5.4（P5）：句柄原文的**只读**访问——不计数、不记账、不影响 span 账本。
+   *
+   * 只给「结果落盘」用：落盘要的是工具原文，而注入面拿到的是骨架（`payload.rendered`）。
+   * 走 peek() 会把"写文件"记成一次模型取回（injected/peeked 虚增），破坏"账本与 wire
+   * 一致"不变量；所以单开一条零副作用的读口。
+   * 未知句柄返回 null（调用方决定降级，不静默吞）。
+   */
+  contentOf(handle: string): string | null {
+    return this.contentByHandle.get(handle) ?? null;
+  }
+
+  /**
    * tf-peek：按行段取回句柄内容（O2 内核侧支持）。1-based 闭区间，越界收敛。
    * 未知句柄返回 null（调用方决定如何上报，内核不静默吞）。
    */

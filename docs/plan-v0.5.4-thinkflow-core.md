@@ -210,12 +210,17 @@ decode），见 §5.3。
 | 审查 R3 | audit-3 | 待开始 | — | — | |
 | 审查 R4 | audit-4 | 待开始 | — | — | |
 | 审查 R5 | audit-5 | 待开始 | — | — | |
+| P5 | impl-p5 | **通过** | 5/5 | 0（3 项已知限制） | 大结果落文档 + 预览 + 按需读；文件生命周期/命名碰撞未做 |
 | 发布 0.5.4 | — | 待开始 | — | — | R1-R5 全绿后 |
 
 状态取值：`待开始 / 进行中 / 待验收 / 通过 / 退回重修 / 阻塞`。
 
 ### 5.1 变更记录（追加式，最新在下）
 
+- 2026-12-02 P5：新增 `kernel/result-store.ts`；超 8192 字符的非 read 结果写入
+  `<projectDir>/.dsh-stream/obs/<handle>.txt`，注入块给 `store/lines/bytes` + 40 行预览 + 三条取回指引；
+  写失败降级回 `capFeedbackText` 并记 `result-store-failed`；无 projectDir 记 `result-store-skipped`。
+  落盘条目独立成块（不进 merge）。已知限制：无清理/TTL、跨任务同名句柄覆盖、超长名截断可碰撞。
 - 2026-12-02 P4：修复「命令步无正文 → assistant/attempt，思考整块丢失」（最常见形态：命令被 parser 抽走后 prose 为空）。
   取证结论：本插件 reasoning 从不进请求（RenderMessage 只有 text 投影），跨请求靠 prose/digest 续接。
 - 2026-12-02 P3：新增 `flow` 协议段（full/lean 均含，minimal 不含），金样纯追加（HEAD 6031 字节是新文件前缀，已断言）；关段输出 sha256 钉死 = HEAD。与 `tool-flow.ts` 加了漂移闸：未点名 barrier 必须恰为 `{tf-final, tf-plan}`。

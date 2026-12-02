@@ -24,7 +24,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { writeFileSync, existsSync, readdirSync, readFileSync, statSync, renameSync, mkdirSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, dirname } from 'node:path';
 import { TfStreamParser, splitEditBody } from '../kernel/parser.ts';
 import type { TfCommand, ParserEvent } from '../kernel/parser.ts';
 import { ContextRenderer, assertRequestPrefix, PrefixBrokenError, renderHash, contextRebasedLine } from '../kernel/render.ts';
@@ -49,6 +49,15 @@ import { isSecretPath, secretReadRefusalDetail, redactSecrets, PATH_ARG_KEYS } f
 // P1（0.5.4）：工具三态分流（delayed / blocking / barrier）——与 family 正交的"边界"轴。
 import { toolFlowOf, shouldInjectResult } from '../kernel/tool-flow.ts';
 import type { ToolFlow, ToolFlowMode } from '../kernel/tool-flow.ts';
+// P5（0.5.4）：工具结果落文档——超限结果写文件，注入只给预览 + 指针（IO 由本文件承担）。
+import {
+  countLines,
+  normalizeResultStoreOptions,
+  renderStoredResult,
+  storeFileName,
+  utf8Bytes,
+} from '../kernel/result-store.ts';
+import type { ResultStoreOptions } from '../kernel/result-store.ts';
 import {
   compactItems,
   renderStateDigest,
@@ -407,6 +416,18 @@ export interface StreamDriverConfig {
   /** P1-1：任意工具结果（非 tf-read）注入上限（字符）。0 = 不截断。缺省 8192
    *  （对齐 dsh-flash-presets 0.3.4 tool-result-pruner：8192/4096/1024）。 */
   toolResultChars?: number;
+  /** 0.5.4（P5）：工具结果落文档。超过 `thresholdChars` 的结果写进
+   *  `<projectDir>/<dir>`（默认 `.dsh-stream/obs`），注入块只给前 `previewLines` 行
+   *  （≤ `previewChars` 字符）+ 文件路径/行数/字节数，模型按需 tf-read / tf-grep / tf-peek。
+   *  默认启用；`enabled: false` = 回到 `capFeedbackText` 头尾裁剪（回退点）。
+   *  写失败自动降级为裁剪并记 `fault: result-store-failed`（不静默）。 */
+  resultStore?: {
+    enabled?: boolean;
+    dir?: string;
+    thresholdChars?: number;
+    previewLines?: number;
+    previewChars?: number;
+  };
   /** 0.5.0（§7.5 双旋钮·回灌侧）：单次 read 注入多少（回灌侧）。0 = 不截断（默认；
    *  读取侧已控住）；8000 = 0.4.x 行为（回退点）。 */
   readFeedbackLimit?: number;
@@ -1351,6 +1372,8 @@ export class SingleStreamDriver {
     maxReadChars: number;
     /** P1-1：任意工具结果注入上限（字符；0 = 不截断） */
     toolResultChars: number;
+    /** 0.5.4（P5）：结果落文档（归一后的五项；写入失败时本循环降级为 toolResultChars 裁剪） */
+    resultStore: ResultStoreOptions;
     /** P0-2：验收脚本交付门（默认关） */
     verifyScript: { enabled: boolean; names: string[]; maxRounds: number; tailChars: number };
     /** 0.5.0：前缀策略（默认 auto） */
@@ -1601,6 +1624,9 @@ export class SingleStreamDriver {
   #reportedObservations = new Set<number>();
   /** 已回灌结果的 peek 命令 id */
   #reportedPeeks = new Set<string>();
+  /** 0.5.4（P5）：无 projectDir 的跳过只记一次台账（headless 下每条大结果都记会刷屏；
+   *  事实不变，一次足以说明"落盘面整体未生效"）。 */
+  #resultStoreSkipNoted = false;
   /** 当前 agent 引用（executeTools 带上 agent；fs 工具 session 解析依赖，见 ToolBatchInputLike） */
   #agentRef: unknown = undefined;
   /** 0.5.2：PTC 运行时描述符（language / programFormat / sandboxMode / 超时上限）——
@@ -1862,6 +1888,13 @@ export class SingleStreamDriver {
     // 效果折叠、读取/回灌/注入截断全部停用（内容原样进请求；预算类 limits 仍生效）。
     const contextRaw = config.contextRaw === true;
     const contextFold = !contextRaw && config.contextFold !== false;
+    // 0.5.4（P5）：结果落文档配置归一。非法值 → 默认值 + 告警（装配期不因拼错拒载，
+    // 也绝不静默改语义——与 toolFlow/mergeBatchFeedback 同纪律）。
+    const resultStore = normalizeResultStoreOptions(config.resultStore);
+    if (resultStore.warnings.length > 0) {
+      const warn = ports.onWarning ?? (() => {});
+      for (const message of resultStore.warnings) warn(`[stream-loop] ${message}`);
+    }
     this.#cfg = {
       provider: config.provider,
       model: config.model,
@@ -1912,6 +1945,7 @@ export class SingleStreamDriver {
       // 0.5.2：单次读取上限不预设（0 = 不限制，只投全文）；参考 32000（旧默认）。
       maxReadChars: pickLimit(config.maxReadChars, 'maxReadChars'),
       toolResultChars: pickLimit(config.toolResultChars, 'toolResultChars'),
+      resultStore: resultStore.options,
       verifyScript: {
         enabled: config.verifyScript?.enabled === true,
         names: config.verifyScript?.names ?? DEFAULT_VERIFY_SCRIPTS(),
@@ -6960,6 +6994,16 @@ export class SingleStreamDriver {
           body = redactSecrets(rec.output);
           feedbackClass = 'full';
         } else {
+          // 0.5.4（P5）：先尝试"结果落文档"——超阈值的原文写文件，注入只给预览 + 指针。
+          // 为什么放在裁剪之前：裁剪丢中段（模型只能盲试 tf-peek），落盘一行不丢且能 tf-grep。
+          // 返回 null = 未落盘（开关关 / 未超阈值 / 写失败 / 无工作区）→ 走下面的既有裁剪面。
+          // 该形态是**整块**（自带头），与回执/[unchanged]/部分重叠同样直发，不参与合批。
+          const storedContent = this.#storeResultIfLarge(rec, obs);
+          if (storedContent !== null) {
+            entries.push({ content: storedContent, kind: 'handle' });
+            highInjected = true;
+            continue;
+          }
           // P1-1：非文件读取类结果（tf-bash / tf-grep / tf-glob / tf-call / tf-skill …）
           // 统一走注入上限。原文仍完整存在句柄里，这里只决定"这次请求付多少"。
           // 0.5.3 修复：这段此前按 `kind !== 'skeleton'` 决定是否截断，而本循环上游已把
@@ -7065,6 +7109,81 @@ export class SingleStreamDriver {
     this.#pendingNativeBlocks = [];
 
     return { blocks, highInjected };
+  }
+
+  /**
+   * 0.5.4（P5）：超阈值的工具结果落盘，返回注入块正文（整块，含 `[tf-stream:observation` 头）。
+   *
+   * 返回 null 的四种情况，**都必须留在既有裁剪面上**（本方法不改变任何回退语义）：
+   *  1. `resultStore.enabled === false`（显式回退点）；
+   *  2. 原文取不到（无句柄 / 句柄正文不在台账）或未超 `thresholdChars`（短结果原样）；
+   *  3. 无 `projectDir`（headless 无工作区）——不落盘，台账记一次 `result-store-skipped`；
+   *  4. **写失败**——降级为 `capFeedbackText` + 台账 `result-store-failed` + `#warn`（不静默）。
+   *
+   * 落盘的是**工具原文**（`obs.contentOf(handle)`），不是注入面的骨架：`tf-read` 读到的
+   * 必须是"工具真的输出了什么"，否则落盘就只是把丢失中段换成了另一种丢失。
+   * 原文在 `observe()` 时已过 `redactSecrets`，文件继承脱敏后的内容（不变量 6）。
+   */
+  #storeResultIfLarge(rec: CommandRecord, obs: ObservationResult): string | null {
+    const cfg = this.#cfg.resultStore;
+    if (!cfg.enabled) return null;
+    const handle = obs.handle ?? '';
+    if (handle === '') return null;
+    const raw = this.#obs.contentOf(handle);
+    if (raw === null) return null;
+    if (cfg.thresholdChars <= 0 || raw.length <= cfg.thresholdChars) return null;
+
+    const projectDir = this.#configRef.projectDir;
+    if (projectDir === undefined || projectDir === '') {
+      // 无工作区（headless / 纯内存会话）：没有可写的根，不猜 cwd（写进进程 cwd 会污染宿主目录）。
+      if (!this.#resultStoreSkipNoted) {
+        this.#resultStoreSkipNoted = true;
+        this.#ledgerWrite('plugin:tf-agent/fault', {
+          fault: 'result-store-skipped', reason: 'no-project-dir', cmdId: rec.cmd.id, tool: rec.cmd.name,
+          chars: raw.length,
+        });
+      }
+      return null;
+    }
+
+    const fileName = storeFileName(handle);
+    const storeDir = resolve(projectDir, cfg.dir);
+    const relPath = `${cfg.dir}/${fileName}`;
+    try {
+      mkdirSync(storeDir, { recursive: true });
+      // `.dsh-stream/.gitignore` = `*`：落盘文件是会话中间产物，不该被用户提交。
+      // 只写**storeDir 的父目录**、且父目录确在 projectDir 之内、且文件不存在时才写——
+      // 绝不动项目根 `.gitignore`，也绝不覆盖用户已有内容。
+      const ignoreDir = dirname(storeDir);
+      const relIgnore = relative(resolve(projectDir), ignoreDir);
+      if (relIgnore !== '' && !relIgnore.startsWith('..') && !isAbsolute(relIgnore)) {
+        const ignoreFile = join(ignoreDir, '.gitignore');
+        if (!existsSync(ignoreFile)) writeFileSync(ignoreFile, '*\n', 'utf8');
+      }
+      writeFileSync(join(storeDir, fileName), raw, 'utf8');
+    } catch (error) {
+      // 降级面：写不进去不是任务失败，但必须可见（台账 + 告警 + 回到头尾裁剪）。
+      this.#ledgerWrite('plugin:tf-agent/fault', {
+        fault: 'result-store-failed', cmdId: rec.cmd.id, tool: rec.cmd.name, dir: cfg.dir,
+        detail: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),
+      });
+      this.#warn(`[stream-loop] 工具结果落盘失败（已降级为头尾裁剪）：${cfg.dir}/${fileName}`, error);
+      return null;
+    }
+
+    this.#ledgerWrite('plugin:tf-agent/cache', {
+      cause: 'tool-result-stored', cmdId: rec.cmd.id, tool: rec.cmd.name,
+      store: relPath, lines: countLines(raw), bytes: utf8Bytes(raw), chars: raw.length,
+      previewLines: cfg.previewLines, previewChars: cfg.previewChars,
+    });
+    return renderStoredResult({
+      handle,
+      key: observationKey(rec.cmd),
+      store: relPath,
+      text: raw,
+      previewLines: cfg.previewLines,
+      previewChars: cfg.previewChars,
+    });
   }
 
   /**
@@ -8697,6 +8816,16 @@ export interface LoopEntryConfig {
   nativeResultLimit?: number;
   /** P1-1：任意工具结果（非 tf-read）注入上限（字符；0 = 不截断，缺省取 limits 层 8192） */
   toolResultChars?: number;
+  /** 0.5.4（P5）：结果落文档。超 `thresholdChars` 的工具结果写进 `<projectDir>/<dir>`，
+   *  注入只给预览 + 指针（tf-read / tf-grep / tf-peek 按需取回）。默认 enabled；
+   *  `enabled: false` = 回到头尾裁剪（回退点）；写失败自动降级并记 `result-store-failed`。 */
+  resultStore?: {
+    enabled?: boolean;
+    dir?: string;
+    thresholdChars?: number;
+    previewLines?: number;
+    previewChars?: number;
+  };
   /** P0-2（对齐 dsh-flash-presets 0.3.4 delivery-gate）：工作区验收脚本交付门。
    *  开启后，收束前若工作区存在 `verify.ps1` / `verify.sh` 就跑一次；不通过则拒绝交付
    *  并把尾部输出注入给模型（最多 maxRounds 次，之后放行）。**默认关闭**：它会执行
@@ -9233,6 +9362,8 @@ export default function apply(ctx: {
         codeValueInjectLimit: config.codeValueInjectLimit,
         nativeResultLimit: config.nativeResultLimit,
         toolResultChars: config.toolResultChars,
+        // 0.5.4（P5）：结果落文档（归一在驱动器构造期做，装配层只透传用户原值）
+        resultStore: config.resultStore,
         verifyScript: config.verifyScript,
         enablePlan: config.enablePlan,
         contextFold: control.contextFold,
