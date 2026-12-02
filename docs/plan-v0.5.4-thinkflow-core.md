@@ -279,13 +279,19 @@ decode），见 §5.3。
 | 审查 R3 | audit-3 | 待开始 | — | — | 全维度完整审查 + 发布就绪 |
 | P5 | impl-p5 | **通过** | 5/5 | 0（3 项已知限制） | 大结果落文档 + 预览 + 按需读；文件生命周期/命名碰撞未做 |
 | P6 | impl-p6 | **通过** | 7/7 | 0（4 项已知限制） | N 调用→1 次 + 投影 + forEach + 落盘；HEAD `78433e2`；主控复跑 738 tests/737 pass/0 fail/1 skip、check 7/7、gate 3/3 |
-| P7 | impl-p7-1 / impl-p7-2 | **P7c/P7d 通过**（HEAD `7589131`）；P7a/P7b 待派 | 4/4+4/4 | 0（2 项如实申报） | P7d 公共前缀与现状相等而非严格>（真实增量=规则会话内恒定+漂移闸+开关）；span 去重 [unchanged] 路径不套投影。主控复跑 783 tests/782 pass/0 fail/1 skip、check 7/7、gate 3/3 |
+| P7 | impl-p7-1 / impl-p7-2 | **全部通过**（P7c/P7d `7589131`；P7a/P7b `d586727`） | 4/4+4/4+4/4 | 0（6 项如实申报） | 主控复跑 812 tests/811 pass/0 fail/1 skip、check 7/7、gate 3/3；P7a 指针块进请求的选型=账本与 wire 一致（命中读取不走执行是模型可见事实） |
 | 发布 0.5.4 | — | 待开始 | — | — | R1-R3 全绿后 |
 
 状态取值：`待开始 / 进行中 / 待验收 / 通过 / 退回重修 / 阻塞`。
 
 ### 5.1 变更记录（追加式，最新在下）
 
+- 2026-12-03 **P7a/P7b 验收通过**：提交 `d586727`。812 tests / 811 pass / 0 fail / 1 skip（+29）；
+  check 7/7；gate 3/3。新增 `kernel/prefetch.ts`、`kernel/result-lifecycle.ts`；历史内容改写唯一合法
+  入口 `ContextRenderer.rewriteAppendContents`（前缀基线未重置即抛错 + policyLog 显式记账）。
+  P7a 指针块选型=进请求（~130 字符，账本与 wire 一致：命中读取未走执行是模型可见事实）；
+  门控不命中零注入零泄漏。如实申报 6 项（含 tf-batch 预取源受投影影响、命中读取不 advertise
+  tool-call、段边界 dropAppendHead 未接降冷等），留 R1 复核。
 - 2026-12-03（凌晨）**P7c/P7d 验收通过**：提交 `7589131`。783 tests / 782 pass / 0 fail / 1 skip（+45）；
   check 7/7；gate 3/3；build 42 files。新增 `kernel/tail-order.ts`（三层稳定→易变，纯内容函数 +
   漂移闸）、`kernel/tool-batch.ts` 投影算子复用面、v080/v081 测试。连带：协议 +259 字符致压缩预算
