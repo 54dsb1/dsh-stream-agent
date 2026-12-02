@@ -101,16 +101,30 @@ test('A4. 档位口径：full/lean 默认含 flow；minimal 默认不含，可�
 
 // ---------------------------------------------------------------- B 组：六条要点
 
-test('B1. 六条要点齐全（判据 / 写类不回执 / 读类同批 / barrier 单独 / 反例 / 正例）', () => {
+test('B1. 七条要点齐全（判据 / 写类不回执 / 读类同批 / barrier 单独 / 反例 / 正例 / tf-batch 批量形态）', () => {
   for (const [level, text] of [['full', FLOW_FULL], ['lean', FLOW_LEAN]] as const) {
     const bs = bullets(text);
-    assert.equal(bs.length, 6, `${level} 档 flow 段必须正好 6 条要点（不增不减）`);
+    assert.equal(bs.length, 7, `${level} 档 flow 段必须正好 7 条要点（6 条 P3 + P6 tf-batch；不增不减）`);
     assert.ok(bs[0]!.includes('判据') && bs[0]!.includes('同一段里连续声明') && bs[0]!.includes('单独声明'), '要点 1：判据');
     assert.ok(bs[1]!.includes('不回执') && bs[1]!.includes('[tf-stream:error]'), '要点 2：写类成功不回执、失败可见');
     assert.ok(bs[2]!.includes('同批声明') && bs[2]!.includes('批次结束') && bs[2]!.includes('一次性给回'), '要点 3：读类同批、批次结束一次给回');
     assert.ok(bs[3]!.includes('单独声明'), '要点 4：barrier 单独声明');
     assert.ok(bs[4]!.includes('反例') && bs[4]!.includes('依赖'), '要点 5：反例（依赖不得同批）');
     assert.ok(bs[5]!.includes('正例') && bs[5]!.includes('一次声明'), '要点 6：正例');
+    assert.ok(bs[6]!.includes('tf-batch') && bs[6]!.includes('1 次调用'), '要点 7（P6）：批量形态');
+  }
+});
+
+test('B5. P6 要点：tf-batch 是读类可同批声明的批量形态（分类 blocking，不点名写类/barrier 命令）', () => {
+  const batch = bullets(FLOW_FULL).find((b) => b.includes('tf-batch'))!;
+  assert.ok(batch.includes('可同批声明'), '必须与读类同批语义挂钩（C1 分类判据）');
+  assert.ok(batch.includes('select'), '逐操作投影 select');
+  assert.ok(batch.includes('count'), '逐操作投影 count');
+  assert.ok(batch.includes('forEach'), 'forEach 一个声明覆盖一批文件');
+  assert.ok(batch.includes('不得进批'), '写类与需单独声明的命令不得进批');
+  // 该要点只点名 blocking 命令（写类/barrier 类不点名，避免 C1 分类漂移）
+  for (const cmd of commandsIn(batch)) {
+    assert.equal(toolFlowOf(cmd), 'blocking', `${cmd} 必须是 blocking`);
   }
 });
 

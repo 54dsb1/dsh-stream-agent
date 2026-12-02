@@ -82,7 +82,8 @@
                                                                             
                                                               
                                      
-                                           
+                                          
+               
 
                          
                               
@@ -133,10 +134,14 @@ const COMMAND_SCHEMAS                                                 = {
   'tf-changes': { required: [], optional: ['path'], hasBody: false },
   'tf-diff': { required: ['change'], optional: [], hasBody: false },
   'tf-revert': { required: ['change', 'expected'], optional: [], hasBody: false },
+  // 0.5.4（P6）：声明式批量执行——body 是 JSON 对象（{"ops":[...],"head":N}），
+  // N 个只读操作合成一次工具调用。语义校验（只读族白名单 / maxOps / 投影）在驱动器，
+  // parser 只做 schema 校验（body 非空 JSON 的判定在 kernel/tool-batch.ts）。
+  'tf-batch': { required: [], optional: [], hasBody: true },
 };
 
 const COMMAND_NAMES                           =
-  ['tf-write', 'tf-read', 'tf-edit', 'tf-append', 'tf-grep', 'tf-glob', 'tf-bash', 'tf-peek', 'tf-final', 'tf-code', 'tf-plan', 'tf-call', 'tf-ask', 'tf-skill', 'tf-changes', 'tf-diff', 'tf-revert'];
+  ['tf-write', 'tf-read', 'tf-edit', 'tf-append', 'tf-grep', 'tf-glob', 'tf-bash', 'tf-peek', 'tf-final', 'tf-code', 'tf-plan', 'tf-call', 'tf-ask', 'tf-skill', 'tf-changes', 'tf-diff', 'tf-revert', 'tf-batch'];
 
                             
                       

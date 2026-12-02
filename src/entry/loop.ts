@@ -58,6 +58,16 @@ import {
   utf8Bytes,
 } from '../kernel/result-store.ts';
 import type { ResultStoreOptions } from '../kernel/result-store.ts';
+// P6（0.5.4）：声明式批量执行（tf-batch）——body 解析 / 投影 / 配置归一的纯函数半边。
+import {
+  BATCHABLE_TOOLS,
+  globToRegExp,
+  nonBatchableReason,
+  normalizeToolBatchOptions,
+  parseBatchBody,
+  projectOutput,
+} from '../kernel/tool-batch.ts';
+import type { ToolBatchOptions, BatchOpSpec } from '../kernel/tool-batch.ts';
 import {
   compactItems,
   renderStateDigest,
@@ -409,6 +419,15 @@ export interface StreamDriverConfig {
    *  `[tf-stream:observation … batch=<id> family=<f> count=<n>]` 块（块内逐条保留 handle/key，
    *  末尾统一 tf-peek 指引）；观测登记仍逐条、反馈字节按合并块计一次。 */
   mergeBatchFeedback?: boolean;
+  /** 0.5.4（P6）：声明式批量执行（tf-batch）。默认启用（enabled: true，maxOps 16 / maxItems 64 /
+   *  defaultHead 40）；`enabled: false` = tf-batch 命令级失败并给出明确出路（回退点：
+   *  所有行为回到 P5 后语义，tf-batch 不再执行）。 */
+  toolBatch?: {
+    enabled?: boolean;
+    maxOps?: number;
+    maxItems?: number;
+    defaultHead?: number;
+  };
   /** 0.5.0（§7.3）：read 输出带行锚索引（默认 true）。false = 回到头部截断（0.4.x 行为）。 */
   peekIndex?: boolean;
   /** 0.5.0（§7.5 双旋钮·读取侧）：单次 read 返回上限（字符），超出转索引。缺省 32k。 */
@@ -1366,6 +1385,8 @@ export class SingleStreamDriver {
     toolFlow: ToolFlowMode;
     /** 0.5.4（P2）：批次反馈合并（默认 false = 逐条块，逐字节 = P1） */
     mergeBatchFeedback: boolean;
+    /** 0.5.4（P6）：声明式批量执行（tf-batch）——归一后的四项；enabled=false 时命令级失败 */
+    toolBatch: ToolBatchOptions;
     /** 0.5.0：read 行锚索引（默认 true；false = 头部截断——回退点） */
     peekIndex: boolean;
     /** 0.5.0：单次 read 返回上限（字符；超出转索引） */
@@ -1895,6 +1916,12 @@ export class SingleStreamDriver {
       const warn = ports.onWarning ?? (() => {});
       for (const message of resultStore.warnings) warn(`[stream-loop] ${message}`);
     }
+    // 0.5.4（P6）：tf-batch 配置归一（宽松表：非法值回默认 + 告警，不静默改语义）。
+    const toolBatchOptions = normalizeToolBatchOptions(config.toolBatch);
+    if (toolBatchOptions.warnings.length > 0) {
+      const warn = ports.onWarning ?? (() => {});
+      for (const message of toolBatchOptions.warnings) warn(`[stream-loop] ${message}`);
+    }
     this.#cfg = {
       provider: config.provider,
       model: config.model,
@@ -1938,9 +1965,11 @@ export class SingleStreamDriver {
       // 0.5.4（P1）：三态分流开关。显式 'barrier-all' 才回退到 0.5.3 语义；
       // 其余任何取值（含未定义/拼错）一律 'auto'——与其它布尔开关同纪律（不静默改语义）。
       toolFlow: config.toolFlow === 'barrier-all' ? 'barrier-all' : 'auto',
-      // 0.5.4（P2）：批次反馈合并。只有显式 true 才开——其余（未定义/拼错）一律关闭，
-      // 保证"默认逐字节等于 P1"（半开状态比不合并更糟，宁可整体回退）。
-      mergeBatchFeedback: config.mergeBatchFeedback === true,
+    // 0.5.4（P2）：批次反馈合并。只有显式 true 才开——其余（未定义/拼错）一律关闭，
+    // 保证"默认逐字节等于 P1"（半开状态比不合并更糟，宁可整体回退）。
+    mergeBatchFeedback: config.mergeBatchFeedback === true,
+    // 0.5.4（P6）：tf-batch 归一（enabled 默认 true；非法值回默认 + 告警，与 resultStore 同纪律）。
+    toolBatch: toolBatchOptions.options,
       peekIndex: config.peekIndex !== false,
       // 0.5.2：单次读取上限不预设（0 = 不限制，只投全文）；参考 32000（旧默认）。
       maxReadChars: pickLimit(config.maxReadChars, 'maxReadChars'),
@@ -5669,6 +5698,15 @@ export class SingleStreamDriver {
       return;
     }
 
+    // ---- 0.5.4（P6）：声明式批量执行（tf-batch）。一次工具调用承载 N 个只读操作：
+    // 内部把 ops 映射成宿主工具调用、单次 executeTools 并行分发，逐操作投影后合成
+    // **一个**观测块返回（注入走 #buildInjections 第 3 段的 need_result 通道）。
+    // 账本口径：本命令只落 **1 条** plugin:tf-agent/command（不变量 4，不虚报 injected）。
+    if (cmd.name === 'tf-batch') {
+      await this.#executeBatchCommand(rec, cmd, turn, step);
+      return;
+    }
+
     // ---- tf-peek：内核 obs 直接取回（need_result 通道；0.5.0 走 span 账本 + 回合预算）----
     if (cmd.name === 'tf-peek') {
       const handle = cmd.attrs['handle'] ?? '';
@@ -6467,6 +6505,237 @@ export class SingleStreamDriver {
     });
   }
 
+  /**
+   * 0.5.4（P6）：tf-batch 执行——一次工具调用承载 N 个只读操作。
+   *
+   * 语义（plan §3-P6）：
+   *  - ops[] 只收只读族（tf-read / tf-grep / tf-glob / tf-call 只读族）；写类与 barrier 类
+   *    进批 = 该 op 报 inline 错误，其余照常（不变量 3：任一失败必须可见）；
+   *  - 全部 ops 映射成宿主工具调用后**单次** executeTools 并行分发（并发沿用
+   *    maxParallelToolCalls）——工具调用数 = 1，而不是 N；
+   *  - 逐操作投影（select / head / lines / count，默认 head 40）后合成**一个**观测块；
+   *  - 超过 resultStore.thresholdChars 的聚合块在注入面走 P5 落盘给指针（#buildInjections）；
+   *  - 只有**全失败**才走结构化错误块（[tf-stream:error]），部分失败 inline 进块。
+   *
+   * 账本口径（不变量 4）：本命令只落 **1 条** plugin:tf-agent/command（含逐项状态摘要），
+   * 子操作不另记 command 条目；P2 的批次台账按派发波如实记本命令 1 个 cmdId。
+   * 观测口径：逐操作与聚合观测都登记进 obs 台账（句柄可 tf-peek 取原文），但 seq 预登记
+   * 进 #reportedObservations——注入由 #buildInjections 第 3 段全权负责，绝不一鱼两吃。
+   */
+  async #executeBatchCommand(rec: CommandRecord, cmd: TfCommand, turn: number, step: number): Promise<void> {
+    const bcfg = this.#cfg.toolBatch;
+    const failBatch = (kind: string, detail: string): void => {
+      rec.status = 'failed';
+      rec.detail = detail;
+      this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+      this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', kind, detail: rec.detail.slice(0, 300) });
+    };
+
+    // ---- 回退点（不变量 7）：开关关 = 明确错误，行为回到 P5 后语义 ----
+    if (!bcfg.enabled) {
+      failBatch('tf-batch-disabled', 'tf-batch-disabled: 批量执行未启用（toolBatch.enabled=false）——把操作逐条声明（现状语义），或在装配里开启 toolBatch');
+      return;
+    }
+    const parsed = parseBatchBody(cmd.body ?? '');
+    if (!parsed.ok) {
+      failBatch('bad-batch-body', `bad-batch-body: ${parsed.error}`);
+      return;
+    }
+    if (parsed.ops.length > bcfg.maxOps) {
+      failBatch('too-many-ops', `too-many-ops: ${parsed.ops.length} 个操作超过 tf-batch 上限 maxOps=${bcfg.maxOps}——拆成多条 tf-batch（每条 ≤${bcfg.maxOps} 个 ops），或调大装配上限`);
+      return;
+    }
+
+    // ---- 展开执行项（forEach glob 展开；非只读族 op 级 inline 错误，其余照常）----
+    interface BatchItem {
+      opIndex: number;
+      tool: string;
+      target: string;
+      callId: string;
+      mapped: { name: string; arguments: Record<string, unknown> } | null;
+      error?: string;
+      projection: BatchOpSpec;
+    }
+    const items: BatchItem[] = [];
+    const baseDir = this.#sessionCwd ?? (this.#configRef.projectDir !== undefined && this.#configRef.projectDir !== '' ? this.#configRef.projectDir : undefined);
+    for (let i = 0; i < parsed.ops.length; i++) {
+      const op = parsed.ops[i]!;
+      const pushErr = (error: string): void => {
+        items.push({
+          opIndex: i, tool: op.tool === '' ? '(missing)' : op.tool,
+          target: op.attrs['path'] ?? op.attrs['pattern'] ?? op.callName ?? '',
+          callId: `${cmd.id}#op${i}#${items.length}`, mapped: null, error, projection: op,
+        });
+      };
+      if (!BATCHABLE_TOOLS.includes(op.tool)) {
+        pushErr(nonBatchableReason(op.tool === '' ? '(missing tool)' : op.tool));
+        continue;
+      }
+      if (op.forEach !== undefined) {
+        if (op.tool !== 'tf-read') {
+          pushErr('foreach-unsupported: forEach 目前只支持 tf-read（tf-grep / tf-glob 本身就是目录级声明，无需展开）');
+          continue;
+        }
+        if (baseDir === undefined || baseDir === '') {
+          pushErr('no-base-dir: 无法展开 forEach（会话无工作目录 / projectDir）');
+          continue;
+        }
+        const root = op.forEach.path !== undefined && op.forEach.path !== '' ? resolve(baseDir, op.forEach.path) : baseDir;
+        const { files, truncated } = expandGlobFiles(root, op.forEach.glob, bcfg.maxItems);
+        if (truncated) {
+          pushErr(`too-many-items: forEach glob "${op.forEach.glob}" 命中超过上限 ${bcfg.maxItems} 个文件——收窄 glob 或调大 toolBatch.maxItems`);
+          continue;
+        }
+        // 0 命中不是失败：op ok、正文为空（"未命中文件不产生正文"）
+        for (const rel of files) {
+          items.push({
+            opIndex: i, tool: 'tf-read', target: rel,
+            callId: `${cmd.id}#op${i}#${items.length}`,
+            mapped: { name: 'read', arguments: { file_path: rel } },
+            projection: op,
+          });
+        }
+        continue;
+      }
+      if (op.tool === 'tf-call') {
+        // 与 tf-call 单命令同口径：工具名冻结面校验 + 参数对象 + 密钥路径旁路封堵。
+        const callName = op.callName ?? '';
+        const nameError = this.#surface.validateCallName(callName);
+        if (nameError !== null) { pushErr(nameError.slice(0, 500)); continue; }
+        const args = op.callArgs ?? {};
+        let secretHit: string | null = null;
+        if (this.#configRef.allowSensitivePaths !== true) {
+          for (const key of PATH_ARG_KEYS) {
+            const value = args[key];
+            if (typeof value === 'string' && value !== '' && isSecretPath(value)) { secretHit = value; break; }
+          }
+        }
+        if (secretHit !== null) { pushErr(secretReadRefusalDetail(secretHit)); continue; }
+        items.push({
+          opIndex: i, tool: 'tf-call', target: callName,
+          callId: `${cmd.id}#op${i}#${items.length}`,
+          mapped: { name: callName, arguments: args }, projection: op,
+        });
+        continue;
+      }
+      // tf-read / tf-grep / tf-glob：走既有 toolMapping（同一映射，零新参数面）
+      const synth: TfCommand = { name: op.tool as TfCommandName, id: `${cmd.id}#op${i}`, attrs: op.attrs, depends_on: [], seq: 0 };
+      const mapped = this.#cfg.toolMapping.toToolCall(synth);
+      if (mapped === null) {
+        pushErr(`no-tool-mapping:${op.tool}`);
+        continue;
+      }
+      items.push({
+        opIndex: i, tool: op.tool,
+        target: op.attrs['path'] ?? op.attrs['pattern'] ?? '',
+        callId: `${cmd.id}#op${i}#${items.length}`,
+        mapped, projection: op,
+      });
+    }
+
+    // ---- 单次并行分发（工具调用数 = 1；并发沿用 maxParallelToolCalls）----
+    const results = new Map<string, { content: string; isError: boolean }>();
+    const runnable = items.filter((it) => it.mapped !== null);
+    if (runnable.length > 0) {
+      const calls = runnable.map((it) => ({ type: 'tool-call' as const, id: it.callId, name: it.mapped!.name, arguments: JSON.stringify(it.mapped!.arguments) }));
+      this.#frameEndAbandonedIfOpen();
+      try {
+        this.#ports.events?.advertiseToolCalls?.(turn, step, calls.map((c) => ({ id: c.id, name: c.name, arguments: c.arguments })));
+      } catch (adError) {
+        this.#warn('tool-call 广告写入失败（fail-open：批量照常派发，但该条会话日志可能不可读）', adError);
+      }
+      let batch: ToolBatchResultLike | undefined;
+      try {
+        batch = await this.#ports.executeTools({
+          calls,
+          signal: this.#commandSignal(),
+          maxParallelToolCalls: this.#cfg.maxParallelToolCalls,
+          ...(this.#agentRef === undefined ? {} : { agent: this.#agentRef }),
+          ...(this.#cfg.strictAdmission && this.#currentSurface?.toolSet !== undefined
+            ? { toolSet: this.#currentSurface.toolSet }
+            : {}),
+          log: safeToolLog(this.#ports, turn, step),
+        });
+      } catch (error) {
+        // 派发整体异常（fail-open）：全部可执行项按同一原因失败 → 全失败 → 结构化错误块。
+        const reason = isAbortError(error) ? 'aborted: 回合取消（K4），未产生后置结果' : `execute-error: ${describeToolError(error)}`;
+        try {
+          this.#ports.events?.repairToolCall?.(turn, step, cmd.id);
+        } catch (repairError) {
+          this.#warn('tool-call 生命周期闭合事件写入失败（fail-open）', repairError);
+        }
+        for (const it of runnable) it.error = reason;
+      }
+      if (batch !== undefined) {
+        for (const r of batch.results) {
+          results.set(r.callId, { content: blockTextOf(r.result?.content), isError: r.result?.isError === true });
+        }
+      }
+    }
+
+    // ---- 逐项结算 + 投影（select/head/lines/count）----
+    const sections: string[] = [];
+    let okCount = 0;
+    let lastByOp = new Map<number, 'ok' | 'failed'>();
+    for (const it of items) {
+      const label = `op=${it.opIndex} tool=${it.tool}${it.target !== '' ? ` target=${it.target}` : ''}`;
+      const failSection = (reason: string): void => {
+        sections.push(`--- ${label} status=failed ---\n${reason}`);
+        lastByOp.set(it.opIndex, 'failed');
+      };
+      if (it.mapped === null || it.error !== undefined) { failSection(it.error ?? 'no-tool-mapping'); continue; }
+      const r = results.get(it.callId);
+      if (r === undefined) { failSection('missing-result: 宿主未返回该调用的结果'); continue; }
+      if (r.isError) { failSection(redactSecrets(r.content).slice(0, 500)); continue; }
+      const redacted = redactSecrets(r.content);
+      const proj = projectOutput(redacted, it.projection, parsed.head);
+      if ('error' in proj) { failSection(proj.error); continue; }
+      // 逐操作观测：句柄留着 tf-peek 取原文；seq 预登记防第 2 段重复注入
+      const itemObs = this.#obs.observe({ tool: it.tool, ok: true, key: `${it.tool}:${it.target}:${it.callId}`, content: redacted, callId: it.callId });
+      this.#reportedObservations.add(itemObs.seq);
+      okCount += 1;
+      lastByOp.set(it.opIndex, 'ok');
+      sections.push(`--- ${label} status=ok lines=${proj.matched}${it.projection.count === true ? ' count=true' : ''} ---\n${proj.text === '' ? '（无输出/无命中行）' : proj.text}`);
+    }
+
+    const aggregate = sections.join('\n');
+    const aggObs = this.#obs.observe({ tool: 'tf-batch', ok: okCount > 0, key: `batch:${cmd.id}`, content: aggregate, callId: cmd.id });
+    // 聚合观测的注入由第 3 段全权负责——预登记 seq，第 2 段不得再发一遍（账本与 wire 一致）
+    this.#reportedObservations.add(aggObs.seq);
+    rec.observation = aggObs;
+    rec.handle = aggObs.handle ?? undefined;
+
+    if (okCount === 0) {
+      // 全失败（不变量 3）：结构化错误块，不得静默。inline 原因摘要进 detail。
+      const reasons = sections.slice(0, 4).map((s) => s.split('\n').join(' ')).join('；');
+      rec.status = 'failed';
+      rec.detail = `batch-all-failed: 0/${parsed.ops.length} 个操作成功——${reasons}`.slice(0, 900);
+      this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+      this.#ledgerWrite('plugin:tf-agent/command', {
+        cmdId: cmd.id, name: cmd.name, status: 'failed', kind: 'batch-all-failed',
+        ops: parsed.ops.length, ok: 0, items: items.length,
+      });
+      return;
+    }
+
+    rec.status = 'ok';
+    rec.output = `[tf-stream:observation batch=${cmd.id} ops=${parsed.ops.length} ok=${okCount}]\n${aggregate}`;
+    rec.detail = `${okCount}/${items.length} 项成功，${rec.output.length} chars（投影后）`;
+    // F5：批量成功（有回执）→ 声明的验收项记为已验证（证据 = 聚合指纹）
+    this.#markAccepts(cmd, rec.handle, contentFingerprint(aggregate));
+    this.#record({
+      seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok',
+      handle: rec.handle, detail: rec.detail,
+    });
+    this.#ledgerWrite('plugin:tf-agent/command', {
+      cmdId: cmd.id, name: cmd.name, status: 'ok',
+      ops: parsed.ops.length, items: items.length, ok: okCount,
+      maxParallel: this.#cfg.maxParallelToolCalls,
+      chars: rec.output.length,
+      opStatus: [...lastByOp.entries()].map(([op, status]) => ({ op, status })),
+    });
+  }
+
   /** 原生 tool_call 通道：阻塞式执行 + 结果回灌下一请求（信息型工具的即时需求）。 */
   async #executeNativeCalls(
     turn: number,
@@ -7063,6 +7332,16 @@ export class SingleStreamDriver {
           const changeContent = `[tf-stream:${rec.cmd.name.slice(3)} id=${rec.cmd.id}]\n${rec.output ?? ''}`;
           blocks.push({ role: 'user', content: changeContent });
           this.#noteFeedback('full', changeContent);
+        } else if (rec.cmd.name === 'tf-batch') {
+          // 0.5.4（P6）：批量观测块整块注入（execute 阶段已合成投影正文）。
+          // 超过 resultStore.thresholdChars → P5 落盘，注入只给 store 指针 + 预览。
+          // 字节口径：投影正文是"模型声明形状"的部分回灌，按 handle 类计一次（不虚报 full）。
+          if (this.#reportedPeeks.has(rec.cmd.id)) continue;
+          this.#reportedPeeks.add(rec.cmd.id);
+          const stored = rec.observation !== undefined ? this.#storeResultIfLarge(rec, rec.observation) : null;
+          const batchContent = stored ?? rec.output ?? '';
+          blocks.push({ role: 'user', content: batchContent });
+          this.#noteFeedback('handle', batchContent);
         }
       }
     }
@@ -7573,6 +7852,42 @@ function renderPlanDiff(
   lines.push(`[tf-stream:plan-diff v${revision}]`);
   lines.push(...added, ...verified, ...removed);
   return lines.join('\n');
+}
+
+/**
+ * 0.5.4（P6）：forEach glob 展开——遍历 root 目录，返回命中 glob 的相对路径（posix 分隔）。
+ * 纯 fs 机械遍历：跳过 .git / node_modules / .dsh-stream（会话中间产物与依赖目录不该进批）；
+ * 命中数超过 cap 即停并标 truncated（调用方作 op 级 inline 错误，不静默截断）。
+ */
+function expandGlobFiles(root: string, glob: string, cap: number): { files: string[]; truncated: boolean } {
+  const re = globToRegExp(glob);
+  const files: string[] = [];
+  let truncated = false;
+  const walk = (abs: string, rel: string): void => {
+    if (truncated) return;
+    let entries: ReturnType<typeof readdirSync>;
+    try {
+      entries = readdirSync(abs, { withFileTypes: true });
+    } catch {
+      return; // 不可读目录（权限等）：跳过，不中断整批
+    }
+    for (const entry of entries) {
+      if (truncated) return;
+      const childRel = rel === '' ? entry.name : `${rel}/${entry.name}`;
+      if (entry.isDirectory()) {
+        if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.dsh-stream') continue;
+        walk(join(abs, entry.name), childRel);
+      } else if (entry.isFile() && re.test(childRel)) {
+        if (files.length >= cap) {
+          truncated = true;
+          return;
+        }
+        files.push(childRel);
+      }
+    }
+  };
+  walk(root, '');
+  return { files, truncated };
 }
 
 function blockTextOf(content: unknown): string {
@@ -8750,6 +9065,14 @@ export interface LoopEntryConfig {
   /** 0.5.4（P2）：批次反馈合并。默认 false（逐条观测块，逐字节 = P1）；
    *  true = 同批次同族成功结果合成一个 [tf-stream:observation … batch=…] 块。 */
   mergeBatchFeedback?: boolean;
+  /** 0.5.4（P6）：声明式批量执行（tf-batch）。默认启用（maxOps 16 / maxItems 64 / head 40）；
+   *  `enabled: false` = tf-batch 命令级失败并给出明确出路（回退点）。 */
+  toolBatch?: {
+    enabled?: boolean;
+    maxOps?: number;
+    maxItems?: number;
+    defaultHead?: number;
+  };
   /** read 行锚索引（默认 true；false = 头部截断——§12.4 回退） */
   peekIndex?: boolean;
   /** 单次 read 返回上限（字符；缺省 32k，超出转索引） */
@@ -9331,6 +9654,8 @@ export default function apply(ctx: {
         toolFlow,
         // 0.5.4（P2）：批次反馈合并（默认关；显式 true 才合）
         mergeBatchFeedback: config.mergeBatchFeedback,
+        // 0.5.4（P6）：tf-batch 声明式批量执行（默认开；toolBatch=false 关）
+        toolBatch: config.toolBatch,
         peekIndex: config.peekIndex,
         maxReadChars: config.maxReadChars,
         readFeedbackLimit: config.readFeedbackLimit,

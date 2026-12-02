@@ -97,3 +97,8 @@ tf-final 的 summary 必须包含任务要求的最终答案原文（数字、�
 - 需要结果才能决定下一步（tf-bash / tf-code / tf-ask）→ 单独声明，等回执再继续。
 - 反例：先读 a.ts、再按内容改 a.ts（依赖）→ 必须分成两次声明。
 - 正例：同时读 a.ts / b.ts / c.ts；或同时写 3 个互不依赖的文件 → 一次声明。
+- 大批量独立读取用 tf-batch（读类可同批声明的批量形态）：N 个只读操作合成 **1 次调用**，
+  只回投影结果——如 <tf-batch id="b1">{"ops":[{"tool":"tf-read","path":"a.ts","select":"ERROR"},{"tool":"tf-grep","pattern":"TODO","path":"src"}],"head":40}</tf-batch>；
+  逐操作投影 select（命中行）/ head（前 N 行）/ lines（行段）/ count（计数），
+  {"tool":"tf-read","forEach":{"glob":"src/**/*.ts"},"select":"ERROR","head":5} 一个声明覆盖一批文件；
+  写类与需单独声明的命令不得进批（进批的 op 报错，其余照常）。

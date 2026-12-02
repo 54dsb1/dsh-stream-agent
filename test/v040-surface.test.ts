@@ -435,12 +435,12 @@ test('S13. §6.4 高频例外：tf-skill / tf-ask 映射宿主工具（免 JSON 
   }
 });
 
-test('S14. 命令表上限（G2）：0.6.0 正式版 17 条（v1.5.0 加 tf-changes/tf-diff/tf-revert），口径与 parser 一致', async () => {
+test('S14. 命令表上限（G2）：0.5.4 P6 加 tf-batch 后 18 条（14 基线 + changes/diff/revert + tf-batch），口径与 parser 一致', async () => {
   const { readFileSync } = await import('node:fs');
   const parserSrc = readFileSync(join(import.meta.dirname, '..', 'src', 'kernel', 'parser.ts'), 'utf8');
   const names = parserSrc.match(/const COMMAND_NAMES: readonly TfCommandName\[\] =\s*\[([^\]]*)\]/);
   assert.ok(names !== null);
   const count = names![1]!.split(',').filter((s) => s.includes('tf-')).length;
-  // v0.4.0 硬上限 14；v1.5.0（0.6.0 正式版，changes 缺口修复）经 PROTOCOL §8.1 加语法流程 +3。
-  assert.equal(count, 17, '14 + tf-changes/tf-diff/tf-revert = 17（v1.5.0）');
+  // v0.4.0 硬上限 14；v1.5.0（0.6.0 正式版，changes 缺口修复）+3；0.5.4（P6，tf-batch）+1。
+  assert.equal(count, 18, '14 + tf-changes/tf-diff/tf-revert + tf-batch = 18（v1.5.0 + P6）');
 });

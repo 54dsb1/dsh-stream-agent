@@ -378,7 +378,9 @@ test('C3. 压缩换基后：reasoning 块不被切成半截；可见轨迹要么
       ? [reasoning(`THINK-${n}-HEAD 第${n}步的思考。THINK-${n}-TAIL`), text(`${LONG_PROSE}\n<tf-read path="${n % 2 === 0 ? 'a.txt' : 'b.txt'}" id="r${n}"/>\n`), stop()]
       : [reasoning('THINK-4'), text('收尾。\n<tf-final id="f1" summary="完成：a/b 都读完，无未完成项。"/>\n'), stop()]),
     config: {
-      maxInputTokens: 5600, surfaceCompaction: true, keepRecent: 1, maxSummaryChars: 4000,
+      // 0.5.4（P6）：协议 flow 段追加 tf-batch 要点（+399 字符 ≈ +100 tokens/请求前缀），
+      // 前缀下限估算随之抬升——5600 已低于 3×前缀（会被预算下限保护拒启动），同步上调。
+      maxInputTokens: 6200, surfaceCompaction: true, keepRecent: 1, maxSummaryChars: 4000,
       maxReadChars: 8000, peekIndex: false, effectElision: false, stateDigest: false,
     },
   });
