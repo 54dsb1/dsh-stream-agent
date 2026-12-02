@@ -912,6 +912,17 @@ export class ObservationLedger {
     };
   }
 
+  /**
+   * 驱动器决定**不投递**这次升格（delayed 成功 / 已投递过 / final-only 档）时回退计数。
+   *
+   * `noteStep` 在返回升格时已经 `injectedTotal++`，但"内核想提醒"不等于"线上真发了一块"。
+   * 不补偿会让 injected_ratio 与 wire 事实脱节（0.5.3 已有三处丢弃，P1 又新增一处）。
+   * 计数下限 0，重复调用不会把账做成负数。
+   */
+  discardInjection()       {
+    if (this.injectedTotal > 0) this.injectedTotal -= 1;
+  }
+
   counters()              {
     return { injected: this.injectedTotal, produced: this.producedTotal, peeked: this.peekedTotal };
   }

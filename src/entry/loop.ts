@@ -46,6 +46,9 @@ import { RevisionGuard } from '../kernel/changes.ts';
 import { ChangeStore, MAX_GUARDED_FILE_BYTES, planRevert, receiptMetadata, samePath, snapshotReason, unifiedDiff } from '../kernel/change-store.ts';
 import type { ChangeEntry } from '../kernel/change-store.ts';
 import { isSecretPath, secretReadRefusalDetail, redactSecrets, PATH_ARG_KEYS } from '../kernel/security.ts';
+// P1（0.5.4）：工具三态分流（delayed / blocking / barrier）——与 family 正交的"边界"轴。
+import { toolFlowOf, shouldInjectResult } from '../kernel/tool-flow.ts';
+import type { ToolFlow, ToolFlowMode } from '../kernel/tool-flow.ts';
 import {
   compactItems,
   renderStateDigest,
@@ -387,6 +390,11 @@ export interface StreamDriverConfig {
   surfaceCompaction?: boolean;
   /** 0.5.0（§7.3）：已投递 span 账本（默认 true）。false = 无重复抑制（行为等价 0.4.0）。 */
   spanLedger?: boolean;
+  /** 0.5.4（P1）：工具三态分流。'auto'（默认）= 按 kernel/tool-flow.ts 的表分流——
+   *  delayed（写/改/追加/回滚）成功不回执，blocking 同批一次反馈，barrier 现状语义；
+   *  'barrier-all' = 全部按 barrier（= 0.5.3 语义，逐字节等价的回退点）。
+   *  失败不受影响：delayed 失败照常走结构化错误块（不变量 3）。 */
+  toolFlow?: ToolFlowMode;
   /** 0.5.0（§7.3）：read 输出带行锚索引（默认 true）。false = 回到头部截断（0.4.x 行为）。 */
   peekIndex?: boolean;
   /** 0.5.0（§7.5 双旋钮·读取侧）：单次 read 返回上限（字符），超出转索引。缺省 32k。 */
@@ -1303,6 +1311,8 @@ export class SingleStreamDriver {
     autoContinueOnPrefixFail: boolean;
     /** 0.5.0：span 账本（默认 true；false = 无重复抑制——回退点） */
     spanLedger: boolean;
+    /** 0.5.4（P1）：工具三态分流开关（'auto' 默认 / 'barrier-all' = 0.5.3 语义） */
+    toolFlow: ToolFlowMode;
     /** 0.5.0：read 行锚索引（默认 true；false = 头部截断——回退点） */
     peekIndex: boolean;
     /** 0.5.0：单次 read 返回上限（字符；超出转索引） */
@@ -1853,6 +1863,9 @@ export class SingleStreamDriver {
       contextRaw,
       autoContinueOnPrefixFail: config.autoContinueOnPrefixFail !== false,
       spanLedger: !contextRaw && config.spanLedger !== false,
+      // 0.5.4（P1）：三态分流开关。显式 'barrier-all' 才回退到 0.5.3 语义；
+      // 其余任何取值（含未定义/拼错）一律 'auto'——与其它布尔开关同纪律（不静默改语义）。
+      toolFlow: config.toolFlow === 'barrier-all' ? 'barrier-all' : 'auto',
       peekIndex: config.peekIndex !== false,
       // 0.5.2：单次读取上限不预设（0 = 不限制，只投全文）；参考 32000（旧默认）。
       maxReadChars: pickLimit(config.maxReadChars, 'maxReadChars'),
@@ -3467,11 +3480,21 @@ export class SingleStreamDriver {
       const promotedBlock: RenderMessage | null = promoted !== null
         && level !== 'final-only'
         && !this.#reportedObservations.has(promoted.seq)
+        // 0.5.4（P1）：升格对象若是 delayed 成功的命令（写/改/追加/回滚），**不挂块**——
+        // 否则"连续 N 步零 full 注入"会把一条写回执升格成模型可见观测块，等于绕开
+        // "delayed 成功不回执"。此处的丢弃与既有 `#reportedObservations` / final-only
+        // 两条丢弃是同一种驱动器侧护栏（内核只负责"该不该提醒"，驱动器负责"这条值不值
+        // 一次注入"）。丢弃后由 final 提示（nudge）收场：模型并没有信息真空——它刚声明的
+        // 写本来就不需要回看。
+        && !this.#promotedDelayedSuccess(promoted)
         ? {
           role: 'user',
           content: `[tf-stream:observation handle=${promoted.handle ?? ''} key=starvation-promoted]\n${promotedText}\n（细节用 tf-peek handle="${promoted.handle}" from_line=.. to_line=.. 取回）`,
         }
         : null;
+      // 0.5.4（P1）：内核 noteStep 已经把这升格计入 injected，但驱动器决定不挂块（三种丢弃：
+      // delayed 成功 / 已投递过 / final-only）——必须回退计数，否则 injected_ratio 与 wire 脱节。
+      if (promoted !== null && promotedBlock === null) this.#obs.discardInjection();
       const promotedSeq = promotedBlock === null ? null : promoted.seq;
 
       if (streamOutcome.finish.kind === 'error' || streamOutcome.finish.kind === 'aborted') {
@@ -3561,7 +3584,16 @@ export class SingleStreamDriver {
         // 计次，占位/过期/构建失败等已拒的候选不消耗真实验收机会。
         const finalRec = this.#commands.get(lastFinal.cmdId);
         const unmetDeps = (finalRec?.cmd.depends_on ?? []).filter((d) => this.#commands.get(d)?.status !== 'ok');
-        const unfinished = [...this.#commands.values()].filter((r) => r.cmd.name !== 'tf-final' && (r.status === 'pending' || r.status === 'dispatched'));
+        // 0.5.4（P1）：delayed 命令**不构成 tf-final 的"未完成"事由**——写/改/追加/回滚是
+        // 声明式副作用，模型给出参数、命令闭合即算落地；"仍有命令未完成"只针对必须等结果的
+        // blocking/barrier 命令。（auto 下生效；barrier-all = 0.5.3 全量口径。）
+        //
+        // 失败可见性不靠这条判定兜底：失败是 status='failed'（不是 pending/dispatched），
+        // 走 #collectIssues 的结构化错误块；而本函数之前 runTurn 已 `#drain()` 等在途命令
+        // 全部落定——落定之前不会有 pending/dispatched 残留到 final 判定。
+        const unfinished = [...this.#commands.values()].filter((r) => r.cmd.name !== 'tf-final'
+          && (r.status === 'pending' || r.status === 'dispatched')
+          && toolFlowOf(r.cmd.name, this.#cfg.toolFlow) !== 'delayed');
         prematureFinal = this.#buildFailure !== undefined
           ? `tf-final 过早：交付构建校验失败（${capText(this.#buildFailure, 200)}）——修复后重试`
           : unmetDeps.length > 0
@@ -6579,6 +6611,10 @@ export class SingleStreamDriver {
   // ------------------------------------------------------------------ drain / 收束
 
   async #drain(): Promise<void> {
+    // 0.5.4（P1）纪律：**必须等全部在途命令落定**（含 delayed 的写/改/追加/回滚），
+    // 下一个请求才允许构造。delayed 省掉的是"成功回执"，不是"落定"——不等待就构造下一
+    // 请求，会把未落定的写当成成功（写可能晚些失败），违反"失败可见"（不变量 3）。
+    // P2（批量反馈）同样不得越过这条线：延迟的是反馈文本，不是完成态。
     while (this.#inFlight.size > 0) {
       await Promise.allSettled([...this.#inFlight]);
       // 全部落定后再开一轮派发（依赖在 drain 期间满足的命令）
@@ -6655,6 +6691,42 @@ export class SingleStreamDriver {
     return issues;
   }
 
+  /**
+   * 0.5.4（P1）：这条命令的结果是否属于"delayed 成功"——模型可见面应当对它保持沉默。
+   *
+   * 语义（kernel/tool-flow.ts）：写/改/追加/回滚（tf-write/tf-edit/tf-append/tf-revert）
+   * 成功即完成动作，正文/回执对模型是零信息增量——回执反而诱发"写→读回验→再写"循环。
+   * 因此**不构造观测块、不 #noteFeedback、不记 #reportedObservations**（三者同进同退，
+   * 否则账本与 wire 脱节）。
+   *
+   * 三条硬约束：
+   *  1. **只作用于 ok**：失败一律走结构化错误块（不变量 3），绝不静默；
+   *  2. **只在 auto 下生效**：`toolFlow: 'barrier-all'` = 0.5.3 语义，逐字节等价；
+   *  3. **只影响"回执面"**：意图回执（onIntentReceipt）、effect 账本、`#writtenPaths`、
+   *     `#settleChange`、命令记录与 ledger 全部照旧——静默的是模型可见块，不是事实记录。
+   *
+   * 注意与"等待"无关：下一个请求构造之前 `#drain()` 仍等**全部**在途命令（含 delayed 写）
+   * 落定——静默的是成功回执，不是落定本身。否则会把未落定的写当成功（竞态）。
+   */
+  #silentDelayedSuccess(rec: CommandRecord): boolean {
+    if (rec.status !== 'ok') return false;
+    const flow: ToolFlow = toolFlowOf(rec.cmd.name, this.#cfg.toolFlow);
+    return !shouldInjectResult(flow, true);
+  }
+
+  /**
+   * 0.5.4（P1）：饥饿防线升格出来的这条观测，是不是"delayed 成功"命令的观测。
+   * 用 seq 反查命令（noteStep 返回的就是该 low 观测的 seq），拿到命令名再走同一条 flow 判定。
+   * 未知来源（找不到命令）→ false（保守：照旧注入）。
+   */
+  #promotedDelayedSuccess(promoted: ObservationResult): boolean {
+    if (this.#cfg.toolFlow === 'barrier-all') return false;
+    for (const rec of this.#commands.values()) {
+      if (rec.observation?.seq === promoted.seq) return this.#silentDelayedSuccess(rec);
+    }
+    return false;
+  }
+
   /** 组装易变尾注入块（结构化错误 / high 骨架 / peek 结果 / 原生工具结果）。 */
   #buildInjections(issues: readonly StructuredIssue[], level: BudgetLevel): { blocks: Array<{ role: 'user'; content: string }>; highInjected: boolean } {
     const blocks: Array<{ role: 'user'; content: string }> = [];
@@ -6686,6 +6758,11 @@ export class SingleStreamDriver {
         if (obs === undefined || obs.info_gain !== 'full') continue;
         // 失败命令的 obs 也是 high，但失败走结构化错误块，这里跳过（避免双重注入）
         if (rec.status !== 'ok') continue;
+        // 0.5.4（P1）：delayed（写/改/追加/回滚）成功 → 零回执。必须在
+        // #reportedObservations / #noteFeedback 之前 return，三者同进同退。
+        // （写族当前 info_gain=handle，本循环本就到不了这里；这条守卫保证
+        //  契约不依赖 obs 分类的偶然取值——分类或被扩族改变时语义仍然成立。）
+        if (this.#silentDelayedSuccess(rec)) continue;
         if (obs.payload.kind !== 'skeleton') continue;
         // v0.4.3（P0-7①）：反馈分类（full=全量回灌 / handle=骨架或截断+句柄），整块字节计入
         let feedbackClass: 'full' | 'handle';
@@ -6832,6 +6909,10 @@ export class SingleStreamDriver {
     if (level === 'normal') {
       for (const rec of this.#commands.values()) {
         if (rec.status !== 'ok') continue;
+        // 0.5.4（P1）：delayed 成功不回执。本通道承载 tf-peek / tf-changes / tf-diff（blocking，
+        // 结果决定下一步，必须可见）与 tf-revert（delayed：回滚成功 = 动作已生效；
+        // 失败走结构化错误块，不在这里）。barrier-all 时本守卫不生效（= 0.5.3 语义）。
+        if (this.#silentDelayedSuccess(rec)) continue;
         if (rec.cmd.name === 'tf-peek') {
           if (this.#reportedPeeks.has(rec.cmd.id)) continue;
           this.#reportedPeeks.add(rec.cmd.id);
@@ -8368,6 +8449,10 @@ export interface LoopEntryConfig {
   changeReceipts?: boolean;
   /** 已投递 span 账本（默认 true；false = 无重复抑制——§12.4 回退） */
   spanLedger?: boolean;
+  /** 0.5.4（P1）：工具三态分流。'auto'（默认）按 kernel/tool-flow.ts 分流；
+   *  'barrier-all' = 全部按 barrier 处理（= 0.5.3 语义，逐字节等价的回退点）。
+   *  失败不受影响：delayed 失败照常以 [tf-stream:error] 注入下一请求。 */
+  toolFlow?: string;
   /** read 行锚索引（默认 true；false = 头部截断——§12.4 回退） */
   peekIndex?: boolean;
   /** 单次 read 返回上限（字符；缺省 32k，超出转索引） */
@@ -8908,6 +8993,12 @@ export default function apply(ctx: {
       : undefined,
     createDriver({ agentOptions, session, sessionId }) {
       const live = resolveEffective();
+      // 0.5.4（P1）：三态分流开关。未知取值归一 'auto' 并告警（不静默改语义）。
+      const toolFlowRaw = config.toolFlow ?? 'auto';
+      if (toolFlowRaw !== 'auto' && toolFlowRaw !== 'barrier-all') {
+        warning(`[stream-loop] toolFlow 未知值 "${toolFlowRaw}"，归一 auto（可用: auto|barrier-all）`);
+      }
+      const toolFlow: ToolFlowMode = toolFlowRaw === 'barrier-all' ? 'barrier-all' : 'auto';
       const cfg: StreamDriverConfig = {
         provider: agentOptions.provider || config.provider || defaultSelection.provider || '',
         model: agentOptions.model || config.model || defaultSelection.model || '',
@@ -8929,6 +9020,8 @@ export default function apply(ctx: {
         stateDigest: config.stateDigest,
         surfaceCompaction: config.surfaceCompaction,
         spanLedger: config.spanLedger,
+        // 0.5.4（P1）：工具三态分流（auto 默认 / barrier-all = 0.5.3 语义）
+        toolFlow,
         peekIndex: config.peekIndex,
         maxReadChars: config.maxReadChars,
         readFeedbackLimit: config.readFeedbackLimit,

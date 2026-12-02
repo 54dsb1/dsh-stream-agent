@@ -1157,7 +1157,11 @@ describe('J. 饥饿升格接线（08 号评测前修复的回归）', () => {
       // 场景选择按"首个命中"（mock-provider selectScenario）：升格块剧本必须排最前，
       // 否则请求 2 仍命中任务文本剧本（请求 2 的 prompt 同时含任务文本与升格块）。
       scenarios: loadScenarios('starvation-final.json', 'starvation-promote.json'),
-      config: { starvationThreshold: 1 },
+      // 0.5.4（P1）：本用例钉的是"内核 noteStep 的返回值必须接线进注入通路"这条回归。
+      // 它的升格对象是一条 **tf-write 回执**（delayed）——P1 的 auto 语义下这类升格被
+      // 主动丢弃（写成功零回执，见 test/v074-tool-flow.test.ts B4 的 auto/barrier-all 对照），
+      // 因此这里显式走回退开关 barrier-all（= 0.5.3 语义）保留原断言与覆盖面。
+      config: { starvationThreshold: 1, toolFlow: 'barrier-all' },
     });
     try {
       const reason = await harness.driver.runTurn();
@@ -1170,9 +1174,14 @@ describe('J. 饥饿升格接线（08 号评测前修复的回归）', () => {
       assert.ok(!req2.includes('[tf-stream:nudge]'), '有升格注入时不得走 nudge 兜底');
       // 升格的是 write 回执骨架（low → promoted），内容为句柄目录/骨架形态
       assert.ok(req2.includes('tf-peek'), '升格块应带 tf-peek 取回指引');
-      // 内核 noteStep 语义：每次越过阈值都计数（step1 升格=实际注入；step2（tf-final 步）再次升格
-      // 但被驱动器去重护栏拦下不再注入）→ 计数 2、实际注入块 1（M3 口径按 snapshot counters 为准）
-      assert.equal(snap.counters().injected, 2, '两次过阈值都计数（内核语义）');
+      // 0.5.4（P1 返修）：计数必须等于**实发块数**。step1 升格实际注入（1 块）；step2（tf-final 步）
+      // 再次过阈值但被 #reportedObservations 去重拦下——内核 noteStep 先计数，驱动器不挂块时
+      // 由 discardInjection() 回补，故这里必须是 1（旧口径记 2，与 wire 不一致）。
+      const promotedBlocks = harness.wireRequests
+        .map((r) => r.contentTexts.join('\n').split('key=starvation-promoted').length - 1)
+        .reduce((a, b) => a + b, 0);
+      assert.equal(promotedBlocks, 1, '前置条件：实发升格块只有 1 个');
+      assert.equal(snap.counters().injected, promotedBlocks, 'injected 必须等于实发块数（账本=wire）');
       assert.equal(snap.counters().produced, 1, '一次 write 产出');
     } finally {
       harness.cleanup();
@@ -1185,7 +1194,9 @@ describe('J. 饥饿升格接线（08 号评测前修复的回归）', () => {
     const harness = makeHarness({
       task: '请写一个文件然后停下（本流不带 tf-final）。',
       scenarios: loadScenarios('starvation-final.json', 'starvation-promote.json'),
-      config: { starvationThreshold: 1 },
+      // 0.5.4（P1）：与 J1 同款——升格对象是写回执（delayed），auto 下被主动丢弃；
+      // 这里钉 eval dump 的字段口径（requestCount=2 / 两次过阈值计数），走 barrier-all 保留原语义。
+      config: { starvationThreshold: 1, toolFlow: 'barrier-all' },
     });
     try {
       process.env.STREAM_LOOP_EVAL_DUMP = dumpPrefix;
@@ -1196,7 +1207,8 @@ describe('J. 饥饿升格接线（08 号评测前修复的回归）', () => {
         assert.equal(dumps.length, 1, 'turn 结束应落一个 snapshot dump');
         const dump = JSON.parse(readFileSync(join(dumpDir, dumps[0]), 'utf8'));
         assert.equal(dump.requestCount, 2);
-        assert.equal(dump.counters.injected, 2, '与 J1 同款内核计数语义');
+        // 0.5.4（P1 返修）：与 J1 同口径——计数 = 实发块数（本例 1），不是"过阈值次数"。
+        assert.equal(dump.counters.injected, 1, 'injected 必须等于实发块数（与 J1 同口径）');
         assert.ok(Array.isArray(dump.records) && dump.records.length > 0);
         assert.ok(Array.isArray(dump.stableHashes) && dump.stableHashes.length === 2);
       } finally {
