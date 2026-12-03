@@ -766,24 +766,78 @@ export function createCodeExecutor(
      *（`type .env` / `cat ~/.ssh/id_rsa` / `--env-file=.env` / `base64 .env`）——按空白与
      * 常见 shell 分隔符切词，逐个过 isSecretPath（只看 basename，与 tf-read 同一套）。
      * 命中返回该词元（用于错误文案与台账），否则 null。
+     *
+     * P8-r3（S2-2）：三种绕过形态补齐——
+     *  ① **不可审计入参**：数组 / 非字符串字段值 / 收集不到任何命令文本 → 直接 fail-closed
+     *    （`tools.pwsh(["type", ".env"])` 此前完全不收集文本，等于无闸）；
+     *  ② **引号拼接**：`type '.e''nv'` 切词时引号是分隔符，`.e` 与 `nv` 各自都不命中——
+     *    改为先去引号再归一（`type .env`）后重扫整串与每个词元的 basename；
+     *  ③ **`-EncodedCommand <b64>`**：base64 内容无法静态审计（可编码任意命令）→ 一律拒绝。
      */
-    const shellSecretPathOf = (args: unknown): string | null => {
-      if (isSecretOf === undefined) return null;
-      const texts: string[] = [];
-      if (typeof args === 'string') texts.push(args);
-      else if (args !== null && typeof args === 'object' && !Array.isArray(args)) {
-        const record = args as Record<string, unknown>;
-        for (const key of ['command', 'cmd', 'script', 'args', 'lines']) {
-          const value = record[key];
-          if (typeof value === 'string') texts.push(value);
+    const SHELL_TEXT_KEYS = ['command', 'cmd', 'script', 'args', 'lines', 'argv', 'commandLine', 'shellCommand'] as const;
+    /** PowerShell 允许 -EncodedCommand 的前缀缩写（-e / -enc / -encodedc…）；一律拒绝。 */
+    const isEncodedCommandToken = (token: string): boolean => {
+      const bare = token.replace(/^[-/]+/, '').toLowerCase();
+      return bare.length > 0 && 'encodedcommand'.startsWith(bare);
+    };
+    /**
+     * 收集 shell 绑定的全部命令文本（已去引号归一）。返回 { texts } 或 { reject }（不可审计）。
+     */
+    const shellTextsOf = (args: unknown): { texts: string[] } | { reject: string } => {
+      const out: string[] = [];
+      const pushValue = (value: unknown): boolean => {
+        if (typeof value === 'string') {
+          if (value !== '') out.push(value.replace(/['"`]/g, ''));
+          return true;
         }
-        const argv = record['argv'];
-        if (Array.isArray(argv)) for (const item of argv) if (typeof item === 'string') texts.push(item);
+        if (Array.isArray(value)) {
+          // 数组元素逐个判：全是字符串 = 可审计；含非字符串（嵌套数组/对象/数字）= 不可审计。
+          for (const item of value) {
+            if (typeof item !== 'string') return false;
+            if (item !== '') out.push(item.replace(/['"`]/g, ''));
+          }
+          return true;
+        }
+        return false;
+      };
+      if (typeof args === 'string') {
+        if (args !== '') out.push(args.replace(/['"`]/g, ''));
+        return { texts: out };
       }
-      for (const text of texts) {
-        for (const token of text.split(/[\s;|&<>()`"'=]+/)) {
+      if (Array.isArray(args)) {
+        // 顶层数组：无法判定是命令串还是 argv 混排 → 不可审计入参，fail-closed。
+        return { reject: '顶层数组入参' };
+      }
+      if (args === null || typeof args !== 'object') {
+        return { reject: `入参类型 ${args === null ? 'null' : typeof args}` };
+      }
+      const record = args as Record<string, unknown>;
+      let auditable = 0;
+      for (const key of SHELL_TEXT_KEYS) {
+        const value = record[key];
+        if (value === undefined) continue;
+        if (!pushValue(value)) return { reject: `字段 ${key} 的取值不可审计（${Array.isArray(value) ? '数组含非字符串' : typeof value}）` };
+        auditable += 1;
+      }
+      if (auditable === 0 || out.length === 0) {
+        // 有对象但收集不到命令文本：可能是把命令藏在未知键里 → 不可审计，fail-closed。
+        return { reject: '没有可审计的命令文本' };
+      }
+      return { texts: out };
+    };
+    const shellSecretPathOf = (args: unknown): { hit: string } | { reject: string } | null => {
+      if (isSecretOf === undefined) return null;
+      const collected = shellTextsOf(args);
+      if ('reject' in collected) return { reject: collected.reject };
+      for (const text of collected.texts) {
+        // ③ -EncodedCommand / -enc 一律拒绝（base64 无法静态审计）。
+        for (const token of text.split(/[\s;|&<>()`=]+/)) {
+          if (token !== '' && isEncodedCommandToken(token)) return { reject: `检测到 -EncodedCommand，无法静态审计：${token}` };
+        }
+        if (isSecretOf(text)) return { hit: text.slice(0, 120) };
+        for (const token of text.split(/[\s;|&<>()`=]+/)) {
           const trimmed = token.replace(/^[-/]+/, '').replace(/[,.]+$/, '');
-          if (trimmed !== '' && isSecretOf(trimmed)) return trimmed;
+          if (trimmed !== '' && isSecretOf(trimmed)) return { hit: trimmed };
         }
       }
       return null;
@@ -830,9 +884,15 @@ export function createCodeExecutor(
             + '如确需在程序内执行 shell，请在装配 config 显式设置 codeLoop.allowShell: true（命令串仍受密钥路径检测）；否则改道 tf-bash（模型亲声明）。'));
         }
         if (!loopSecretsAllowed) {
-          const hit = shellSecretPathOf(args);
-          if (hit !== null) {
-            return Promise.reject(rejectShell(name, hit, `code-loop-shell-disabled: 拒绝执行含疑似密钥路径的 shell 命令（命中 ${hit}；默认密钥保护，与 tf-read/tf-call 同一套 isSecretPath）。`
+          const scan = shellSecretPathOf(args);
+          if (scan !== null && 'reject' in scan) {
+            // P8-r3（S2-2①③）：不可审计入参 / -EncodedCommand 一律 fail-closed（允许 shell 也不放行）。
+            return Promise.reject(rejectShell(name, '', `code-loop-shell-disabled: 拒绝执行无法静态审计的 shell 调用（${scan.reject}）。`
+              + '只接受字符串命令或以字符串传递命令文本的对象（command / cmd / script / args / lines / argv）；'
+              + '-EncodedCommand/-enc 与数组顶层入参一律拒绝（base64 与混排 argv 无法预检密钥路径）。'));
+          }
+          if (scan !== null && 'hit' in scan) {
+            return Promise.reject(rejectShell(name, scan.hit, `code-loop-shell-disabled: 拒绝执行含疑似密钥路径的 shell 命令（命中 ${scan.hit}；默认密钥保护，与 tf-read/tf-call 同一套 isSecretPath）。`
               + '如确需读取，请在装配 config 显式设置 allowSensitivePaths: true；否则请改用不含密钥的副本或脱敏后的内容。'));
           }
         }

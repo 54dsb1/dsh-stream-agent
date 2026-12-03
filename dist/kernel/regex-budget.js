@@ -16,7 +16,12 @@
 //  - 源长度 ≤ 200（`REGEX_BUDGET.maxSourceLength`）——超限结构化失败，不编译；
 //  - 拒绝嵌套量词形态（`(x+)+` / `(x*)*` / `(x+)*` / `(?:…)+` / `x++` / `x{2,}*`）与
 //    超大重复 `{n}`（n ≥ 1000）——静态启发式，**不是**完备判定；
-//  - 输入按行长度 ≤ 2000 截断后再匹配（防单行超长时的组合爆炸）；
+//  - 跨行源（含 `\n` / `\r` / `(?s)`）一律结构化拒绝（`regex-multiline-unsupported`）：
+//    求值面是**逐行**的，跨行源在这里恒 0 命中——静默 miss 比拒绝更糟（S3-2 R3）；
+//  - 输入按行长度 ≤ 2000 截断后再匹配（防单行超长时的组合爆炸）；**截断哨兵只对
+//    "不约束行尾"的源成立**——源含行尾锚点（`$`/`\Z`/`\z`）时截断会让行中段冒充行尾，
+//    `ERROR\S*$` / `ERROR.$` / `ERROR[^ ]$` 都会误命中。此类源遇超长行**整行判不匹配**
+//    并记结构化原因（只记不杀，仍返回 hit=false——S3-1 R3，与 R2 `foo$` 口径一致）；
 //  - 单次评估总行数上限（默认 20000）——超限返回结构化错误（调用方按 op 失败处理），
 //    **不静默截断结果集**。
 //
@@ -48,10 +53,14 @@ export const REGEX_BUDGET = Object.freeze({
 
 /** 预算失败的结构化错误码（调用方原样进 op/命令错误，不静默）。 */
 export const REGEX_BUDGET_EXCEEDED = 'regex-budget-exceeded';
+/** S3-2（R3）：跨行正则源的结构化错误码（逐行求值面不支持跨行匹配）。 */
+export const REGEX_MULTILINE_UNSUPPORTED = 'regex-multiline-unsupported';
+
+                                                                                                
 
                                      
             
-                                     
+                        
                  
  
 
@@ -60,6 +69,9 @@ export class RegexLineBudget {
            maxLines        ;
   #used = 0;
   #exceeded                = null;
+  /** S3-1（R3）：超长行因源含行尾锚点被跳过（结构化原因，**不**杀整次求值）。 */
+  #overlongSkipped = 0;
+  #overlongReason                = null;
 
   constructor(maxLines         = REGEX_BUDGET.maxLinesPerEvaluation) {
     this.maxLines = maxLines;
@@ -85,6 +97,26 @@ export class RegexLineBudget {
     if (this.#exceeded === null) this.#exceeded = reason;
   }
 
+  /**
+   * S3-1（R3）：超长行因源含行尾锚点被跳过——**只记账，不杀整次求值**。
+   * 与 `reject` 的区别：`reject` = 整次求值作废（fail-closed 返回结构化错误），
+   * `noteOverlongSkip` = 该行按不匹配处理、其余行照常判定（结果与 R2 的 `foo$` 口径一致：
+   * 超长行永远不命中，但不会让整个 op 失败）。
+   */
+  noteOverlongSkip(reason        )       {
+    this.#overlongSkipped += 1;
+    if (this.#overlongReason === null) this.#overlongReason = reason;
+  }
+
+  get overlongSkipped()         {
+    return this.#overlongSkipped;
+  }
+
+  /** 首条超长跳过原因（调用方并入投影注记/台账；无跳过为 null）。 */
+  get overlongReason()                {
+    return this.#overlongReason;
+  }
+
   get used()         {
     return this.#used;
   }
@@ -99,6 +131,28 @@ export class RegexLineBudget {
 export function isAlternationQuantifiedSource(source        )          {
   // 组内允许嵌套一层括号与转义；组后紧跟量词（+ / * / {n,m}）。
   return /\((?:[^()\\]|\\.|\([^()]*\))*\|(?:[^()\\]|\\.|\([^()]*\))*\)\s*(?:[*+]|\{\d+(?:,\d*)?\})/.test(source);
+}
+
+/**
+ * S3-2（R3）：跨行源判定。求值面是逐行的（`testTextBudgeted` / `projectOutput` 都按行），
+ * 源里出现换行转义（`\n`/`\r`）或 dotall（`(?s)` / `(?s:…)`）时**恒 0 命中**——静默 miss
+ * 会让模型以为"没有匹配"而不是"这条正则不支持"。返回原因（null = 可用）。
+ */
+export function judgeRegexMultiline(source        )                {
+  if (/\\[nr]|[\r\n]|\(\?s[:)]/.test(source)) {
+    return 're: 源含跨行构造（\\n / \\r / (?s)）——本执行面按行求值，跨行匹配恒 0 命中，已结构化拒绝；请改用单行正则或先合行（aggregate/join）';
+  }
+  return null;
+}
+
+/**
+ * S3-1（R3）：源是否约束行尾（`$` / `\Z` / `\z`）。这类源遇到超长行时**不能**用
+ * "截断 + `\u0000` 哨兵"求值——截断把行中段变成了逻辑行尾，`ERROR\S*$` / `ERROR.$` /
+ * `ERROR[^ ]$` 会误命中（R2 的哨兵只救了字面量 + `$`）。此类源遇超长行整行判不匹配。
+ * 保守包含已转义的 `\$`（字面量美元符也按敏感处理，只增加跳过面、不制造命中）。
+ */
+export function isLineEndSensitiveSource(source        )          {
+  return /[$]|\\[zZ](?![\w])/.test(source);
 }
 
 /**
@@ -158,6 +212,11 @@ export function compileBudgetedRegex(
   budget                  = new RegexLineBudget(),
   limits                    = REGEX_BUDGET,
 )                                     {
+  // S3-2（R3）：跨行源在逐行求值面上恒 0 命中——结构化拒绝（不静默 miss）。
+  const multiline = judgeRegexMultiline(source);
+  if (multiline !== null) {
+    return { ok: false, code: REGEX_MULTILINE_UNSUPPORTED, reason: `${REGEX_MULTILINE_UNSUPPORTED}: ${multiline}` };
+  }
   const judged = judgeRegexSource(source, limits);
   if (judged !== null) {
     return { ok: false, code: REGEX_BUDGET_EXCEEDED, reason: `regex-budget-exceeded: ${judged}` };
@@ -170,6 +229,8 @@ export function compileBudgetedRegex(
   }
   // P8-r2：风险源（量化组含 alternation）→ 输入上限压到 maxRiskyLineLength，超限结构化拒绝。
   const risky = isAlternationQuantifiedSource(source);
+  // S3-1（R3）：行尾锚点源 → 超长行整行跳过（截断会使行中段冒充行尾，见头注）。
+  const endSensitive = isLineEndSensitiveSource(source);
   return {
     ok: true,
     test(line        )          {
@@ -179,6 +240,12 @@ export function compileBudgetedRegex(
           + '——歧义交替使回溯按输入长度指数增长（ReDoS），已结构化拒绝；请收窄正则或先缩短输入（select/head 投影后再匹配）');
         return false;
       }
+      if (endSensitive && line.length > limits.maxLineLength) {
+        // 只记不杀：该行按不匹配处理，其余行照常求值（调用方把原因并入注记/台账）。
+        budget.noteOverlongSkip(`单行输入 ${line.length} > ${limits.maxLineLength} 且源含行尾锚点（$ / \\Z）`
+          + '——截断会让行中段冒充行尾（误命中），本行已按不匹配处理；请先缩短输入（head/lines 投影）');
+        return false;
+      }
       return re.test(truncateRegexInput(line, limits));
     },
   };
@@ -186,15 +253,16 @@ export function compileBudgetedRegex(
 
 /**
  * 整段文本的受预算匹配（按行求值；`.test()` 语义 = 任一行命中）。
- * 多行正则（跨行匹配）不支持——按行是"输入行长度 ≤ 2000"这条预算的直接落点。
- * 超行数上限 → 结构化失败（调用方 fail-closed，不静默截断结果）。
+ * 多行正则（跨行匹配）不支持——**S3-2（R3）起改为结构化拒绝**（`regex-multiline-unsupported`），
+ * 不再静默 0 命中。超行数上限 → 结构化失败（调用方 fail-closed，不静默截断结果）。
+ * 超长行在源含行尾锚点时按不匹配处理（`overlongSkipped` 计数，见 compileBudgetedRegex）。
  */
 export function testTextBudgeted(
   text        ,
   source        ,
   flags = '',
   limits                    = REGEX_BUDGET,
-)                                                  {
+)                                                                                                     {
   const budget = new RegexLineBudget(limits.maxLinesPerEvaluation);
   const compiled = compileBudgetedRegex(source, flags, budget, limits);
   if (!compiled.ok) return compiled;
@@ -207,7 +275,11 @@ export function testTextBudgeted(
   if (budget.exceeded !== null) {
     return { ok: false, code: REGEX_BUDGET_EXCEEDED, reason: `regex-budget-exceeded: ${budget.exceeded}` };
   }
-  return { ok: true, hit: false };
+  const skipped = budget.overlongSkipped;
+  const reason = budget.overlongReason;
+  return skipped > 0
+    ? { ok: true, hit: false, overlongSkipped: skipped, ...(reason === null ? {} : { overlongReason: reason }) }
+    : { ok: true, hit: false };
 }
 
 /** 便捷：源级判定结果的文案（无问题返回 null）。 */

@@ -84,10 +84,15 @@ export function classifyTool(tool        )             {
   const t = tool.toLowerCase();
   if (t === 'tf-read' || t === 'read' || t === 'read_file' || t === 'cat' || t === 'read_image') return 'read';
   if (t === 'tf-write' || t === 'write' || t === 'write_file' || t === 'edit' || t === 'tf-edit' || t === 'apply_patch') return 'write';
+  // P8-r3（S3-8）：别名对称——写入族此前只认 write_file/read_file，`edit_file` /
+  // `append_file` / `delete_file` / `move_file` / `rename` / `copy_file` 全部落到 other，
+  // 结果被当成「低增益回执」或（更糟）在 tf-call 写族判定里漏掉（预取/缓存不失效）。
+  if (t === 'edit_file' || t === 'patch_file' || t === 'delete_file' || t === 'remove_file'
+    || t === 'move_file' || t === 'rename' || t === 'rename_file' || t === 'copy_file' || t === 'create_file') return 'write';
   if (t === 'tf-peek' || t === 'peek') return 'read';
   if (t === 'tf-bash' || t === 'bash' || t === 'shell') return 'bash';
   if (t === 'tf-code' || t === 'run_code') return 'code';
-  if (t === 'tf-append' || t === 'append') return 'append';
+  if (t === 'tf-append' || t === 'append' || t === 'append_file') return 'append';
   if (t === 'mkdir') return 'mkdir';
   if (t === 'tf-grep' || t === 'grep' || t === 'search' || t === 'grep_search') return 'grep';
   if (t === 'tf-glob' || t === 'glob' || t === 'list' || t === 'ls') return 'glob';
@@ -106,6 +111,10 @@ export function classifyTool(tool        )             {
   if (t === 'exit_plan_mode') return 'ask';
   if (t === 'test' || t === 'run_tests') return 'test';
   if (t === 'build' || t === 'compile') return 'build';
+  // P8-r3（S3-8）：保守兜底——名字里带写族动词的工具一律归 write（宁可当"低增益回执"、
+  // 并让预取/缓存失效，也不要把一个真实写入当成 other 只回执）。放在所有具体规则之后，
+  // 不改变任何已登记工具的分类。
+  if (/(^|[_\-. ])(write|edit|append|patch|delete|remove|move|rename|copy|truncate|replace)([_\-. ]|$)/.test(t)) return 'write';
   return 'other';
 }
 

@@ -555,6 +555,36 @@ decode），见 §5.3。
   20/21 红（S2-3a 单独为行为保持型，S2-3b ReDoS 断言红）。口径：S3-10 采用「未截断观测正文优先」+ 截断
   台账（不改注入面）；S2-5 同流写序以「继承序位 + barrier 落定前不派发」实现，跨流读不受影响。
 
+- 2026-12-04 **P8 审查第三轮·收口修复（fix-p8-r3，5 S2 + 9 S3 + 结构件 A；工作区未提交，HEAD 基准 744bc0a）**：
+  S2-1 写失败即从 `#streamWrites` 移除 + 在途判据改 pending/dispatched（失败写不再永久挡住同流读：
+  读照常派发、结果进下一请求）；S2-2 shell 绑定输入面补齐——去引号归一后整串+词元各扫一次、
+  顶层数组/字段数组含非字符串/收集不到文本 → 不可审计入参 fail-closed、`-EncodedCommand|-enc`
+  一律拒绝（四种绕过形态全拒，普通命令照放行）；S2-3 `#barrierSuccessSeq` 只在写计数变化 /
+  bash 非只读白名单（新增 `kernel/shell-readonly.ts`，误判只偏保守）/ 工作区磁盘摘要变化 / tf-code
+  时推进，`ls`/`git status` 不再作废 run 谓词缓存；S2-4 `projectOutput` 切行后剥行尾 `\r`
+  （CRLF 文件 `re:TODO$` 命中、投影正文无 `\r`）；S2-5 step digest 只对写族写 `written N chars`，
+  其余记实际正文长度（ledger `chars` 同步，读命令不再恒 0）。S3：行尾锚点源（`$`/`\Z`）遇超长行
+  整行不匹配 + `overlongSkipped` 结构化原因（`ERROR\S*$`/`ERROR.$`/`ERROR[^ ]$` 不再误命中）；
+  跨行 `re:` 源（`\n`/`\r`/`(?s)`）结构化拒绝 `regex-multiline-unsupported`；`#resultStoreBlocks`
+  正文按句柄缓存（字节上限 256KiB + 条目 512，超限摘正文/淘汰并落台账，装配期不再同步重读）；
+  任务边界清已完成命令的 `cmd.body`（指纹表 `#cmdFingerprints` 保住同 id 幂等判定）、records 滚动
+  上限 5000；`#record`/`#ledgerWrite` 单出口深脱敏（原地改，保住 request 记录 usage 回填）；
+  结构件 A：新增独立 `#compactionCount`（压缩/段边界**无条件**推进，不受 resultLifecycle 影响）+
+  台账 `cause=compaction` 补 `estimatedBefore/estimatedAfter/estimateRatio` + noteLog 拆 `capture`
+  （常开）/`section`（协议段+重放，显式 false 可关，默认 true = 语义不变，auto 接入点见
+  `#noteSectionOn`）；`classifyTool` 补 edit_file/append_file/delete_file/move_file/rename/copy_file
+  等别名 + 写动词兜底，`tf-code` 默认桥接通道（codeLoop 关、tools.write 在）写后同样整表失效；
+  删重复注释；内容状态块加 4MB 总读取预算（`skipped-byte-budget` 台账）。文档：`docs/protocol.md`
+  tf-code 行按实际改（写族默认禁入 / shell 默认 fail-closed / K5 配额已废），README 增行为变更说明。
+  测试 +21（test/v091-p8r3-fixes.test.ts）：全量 998 tests / 997 pass / 0 fail / 1 skip；check 7/7；
+  gate --offline 3/3；build 49 files 后 dist 同步。对照组（HEAD=744bc0a 临时 worktree，同文件 +
+  `isReadonlyShellCommand` 旧行为桩）：18/21 红，3 绿为"不回归/正向放行"断言（S2-2e 普通命令放行、
+  S3-1b 无锚点源仍截断、A3 默认 noteLog 语义不变）。口径：noteLog 的 `section` 默认 true（"默认
+  false"= auto 门未接入，本轮若要 false 会改默认语义并使 v089 S2-1a 红）；`capture` 仍受
+  `noteLog.enabled=false` 总开关约束（v088 A6 回退语义）；S3-3/S3-4 为行为保持型（内存上限黑盒不可
+  观测，代码 + 台账面着色）；S3-8 的"默认桥接通道写后失效"以代码级条件覆盖（预取缓存被清无可观测
+  差异时的黑盒断言留待真机）。
+
 ### 5.2 范围修订记录
 
 - 2026-12-02 **P2 修订**：原计划"delayed 不阻塞下一请求构造"被删除。理由：下一请求必须知道写是否失败

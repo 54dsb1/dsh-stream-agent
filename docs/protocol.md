@@ -21,7 +21,7 @@
 | `tf-bash` | `command`、`description` | 执行命令（Windows 宿主映射到 `pwsh`） | 失败注入，成功只记 ledger |
 | `tf-peek` | `handle`、`from`/`to` | 从句柄取回行段 | 按需注入 |
 | `tf-final` | `id`、`summary` | 声明任务完成 | 触发收束判定；同 id 携带新 summary = 覆盖最终答案（last-wins）；**有未验证验收项时判过早（F5）** |
-| `tf-code` | `description`，可选 `timeout`（毫秒）；body = async TS 函数体（可擦除语法） | 程序化工具调用（PTC 桥接）：绑定 `tools.write/read/pwsh` 走宿主管线。**0.3.0 K1：默认关闭**（协议段 0 字符），显式 `enableCode: true` 或 `power` 模式才启用 | 成功：上限内值完整注入（F3，缺省 4000 字符），超限骨架+句柄；失败：结构化 `[kind retry 结论]`（K3 八类 + quota-exceeded）；运行受 K5 配额（64 子调用/256KiB/300s）与 K2 沙箱记账（mode/denied/enforcement，`partial` 显式可见）约束 |
+| `tf-code` | `description`，可选 `timeout`（毫秒）；body = async TS 函数体（可擦除语法） | 程序化工具调用（PTC 桥接）：绑定 `tools.read`（＋只读宿主工具面）与**受限写族**。0.5.4 起实际口径：①写族默认禁入（`tools.write/edit/append/apply_patch` 需 `codeLoop.allowWrite: true`）；②**shell 绑定（pwsh/bash/terminal…）默认 fail-closed**（`code-loop-shell-disabled`／台账 `code-loop-secret-shell`），需 `codeLoop.allowShell: true` 显式开启，开启后命令串仍按词元过 isSecretPath；③`-EncodedCommand/-enc`、数组顶层入参等不可审计形态一律拒绝。**0.3.0 K1：默认关闭**（协议段 0 字符），显式 `enableCode: true` 才启用；内环（codeLoop）另需 `codeLoop.enabled: true` | 成功：上限内值完整注入（F3，缺省 4000 字符；内环开启时只回 head 截断投影），超限骨架+句柄；失败：结构化 `[kind retry 结论]`（K3 八类 + quota-exceeded）。**K5 配额已废**：`DEFAULT_CODE_QUOTA` 三项均为 0 = 不限制（子调用数/输出字节/墙钟由用户 `limits.codeMax*` 显式恢复）；沙箱记账（mode/denied/enforcement，`partial` 显式可见）不变 |
 | `tf-call`（0.4.0 G2） | `name`（本会话工具面内的宿主工具名）；body = JSON 参数对象 | 透传 `ctx.tools.execute`（同一 guard/sandbox 管线）；结果按宿主工具分族（web/skill/agent/ask/job → high 候选，office/goal/todo → 回执）；unknown-tool 注入带前缀匹配建议（不回灌全表）；bad-json-arguments 结构化失败；`toolSurface: off` 或无宿主面时协议段 0 字符（回退点） |
 | `tf-ask`（0.4.0 §6.4） | `q` 必填；`header`/`options`（逗号分隔标签）可选 | 映射宿主 ask_user_question；用户回答完整注入；`id` 作为问题 id 回显 |
 | `tf-skill`（0.4.0 §6.4） | `name`（技能名） | 映射宿主 skill；技能说明完整注入（会话级行为变更） |
@@ -41,7 +41,7 @@ tf-call 是通用调用通道（G2：命令表净增 1，上限 14）：对等�
 | **`tf-final` last-wins** | final 无副作用，同 id 携带新 summary 视为更新答案 | 模型从不换 id 却想改答案 |
 | **过早 final 检测** | final 带未满足依赖或未完成命令时，注入引导让模型重发 | 提前收工 |
 | **错误取因** | 逐层解包 `ToolBatchExecutionError.cause` | 失败 detail 不可定位 |
-| **tf-code 隔离执行（0.2.0；0.3.0 收口）** | 程序体闭合即派发到宿主 PTC runtime（resolve→run）；返回值无损 JSON 句柄化，中间结果不进上下文；绑定失败对齐 ToolCallError 语义。0.3.0：回合 signal 直通（K4）、cwd 透传与沙箱事实逐次记账（K2）、八类失败 kind + 可重试结论（K3）、三项配额硬限制（K5）、默认关闭显式开启（K1） | 重型数据加工只回结论不回过程；取消/超限/沙箱拒绝都有具名失败与账本记录 |
+| **tf-code 隔离执行（0.2.0；0.3.0 收口；0.5.4 收紧）** | 程序体闭合即派发到宿主 PTC runtime（resolve→run）；返回值无损 JSON 句柄化，中间结果不进上下文；绑定失败对齐 ToolCallError 语义。0.3.0：回合 signal 直通（K4）、cwd 透传与沙箱事实逐次记账（K2）、八类失败 kind + 可重试结论（K3）、默认关闭显式开启（K1）。**0.5.4 行为变更**：写族默认禁入（`codeLoop.allowWrite` 才放行）、shell 绑定默认 fail-closed（`codeLoop.allowShell` 才放行，且仍需通过密钥路径检测）、K5 三项配额默认 0 = 不限制（旧 64 子调用/256KiB/300s 已废） | 重型数据加工只回结论不回过程；取消/超限/沙箱拒绝都有具名失败与账本记录 |
 | **自写回验（O7）** | `tf-read` 命中本任务 `tf-write` 已写过的路径（分隔符规范化后比对）：0.5.2 起默认回灌全文（`selfReadFeedback: 'full'`，对齐上游 `max_content_chars=0`）；`selfReadFeedback: 'receipt'` 为 0.4.x 回退点，命中时注入 `[tf-stream:receipt]`（行数 + sha256） | 写批任务"写 → 读回验"循环：默认让模型看见自己写的原文，需省 token 时切回回执 |
 | **code 结果可见性（F3，0.3.0）** | 仅 tf-code 显式开启时：首成功/变化值 ≤4000 字符完整注入（省一次 tf-peek 往返），超限骨架 + 句柄 | 值可见 ≥95% 而 peek ≤10%；不恢复全量回灌 |
 | **原生通道上限（F4，0.3.0）** | 仅声明 `nativeToolSchemas` 时：原生 tool_call 结果单块 >6000 字符 → 骨架 + 句柄（obs 登记，可 tf-peek） | 原生通道不成为全量回灌后门 |

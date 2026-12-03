@@ -109,6 +109,10 @@ cacheWrite；前缀不单调在发送前**接受为缓存重置点**继续对话
 **安全**：默认密钥保护拒读 `.env` / `*.pem` / `*.key` 等 15 类敏感文件（结构化失败 `[secret]`），
 模型可见输出在登记前脱敏（密钥类赋值 → `[REDACTED]`）；变更类命令写前落意图（fsync），
 强杀三时点语义明确，resume 发现"有意图无回执" → 回合 `blocked`，人工 `intents --ack` 闭合。
+**行为变更（0.5.4）**：`tf-code` 的 shell 绑定（`tools.pwsh` / `tools.bash` 等）默认 **fail-closed**
+（命令串无法按文件路径预检密钥，等于密钥闸旁路；结构化失败 `code-loop-shell-disabled`）——
+需要在装配 config 显式设置 `codeLoop.allowShell: true` 才放行（放行后命令串仍按词元过密钥路径检测
+且拒绝 `-EncodedCommand`）；写族绑定同样默认禁入，需 `codeLoop.allowWrite: true`。
 
 ---
 

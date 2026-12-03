@@ -366,7 +366,10 @@ export function applyAggregate(lines: readonly string[], aggregate: string): { t
  */
 export function projectOutput(text: string, spec: ProjectionSpec, defaultHead: number): ProjectionResult | { error: string } {
   const body = text.endsWith('\n') ? text.slice(0, -1) : text;
-  let lines = body === '' ? [] : body.split('\n');
+  // S2-4（R3）：按 `\n` 切行后**剥掉行尾 `\r`**（与 kernel/state.ts 的 splitLines 同口径）。
+  // 此前只剥末尾 `\n`：Windows 文件（CRLF）每行都带 `\r`，`re:TODO$` 恒 0 命中、
+  // 投影正文里也残留 `\r`——win32 与 linux 行为不一致。
+  let lines = body === '' ? [] : body.split('\n').map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
   if (spec.lines !== undefined) {
     const m = /^(\d+)\s*-\s*(\d+)$/.exec(spec.lines);
     if (m !== null) {
@@ -400,6 +403,10 @@ export function projectOutput(text: string, spec: ProjectionSpec, defaultHead: n
   if (selectBudget !== null && selectBudget.exceeded !== null) {
     return { error: `regex-budget-exceeded: select ${selectBudget.exceeded}（按结构化失败处理，不静默截断结果）` };
   }
+  // S3-1（R3）：超长行 + 行尾锚点源 → 该行按不匹配处理并给出原因（不静默）。
+  const overlongNote = selectBudget !== null && selectBudget.overlongSkipped > 0
+    ? `\n（注：另有 ${selectBudget.overlongSkipped} 行超长未参与正则判定——${selectBudget.overlongReason ?? '行尾锚点在截断输入上不可判定'}）`
+    : '';
   const matched = lines.length;
   if (spec.count === true) return { text: String(matched), matched };
   const headN = spec.head !== undefined && spec.head > 0 ? spec.head : (Number.isInteger(defaultHead) && defaultHead > 0 ? defaultHead : TOOL_BATCH_DEFAULTS.defaultHead);
@@ -410,7 +417,7 @@ export function projectOutput(text: string, spec: ProjectionSpec, defaultHead: n
     if ('error' in agg) return agg;
     return { text: agg.text, matched };
   }
-  return { text: lines.join('\n'), matched };
+  return { text: `${lines.join('\n')}${overlongNote}`, matched };
 }
 
 // ---------------------------------------------------------------------------
