@@ -18,7 +18,7 @@
 | 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（类型锚点 / 运行时实测 rc.3） |
 | 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |
 | 测试 | 637 用例 / 636 通过 / 0 失败 / 1 预置跳过（零 API） |
-| 构建 | `dist/` 38 个文件（提交入库，patch 直接引用 `../dist/`） |
+| 构建 | `dist/` 49 个文件（提交入库，patch 直接引用 `../dist/`） |
 | 许可 | Apache-2.0（第三方归属见 [NOTICE](./NOTICE)） |
 
 ---
@@ -226,7 +226,7 @@ dsh-stream-agent protocol --level minimal --no-plan    # 预览瘦身
 
 ```bash
 npm test          # 637 用例 / 636 通过 / 1 预置跳过（零 API；node --test 原生 TS 类型擦除）
-npm run build     # dist/ 38 个文件 + 全量 smoke import
+npm run build     # dist/ 49 个文件 + 全量 smoke import
 npm run check     # 装配与文档一致性 7 项（entry 集 / inject / 装载顺序 / README 命令表 /
                   #   命令表 ≤17 上限 / preset ↔ 矩阵一致 / NOTICE 两栏制）
 npm run gate -- --offline   # 发布门禁离线三项（G1–G3）；真机项如实标待复测

@@ -112,7 +112,9 @@ const sha16 = (text: string): string => createHash('sha256').update(text, 'utf8'
 
 describe('H2-⑥ 内容寻址会话状态面', () => {
   it('A1. expect_sha 匹配 → 一行回执零正文（对照副本：正文全文回灌）；账本按 handle 计', async () => {
-    const files = { 'app.txt': 'line one\nline two\nline three' };
+    // 0.5.4 调整批次：expect_sha 仅对 ≥2KB 内容生效（小文件被门控忽略）——本用例考匹配
+    // 机制，正文垫到门控线以上（门控行为见 test/v092-adjust-batch.test.ts）。
+    const files = { 'app.txt': `line one\nline two\nline three\n${'padding padding padding\n'.repeat(100)}` };
     const h = makeHarness({
       task: '内容寻址演练',
       streams: [
@@ -138,7 +140,8 @@ describe('H2-⑥ 内容寻址会话状态面', () => {
   });
 
   it('A2. expect_sha 失配 → 照常执行（正文照给，失配 = 全文）', async () => {
-    const files = { 'app.txt': 'line one\nline two' };
+    // 0.5.4 调整批次：正文垫到 ≥2KB 门控线以上——本用例考失配路径（小文件会被门控直接跳过）。
+    const files = { 'app.txt': `line one\nline two\n${'padding padding padding\n'.repeat(100)}` };
     const wrongSha = '0000000000000000';
     const h = makeHarness({
       task: '内容寻址失配演练',
@@ -214,6 +217,8 @@ describe('H2-⑥(c) 压缩边界内容状态块 + H2-⑨ 笔记折叠', () => {
   ];
   const COMPACT: Partial<StreamDriverConfig> = {
     maxInputTokens: 7_200,
+    // 0.5.4 调整批次：显式沿用旧水位（0.7/0.56）——本组断言的是压缩边界重放口径，不是默认区间。
+    compaction: { highWater: 0.7, lowWater: 0.56 },
     compactAggressiveness: 'balanced',
     keepRecent: 3,
     maxSummaryChars: 4_000,
@@ -228,7 +233,7 @@ describe('H2-⑥(c) 压缩边界内容状态块 + H2-⑨ 笔记折叠', () => {
       task: '状态块演练：连续读三个大文件，收尾。',
       streams: STREAMS,
       files: FILES,
-      config: COMPACT,
+      config: { ...COMPACT, noteLog: true },
     });
     try {
       const reason = await h.driver.runTurn();
@@ -331,6 +336,8 @@ describe('H2-⑧ clear_at_least 摊销', () => {
   ];
   const COMPACT: Partial<StreamDriverConfig> = {
     maxInputTokens: 7_200,
+    // 0.5.4 调整批次：显式沿用旧水位（0.7/0.56）——本组断言的是压缩边界重放口径，不是默认区间。
+    compaction: { highWater: 0.7, lowWater: 0.56 },
     compactAggressiveness: 'balanced',
     keepRecent: 3,
     maxSummaryChars: 4_000,

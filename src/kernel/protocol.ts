@@ -331,7 +331,10 @@ const FULL_FLOW = `## 批处理与边界（关键）
   line.matches(re:...) 三种原子的 && / || 组合，无循环无赋值，非法写法直接被拒绝）与
   aggregate（聚合输出：count / csv / json / join:分隔符——把命中行组织成聚合结果而非逐行
   列表，如 <tf-read path="a.log" where="line.matches(re:ERROR|WARN)" aggregate="csv"/>）；
-  投影次序固定 lines → where → select → head → aggregate。`;
+  投影次序固定 lines → where → select → head → aggregate。
+  ≤3 个操作直接用裸命令同批声明（更短）；≥4 个再用 tf-batch。
+  barrier 的可选分支预写（expect 命中后由 harness 代跑短命令）：分支体 ≤500 字符，适合短动作；大段写文件请直接声明。
+  expect_sha（tf-read / tf-peek 的属性）仅对 ≥2KB 内容有效：小文件直接读更省（不划算的核对会被忽略并记台账）。`;
 
 /** lean 档的 flow 段：六条要点一条不落，只压掉换行与重复措辞（lean 章程：关键语义不减）。 */
 const LEAN_FLOW = `## 批处理与边界（关键）
@@ -343,7 +346,8 @@ const LEAN_FLOW = `## 批处理与边界（关键）
 - 正例：同时读 a.ts / b.ts / c.ts，或同时写 3 个互不依赖的文件 → 一次声明。
 - 大批独立读取用 tf-batch（读类可同批声明的批量形态）：N 个只读操作合成 1 次调用，只回投影结果（select 命中行 / head 前 N 行 / lines 行段 / count 计数；forEach 一个声明覆盖一批文件）；写类与需单独声明的命令不得进批。
   单条读命令（tf-read / tf-peek）也支持投影属性 select（字面或 re: 正则）/ head / count（与 tf-batch 同一算子同一固定次序）：只取声明的形状，不整文件回灌。
-  投影另支持 where（单行纯表达式过滤：仅 line.contains / line.startsWith / line.matches(re:...) 三种原子与 && / || 组合，无循环无赋值，非法即被拒）与 aggregate（count / csv / json / join:分隔符——聚合输出而非逐行列表）；次序固定 lines → where → select → head → aggregate。`;
+  投影另支持 where（单行纯表达式过滤：仅 line.contains / line.startsWith / line.matches(re:...) 三种原子与 && / || 组合，无循环无赋值，非法即被拒）与 aggregate（count / csv / json / join:分隔符——聚合输出而非逐行列表）；次序固定 lines → where → select → head → aggregate。
+  ≤3 个操作用裸命令同批声明更短；≥4 个再用 tf-batch。barrier 的可选分支预写只适合短动作：分支体 ≤500 字符，大段写文件请直接声明。expect_sha（tf-read / tf-peek）仅对 ≥2KB 内容有效，小文件直接读更省。`;
 
 /**
  * notes 段（0.5.4-P8 批次二 / H2-⑨ Folio L1 顺带笔记）：默认**不进任何档位**

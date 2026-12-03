@@ -127,10 +127,13 @@ import {
 import type { CompactAggressiveness } from '../kernel/compaction.ts';
 import {
   checkTaskBudgetFloor,
+  compactionArmed,
+  normalizeCompactionWatermarks,
   observeBudget,
   shouldCompact,
   shouldStopForSteps,
 } from '../kernel/governor.ts';
+import type { CompactionWatermarks } from '../kernel/governor.ts';
 import {
   CHANNELS,
   TIERS,
@@ -436,8 +439,16 @@ export interface StreamDriverConfig {
    *  记录 handle，计划性换基）。0 = 不压缩（仅观测）。缺省 = 档位值（light 12k / standard
    *  20k / deep 48k）。 */
   maxInputTokens?: number;
-  /** 0.5.0：压缩强度（档位值 aggressive/balanced/conservative）——决定触发压缩的填充率。 */
+  /** 0.5.0：压缩强度（档位值 aggressive/balanced/conservative）——决定触发压缩的填充率。
+   *  0.5.4 调整批次：配了 `compaction` 时触发/目标改由压缩区间决定，本项只影响摘要强度。 */
   compactAggressiveness?: CompactAggressiveness;
+  /** 0.5.4 调整批次：压缩区间（用户可配）。输入估算 ≥ highWater × maxInputTokens 才压缩，
+   *  压缩目标 = ≤ lowWater × maxInputTokens。默认 { highWater: 0.75, lowWater: 0.25 }
+   *  （0.25 参考 flash-presets 惯例，作默认下限）。须 0 < low < high ≤ 1；
+   *  非法（low ≥ high / > 1 / 非数）回默认 + 告警。迟滞：压到 ≤lowWater（达成目标）或
+   *  涨回 ≥highWater（攒够一段新内容）前不二次压缩；压缩无进展（估算未下降）**连续 ≥ 2 次**
+   *  → 记 `compaction-no-progress` 台账并停止本任务后续压缩尝试。 */
+  compaction?: { highWater?: number; lowWater?: number };
   /** 0.5.0（§7.6）：压缩保留最近条数（档位值 12/30/60）。 */
   keepRecent?: number;
   /** 0.5.0（§7.6）：摘要总长上限（字符；档位值 8k/16k/32k）。 */
@@ -725,11 +736,15 @@ export interface StreamDriverConfig {
    *  [note: ...] 说明、parser 捕获正文尾部的笔记行（不进命令流）入会话级 L2 清单、
    *  压缩折叠时把最近 keepRecent（默认 8）条以紧凑块保留进 durable 区；
    *  false = 协议段不追加、不捕获（逐字节现状，回退点）。
-   *  P8-r3（结构件 A）：单布尔拆成两轴（为 L1 auto 铺路，本轮默认值不变）——
-   *   · `capture`（默认 true）：捕获笔记（台账 + 清单）；`enabled:false` 仍是总开关；
-   *   · `section`（默认 true）：协议段 + durable 重放；显式 false = 只捕获、不上协议/重放
-   *    （auto 形态＝"首次压缩后才开 section"，接入点见 `#noteSectionOn`，本轮不启用）。 */
-  noteLog?: { enabled?: boolean; capture?: boolean; section?: boolean; keepRecent?: number };
+   *  P8-r3（结构件 A）：单布尔拆成两轴（为 L1 auto 铺路）——
+   *   · `capture`：捕获笔记（台账 + 清单）；`enabled:false` 仍是总开关；
+   *   · `section`：协议段 + durable 重放。
+   *  0.5.4 调整批次：`noteLog` 支持 `'auto' | true | false`（**默认 'auto'**）——
+   *   `auto` = 本会话 `#compactionCount === 0`（尚未发生任何压缩）时 section 关、capture 关
+   *   （协议不追加 notes 段、无任何捕获/台账，短任务零税）；首次压缩边界后（下一请求起）
+   *   两轴自动开。显式 true/false 保持既有语义（true = 首次请求即有段 + 捕获）。
+   *   对象形态可按轴覆盖：`{ enabled?, capture?: boolean | 'auto', section?: boolean | 'auto', keepRecent? }`。 */
+  noteLog?: 'auto' | boolean | { enabled?: boolean; capture?: boolean | 'auto'; section?: boolean | 'auto'; keepRecent?: number };
 }
 
 export interface DriverPorts {
@@ -1130,6 +1145,13 @@ const DEFAULT_NOTE_LOG_KEEP_RECENT = 8;
 const NOTE_LOG_MAX = 200;
 // 0.5.4-P8 批次二（H2-⑩）：分支体命令数硬上限（主控口径；超限整支拒绝，不部分执行）。
 const BRANCH_MAX_COMMANDS = 4;
+// 0.5.4 调整批次：分支体字符上限（用户 2026-12-03 裁决；> 500 → 结构化拒绝 branch-body-too-large，
+// 零执行。分支体只适合短动作——大段写文件请直接声明，写正文留在主线里可审计）。
+const BRANCH_MAX_BODY_CHARS = 500;
+// 0.5.4 调整批次：expect_sha 大小门控（用户 2026-12-03 裁决）——目标内容 < 2048 字节时
+// expect_sha 被忽略（按普通读取全文返回 + 记台账）；小文件走"一行回执"省不下几个字节，
+// 反而多一次哈希/台账面。≥ 2048 维持现行为（匹配 → 一行回执零正文）。
+const EXPECT_SHA_MIN_BYTES = 2048;
 // 0.5.4-P8 批次二（H2-⑥）：expect_sha / 状态块的磁盘哈希读取上限（字节）——超大文件跳过
 // 摘要（返回 null，不编造哈希；口径与下方事实读取面一致）。
 const EXPECT_SHA_READ_CAP = 8 * 1024 * 1024;
@@ -1552,6 +1574,8 @@ export class SingleStreamDriver {
     maxInputTokens: number;
     /** 0.5.0：压缩强度（档位值） */
     compactAggressiveness: CompactAggressiveness;
+    /** 0.5.4 调整批次：压缩区间（归一后；高水位触发 / 低水位停） */
+    compaction: CompactionWatermarks;
     /** 0.5.0：压缩保留最近条数（档位值） */
     keepRecent: number;
     /** 0.5.0：摘要总长上限（字符，档位值） */
@@ -1602,9 +1626,10 @@ export class SingleStreamDriver {
     toolIndexing: ToolIndexOptions;
     /** 0.5.4-P8 批次二（H2-⑩）：barrier 分支预写·形态 B（默认 disabled；实验特性 opt-in） */
     branchPrewrite: { enabled: boolean };
-    /** 0.5.4-P8 批次二（H2-⑨）：Folio L1 顺带笔记（默认开；false = 协议不追加/不捕获）
-     *  P8-r3：capture（捕获）/ section（协议段 + 重放）两轴，见 StreamDriverConfig.noteLog。 */
-    noteLog: { enabled: boolean; capture: boolean; section: boolean; keepRecent: number };
+    /** 0.5.4-P8 批次二（H2-⑨）：Folio L1 顺带笔记（默认 'auto'；false = 协议不追加/不捕获）
+     *  P8-r3：capture（捕获）/ section（协议段 + 重放）两轴，见 StreamDriverConfig.noteLog。
+     *  0.5.4 调整批次：两轴缺省 'auto'（首次压缩后才开——短任务零税）。 */
+    noteLog: { enabled: boolean; capture: boolean | 'auto'; section: boolean | 'auto'; keepRecent: number };
     /** 0.5.0：read 行锚索引（默认 true；false = 头部截断——回退点） */
     peekIndex: boolean;
     /** 0.5.0：单次 read 返回上限（字符；超出转索引） */
@@ -1941,6 +1966,17 @@ export class SingleStreamDriver {
   /** P8-r3（结构件 A）：压缩边界**无条件**推进的次数（不受 resultLifecycle 开关影响；
    *  resultLifecycle 的 #compactionSeq 仍是它自己的龄期时钟）。L1 auto 的判据来源。 */
   #compactionCount = 0;
+  /** 0.5.4 调整批次：迟滞武装位——false = 上次压缩未把估算压回低水位，同一迟滞带内不再
+   *  二次压缩（防每请求 rebase、缓存反复重置）；估算回落到 ≤lowWater 时重新武装。 */
+  #compactionArmed = true;
+  /** 0.5.4 调整批次：连续"压缩无进展"（压缩后估算未下降）计数——**连续 ≥ 2 次**才停止本任务
+   *  后续压缩尝试（任务边界重置）。容错一次边际性 rebase（摘要+换基开销 ≈ 被丢块体积的临界
+   *  情形：ratio≈1.02 属噪声级），同时拦住"每次 rebase 都买不到任何缩小"的真病态（防每请求
+   *  rebase、缓存反复重置）。 */
+  #compactionNoProgressStreak = 0;
+  /** 0.5.4 调整批次：`compaction-no-progress`（droppable=0）台账本任务只落一次——
+   *  否则每请求刷一条同样的台账（事实不变，只是噪声）。 */
+  #compactionNoProgressLogged = false;
   /** P8-r3（S3-3）：#resultStoreBlocks 里已缓存的块正文总字节（上限见常量）。 */
   #resultStoreBlockBytes = 0;
   /** P8-r3（S3-4）：命令指纹表（id → 指纹）——任务边界清空 cmd.body 后仍能判定"同 id 同内容"。 */
@@ -2267,25 +2303,45 @@ export class SingleStreamDriver {
     }
     // 0.5.4-P8 批次二（H2-⑩）：分支预写配置归一（默认 disabled——实验特性必须显式 opt-in）。
     const branchPrewriteOptions: { enabled: boolean } = { enabled: config.branchPrewrite?.enabled === true };
-    // 0.5.4-P8 批次二（H2-⑨）：顺带笔记配置归一（默认开；enabled:false = 协议不追加/不捕获；
-    // keepRecent 默认 8 = 压缩折叠时保留进 durable 区的最近笔记条数）。
-    const noteLogKeepRecentRaw = config.noteLog?.keepRecent;
-    const noteLogOptions: { enabled: boolean; capture: boolean; section: boolean; keepRecent: number } = {
-      enabled: config.noteLog?.enabled !== false,
-      // P8-r3（结构件 A）：捕获常开、协议段/重放可独立关断（显式 false 才关；默认 = 现状）。
-      capture: config.noteLog?.capture !== false,
-      section: config.noteLog?.section !== false,
+    // 0.5.4-P8 批次二（H2-⑨）：顺带笔记配置归一（0.5.4 调整批次：默认 'auto'——
+    // 首次压缩前 section/capture 全关（协议不追加 notes 段、零捕获台账），首次压缩后自动开；
+    // 显式 true/false 保持既有语义；keepRecent 默认 8 = 压缩折叠时保留进 durable 区的条数）。
+    const noteLogRaw: unknown = config.noteLog;
+    const noteLogScalar: unknown = typeof noteLogRaw === 'boolean' || noteLogRaw === 'auto' ? noteLogRaw : undefined;
+    const noteLogObj = noteLogRaw !== null && typeof noteLogRaw === 'object' && !Array.isArray(noteLogRaw)
+      ? noteLogRaw as Record<string, unknown>
+      : undefined;
+    if (noteLogRaw !== undefined && noteLogScalar === undefined && noteLogObj === undefined) {
+      (ports.onWarning ?? (() => {}))(`[stream-loop] noteLog 必须是 'auto' | true | false | 对象，实际 ${String(noteLogRaw)}；已按默认 'auto' 处理`);
+    }
+    const noteAxis = (raw: unknown): boolean | 'auto' => {
+      if (raw === undefined) return noteLogScalar === true ? true : noteLogScalar === false ? false : 'auto';
+      if (raw === 'auto' || typeof raw === 'boolean') return raw;
+      (ports.onWarning ?? (() => {}))(`[stream-loop] noteLog 轴取值必须是 'auto' | true | false，实际 ${String(raw)}；已按 'auto' 处理`);
+      return 'auto';
+    };
+    const noteLogKeepRecentRaw = noteLogObj?.['keepRecent'];
+    const noteLogEnabled = noteLogScalar === false ? false : noteLogObj?.['enabled'] !== false;
+    const noteLogOptions: { enabled: boolean; capture: boolean | 'auto'; section: boolean | 'auto'; keepRecent: number } = {
+      enabled: noteLogEnabled,
+      // 0.5.4 调整批次：两轴缺省 'auto'（首次压缩后才开）。标量 true/false 同时定两轴，
+      // 对象形态可按轴覆盖（显式布尔 = 既有语义：true 首次请求即开）。
+      capture: noteAxis(noteLogObj?.['capture']),
+      section: noteAxis(noteLogObj?.['section']),
       keepRecent: typeof noteLogKeepRecentRaw === 'number' && Number.isInteger(noteLogKeepRecentRaw) && noteLogKeepRecentRaw >= 1
         ? noteLogKeepRecentRaw
         : DEFAULT_NOTE_LOG_KEEP_RECENT,
     };
-    if (config.noteLog !== undefined && config.noteLog.keepRecent !== noteLogKeepRecentRaw) {
-      // keepRecent 非法（含 undefined 缺省）：静默回落默认值属于"静默改语义"——这里只在
-      // 显式给了非法值时告警一次。
-      if (noteLogKeepRecentRaw !== undefined
-        && !(typeof noteLogKeepRecentRaw === 'number' && Number.isInteger(noteLogKeepRecentRaw) && noteLogKeepRecentRaw >= 1)) {
-        (ports.onWarning ?? (() => {}))(`[stream-loop] noteLog.keepRecent 必须是 ≥ 1 的整数，实际 ${String(noteLogKeepRecentRaw)}；已按默认 ${DEFAULT_NOTE_LOG_KEEP_RECENT} 处理`);
-      }
+    if (noteLogKeepRecentRaw !== undefined
+      && !(typeof noteLogKeepRecentRaw === 'number' && Number.isInteger(noteLogKeepRecentRaw) && noteLogKeepRecentRaw >= 1)) {
+      // keepRecent 非法：静默回落默认值属于"静默改语义"——只在显式给了非法值时告警一次。
+      (ports.onWarning ?? (() => {}))(`[stream-loop] noteLog.keepRecent 必须是 ≥ 1 的整数，实际 ${String(noteLogKeepRecentRaw)}；已按默认 ${DEFAULT_NOTE_LOG_KEEP_RECENT} 处理`);
+    }
+    // 0.5.4 调整批次：压缩区间归一（默认 highWater 0.75 / lowWater 0.25；非法回默认 + 告警）。
+    const compactionOptions = normalizeCompactionWatermarks(config.compaction);
+    if (compactionOptions.warnings.length > 0) {
+      const warn = ports.onWarning ?? (() => {});
+      for (const message of compactionOptions.warnings) warn(`[stream-loop] ${message}`);
     }
     this.#cfg = {
       provider: config.provider,
@@ -2313,6 +2369,8 @@ export class SingleStreamDriver {
           : (config.maxReentries !== undefined ? Math.max(4, config.maxReentries * 2) : 0)),
       maxInputTokens: pickLimit(config.maxInputTokens, 'maxInputTokens'),
       compactAggressiveness: config.compactAggressiveness ?? tv.compactAggressiveness,
+      // 0.5.4 调整批次：压缩区间（默认 0.75/0.25；非法回默认 + 告警，见上方归一）。
+      compaction: compactionOptions.options,
       keepRecent: pickLimit(config.keepRecent, 'keepRecent'),
       maxSummaryChars: pickLimit(config.maxSummaryChars, 'maxSummaryChars'),
       peekBudgetChars: pickLimit(config.peekBudgetChars, 'peekBudgetChars'),
@@ -2445,7 +2503,9 @@ export class SingleStreamDriver {
     // standard：基座协议（full/lean/minimal）+ code 段（bridge 时）+ call 段 + append；
     // code+preset：协议段 0 字符（§5.3 完全让位）；system 也换成代码通道措辞（不引导 tf-*）；
     // code+bridge：只写 tf-code 用法（约 200 字符；不传 stateOwner/programFormat/sandboxPolicy）。
-    const texts = composeChannelTexts(requestedChannel, codeSource, this.#cfg, config, ports.ptcDescriptor);
+    // 0.5.4 调整批次：L1 笔记 auto——构造期 #compactionCount=0，section/capture 均关
+    // （短任务零税）；首次压缩边界后由 #noteSectionTurnOnProtocol 换基开启。
+    const texts = composeChannelTexts(requestedChannel, codeSource, this.#composeCfg(), config, ports.ptcDescriptor);
     this.#renderer = renderer ?? new ContextRenderer({
       system: texts.system,
       protocol: texts.protocol,
@@ -2825,7 +2885,7 @@ export class SingleStreamDriver {
         this.#applyLimitValues(limits);
       }
       this.#codeSource = next === 'code' ? this.#availableCodeSource! : undefined;
-      const texts = composeChannelTexts(next, this.#codeSource, this.#cfg, this.#configRef);
+      const texts = composeChannelTexts(next, this.#codeSource, this.#composeCfg(), this.#configRef);
       const contextTokens = estimatePromptTokens(this.#renderer.stableMessages());
       // 计划性换基（§8.3）：重置 preflight 基线 + 前缀组件更新 + policyLog（planned-rebase）
       this.#renderer.rebase({
@@ -2893,10 +2953,19 @@ export class SingleStreamDriver {
       ? JSON.stringify(this.#currentSurface?.schemas ?? []).length
       : 0;
     const estimated = estimatePromptTokens([...stable, ...pendingTail], toolsChars);
+    const watermarks = this.#cfg.compaction;
+    // 0.5.4 调整批次（护栏①）：迟滞——上次压缩没压回低水位（armed=false）时，只有估算
+    // 回落到 ≤lowWater 才重新武装；否则同一迟滞带内不二次压缩（防每请求 rebase）。
+    if (this.#compactionNoProgressStreak >= 2) return; // 护栏②：连续两次无进展 → 本任务不再尝试
+    if (!this.#compactionArmed) {
+      if (!compactionArmed(estimated, maxInput, watermarks)) return;
+      this.#compactionArmed = true;
+    }
     const decision = shouldCompact(estimated, {
       maxInputTokens: maxInput,
       maxSteps: this.effectiveLimits().maxSteps,
       aggressiveness: this.#cfg.compactAggressiveness,
+      compaction: watermarks,
     });
     if (!decision.compact) return;
     // 可压缩块 = 追加区头部、不越过当前任务块起点（#segmentKeepFrom）、
@@ -2905,7 +2974,20 @@ export class SingleStreamDriver {
     const keepFloor = Math.max(this.#segmentKeepFrom, this.#cfg.keepRecent);
     const droppable = totalBlocks - keepFloor;
     if (droppable <= 0) {
+      // 0.5.4 调整批次（护栏②）：可压缩块为 0 = 这次尝试不会产生任何进度。事实落
+      // `compaction-no-progress` 台账（本任务只落一条，不每请求刷）——但**不计入连停计数**：
+      // 此刻没有 rebase 发生（零缓存重置代价），而历史随后增长即可恢复可压缩块
+      //（典型：首个大观测刚越过水位、keepFloor 还覆盖全部块）。只有"真的压了一次、
+      // 估算却没降"才累计连停计数（连续 ≥ 2 次停掉后续尝试，防每请求 rebase）。
       this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'compaction-skipped', detail: `${decision.reason}，但可压缩块为 0（keepFloor=${keepFloor} ≥ 总块数 ${totalBlocks}）——不压缩，照常发送` });
+      if (!this.#compactionNoProgressLogged) {
+        this.#compactionNoProgressLogged = true;
+        this.#ledgerWrite('plugin:tf-agent/fault', {
+          fault: 'compaction-no-progress', turn, reason: 'no-droppable-blocks',
+          estimated, maxInputTokens: maxInput, keepFloor, totalBlocks,
+          highWater: decision.highWater, lowWater: decision.lowWater, compactionCount: this.#compactionCount,
+        });
+      }
       return;
     }
     if ((this.#cfg.maxRebasesPerTurn >= 0 && this.#rebasesTurn >= this.#cfg.maxRebasesPerTurn)
@@ -2970,6 +3052,35 @@ export class SingleStreamDriver {
       maxSummaryChars: this.#cfg.maxSummaryChars,
       aggressiveness: this.#cfg.compactAggressiveness,
     });
+    // 0.5.4 调整批次（护栏②）：压缩前先证明"这次压缩真的会变小"。低水位 0.25 时会把
+    // dropCount 顶到 droppable——若被丢块本来就小、而摘要行 + [context-rebased] + 重放块
+    // 更大，投影反而变长（典型：首个大观测越水位、可丢的只有任务/散文块）。那种情况不做
+    // rebase（零收益换一次缓存重置是纯亏），落 `compaction-no-progress` 台账（本任务只落
+    // 一条），等历史里真的有可压内容再压。
+    {
+      let summaryForChosen = estimatePromptTokens([{ role: 'user' as const, content: headerUpper }]);
+      for (let i = 0; i < dropCount; i += 1) {
+        const line = summaryLines[i];
+        if (line === undefined) break;
+        summaryForChosen += estimatePromptTokens([{ role: 'user' as const, content: line }]);
+      }
+      const projected = fixedNoAppend + (totalBlockTokens - blockPrefix[dropCount]!) + summaryForChosen;
+      if (projected >= estimated) {
+        this.#record({
+          seq: ++DRIVER_SEQ, kind: 'fault', fault: 'compaction-skipped',
+          detail: `${decision.reason}，但压缩投影不会变小（projected≈${projected} ≥ estimated≈${estimated}；可丢块 ${droppable} 个）——不压缩，照常发送`,
+        });
+        if (!this.#compactionNoProgressLogged) {
+          this.#compactionNoProgressLogged = true;
+          this.#ledgerWrite('plugin:tf-agent/fault', {
+            fault: 'compaction-no-progress', turn, reason: 'projection-not-smaller',
+            estimated, projected, droppableBlocks: droppable, droppedBlocks: dropCount,
+            highWater: decision.highWater, lowWater: decision.lowWater, compactionCount: this.#compactionCount,
+          });
+        }
+        return;
+      }
+    }
     const { dropped } = this.#renderer.dropAppendHead(dropCount, {
       reason: `maxInputTokens 触顶压缩（estimated≈${estimated} tokens ≥ ${decision.triggerRatio} × ${maxInput}；target≤${decision.targetTokens}；turn ${turn} 装配前）`,
     });
@@ -3007,8 +3118,18 @@ export class SingleStreamDriver {
     // 只在**本压缩边界**内改写存活块（dropAppendHead 已重置基线、rebase 尚未 render——
     // 前缀不变量的唯一合法重写点）；未压缩请求的历史逐字节不变。
     this.#applyResultLifecycleCold();
+    // P8-r3（结构件 A）：压缩边界**无条件**推进压缩计数（不受 resultLifecycle 开关影响）——
+    // L1 auto（首次压缩后才开协议段）与"压缩后估算比值"都以它为时钟。
+    // 0.5.4 调整批次：计数先推进，`#noteSectionAutoProtocol()` 才能在首次边界把 notes 段
+    // 并入本次 rebase（唯一的稳定前缀改写口，不产生第二次换基）。
+    this.#compactionCount += 1;
+    const noteProtocol = this.#noteSectionAutoProtocol();
     // 计划性换基（§8.3）：基线重置 + 模型可见一行 + 记账
-    this.#renderer.rebase({ reason: '上下文压缩（maxInputTokens 触顶）', contextTokens: estimated });
+    this.#renderer.rebase({
+      reason: '上下文压缩（maxInputTokens 触顶）',
+      contextTokens: estimated,
+      ...(noteProtocol === undefined ? {} : { protocol: noteProtocol }),
+    });
     this.#renderer.appendHistory({ role: 'user', content: rebasedLine });
     // 0.5.4-P8 批次二（H2-⑥c + H2-⑨）：压缩边界 durable 重放——内容状态块 + 最近笔记块
     //（rebase 之后、下一请求 render 之前；空条目不产生块 = 前缀逐字节不变）。
@@ -3022,23 +3143,41 @@ export class SingleStreamDriver {
     // 段边界游标同步前移（被丢块已离开追加区）
     this.#segmentKeepFrom = Math.max(0, this.#segmentKeepFrom - dropCount);
     this.#noteCacheReset('compaction', estimated);
-    // P8-r3（结构件 A）：压缩边界**无条件**推进压缩计数（不受 resultLifecycle 开关影响）——
-    // L1 auto（首次压缩后才开协议段）与"压缩后估算比值"都以它为时钟。
-    this.#compactionCount += 1;
     const estimatedAfter = this.#estimateAfterCompaction();
+    // 0.5.4 调整批次（护栏②）：压缩后估算**未下降**（droppable>0 但摘要/底座吃掉了收益）
+    // → `compaction-no-progress` 台账 + 连续计数 +1；**连续 ≥ 2 次**才停本任务后续压缩尝试
+    // （防每请求 rebase、缓存反复重置）。单次不停：摘要+换基开销 ≈ 被丢块体积的临界情形
+    // （ratio≈1.0x）属噪声级，下一请求被丢池往往已含大块（如早期大观测跌出 keepFloor），
+    // 一压即有真实收益——一刀切停摆会让上下文在触顶后永远得不到压缩。
+    const noProgress = estimatedAfter >= estimated;
+    if (noProgress) this.#compactionNoProgressStreak += 1;
+    else this.#compactionNoProgressStreak = 0;
+    // 护栏①：迟滞武装位——压到 ≤lowWater 才算"达到目标"（下次涨到 highWater 才再压）；
+    // 未压到低水位 → 解除武装，同一迟滞带内不再二次压缩。
+    this.#compactionArmed = compactionArmed(estimatedAfter, maxInput, watermarks);
     this.#record({
       seq: ++DRIVER_SEQ, kind: 'fault', fault: 'compaction',
-      detail: `${decision.reason} → 丢弃 ${dropped.length}/${droppable} 个可压缩块（target≤${decision.targetTokens} tokens；原文句柄化 obs:read:cmp-t${turn}-*，可 tf-peek/request:${turn} 取回）；摘要 ${compacted.summaryChars} 字符；换基记账 planned-rebase`,
+      detail: `${decision.reason} → 丢弃 ${dropped.length}/${droppable} 个可压缩块（target≤${decision.targetTokens} tokens = ${decision.lowWater}×${maxInput}；原文句柄化 obs:read:cmp-t${turn}-*，可 tf-peek/request:${turn} 取回）；摘要 ${compacted.summaryChars} 字符；换基记账 planned-rebase`,
     });
     this.#ledgerWrite('plugin:tf-agent/cache', {
       cause: 'compaction', turn, droppedBlocks: dropped.length, droppableBlocks: droppable,
       targetTokens: decision.targetTokens, summaryChars: compacted.summaryChars, estimated, triggerRatio: decision.triggerRatio,
+      // 0.5.4 调整批次：压缩区间（用户可配）如实入账，供汇报核对触发/目标口径。
+      highWater: decision.highWater, lowWater: decision.lowWater,
       // P8-r3（结构件 A）：压缩**后**估算与前后比值（供"压缩后缓存命中不降"的汇报核对）。
       compactionCount: this.#compactionCount,
       estimatedBefore: estimated,
       estimatedAfter,
       estimateRatio: estimated > 0 ? Number((estimatedAfter / estimated).toFixed(3)) : 0,
+      armedAfter: this.#compactionArmed,
     });
+    if (noProgress) {
+      this.#ledgerWrite('plugin:tf-agent/fault', {
+        fault: 'compaction-no-progress', turn, reason: 'estimate-not-reduced',
+        estimatedBefore: estimated, estimatedAfter,
+        highWater: decision.highWater, lowWater: decision.lowWater, compactionCount: this.#compactionCount,
+      });
+    }
   }
 
   /**
@@ -3620,6 +3759,11 @@ export class SingleStreamDriver {
     if (this.#branchRefusals.length > 0) this.#branchRefusals = [];
     if (this.#toolIndexRevealed.size > 0) this.#toolIndexRevealed.clear();
     this.#runPredicateCache.clear();
+    // 0.5.4 调整批次：压缩区间状态是**任务级**面——迟滞武装位与"无进展停"随任务边界重置
+    // （新任务应当重新获得一次压缩机会，旧任务的停滞判定不得跨任务生效）。
+    this.#compactionArmed = true;
+    this.#compactionNoProgressStreak = 0;
+    this.#compactionNoProgressLogged = false;
     // P8-r3（S3-4）：任务边界释放已完成命令的正文——`#commands` 跨任务保留（重复 id 语义靠
     // 状态 + 指纹），但 tf-write 的全文 / tf-code 的程序体不再需要（长会话里这是最大的常驻
     // 内存项）。只清已落定命令：pending/dispatched 可能仍在飞，正文还要用。
@@ -3865,6 +4009,12 @@ export class SingleStreamDriver {
         // #applyResultLifecycleCold 内部推进 #compactionSeq（仅开关开时执行；默认关 = 零路径）。
         // P8-r3（结构件 A）：段边界同样是压缩边界 → #compactionCount 无条件推进（不受开关影响）。
         this.#compactionCount += 1;
+        // 0.5.4 调整批次（L1 auto）：首次压缩边界后启用 notes 段——段边界已 dropAppendHead
+        // 重置基线，这里补一次 rebase 只带 protocol（前缀组件更新，不产生额外换基语义）。
+        const noteProtocol = this.#noteSectionAutoProtocol();
+        if (noteProtocol !== undefined) {
+          this.#renderer.rebase({ reason: 'L1 笔记 auto：首次压缩边界后启用 notes 段', protocol: noteProtocol });
+        }
         this.#ledgerWrite('plugin:tf-agent/cache', {
           cause: 'compaction', boundary: 'segment-drop', turn,
           droppedBlocks: dropped.length, compactionCount: this.#compactionCount,
@@ -5879,6 +6029,34 @@ export class SingleStreamDriver {
   }
 
   /**
+   * 0.5.4 调整批次：expect_sha 目标内容的**字节数**（大小门控判据）。
+   * tf-read = 磁盘文件 stat 大小；tf-peek = 句柄原文 UTF-8 字节。null = 不可得
+   * （缺失 / 非文件 / 超大 / 密钥路径无句柄）——此时维持既有行为（尝试匹配，失配即全文）。
+   */
+  #contentBytesFor(cmd: TfCommand): number | null {
+    if (cmd.name === 'tf-read') {
+      const raw = cmd.attrs['path'] ?? '';
+      if (raw === '') return null;
+      try {
+        const abs = this.#changePath(raw);
+        if (this.#configRef.allowSensitivePaths !== true && isSecretPath(abs)) return null;
+        const info = statSync(abs);
+        if (!info.isFile() || info.size > EXPECT_SHA_READ_CAP) return null;
+        return info.size;
+      } catch {
+        return null;
+      }
+    }
+    const handle = cmd.attrs['handle'] ?? '';
+    if (handle === '') return null;
+    for (const h of this.#obs.resolveHandleRef(handle)) {
+      const content = this.#obs.contentOf(h);
+      if (content !== null) return Buffer.byteLength(content, 'utf8');
+    }
+    return null;
+  }
+
+  /**
    * S3-10（P8-r1）：expect_sha 回执路径的**真实句柄**。
    *  - tf-peek：声明的句柄本身就是取回地址（原样回显）；
    *  - tf-read：登记一次 obs 观测（内容来自磁盘、≤1MB、非二进制）→ 取句柄，回执里的
@@ -6021,19 +6199,53 @@ export class SingleStreamDriver {
   }
 
   /**
-   * P8-r3（结构件 A）：noteLog 两轴的单点判定（本轮默认值/语义不变）。
-   *  - `capture`：捕获（台账 + 清单）——常开；`noteLog.enabled:false` 仍是总开关（既有回退语义）。
-   *  - `section`：协议段 + durable 重放——显式 false 时只捕获不上协议/重放。
-   *  auto 接入点（调整批次）：`#noteSectionOn()` 改为
-   *  `enabled && (section || this.#compactionCount > 0)`——首次压缩后才开，短任务零税。
+   * P8-r3（结构件 A）+ 0.5.4 调整批次（L1 auto）：noteLog 两轴的单点判定。
+   *  - `capture`：捕获（台账 + 清单）——'auto' = 本会话首次压缩边界后才开；
+   *    `noteLog.enabled:false` 仍是总开关（既有回退语义）。
+   *  - `section`：协议段 + durable 重放——'auto' 同上；显式 false 时只捕获不上协议/重放。
+   *  auto 判据：`#compactionCount > 0`（R3 结构件 A 的无条件压缩计数；压缩/段边界都推进）。
+   *  短任务（从未压缩）→ 全关：协议不追加 notes 段、零捕获、零台账（零税）。
    */
   #noteCaptureOn(): boolean {
-    return this.#cfg.noteLog.enabled && this.#cfg.noteLog.capture;
+    const axis = this.#cfg.noteLog.capture;
+    return this.#cfg.noteLog.enabled && (axis === 'auto' ? this.#compactionCount > 0 : axis);
   }
 
   #noteSectionOn(): boolean {
-    // auto 尚未接入：section 缺省 true = 与 0.5.3/0.5.4-P8 现状逐字节一致。
-    return this.#cfg.noteLog.enabled && this.#cfg.noteLog.section;
+    const axis = this.#cfg.noteLog.section;
+    return this.#cfg.noteLog.enabled && (axis === 'auto' ? this.#compactionCount > 0 : axis);
+  }
+
+  /**
+   * 0.5.4 调整批次：assembleChannelTexts 的 cfg 投影（noteLog.section 已按 auto 解析为布尔）。
+   * 构造期 #compactionCount=0 → auto 解析为 false（不追加 notes 段）；压缩后换基时再解析。
+   */
+  #composeCfg(): Parameters<typeof composeChannelTexts>[2] {
+    return {
+      codeEnabled: this.#cfg.codeEnabled,
+      callCommand: this.#cfg.callCommand,
+      nativeTools: this.#cfg.nativeTools,
+      enablePlan: this.#cfg.enablePlan,
+      finalCheck: this.#cfg.finalCheck,
+      noteLog: { enabled: this.#cfg.noteLog.enabled, section: this.#noteSectionOn() },
+    };
+  }
+
+  /**
+   * 0.5.4 调整批次（L1 auto）：首次压缩边界后把 notes 段加进稳定前缀。
+   *
+   * 稳定前缀构造期冻结，唯一合法改写口是 rebase（§8.3 计划性换基）——压缩路径本身已在
+   * 同一调用里 rebase，这里只额外提供 protocol 段（不产生第二次换基）。返回 undefined =
+   * 无需改写（非 auto / 非首次 / 已开），调用方保持现状字节。
+   */
+  #noteSectionAutoProtocol(): string | undefined {
+    if (!this.#cfg.noteLog.enabled || this.#cfg.noteLog.section !== 'auto') return undefined;
+    if (this.#compactionCount !== 1) return undefined; // 只在首次压缩边界那一次开
+    const texts = composeChannelTexts(this.#channel, this.#codeSource, this.#composeCfg(), this.#configRef, this.#ptcDescriptor);
+    this.#ledgerWrite('plugin:tf-agent/note', {
+      event: 'auto-section-on', compactionCount: this.#compactionCount, capture: this.#cfg.noteLog.capture,
+    });
+    return texts.protocol;
   }
 
   /**
@@ -6112,6 +6324,22 @@ export class SingleStreamDriver {
     if (!matched) {
       // 不匹配 → 分支体丢弃、照常边界回灌（无执行、无额外注入——fail-safe）。
       this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, kind: 'tf-on-skip', reason: 'expect-miss', expect: cmd.on.expect.slice(0, 80) });
+      return;
+    }
+    // 0.5.4 调整批次（形态 B 分支体限长）：解析/执行前统计分支体字符数（tf-on 段正文 =
+    // 所有分支命令正文的拼接）。> 500 → 结构化拒绝 `branch-body-too-large`：不执行、不部分
+    // 执行、[tf-stream:error] 可见并附实际长度。分支体只适合短动作——大段写文件请直接声明
+    //（写正文留在主线里可审计，也不会被当作"预写"绕过模型亲见结果）。
+    const branchBodyChars = cmd.on.body.length;
+    if (branchBodyChars > BRANCH_MAX_BODY_CHARS) {
+      this.#branchRefusals.push({
+        cmdId: cmd.id,
+        reason: `branch-body-too-large: 分支体 ${branchBodyChars} 字符 > ${BRANCH_MAX_BODY_CHARS}（分支体只适合短动作；大段写文件请直接在主线声明）`,
+      });
+      this.#ledgerWrite('plugin:tf-agent/command', {
+        cmdId: cmd.id, name: cmd.name, kind: 'tf-on-refused', reason: 'body-too-large',
+        chars: branchBodyChars, max: BRANCH_MAX_BODY_CHARS,
+      });
       return;
     }
     // 解析分支体（独立 parser 实例；分支体是 tf-* 命令文本）。S2-7：分支体内**一律**
@@ -7309,32 +7537,43 @@ export class SingleStreamDriver {
     // 类计）；失配 → 照常执行（正文照给，不做 delta_only——保持简单，失配 = 全文）。
     // 开关关（contentIdentity.enabled=false）= 属性忽略，逐字节现状。----
     if (this.#cfg.contentIdentity.enabled && (cmd.name === 'tf-read' || cmd.name === 'tf-peek') && cmd.attrs['expect_sha'] !== undefined) {
-      const expectSha = normalizeSha16(cmd.attrs['expect_sha'] ?? '');
-      if (expectSha === null) {
-        rec.status = 'failed';
-        rec.detail = `bad-expect-sha: "${cmd.attrs['expect_sha']}" 不是 16 位十六进制（sha256 截断口径）`;
-        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
-        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', kind: 'bad-expect-sha', detail: rec.detail.slice(0, 200) });
-        return;
+      // 0.5.4 调整批次：expect_sha 大小门控（用户 2026-12-03 裁决）——目标内容 < 2048 字节时
+      // 属性被忽略（按普通读取全文返回）；小文件走"一行回执"省不下字节，反而多一次哈希/台账。
+      // ≥ 2048 维持现行为（匹配 → 一行回执零正文）。不可得（缺失/超大/密钥）→ 维持现行为。
+      const targetBytes = this.#contentBytesFor(cmd);
+      if (targetBytes !== null && targetBytes < EXPECT_SHA_MIN_BYTES) {
+        this.#ledgerWrite('plugin:tf-agent/command', {
+          cmdId: cmd.id, name: cmd.name, kind: 'expect-sha-skipped-too-small',
+          bytes: targetBytes, minBytes: EXPECT_SHA_MIN_BYTES,
+        });
+      } else {
+        const expectSha = normalizeSha16(cmd.attrs['expect_sha'] ?? '');
+        if (expectSha === null) {
+          rec.status = 'failed';
+          rec.detail = `bad-expect-sha: "${cmd.attrs['expect_sha']}" 不是 16 位十六进制（sha256 截断口径）`;
+          this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+          this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', kind: 'bad-expect-sha', detail: rec.detail.slice(0, 200) });
+          return;
+        }
+        const actual = this.#contentSha16For(cmd);
+        if (actual !== null && actual === expectSha) {
+          rec.status = 'ok';
+          // S3-10（P8-r1）：回执里给出的 tf-peek 指引必须有真实句柄——回执路径登记一次 obs
+          // 观测（tf-read = 磁盘正文；tf-peek = 声明的句柄本身）。此前文案恒说"用 tf-peek"，
+          // 但模型手里没有任何句柄可指（指引与事实不一致）。
+          const receiptHandle = this.#receiptObservationHandle(cmd, expectSha);
+          rec.output = renderReceiptUnchangedLine(expectSha, receiptHandle);
+          rec.detail = 'unchanged-sha: 内容与 expect_sha 一致（零正文回执）';
+          // P8-r1（S2-候选）：早退路径同样要标验收——否则 `<tf-read accepts="a1" expect_sha="…"/>`
+          // 永远验不中，最终交付门把"已核对"误报成 premature-final。
+          this.#markAccepts(cmd, receiptHandle !== '' ? receiptHandle : rec.handle, contentFingerprint(rec.output));
+          this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: rec.detail });
+          this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'ok', kind: 'unchanged-sha', sha: expectSha, handle: receiptHandle !== '' ? receiptHandle : null });
+          return;
+        }
+        // 失配 / 哈希不可得（文件缺失、超大）→ 照常执行（正文照给）。
+        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'expect-sha-miss', expected: expectSha, actual: actual ?? null });
       }
-      const actual = this.#contentSha16For(cmd);
-      if (actual !== null && actual === expectSha) {
-        rec.status = 'ok';
-        // S3-10（P8-r1）：回执里给出的 tf-peek 指引必须有真实句柄——回执路径登记一次 obs
-        // 观测（tf-read = 磁盘正文；tf-peek = 声明的句柄本身）。此前文案恒说"用 tf-peek"，
-        // 但模型手里没有任何句柄可指（指引与事实不一致）。
-        const receiptHandle = this.#receiptObservationHandle(cmd, expectSha);
-        rec.output = renderReceiptUnchangedLine(expectSha, receiptHandle);
-        rec.detail = 'unchanged-sha: 内容与 expect_sha 一致（零正文回执）';
-        // P8-r1（S2-候选）：早退路径同样要标验收——否则 `<tf-read accepts="a1" expect_sha="…"/>`
-        // 永远验不中，最终交付门把"已核对"误报成 premature-final。
-        this.#markAccepts(cmd, receiptHandle !== '' ? receiptHandle : rec.handle, contentFingerprint(rec.output));
-        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: rec.detail });
-        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'ok', kind: 'unchanged-sha', sha: expectSha, handle: receiptHandle !== '' ? receiptHandle : null });
-        return;
-      }
-      // 失配 / 哈希不可得（文件缺失、超大）→ 照常执行（正文照给）。
-      this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'expect-sha-miss', expected: expectSha, actual: actual ?? null });
     }
 
     // ---- 0.5.4-P8 批次二（H2-⑥）：tf-verify（内容寻址校验，blocking）——只回一行匹配/
@@ -11489,6 +11728,10 @@ export interface LoopEntryConfig {
   maxInputTokens?: number;
   /** 压缩强度（档位默认；可显式覆盖） */
   compactAggressiveness?: CompactAggressiveness;
+  /** 0.5.4 调整批次：压缩区间（用户可配，两层暴露：本项与 StreamDriverConfig.compaction）。
+   *  输入估算 ≥ highWater × maxInputTokens 才压缩；压缩目标 = ≤ lowWater × maxInputTokens。
+   *  默认 { highWater: 0.75, lowWater: 0.25 }；须 0 < low < high ≤ 1，非法回默认 + 告警。 */
+  compaction?: { highWater?: number; lowWater?: number };
   /** 压缩保留最近条数（档位默认） */
   keepRecent?: number;
   /** 摘要总长上限（字符，档位默认） */
@@ -11582,8 +11825,11 @@ export interface LoopEntryConfig {
   toolIndexing?: { enabled?: boolean; maxChars?: number; maxDefs?: number };
   /** 0.5.4-P8 批次二（H2-⑩）：barrier 分支预写·形态 B（默认关；实验特性 opt-in）。 */
   branchPrewrite?: { enabled?: boolean };
-  /** 0.5.4-P8 批次二（H2-⑨）：Folio L1 顺带笔记（默认开；false = 协议不追加/不捕获）。 */
-  noteLog?: { enabled?: boolean; keepRecent?: number };
+  /** 0.5.4-P8 批次二（H2-⑨）：Folio L1 顺带笔记。0.5.4 调整批次：默认 **'auto'**——
+   *  首次压缩前协议不追加、零捕获；首次压缩边界后（下一请求起）协议段与捕获自动开。
+   *  true = 首次请求即开（既有语义）；false = 全程关（逐字节现状，回退点）。
+   *  对象形态可按轴覆盖：{ enabled?, capture?: boolean | 'auto', section?: boolean | 'auto', keepRecent? }。 */
+  noteLog?: 'auto' | boolean | { enabled?: boolean; capture?: boolean | 'auto'; section?: boolean | 'auto'; keepRecent?: number };
   /** 0.5.4-P8（H1-④）：瞬时失败重试墙（默认开 maxRetries 2；false = 逐字节现状）。
    *  瞬时类失败（超时/win32 文件锁/网络抖动）幂等读族波内重试；写族/barrier 不自动重试；
    *  tf-bash 仅显式 retry="N" 才重试。 */
@@ -12177,6 +12423,8 @@ export default function apply(ctx: {
         maxSteps: config.maxSteps,
         maxInputTokens: config.maxInputTokens,
         compactAggressiveness: config.compactAggressiveness,
+        // 0.5.4 调整批次：压缩区间（归一在驱动器构造期做，装配层只透传用户原值）
+        compaction: config.compaction,
         keepRecent: config.keepRecent,
         maxSummaryChars: config.maxSummaryChars,
         peekBudgetChars: config.peekBudgetChars,

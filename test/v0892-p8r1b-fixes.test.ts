@@ -205,6 +205,8 @@ const ledgerOf = (h: Harness, type: string): Array<Record<string, unknown>> =>
 const allPrompts = (h: Harness): string => h.prompts.join('\n');
 const COMPACT: Partial<StreamDriverConfig> = {
   maxInputTokens: 7_200,
+  // 0.5.4 调整批次：显式沿用旧水位（0.7/0.56）——既有断言以旧触发阈值为前提。
+  compaction: { highWater: 0.7, lowWater: 0.56 },
   compactAggressiveness: 'balanced',
   keepRecent: 3,
   maxSummaryChars: 4_000,
@@ -542,7 +544,7 @@ describe('S3-5 笔记脱敏', () => {
   it('S3-5. [note:] 里的密钥赋值被 redactSecrets（台账/清单都不落原文）', async () => {
     const h = makeHarness({
       task: '笔记脱敏演练。',
-      config: { ...COMPACT },
+      config: { ...COMPACT, noteLog: true },
       script: (call) => (call === 0
         ? say('<tf-read path="a.txt" id="r1"/>\n[note: 记住 API_KEY=super-secret-value-12345]')
         : (call < 6 ? say(`padding ${'read '.repeat(400)}`) : say('<tf-final id="f9" summary="done"/>'))),
@@ -592,7 +594,8 @@ describe('S3-8 preset 来源不追加内环协议段', () => {
 
 describe('S3-10 expect_sha 回执带真实 tf-peek 句柄', () => {
   it('S3-10. 回执行含 handle="obs:..."（指引可执行）', async () => {
-    const body = 'alpha\nbeta\n';
+    // 0.5.4 调整批次：expect_sha 仅对 ≥2KB 内容生效——本用例考回执句柄，正文垫到门控线以上。
+    const body = `alpha\nbeta\n${'padding padding padding\n'.repeat(100)}`;
     const h = makeHarness({
       task: '回执句柄演练。',
       files: { 'a.txt': body },

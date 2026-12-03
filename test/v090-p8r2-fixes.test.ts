@@ -575,6 +575,8 @@ describe('S3-2 冷行 sha 取磁盘 sha（不拿旧正文指纹冒充）', () =>
   const big = Array.from({ length: 200 }, (_, i) => `filler line ${i + 1} — padding padding padding padding padding padding`).join('\n');
   const COMPACT = {
     maxInputTokens: 7_200,
+    // 0.5.4 调整批次：显式沿用旧水位（0.7/0.56）。
+    compaction: { highWater: 0.7, lowWater: 0.56 },
     compactAggressiveness: 'balanced' as const,
     keepRecent: 3,
     maxSummaryChars: 4_000,

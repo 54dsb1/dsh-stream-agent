@@ -111,3 +111,6 @@ tf-final 的 summary 必须包含任务要求的最终答案原文（数字、�
   aggregate（聚合输出：count / csv / json / join:分隔符——把命中行组织成聚合结果而非逐行
   列表，如 <tf-read path="a.log" where="line.matches(re:ERROR|WARN)" aggregate="csv"/>）；
   投影次序固定 lines → where → select → head → aggregate。
+  ≤3 个操作直接用裸命令同批声明（更短）；≥4 个再用 tf-batch。
+  barrier 的可选分支预写（expect 命中后由 harness 代跑短命令）：分支体 ≤500 字符，适合短动作；大段写文件请直接声明。
+  expect_sha（tf-read / tf-peek 的属性）仅对 ≥2KB 内容有效：小文件直接读更省（不划算的核对会被忽略并记台账）。

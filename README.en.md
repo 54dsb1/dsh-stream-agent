@@ -20,7 +20,7 @@ rebase, and compaction, segment drops and channel switches reset the cache with 
 | Host | DeepSeek Harness ≥ `0.2.2-rc.1` (type anchor; runtime tested on rc.3) |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
 | Tests | 637 cases / 636 passed / 0 failed / 1 intentional skip (zero API) |
-| Build | `dist/` — 38 files (committed; patches reference `../dist/` directly) |
+| Build | `dist/` — 49 files (committed; patches reference `../dist/` directly) |
 | License | Apache-2.0 (third-party notices in [NOTICE](./NOTICE)) |
 
 ---
@@ -247,7 +247,7 @@ separately; delivery requires at least one successful `tf-write` / `tf-edit` / `
 
 ```bash
 npm test          # 637 cases / 636 passed / 1 intentional skip (zero API; node --test native TS type stripping)
-npm run build     # dist/ — 38 files + full smoke import
+npm run build     # dist/ — 49 files + full smoke import
 npm run check     # 7 assembly & doc consistency checks (entry set / inject / load order /
                   #   README command table / ≤17 command cap / preset ↔ matrix / NOTICE)
 npm run gate -- --offline   # three offline release gates (G1–G3); on-host items honestly marked pending

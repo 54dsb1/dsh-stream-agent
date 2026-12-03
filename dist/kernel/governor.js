@@ -20,11 +20,66 @@
                          
                                
                    
-                           
+                                                     
                                         
                                                           
                         
+                                                                     
+                                    
  
+
+// ---------------------------------------------------------------------------
+// 0.5.4 调整批次：压缩区间（高水位触发 / 低水位停）
+// ---------------------------------------------------------------------------
+
+/**
+ * 压缩区间（用户可配，暴露两层：StreamDriverConfig.compaction + 插件入口 LoopConfig.compaction）。
+ *  - highWater：输入估算 ≥ highWater × maxInputTokens **才**触发压缩（默认 0.75）；
+ *  - lowWater：压缩目标 = 把估算压回 ≤ lowWater × maxInputTokens（默认 0.25；
+ *    0.25 参考 flash-presets 惯例，作为默认下限）。
+ * 两值均须满足 0 < low < high ≤ 1；非法（low ≥ high / > 1 / 非数）回默认 + 告警
+ * （不静默改语义，也不因拼错拒载）。
+ */
+                                       
+                    
+                   
+ 
+
+export const DEFAULT_COMPACTION_WATERMARKS                                 = Object.freeze({
+  highWater: 0.75,
+  lowWater: 0.25,
+});
+
+                                       
+                                
+                     
+ 
+
+/** 压缩区间配置归一（与 normalizeResultStoreOptions 同纪律：非法值回默认 + 告警）。 */
+export function normalizeCompactionWatermarks(raw         )                       {
+  const warnings           = [];
+  const out                       = { ...DEFAULT_COMPACTION_WATERMARKS };
+  if (raw === undefined) return { options: out, warnings };
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    warnings.push(`compaction 必须是对象 { highWater?, lowWater? }，实际 ${Array.isArray(raw) ? 'array' : String(raw)}；已按默认 ${DEFAULT_COMPACTION_WATERMARKS.highWater}/${DEFAULT_COMPACTION_WATERMARKS.lowWater} 处理`);
+    return { options: out, warnings };
+  }
+  const src = raw                           ;
+  const read = (key                          )         => {
+    const v = src[key];
+    if (v === undefined) return DEFAULT_COMPACTION_WATERMARKS[key];
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 1) return v;
+    warnings.push(`compaction.${key} 必须是 (0, 1] 之间的数，实际 ${String(v)}；已按默认 ${DEFAULT_COMPACTION_WATERMARKS[key]} 处理`);
+    return DEFAULT_COMPACTION_WATERMARKS[key];
+  };
+  out.highWater = read('highWater');
+  out.lowWater = read('lowWater');
+  if (!(out.lowWater < out.highWater)) {
+    warnings.push(`compaction 必须满足 0 < lowWater < highWater ≤ 1，实际 lowWater=${out.lowWater} ≥ highWater=${out.highWater}；两值已回默认 ${DEFAULT_COMPACTION_WATERMARKS.lowWater}/${DEFAULT_COMPACTION_WATERMARKS.highWater}`);
+    return { options: { ...DEFAULT_COMPACTION_WATERMARKS }, warnings };
+  }
+  return { options: out, warnings };
+}
 
 /** 触发压缩的填充率阈值（按 aggressiveness 分档）。 */
 const COMPACT_TRIGGER_RATIO                                        = {
@@ -37,35 +92,60 @@ const COMPACT_TRIGGER_RATIO                                        = {
                    
                                                       
                     
-                 
+                         
                        
-                                                            
+                                                                         
                        
+                          
+                    
+                
+                   
                  
  
 
 /**
- * 压缩判定（纯函数）：estimatedTokens ≥ triggerRatio × maxInputTokens 时触发。
+ * 压缩判定（纯函数）：estimatedTokens ≥ highWater × maxInputTokens 时触发，
+ * 压缩目标 = lowWater × maxInputTokens（0.5.4 调整批次：压缩区间用户可配，默认 0.75/0.25）。
+ * 未配置 compaction 时沿用 aggressiveness 分档（0.5/0.7/0.9，目标 = 阈值 × 0.8）——
+ * 兼容旧调用面与既有单测。
  * maxInputTokens = 0 → 永不压缩（回退点：`maxInputTokens` 取消 = 无上限仅观测）。
  */
 export function shouldCompact(estimatedTokens        , limits                )                  {
   const maxInput = Math.max(0, limits.maxInputTokens);
-  const triggerRatio = COMPACT_TRIGGER_RATIO[limits.aggressiveness];
+  const legacyTrigger = COMPACT_TRIGGER_RATIO[limits.aggressiveness];
+  const highWater = limits.compaction?.highWater ?? legacyTrigger;
+  const lowWater = limits.compaction?.lowWater ?? legacyTrigger * 0.8;
+  const triggerRatio = highWater;
   const fillRatio = maxInput > 0 ? estimatedTokens / maxInput : 0;
   const compact = maxInput > 0 && estimatedTokens >= Math.ceil(maxInput * triggerRatio);
   return {
     compact,
     fillRatio: Math.round(fillRatio * 1000) / 1000,
     triggerRatio,
-    targetTokens: Math.floor(maxInput * triggerRatio * 0.8),
+    targetTokens: Math.floor(maxInput * lowWater),
+    highWater,
+    lowWater,
     reason: compact
       ? `estimated ${estimatedTokens} tokens ≥ ${triggerRatio} × maxInputTokens ${maxInput}`
       : `estimated ${estimatedTokens} tokens below trigger ${Math.ceil(maxInput * triggerRatio)}`,
   };
 }
 
-                               
-                                    
+/**
+ * 迟滞判据（纯函数）：两个重新武装口——
+ *  ① 估算已回落到低水位以下（压缩达成目标）→ 立即重新武装；
+ *  ② 估算已涨回高水位以上（攒够一整段新内容）→ 重新武装（本次触顶即可再压）。
+ * 迟滞带（lowWater ~ highWater 之间）保持解除武装：部分成功的压缩后，只有真的又涨满
+ * 一段才允许二次压缩（防每请求 rebase、缓存反复重置），也不会因"没压到低水位"而
+ * 永久卡死（上下文只增不减，只认低水位回落的重新武装口会让后续压缩永不发生）。
+ */
+export function compactionArmed(estimatedTokens        , maxInputTokens        , watermarks                      )          {
+  if (maxInputTokens <= 0) return true;
+  return estimatedTokens <= Math.floor(maxInputTokens * watermarks.lowWater)
+    || estimatedTokens >= Math.ceil(maxInputTokens * watermarks.highWater);
+}
+
+                                                                   
                    
                                              
                     

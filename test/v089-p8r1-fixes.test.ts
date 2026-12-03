@@ -314,14 +314,17 @@ describe('S1 codeLoop 密钥路径闸（ctx.read / grep / glob）', () => {
 // S2-1：noteLog 开关正向生效（协议含 notes 段）
 // ---------------------------------------------------------------------------
 
-describe('S2-1 noteLog 默认开 → 协议含顺带笔记段', () => {
+describe('S2-1 noteLog 显式 true → 协议含顺带笔记段', () => {
+  // 0.5.4 调整批次：noteLog 默认改为 'auto'（首次压缩后才开）——本组断言"开关正向生效"
+  // 的既有语义，故显式 noteLog: true（默认 auto 的零税行为见 test/v092-adjust-batch.test.ts）。
   const simple = (): Harness => makeHarness({
     task: '协议段演练。',
     script: (call) => (call === 0 ? say('<tf-read path="a.txt" id="r1"/>') : say('<tf-final id="f9" summary="done"/>')),
     files: { 'a.txt': 'A\n' },
+    config: { noteLog: true },
   });
 
-  it('S2-1a. noteLog 默认开 → 系统协议含「顺带笔记」段（此前开关开着但段永不出现）', async () => {
+  it('S2-1a. noteLog: true → 系统协议含「顺带笔记」段（此前开关开着但段永不出现）', async () => {
     const h = simple();
     try {
       await h.driver.runTurn();
@@ -362,6 +365,8 @@ function bigFile(name: string): string {
 
 const COMPACT: Partial<StreamDriverConfig> = {
   maxInputTokens: 7_200,
+  // 0.5.4 调整批次：显式沿用旧水位（0.7/0.56）——本组断言重放去重/相对路径口径。
+  compaction: { highWater: 0.7, lowWater: 0.56 },
   compactAggressiveness: 'balanced',
   keepRecent: 3,
   maxSummaryChars: 4_000,
@@ -431,7 +436,10 @@ describe('S2-2/S2-3 压缩边界重放：去重 + 相对路径', () => {
     const h = makeHarness({
       task: '笔记去重演练。',
       files: FILES,
-      config: COMPACT,
+      // 0.5.4 调整批次：noteLog 默认改 'auto'（首次压缩前不捕获，本用例的笔记声明在压缩前
+      // → 会被门控吞掉）。本组考显式开启下的去重纪律，故显式 noteLog: true（auto 行为见
+      // test/v092-adjust-batch.test.ts）。
+      config: { ...COMPACT, noteLog: true },
       script: (call) => {
         if (call === 0) return say('<tf-read path="f-a.txt" id="r1"/>\n[note: 事实一：a 有 200 行]');
         if (call < 7) return say(prose);
@@ -677,7 +685,9 @@ describe('S2-8 重试最终失败：每个广告 id 都被 repair', () => {
 
 describe('候选 expect_sha 早退：accepts 命中、无 premature-final 误报', () => {
   it('C1. <tf-read accepts="a1" expect_sha="<正确>"/> → a1 verified、不误报过早 final', async () => {
-    const FILES = { 'app.txt': 'stable content\n' };
+    // 0.5.4 调整批次：expect_sha 仅对 ≥2KB 内容生效（小文件被门控忽略）——本用例考机制
+    // 本身，正文垫到门控线以上（门控行为见 test/v092-adjust-batch.test.ts）。
+    const FILES = { 'app.txt': `stable content\n${'padding padding padding\n'.repeat(100)}` };
     const h = makeHarness({
       task: '内容寻址验收演练。',
       files: FILES,

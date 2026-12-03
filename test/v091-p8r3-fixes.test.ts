@@ -502,7 +502,7 @@ describe('结构件 A：noteLog capture / section 两轴', () => {
     const h = makeHarness({
       task: '两轴演练：连续读两个大文件，收尾。',
       files: { 'f-a.txt': bigFile('a'), 'f-c.txt': bigFile('c') },
-      config: { ...COMPACT, noteLog: { section: false } },
+      config: { ...COMPACT, noteLog: { capture: true, section: false } },
       script: (call) => STREAMS[Math.min(call, STREAMS.length - 1)]!,
     });
     try {
@@ -513,11 +513,12 @@ describe('结构件 A：noteLog capture / section 两轴', () => {
     } finally { h.cleanup(); }
   });
 
-  it('A3. 默认（section 缺省）：协议段与重放照旧（本轮不改默认语义）', async () => {
+  it('A3. 显式 noteLog: true（旧默认语义）：协议段与重放照旧', async () => {
+    // 0.5.4 调整批次：默认已改 'auto'（首次压缩后才开）；本用例固定"旧默认语义"作对照。
     const h = makeHarness({
       task: '两轴默认演练：连续读两个大文件，收尾。',
       files: { 'f-a.txt': bigFile('a'), 'f-c.txt': bigFile('c') },
-      config: COMPACT,
+      config: { ...COMPACT, noteLog: true },
       script: (call) => STREAMS[Math.min(call, STREAMS.length - 1)]!,
     });
     try {

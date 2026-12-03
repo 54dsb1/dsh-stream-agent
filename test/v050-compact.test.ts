@@ -283,7 +283,10 @@ describe('0.5.0 压缩：driver E2E（maxInputTokens 触顶）', () => {
         'f-e.txt': bigFile('e'),
         'f-f.txt': bigFile('f'),
       },
-      config: { maxInputTokens: 9_000, compactAggressiveness: 'balanced', keepRecent: 2, maxSummaryChars: 4_000, surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0 },
+      // 0.5.4 调整批次：本用例考"只丢到低水位所需的最少块"（代价函数），故显式沿用旧低水位
+      // （0.7 触发 / 0.56 目标 = balanced 旧口径）；默认压缩区间 0.75/0.25 会合理地丢光旧段，
+      // 那不是本用例要测的东西（默认区间行为见 test/v092-adjust-batch.test.ts）。
+      config: { maxInputTokens: 9_000, compactAggressiveness: 'balanced', compaction: { highWater: 0.7, lowWater: 0.56 }, keepRecent: 2, maxSummaryChars: 4_000, surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0 },
     });
     try {
       const reason = await h.driver.runTurn();
