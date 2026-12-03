@@ -491,7 +491,7 @@ decode），见 §5.3。
 | impl-h1（执行编排面） | ①投机依赖解析（P7a 多跳 import 链，G→0）②tf-code 程序化执行内环（沙箱循环调工具只回投影，账本 1 条 command）③预言式收尾**形态 A**（验收谓词加 run 类运行谓词，收束期代跑，通过即收敛）④瞬时失败重试墙（瞬时类波内受限重试，非幂等不自动重试） | loop.ts 执行/收束面、tool-flow 轴 |
 | impl-h2（协议/组装面） | ⑤结构化表达式投影（aggregate/map/filter 纯表达式，静态验证）⑥内容寻址状态面（expect_sha / tf-verify / rebase 内容状态块）⑦工具定义按需展开（**先核实插件是否控制 tools 数组**，不控制则报不可行）⑧占位符摊销（P7b 降冷行协议化 + clear_at_least 阈值）⑨Folio L1 顺带笔记（协议段声明 + harness 捕获入清单，折叠作检索索引） | protocol.ts、tool-batch.ts、render.ts rebase 钩子 |
 
-- **A 形态 B**（barrier 分支预写）与不变量 5 有张力，用户未选「加形态 B」选项 → **暂缓，等拍板**。
+- **A 形态 B**（barrier 分支预写 `<tf-on expect>`）：**用户 2026-12-03 晚拍板立项**，并入 impl-h2 批次执行。口径约束（主控定）：分支命令由 harness 权威执行（模型手笔、机器可审计）；expect 不匹配 → 照常边界 fail-safe；分支内的 tf-final 仍须过完整交付门与机器验收谓词，不得绕过不变量 5。
 - **暂缓并调研**：G（ACE playbook）/ I（跨任务内容身份延续，需复议 R2 S3-2 口径）/ J（OpenAI compact，需换前提）——主控自行搜证探讨，不落地。
 - 验收基线：842 tests / 841 pass / 0 fail / 1 skip；check 7/7；gate 3/3。完成后走 3 轮全量与 bug 审查（口径同 §6）。
 - 全部路线默认可回退开关；tf-code 内环为最大风险面，若沙箱不可行须如实报告降级方案。
