@@ -68,9 +68,13 @@ describe('H2-⑤ where 表达式（静态验证，无循环无赋值无任意代
   });
 
   it('W3. 非法 re: 正则 = 结构化错误（不静默放行）', () => {
-    const w = parseWhereExpr('line.matches(re:([unclosed)');
+    // S3-9：扫描器现在按括号深度跳过 `re:` 原子内部的括号，所以"括号不配对"会先报
+    // 结构性错误；正则语法错误用括号平衡但源非法的形态覆盖。
+    const w = parseWhereExpr('line.matches(re:[unclosed)');
     assert.equal(w.ok, false);
     assert.ok((w as { error: string }).error.includes('bad-where-regex'));
+    const unbalanced = parseWhereExpr('line.matches(re:([unclosed)');
+    assert.equal(unbalanced.ok, false, '括号不配对同样是结构化错误（不静默放行）');
   });
 });
 

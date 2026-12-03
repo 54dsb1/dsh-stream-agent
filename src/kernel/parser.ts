@@ -96,6 +96,9 @@ interface CommandSchema {
  *  accepts（F5）：逗号分隔的验收项 id 列表——命令成功（有回执）时对应验收项记为已验证。 */
 const COMMON_ATTRS: readonly string[] = ['id', 'depends_on', 'accepts'];
 
+/** S3-12：tf-on 兄弟段缓冲上限（8KB；分支体最多 4 条命令，正常远小于此）。 */
+const TF_ON_BUF_MAX = 8 * 1024;
+
 const COMMAND_SCHEMAS: Readonly<Record<TfCommandName, CommandSchema>> = {
   'tf-write': { required: ['path'], optional: [], hasBody: true },
   // 0.5.4（P7c）：投影属性 select/head/lines/count——复用 kernel/tool-batch.ts 的 projectOutput，
@@ -202,6 +205,20 @@ export class TfStreamParser {
   private buf = '';
   private mode: Mode = 'ground';
   private ended = false;
+
+  /**
+   * P8-r1（S2-4）：tf-on 分支预写是否参与解析。缺省 **true**（既有行为：解析/剥离）。
+   * 驱动器按装配开关传入 `branchPrewrite.enabled`——关闭时**不解析也不剥离**：
+   *   - tf-code 程序体原样保留字面 `<tf-on …>`（不产出 cmd.on）；
+   *   - tf-bash（非正文命令）的配对正文回到 0.3.2 语义（unexpected-body，正文归还 prose）；
+   *   - 兄弟段 `<tf-on>…</tf-on>` 整段吞掉并记 `malformed/tf-on-disabled`（**不**把分支体
+   *     漏成普通命令执行——回退开关不得把"条件写"变成"无条件写"）。
+   */
+  private readonly branchPrewrite: boolean;
+
+  constructor(options: { branchPrewrite?: boolean } = {}) {
+    this.branchPrewrite = options.branchPrewrite !== false;
+  }
 
   /** 0.5.1（2.1）：围栏状态；null = 不在围栏内。 */
   private fence: FenceState | null = null;
@@ -469,6 +486,9 @@ export class TfStreamParser {
     // 0.5.4-P8（H2-⑩）：tf-on 兄弟段（自闭合 barrier 命令之后）。必须在 probeTag 之前
     // 拦截——否则 '<tf-on' 会被判 tf-unknown 按 malformed 丢弃。缓冲到 </tf-on> 闭合后
     // 发 'on' 事件（附 afterId = 打开时最近一条闭合命令，仅 tf-bash/tf-code）。
+    // P8-r1（S2-4）：branchPrewrite 关闭时**不产出分支**（stepOn 只记一条
+    // malformed/tf-on-disabled）——整段仍然吞掉，不把分支体漏成普通命令
+    //（关掉开关 ≠ 把"条件写"变成"无条件写"）。
     if (/^<tf-on(?=[\s/>])/.test(this.buf.slice(lt))) {
       if (lt > 0) this.pushText(events, this.buf.slice(0, lt));
       this.onBuf = this.buf.slice(lt);
@@ -665,7 +685,11 @@ export class TfStreamParser {
     // `<tf-` / `</tf-` 即视为本命令结束，命令照常派发，剩余文本回到 ground 继续解析。
     // v0.4.2 补充：DSML 标签同样是边界（包装残片立即露出，不吞到流末）。
     if (!schema.hasBody) {
-      const boundary = findNonBodyBoundarySkipOn(this.buf);
+      // P8-r1（S2-4）：broker 关闭时不把 tf-on 段当透明——边界与 0.3.2 一致
+      //（tf-on 内的 tf-* 标签会提前结束本命令，正文按 unexpected-body 归还）。
+      const boundary = this.branchPrewrite
+        ? findNonBodyBoundarySkipOn(this.buf)
+        : findNonBodyBoundaryWithDsml(this.buf);
       if (boundary !== -1 && (closeIdx === -1 || boundary < closeIdx)) {
         const body = this.bodyBuf + this.buf.slice(0, boundary);
         const raw = this.bodyRawOpen + body;
@@ -679,8 +703,8 @@ export class TfStreamParser {
         this.bodyRawOpen = '';
         this.bodyBuf = '';
         // 0.5.4-P8（H2-⑩）：body 恰好是一个完整 tf-on 段（barrier 分支预写，嵌套形态）→
-        // 提取为 cmd.on，命令照常发（不算 unexpected-body）。
-        const onFromBoundary = tryExtractTfOnCommandBody(name, body);
+        // 提取为 cmd.on，命令照常发（不算 unexpected-body）。S2-4：关闭时不提取。
+        const onFromBoundary = this.branchPrewrite ? tryExtractTfOnCommandBody(name, body) : null;
         if (onFromBoundary !== null) {
           this.emitCommand(events, name, attrs, deps, undefined, raw, onFromBoundary);
           return true;
@@ -720,7 +744,8 @@ export class TfStreamParser {
       // 嵌套形态 `<tf-bash ...><tf-on ...>...</tf-on></tf-bash>`）——提取成功且 body 除该段
       // 外无其它内容 → 命令照常发（附 cmd.on），不算 unexpected-body；
       // 否则维持现状：正文只记账不当作命令输入（命令仍有效，0.3.2 起不丢弃）。
-      const onFromBody = tryExtractTfOnCommandBody(name, body);
+      // S2-4：branchPrewrite 关闭时不提取（回到 0.3.2 的 unexpected-body 语义）。
+      const onFromBody = this.branchPrewrite ? tryExtractTfOnCommandBody(name, body) : null;
       if (onFromBody !== null) {
         this.emitCommand(events, name, attrs, deps, undefined, raw, onFromBody);
         return true;
@@ -735,7 +760,7 @@ export class TfStreamParser {
     // 逐字节现状。
     let emittedBody = schema.hasBody ? body : undefined;
     let emittedOn: { expect: string; body: string } | undefined;
-    if (name === 'tf-code' && emittedBody !== undefined) {
+    if (this.branchPrewrite && name === 'tf-code' && emittedBody !== undefined) {
       const ext = extractTfOnFromBody(emittedBody);
       if (ext !== null) {
         emittedBody = (emittedBody.slice(0, ext.blockStart) + emittedBody.slice(ext.blockEnd))
@@ -783,6 +808,16 @@ export class TfStreamParser {
   private stepOn(events: ParserEvent[]): boolean {
     this.onBuf += this.buf;
     this.buf = '';
+    // S3-12（P8-r1）：onBuf 无上限——模型一直不发 `</tf-on>` 时缓冲随流无限增长（内存面
+    // 失控）。上限 8KB（分支体上限 4 条命令，远小于此）；超限按 malformed 记账并**释放缓冲**，
+    // 不把半截分支当正文泄漏，也不无限等待闭合。
+    if (this.onBuf.length > TF_ON_BUF_MAX) {
+      events.push({ type: 'malformed', raw: this.onBuf.slice(0, 200), reason: 'tf-on-too-large' });
+      this.onBuf = '';
+      this.onAfterId = null;
+      this.mode = 'ground';
+      return true;
+    }
     const close = this.onBuf.indexOf('</tf-on>');
     if (close === -1) return false;
     const end = close + '</tf-on>'.length;
@@ -793,6 +828,12 @@ export class TfStreamParser {
     this.onAfterId = null;
     this.mode = 'ground';
     this.buf = rest;
+    // P8-r1（S2-4）：分支预写关闭 → 不产出 'on' 事件（分支不附着、不执行），整段按
+    // malformed 记账丢弃（reason 供驱动器落 tf-on-ignored 台账 + 告警）。绝不作为 prose 泄漏。
+    if (!this.branchPrewrite) {
+      events.push({ type: 'malformed', raw: block.slice(0, 200), reason: 'tf-on-disabled' });
+      return true;
+    }
     const parsed = parseTfOnBlock(block);
     if (parsed === null) {
       events.push({ type: 'malformed', raw: block.slice(0, 200), reason: 'bad-tf-on' });

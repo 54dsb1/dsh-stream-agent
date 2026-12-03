@@ -887,19 +887,21 @@ export class ObservationLedger {
    * 按磁盘现状计算，本方法只提供 path/handle 对照）。
    */
   contentIdentityEntries(max: number): Array<{ path: string; handle: string }> {
-    // Map 插入序 = 登记序；同路径重复登记时后者覆盖 → 用"最后出现的位置"判最近。
-    const lastPos = new Map<string, number>();
-    const byPath = new Map<string, string>();
-    let i = 0;
-    for (const [handle, binding] of this.fileBindings) {
-      byPath.set(binding.path, handle);
-      lastPos.set(binding.path, i);
-      i += 1;
+    // Map 插入序 = 登记序；同路径重复登记时后者覆盖 → 取"最后出现的句柄"。
+    // S3-4（P8-r1）：**惰性**取前 max 条——倒序遍历插入序，每路径首次遇到即它的最后登记
+    //（= 原 lastPos 排序的降序口径），凑满 max 立即停。此前是对全部绑定 sort 再 slice，
+    // 绑定多时压缩边界每次装配都要排一遍全表。
+    const limit = Math.max(0, max);
+    const entries = [...this.fileBindings.entries()];
+    const out: Array<{ path: string; handle: string }> = [];
+    const seen = new Set<string>();
+    for (let i = entries.length - 1; i >= 0 && out.length < limit; i--) {
+      const [handle, binding] = entries[i]!;
+      if (seen.has(binding.path)) continue;
+      seen.add(binding.path);
+      out.push({ path: binding.path, handle });
     }
-    return [...byPath.entries()]
-      .sort((a, b) => (lastPos.get(b[0]) ?? 0) - (lastPos.get(a[0]) ?? 0))
-      .slice(0, Math.max(0, max))
-      .map(([path, handle]) => ({ path, handle }));
+    return out;
   }
 
   /** 句柄目录差分（O3）：added / changed / stale 三列表，按 seq 升序。 */

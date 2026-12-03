@@ -23,6 +23,8 @@
 // 最后计数）。这个次序是"模型声明形状"的直接解释：lines 选范围，select 选行，
 // head 防爆量，count 只要数字。
 
+import { compileBudgetedRegex, judgeRegexSource, RegexLineBudget } from './regex-budget.ts';
+
 /** tf-batch 生效常量（normalize 后的形态；loop.ts 只读不写）。 */
 export interface ToolBatchOptions {
   /** 总开关（默认 true）。false = tf-batch 命令级失败并给出明确出路（回退点）。 */
@@ -184,7 +186,13 @@ export interface ProjectionResult {
 
 /** where 表达式的解析结果：ok=true 给出可直接调用的谓词；ok=false 给出结构化错误。 */
 export type WhereParse =
-  | { ok: true; test: (line: string) => boolean }
+  | {
+    ok: true;
+    test: (line: string) => boolean;
+    /** S2-14：本表达式的正则求值预算耗尽原因（null = 未耗尽）。调用方在过滤后检查，
+     *  非 null → 结构化失败（不静默截断结果集）。 */
+    exhausted: () => string | null;
+  }
   | { ok: false; error: string };
 
 /**
@@ -221,11 +229,14 @@ export function parseWhereExpr(expr: string): WhereParse {
     if (!rest.startsWith('line.')) {
       return { ok: false, error: `非法片段「${rest.slice(0, 24)}」：只允许 line.contains(...) / line.startsWith(...) / line.matches(re:...) 三种原子与 && / || 组合` };
     }
-    // 原子读取：到右括号为止，引号内任意内容（含括号）原样保留
+    // 原子读取：到**配对的**右括号为止（S3-9：非引号内的括号也要按深度跳过——`line.matches(re:^(a|b)$)`
+    // 此前会在 `re:` 原子内部的 `)` 处截断，原子变成 `re:^(a|b`，合法正则反被判非法）。
+    // 引号内任意内容（含括号）原样保留；反斜杠转义跳过下一个字符（正则/字符串里都适用）。
     const open = src.indexOf('(', i);
     if (open === -1) return { ok: false, error: '原子缺少左括号：line.xxx(...)' };
     let j = open + 1;
     let inQuote: string | null = null;
+    let depth = 1;
     for (;;) {
       if (j >= src.length) return { ok: false, error: '原子缺少右括号（引号感知扫描到结尾仍未闭合）' };
       const c = src[j]!;
@@ -235,8 +246,15 @@ export function parseWhereExpr(expr: string): WhereParse {
         j += 1;
         continue;
       }
+      if (c === '\\') { j += 2; continue; }
       if (c === '"' || c === '\'') { inQuote = c; j += 1; continue; }
-      if (c === ')') { j += 1; break; }
+      if (c === '(') { depth += 1; j += 1; continue; }
+      if (c === ')') {
+        depth -= 1;
+        j += 1;
+        if (depth === 0) break;
+        continue;
+      }
       j += 1;
     }
     tokens.push({ kind: 'atom', text: src.slice(i, j) });
@@ -252,6 +270,9 @@ export function parseWhereExpr(expr: string): WhereParse {
     }
   }
   // 编译原子 → 谓词（非法原子/非法正则 = 结构化错误，绝不 eval）
+  // S2-14：where 里的 `re:` 也是模型可控正则——统一过预算（源长/嵌套量词/行截断/总行数），
+  // 一个表达式的所有原子共享同一行计数窗口。
+  const regexBudget = new RegexLineBudget();
   const compileAtom = (atom: string): { ok: true; test: (line: string) => boolean } | { ok: false; error: string } => {
     const m = /^line\.(contains|startsWith|matches)\(([\s\S]*)\)$/.exec(atom);
     if (m === null) return { ok: false, error: `非法原子「${atom.slice(0, 40)}」：只允许 line.contains / line.startsWith / line.matches` };
@@ -266,13 +287,11 @@ export function parseWhereExpr(expr: string): WhereParse {
     if (fn === 'matches') {
       const { quoted, value } = unquote(rawArg);
       if (!value.startsWith('re:')) return { ok: false, error: `line.matches 参数必须以 re: 前缀开头（实际「${value.slice(0, 24)}」）` };
-      let re: RegExp;
-      try {
-        re = new RegExp(value.slice(3));
-      } catch (error) {
-        return { ok: false, error: `bad-where-regex: ${error instanceof Error ? error.message : String(error)}` };
+      const compiled = compileBudgetedRegex(value.slice(3), '', regexBudget);
+      if (!compiled.ok) {
+        return { ok: false, error: compiled.reason.startsWith('invalid-regex') ? `bad-where-regex: ${compiled.reason.slice('invalid-regex: '.length)}` : compiled.reason };
       }
-      return { ok: true, test: (line) => re.test(line) };
+      return { ok: true, test: compiled.test };
     }
     const { value } = unquote(rawArg);
     if (value === '') return { ok: false, error: `line.${fn} 参数不能为空` };
@@ -307,6 +326,8 @@ export function parseWhereExpr(expr: string): WhereParse {
   return {
     ok: true,
     test: (line) => orGroups.some((g) => g(line)),
+    // S2-14：预算耗尽 → 结构化失败（由 projectOutput / 调用方检查；不静默当作未命中）。
+    exhausted: () => regexBudget.exceeded,
   };
 }
 
@@ -358,23 +379,27 @@ export function projectOutput(text: string, spec: ProjectionSpec, defaultHead: n
     const where = parseWhereExpr(spec.where);
     if (!where.ok) return { error: `bad-where-expr: ${where.error}` };
     lines = lines.filter(where.test);
+    const exhausted = where.exhausted();
+    if (exhausted !== null) return { error: `regex-budget-exceeded: where ${exhausted}（按结构化失败处理，不静默截断结果）` };
   }
   let matcher: ((line: string) => boolean) | null = null;
+  let selectBudget: RegexLineBudget | null = null;
   if (spec.select !== undefined && spec.select !== '') {
     if (spec.select.startsWith('re:')) {
-      let re: RegExp;
-      try {
-        re = new RegExp(spec.select.slice(3));
-      } catch (error) {
-        return { error: `bad-select-regex: ${error instanceof Error ? error.message : String(error)}` };
-      }
-      matcher = (line) => re.test(line);
+      // S2-14：select 的正则同样过预算（源长/嵌套量词/行截断/总行数上限）。
+      selectBudget = new RegexLineBudget();
+      const compiled = compileBudgetedRegex(spec.select.slice(3), '', selectBudget);
+      if (!compiled.ok) return { error: compiled.reason.startsWith('invalid-regex') ? `bad-select-regex: ${compiled.reason}` : compiled.reason };
+      matcher = compiled.test;
     } else {
       const needle = spec.select;
       matcher = (line) => line.includes(needle);
     }
   }
   if (matcher !== null) lines = lines.filter(matcher);
+  if (selectBudget !== null && selectBudget.exceeded !== null) {
+    return { error: `regex-budget-exceeded: select ${selectBudget.exceeded}（按结构化失败处理，不静默截断结果）` };
+  }
   const matched = lines.length;
   if (spec.count === true) return { text: String(matched), matched };
   const headN = spec.head !== undefined && spec.head > 0 ? spec.head : (Number.isInteger(defaultHead) && defaultHead > 0 ? defaultHead : TOOL_BATCH_DEFAULTS.defaultHead);
@@ -454,6 +479,9 @@ export function projectionSpecFromAttrs(attrs: Readonly<Record<string, string>>,
   const select = attrs['select'];
   if (typeof select === 'string' && select !== '') {
     if (select.startsWith('re:')) {
+      // S2-14：源级预算在**解析期**就判（长度/嵌套量词），与执行期同一函数。
+      const judged = judgeRegexSource(select.slice(3));
+      if (judged !== null) return { spec: null, error: `regex-budget-exceeded: ${judged}` };
       try {
         new RegExp(select.slice(3));
       } catch (error) {

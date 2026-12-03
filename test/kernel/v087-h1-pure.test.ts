@@ -76,12 +76,19 @@ describe('P8 H1-③：run 类运行谓词解析（extended 门控）', () => {
 });
 
 describe('P8 H1-③：run 命令白名单（幂等面，fail-closed）', () => {
-  it('W1. 白名单幂等命令放行（整词前缀）', () => {
+  it('W1. 白名单幂等命令放行（S2-13：固定参数形态，整条精确匹配）', () => {
     assert.equal(isRunCommandWhitelisted('npm test').ok, true);
     assert.equal(isRunCommandWhitelisted('npm run build').ok, true);
     assert.equal(isRunCommandWhitelisted('node --test').ok, true);
-    assert.equal(isRunCommandWhitelisted('npx vitest run --reporter=dot').ok, true);
-    assert.equal(isRunCommandWhitelisted('pytest -q').ok, true);
+    assert.equal(isRunCommandWhitelisted('npx tsc --noEmit').ok, true);
+    assert.equal(isRunCommandWhitelisted('npx vitest run').ok, true);
+    // S2-13：模型不得自选 target/附加参数（`npx vitest run --reporter=dot` / `pytest -q`
+    // / `node --test evil.js` 都会执行模型指定的目标——任意代码执行面）。
+    assert.equal(isRunCommandWhitelisted('npx vitest run --reporter=dot').ok, false, '附加参数不再放行');
+    assert.equal(isRunCommandWhitelisted('pytest -q').ok, false, '附加参数不再放行');
+    assert.equal(isRunCommandWhitelisted('node --test evil.js').ok, false, '不得自选 target（任意代码执行）');
+    assert.equal(isRunCommandWhitelisted('npx tsc src/whatever.ts').ok, false, 'tsc 收窄为 --noEmit 固定形态');
+    assert.equal(isRunCommandWhitelisted('make deploy').ok, false, 'make 已移除（任意 target）');
   });
 
   it('W2. 写命令 / 组合 / 管道 / 重定向 / 注入面拒绝', () => {

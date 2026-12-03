@@ -103,6 +103,9 @@ export function planToolIndex(
     else kept.push(s); // 无 name 的畸形条目不过索引（原样保留，不静默丢弃）
   }
   if (deferredNames.length === 0) return { mode: 'full' };
+  // S2-15（P8-r1）：`kept` 可能为空（尚无工具被 tf-call 声明使用过）。返回空数组是合法形态，
+  // 但**调用方不得把空数组放进请求的 tools 字段**——宿主会 400。装配侧（loop.ts
+  // #toolIndexForWire）在 `schemas.length === 0` 时省略 tools/toolChoice，索引行照常进尾块。
   return { mode: 'index', schemas: kept, deferredNames, indexLine: renderToolIndexLine(deferredNames) };
 }
 

@@ -58,9 +58,19 @@ export function normalizeSha16(value        )                {
   return /^[0-9a-f]{16}$/.test(v) ? v : null;
 }
 
-/** expect_sha 匹配回执（一行，零正文；反馈按 handle 类计——[tf-stream:receipt 层 0）。 */
-export function renderReceiptUnchangedLine(sha        )         {
-  return `[tf-stream:receipt] unchanged sha=${sha}（内容与 expect_sha 一致：磁盘内容未变，正文不重灌；需要行段用 tf-peek）`;
+/**
+ * expect_sha 匹配回执（一行，零正文；反馈按 handle 类计——[tf-stream:receipt 层 0）。
+ *
+ * S3-10（P8-r1）：此前回执恒定写"需要行段用 tf-peek"，但回执路径**没有句柄**——模型拿到
+ * 一条指向不存在的取回地址的指引（假陈述）。现在由调用方传入该路径的观测句柄（回执路径
+ * 会登记一次 obs 观测，见 loop.ts #receiptObservationHandle）；确实拿不到句柄时如实说明，
+ * 不再给出不可执行的指引。
+ */
+export function renderReceiptUnchangedLine(sha        , handle         )         {
+  const tail = handle !== undefined && handle !== ''
+    ? `需要行段用 tf-peek handle="${handle}" from_line=.. to_line=..`
+    : '本条为零正文回执（未登记观测句柄：文件过大/不可读；需要正文请重新 tf-read）';
+  return `[tf-stream:receipt] unchanged sha=${sha}（内容与 expect_sha 一致：磁盘内容未变，正文不重灌；${tail}）`;
 }
 
 /** tf-verify 结果行（只回一行匹配/失配结果，不回正文）。 */

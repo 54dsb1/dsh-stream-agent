@@ -21,10 +21,12 @@
  *   run(cmd, exit=0)                代跑白名单幂等命令，退出码等于 exit 才通过
  *   run_output_contains(cmd, sub, exit=0)  代跑且输出含子串才通过
  * 代跑由驱动器经 executeTools + toolMapping 走宿主 shell（同一写序/脱敏/并发上限）；
- * 退出码经 `__TF_EXIT=` 标记回读（appendExitMarker / parseExitMarker）；超时
+ * 退出码经每次代跑随机 nonce 的标记回读（appendExitMarker / parseExitMarker）；超时
  * RUN_PREDICATE_TIMEOUT_MS。非白名单命令（写命令/管道/重定向/注入面）结构化拒绝——
  * 代跑**通过**才允许 completed（不变量 5：机器谓词是验收证据，不是伪造交付）。
  */
+
+import { testTextBudgeted } from './regex-budget.ts';
 
 export interface DeliveryFacts {
   /** 读取文件事实；不存在返回 null。只读，不抛错。 */
@@ -67,6 +69,14 @@ export const RUN_PREDICATE_TIMEOUT_MS = 60_000;
  * H1-③：run 类谓词的**幂等白名单**（测试运行器/构建检查类）。显式白名单 + 单条简单命令
  * ——出现任何 shell 组合/管道/重定向/注入面即拒（写命令进不了收束期代跑）。
  * 白名单外的命令一律拒（fail-closed）：加白 = 显式改这份表，不静默放行。
+ *
+ * S2-13（P8-r1）：条目一律是**固定参数形态**，且判定改为**整条精确匹配**（不再整词前缀）。
+ * 此前的"前缀放行"等于把 target 选择权交给模型（`npx tsc <任意路径>` / `pytest <任意文件>`
+ * 都能执行——`node --test evil.js` 更是任意代码执行）。现在：
+ *  - 删 `make`（任意 Makefile target = 任意命令）；`npx tsc` 收窄为 `npx tsc --noEmit`；
+ *  - `node --test` / `npx jest` / `pytest` / `cargo test` 等只接受**无参数**形态
+ *    （跑默认发现，不接模型自选 target/文件）；
+ *  - `go test/build/vet` 固定为 `./...`；`npx eslint .` 固定为当前目录。
  */
 export const DEFAULT_RUN_COMMAND_WHITELIST: readonly string[] = Object.freeze([
   'npm test',
@@ -74,20 +84,19 @@ export const DEFAULT_RUN_COMMAND_WHITELIST: readonly string[] = Object.freeze([
   'npm run lint',
   'npm run check',
   'npm run typecheck',
-  'npx tsc',
+  'npx tsc --noEmit',
   'node --test',
   'npx vitest run',
   'npx jest',
-  'npx eslint',
+  'npx eslint .',
   'npx mocha',
   'pytest',
   'python -m pytest',
   'cargo check',
   'cargo test',
-  'go test',
-  'go build',
-  'go vet',
-  'make',
+  'go test ./...',
+  'go build ./...',
+  'go vet ./...',
   'mvn test',
   'gradle test',
   'dotnet test',
@@ -96,41 +105,65 @@ export const DEFAULT_RUN_COMMAND_WHITELIST: readonly string[] = Object.freeze([
 
 /**
  * H1-③：run 谓词命令白名单判定（纯函数）。
- *  - 出现 `;` `&&` `||` `|` `>` `<` 反引号 / `$(` / 换行 → 拒（组合命令可能夹带写副作用）；
- *  - 命令（小写化后）必须恰以白名单条目开头（整词：等于或后随空白）。
+ *  - 出现引号 / 反引号 / `#` / `\` / `$` / `;` `&&` `||` `|` `>` `<` / 换行 → 拒
+ *    （组合命令可能夹带写副作用；`#` 可截断注释、`$` 可注入变量、`\` 可转义绕过词边界）；
+ *  - 命令（小写化后）必须与白名单条目**完全一致**（S2-13：不允许附加参数/自选 target）。
  */
 export function isRunCommandWhitelisted(
   cmd: string,
   whitelist: readonly string[] = DEFAULT_RUN_COMMAND_WHITELIST,
 ): { ok: boolean; reason?: string } {
-  const trimmed = cmd.trim();
+  if (/[\r\n]/.test(cmd)) return { ok: false, reason: '包含换行（只允许单条简单命令）' };
+  const trimmed = cmd.replace(/\s+/g, ' ').trim();
   if (trimmed === '') return { ok: false, reason: '空命令' };
-  if (/[;&|<>`\n]|\$\(/.test(trimmed)) {
-    return { ok: false, reason: '包含 shell 组合/管道/重定向字符（只允许单条简单命令）' };
+  // S2-12①：字符白名单（含空格分隔参数里的）——`#` 注释截断、`$` 变量注入、`\` 转义绕过。
+  if (/["'`\\#$;&|<>]/.test(trimmed)) {
+    return { ok: false, reason: '包含引号/反引号/#/\\/$/组合/管道/重定向字符（只允许单条简单命令，参数不得夹带）' };
   }
   const lowered = trimmed.toLowerCase();
   for (const entry of whitelist) {
-    if (lowered === entry || lowered.startsWith(`${entry} `)) return { ok: true };
+    if (lowered === entry.toLowerCase()) return { ok: true };
   }
-  return { ok: false, reason: `不在白名单内（只允许幂等的测试运行器/构建检查类：${whitelist.slice(0, 6).join(' / ')} …）` };
+  return { ok: false, reason: `不在白名单内（必须与白名单条目完全一致，不允许附加参数/自选 target；可用：${whitelist.slice(0, 6).join(' / ')} …）` };
 }
 
 /**
  * H1-③：给 run 谓词命令追加退出码标记（代跑后由 parseExitMarker 回读）。
  * 方言按宿主 shell 平台取（win32 → pwsh / 其它 → sh）；追加的只是**输出标记**，
  * 不改变命令本身的语义（幂等性由白名单保证）。
+ *
+ * S2-12③（P8-r1）：标记名带**每次代跑随机的 nonce**（`__TF_EXIT_<nonce>=`）——
+ * 固定标记名可被命令输出伪造（`echo __TF_EXIT=0` 是白名单外命令做不到，但任何被跑
+ * 的测试/构建脚本都能往 stdout 写固定串），nonce 让"命令输出伪造标记"不可行：
+ * 解析只认该 nonce 的最后一次出现。
  */
-export function appendExitMarker(cmd: string, dialect: 'pwsh' | 'sh'): string {
+export function appendExitMarker(cmd: string, dialect: 'pwsh' | 'sh', nonce = ''): string {
+  const marker = nonce === '' ? '__TF_EXIT' : `__TF_EXIT_${nonce}`;
   return dialect === 'pwsh'
-    ? `${cmd}; Write-Output "__TF_EXIT=$LASTEXITCODE"`
-    : `${cmd}; echo "__TF_EXIT=$?"`;
+    ? `${cmd}; Write-Output "${marker}=$LASTEXITCODE"`
+    : `${cmd}; echo "${marker}=$?"`;
 }
 
-/** H1-③：从代跑输出回读退出码（取**最后一个**标记；无标记返回 null）。 */
-export function parseExitMarker(output: string): number | null {
-  const matches = [...output.matchAll(/__TF_EXIT=(-?\d+)/g)];
+/** H1-③：从代跑输出回读退出码（取该 nonce 的**最后一次**出现；无标记返回 null）。 */
+export function parseExitMarker(output: string, nonce = ''): number | null {
+  const marker = nonce === '' ? '__TF_EXIT' : `__TF_EXIT_${nonce}`;
+  const re = new RegExp(`${marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}=(-?\\d+)`, 'g');
+  const matches = [...output.matchAll(re)];
   const last = matches[matches.length - 1];
   return last === undefined ? null : Number(last[1]);
+}
+
+/**
+ * S2-12④（P8-r1）：剔除退出码标记行——`run_output_contains` 的 needle 绝不能命中
+ * 标记行本身（否则 `needle="0"` 之类的声明会被标记文本"满足"，等于拿 harness 自己的
+ * 记账当证据）。只剔除**标记形态**行（`__TF_EXIT...=`），不动其它输出。
+ */
+export function stripExitMarkerLines(output: string, nonce = ''): string {
+  const marker = nonce === '' ? '__TF_EXIT' : `__TF_EXIT_${nonce}`;
+  return output
+    .split('\n')
+    .filter((line) => !line.includes(`${marker}=`))
+    .join('\n');
 }
 
 /**
@@ -261,14 +294,11 @@ export function evaluatePredicate(predicate: AcceptancePredicate, facts: Deliver
     }
     case 'regex': {
       if (stat.text === undefined) return { ok: false, detail: `${label}：无法读取文本` };
-      let re: RegExp;
-      try {
-        re = new RegExp(predicate.pattern, predicate.flags);
-      } catch (error) {
-        return { ok: false, detail: `${label}：正则无效（${String(error)}）` };
-      }
-      const ok = re.test(stat.text);
-      return { ok, detail: ok ? `${label}：命中` : `${label}：未命中` };
+      // S2-14（P8-r1）：模型可控正则必须过预算（源长/嵌套量词/输入行截断/总行数上限）。
+      // 超限 = 结构化失败（fail-closed：不判通过，详细原因进 verification.detail 回灌）。
+      const verdict = testTextBudgeted(stat.text, predicate.pattern, predicate.flags);
+      if (!verdict.ok) return { ok: false, detail: `${label}：${verdict.reason}` };
+      return { ok: verdict.hit, detail: verdict.hit ? `${label}：命中` : `${label}：未命中` };
     }
   }
 }

@@ -469,6 +469,58 @@ decode），见 §5.3。
   "首请求不声明工具"一致，req2 起生效）；工具索引仅 host 装配路径（assemblyPolicy='plan' 的
   ≤7 名声明面无索引增益，不套用）；H2-⑨ 笔记行保留在 prose 原文（不改写模型历史，账本另记）。
 
+- 2026-12-03 **P8 审查第一轮修复（fix-p8-r1a，9 项 + 1 候选，工作区脏状态未提交，HEAD 基准 1b1422a）**：
+  S1 codeLoop `ctx.read/grep/glob`（含 `tools.*` 同名绑定）补密钥路径闸（`isSecretPath` 由驱动器注入，
+  `allowSensitivePaths!==true` 生效，命中 → `codeLoop-disallowed` + `plugin:tf-agent/fault code-loop-secret-path`
+  台账）；S2-1 noteLog 开 → 协议显式 `sections:{notes:true}`（此前算出 `{}`，段永不出现；显式
+  `sections.notes=false` 仍可关）；S2-2 压缩/段边界 durable 重放按内容指纹去重（相同则
+  `skipped-unchanged` 台账；**块被压缩丢出上下文时指纹作废并补放一次**——否则状态块会消失）；
+  S2-3 状态块 path 经 `#prefetchRelPathOf` 归一 projectDir 相对；S2-4 `TfStreamParser({branchPrewrite})`
+  由 loop 按开关传入（关 = 不剥离 tf-code 程序体、不产出 cmd.on；兄弟段整段吞掉记
+  `malformed/tf-on-disabled` + `tf-on-ignored` 台账，**不**把分支体漏成无条件命令——偏差见修复报告）；
+  S2-5 晚到 tf-on（命令已落定）→ 补跑 prewrite（`tf-on-late reason=replay-now`）或已处理过记
+  `tf-on-late reason=already-handled`，不再只记 attached；S2-6 分支体任何非 command 事件
+  （malformed/truncated/cycle）→ 整体拒绝零执行；S2-7 分支体出现 tf-on 一律 `branch-nested-on` 拒绝；
+  S2-8 repair 改用当前 attempt 的 `wireIdOf(n)`（`<id>#r<n>`，含 results 空路径）；候选 expect_sha
+  早退与 tf-verify 匹配态补 `#markAccepts`。测试 +17（test/v089-p8r1-fixes.test.ts）：全量
+  933 tests / 932 pass / 0 fail / 1 skip；check 7/7；gate --offline 3/3；build 47 files 后 dist 同步干净。
+  对照组：HEAD=1b1422a 临时 worktree 跑同一测试文件 → 8 套全红、12/17 断言失败（S1 闸缺失实测读
+  `.env`、协议无 notes 段、状态块重放 2 次、path 为 `C:\…` 绝对、关闭时程序体被剥离、晚到分支零执行、
+  截断/嵌套分支被执行、`r1#r2` 未 repair、accepts 未验证致 premature-final）。
+
+- 2026-12-03 **P8 审查第一轮修复·第二批（fix-p8-r1b，8 项 S2 + 13 项 S3 + 遗留密钥缺口；工作区未提交，HEAD 基准 1b1422a）**：
+  S2-9 run 谓词只在**本回合有 tf-final 候选**时评估，并加每任务/每 revision 缓存（键 = 计划修订 +
+  成功写计数 + `revisionFacts` 摘要 + 谓词身份；`#runPredicateCache`，任务边界清空）——20 轮任务不再跑
+  20 次全量测试；S2-10 代跑 AbortController 桥接回合 signal（取消 → 作废，`plugin:tf-agent/plan aborted`
+  台账，不落 verified/verification）；S2-11 代跑参数补 `cwd=projectDir`（与 build 校验同口径）；
+  S2-12 证据面：白名单拒 `# \ 引号 反引号 $ ; | & > <`（含参数内），标记改**每次随机 nonce**
+  （`__TF_EXIT_<16hex>=`，只认该 nonce 最后一次），标记缺失且 isError=false → **fail-closed 未通过**，
+  `run_output_contains` 匹配前剔除标记行；S2-13 白名单收窄为固定参数整条精确匹配（删 `make`，
+  `npx tsc --noEmit`、`node --test` 无参数、`go test ./...` 等，不再接受模型自选 target）；
+  S2-14 新增 `kernel/regex-budget.ts`（源长 ≤200、拒绝嵌套/连续量词与 `{n≥1000}`、输入按行 ≤2000 截断、
+  单次评估 ≤20000 行，超限结构化 `regex-budget-exceeded`），接入 where/select、分支 expect、验收
+  `regex()`（残留风险：无真超时，只有启发式 + 限额，已写入模块头注）；S2-15 kept 为空 → 请求不传
+  `tools`/`toolChoice`（索引行照常）；S2-16 plan 投影模式不注入索引尾块。S3：删死字段
+  `#lifecycleDeferredBelowThreshold`；退避改可取消 wait（`#abortableDelay`，取消后不再派发/广告）；
+  短观测块不降冷（`kernel/result-lifecycle.ts` 新增 `coldRewriteGain/isColdGainWorthwhile`，收益 < 64
+  跳过并记 `skipped-too-short`，saved 取 max(0,…)）；`#diskShaCache`（path+mtime+size）与单文件 >1MB
+  不进状态块（`skipped-too-large`）、`contentIdentityEntries` 改惰性倒序取前 N；笔记台账/清单过
+  `redactSecrets`，`pushUserTask` 清 `#noteLog/#branchRefusals/#toolIndexRevealed/#runPredicateCache`；
+  code 通道 preset 来源不追加内环段；where 扫描器按括号深度跳过 `re:` 原子内部括号
+  （`line.matches(re:^(a|b)$)` 可用）；expect_sha 回执登记 obs 观测并给出真实 `tf-peek handle`；
+  `#diskSha16` 对密钥路径跳过（`skipped-secret`，与 tf-read 同闸）；parser `onBuf` 上限 8KB
+  （`tf-on-too-large` 并释放）；补 `docs/adr-003-tf-verify-command.md`（17→19 加表 ADR，检查 5 引用）。
+  遗留安全缺口：ptc-bridge 默认 `<tf-code>`（codeLoop 关）的 `tools.read`/写族（write/edit/append/
+  apply_patch 补丁路径）同闸 `isSecretPath`（`allowSensitivePaths!==true`），命中拒绝 + `code-loop-secret-path|write`
+  台账。测试 +23（test/v0892-p8r1b-fixes.test.ts）：全量 956 tests / 955 pass / 0 fail / 1 skip；check 7/7；
+  gate --offline 3/3；build 48 files 后 dist 同步干净。对照组（HEAD=1b1422a 临时 worktree 同测试）：
+  19 项红（S2-9 代跑 2 次 / S2-10 无 aborted 台账 / S2-11 无 cwd / S2-12a,c,d 证据面 / S2-14a 无预算 /
+  S2-15 传空 tools / S2-16 索引假陈述 / S3-2 取消后仍重试 / S3-4 大文件进状态块 / S3-5 台账原文 /
+  S3-8 preset 假陈述 / S3-10 回执无句柄 / S3-12 onBuf 无上限 / S3-7 跨任务 reveal 泄漏 / 默认通道读写 .env
+  无闸 / S3-9 where 扫描器挂死超时）。未修/口径：S3-6（`#branchRefusals` 清空）与 S3-11（密钥 sha 跳过）
+  为防御面，黑盒不可观测（代码 + 同块审计），已在实现说明；S3-3 以纯函数判据覆盖（压缩边界积分面
+  行为保持）。
+
 ### 5.2 范围修订记录
 
 - 2026-12-02 **P2 修订**：原计划"delayed 不阻塞下一请求构造"被删除。理由：下一请求必须知道写是否失败

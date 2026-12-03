@@ -303,6 +303,22 @@ export const CODE_LOOP_READ_ONLY_BINDINGS: ReadonlySet<string> = new Set([
   'web_search', 'web_fetch', 'job_list', 'job_output', 'recall',
 ]);
 
+/**
+ * P8-r1（S1）：内环/绑定面的密钥路径参数键——与 loop.ts 的 `PATH_ARG_KEYS` 同口径，
+ * 按工具补上"搜索范围"类键（grep 的 path/glob/include、glob 的 pattern/cwd）。
+ * grep 的 `pattern` 是正则而不是路径 → **不检**（纯正则入参不是读文件指令）；
+ * glob 的 `pattern` 本身是路径形态 glob → 检（指向 .env 的通配同样命中密钥 basename）。
+ */
+const CODE_LOOP_SECRET_ARG_KEYS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  read: ['path', 'file', 'file_path', 'filepath', 'filename', 'target', 'target_path'],
+  grep: ['path', 'glob', 'include', 'file', 'file_path', 'target'],
+  glob: ['pattern', 'path', 'cwd', 'root', 'dir', 'directory'],
+  // P8-r1（S2-剩余安全缺口）：默认通道的**写族**同样预检——写密钥文件与读密钥文件同级拒绝。
+  write: ['path', 'file', 'file_path', 'filepath', 'filename', 'target', 'target_path'],
+  edit: ['path', 'file', 'file_path', 'filepath', 'filename', 'target', 'target_path'],
+  append: ['path', 'file', 'file_path', 'filepath', 'filename', 'target', 'target_path'],
+});
+
 export interface NormalizedCodeLoop {
   options: Required<CodeLoopOptions>;
   warnings: string[];
@@ -585,6 +601,14 @@ export function createCodeExecutor(
     /** 0.5.4-P8（H1-②）：tf-code 内环配置（每次运行现取——归一后形态；undefined/disabled
      *  = 零代码路径，逐字节现状）。 */
     codeLoop?: () => CodeLoopOptions | undefined;
+    /** P8-r1（S1）：密钥路径判定（驱动器注入 kernel/security 的 isSecretPath；缺省 =
+     *  本模块保持零依赖、不判定）。**内环与默认通道都生效**——与 tf-read / tf-call
+     *  同一套实现，避免 tf-code 成为密钥读写旁路。 */
+    isSecretPath?: (path: string) => boolean;
+    /** P8-r1（S1）：装配侧 allowSensitivePaths（true = 显式放宽，与 tf-read 同口径）。 */
+    allowSensitivePaths?: () => boolean;
+    /** P8-r1：代码通道策略拒绝台账出口（失败必须可见且可复核，不静默）。 */
+    onCodeLoopPolicy?: (event: { kind: 'code-loop-secret-path' | 'code-loop-secret-write'; name: string; path: string }) => void;
   },
 ): CodeExecutor {
   const descriptor = describePtcRuntime(runtime);
@@ -691,10 +715,64 @@ export function createCodeExecutor(
     const extForBindings = input.ptc ?? {};
     const errorClass = extForBindings.errorClass ?? { name: 'ToolCallError', memberNameProperty: 'toolName' };
 
+    // P8-r1（S1 + 剩余安全缺口）：密钥路径预检（与 loop.ts tf-read / tf-call 闸同一套
+    // isSecretPath）。只看"路径形态"的键值（read/grep/glob + 写族）；grep 的正则 pattern 不检。
+    // 命中即 fail-closed：结构化拒绝 + 台账，绝不放正文进程序/上下文，也不写密钥文件。
+    // **不再以 codeLoop 开关为条件**——0.3.x 既有的默认 `<tf-code>` 通道里 `tools.read('.env')`
+    // 此前完全无闸（内环只在 loopOn 时才有守卫）；现在两条通道同一套闸。
+    // 装配显式 allowSensitivePaths=true 时零路径（与 tf-read 放宽口径一致）。
+    const loopSecretsAllowed = deps.allowSensitivePaths?.() === true;
+    const isSecretOf = deps.isSecretPath;
+    /** apply_patch 的路径藏在内联补丁文本里（`*** Update File: <path>`），单独提取。 */
+    const patchSecretPathOf = (args: unknown): string | null => {
+      if (isSecretOf === undefined || args === null || typeof args !== 'object') return null;
+      const input = (args as Record<string, unknown>)['input'];
+      if (typeof input !== 'string') return null;
+      const re = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(input)) !== null) {
+        const p = m[1]!.trim();
+        if (p !== '' && isSecretOf(p)) return p;
+      }
+      return null;
+    };
+    const secretArgOf = (name: string, args: unknown): { path: string; write: boolean } | null => {
+      if (loopSecretsAllowed || isSecretOf === undefined) return null;
+      if (name === 'apply_patch') {
+        const p = patchSecretPathOf(args);
+        return p === null ? null : { path: p, write: true };
+      }
+      const keys = CODE_LOOP_SECRET_ARG_KEYS[name];
+      if (keys === undefined) return null;
+      const write = name === 'write' || name === 'edit' || name === 'append';
+      if (typeof args === 'string') return isSecretOf(args) ? { path: args, write } : null;
+      if (args === null || typeof args !== 'object' || Array.isArray(args)) return null;
+      for (const key of keys) {
+        const value = (args as Record<string, unknown>)[key];
+        if (typeof value === 'string' && value !== '' && isSecretOf(value)) return { path: value, write };
+      }
+      return null;
+    };
+
     const runBinding = (name: string, args: unknown): Promise<unknown> => {
       const over = quota.onSubcall();
       if (over !== null) return Promise.reject(new Error(`quota-exceeded: ${over}`));
       if (runOver()) return Promise.reject(new Error('tf-code run is over; binding call not dispatched'));
+      // P8-r1：密钥路径拒读/拒写（内环与 tools 绑定面同闸——ctx.read / tools.read / tools.write 都是文件操作）。
+      const secret = secretArgOf(name, args);
+      if (secret !== null) {
+        const kind = secret.write ? 'code-loop-secret-write' : 'code-loop-secret-path';
+        try {
+          deps.onCodeLoopPolicy?.({ kind, name, path: secret.path });
+        } catch {
+          // 台账写失败不改变拒绝结论（fail-closed 优先），调用方仍拿到结构化错误。
+        }
+        return Promise.reject(new Error(secret.write
+          ? `codeLoop-disallowed: 拒绝写入疑似密钥文件: ${secret.path}（默认密钥保护，与 tf-write/tf-call 同一套 isSecretPath）。`
+            + '如确需写入，请在装配 config 显式设置 allowSensitivePaths: true；否则请写到不含密钥的副本。'
+          : `codeLoop-disallowed: 拒绝读取疑似密钥文件: ${secret.path}（默认密钥保护，与 tf-read/tf-call 同一套 isSecretPath）。`
+            + '如确需读取，请在装配 config 显式设置 allowSensitivePaths: true；否则请改用不含密钥的副本。'));
+      }
       const lane = classify(name, args, input.agent);
       const subCallId = `${input.callId}:ptc:${++dispatchSeq}`;
       const payload = args === undefined ? {} : (JSON.parse(JSON.stringify(args)) as unknown);

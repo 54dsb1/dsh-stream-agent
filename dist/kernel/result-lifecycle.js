@@ -49,6 +49,23 @@ export const RESULT_LIFECYCLE_DEFAULTS                                   = Objec
   minClearChars: 2000,
 });
 
+/**
+ * S3-3（P8-r1）：单块降冷的最小字节收益。占位行可能比原块还长（短观测块）——那类块
+ * 降冷是**负收益**（历史字节反涨、renderer 的 savedChars 变负），必须跳过（调用方记
+ * ledger skipped-too-short）。
+ */
+export const COLD_MIN_GAIN_CHARS = 64;
+
+/** 单块降冷收益（原块长 − 占位行长；可为负）。 */
+export function coldRewriteGain(before        , after        )         {
+  return before.length - after.length;
+}
+
+/** 是否值得降冷（收益 ≥ 余量）；不值得的块一律保持原样。 */
+export function isColdGainWorthwhile(before        , after        , minGain = COLD_MIN_GAIN_CHARS)          {
+  return coldRewriteGain(before, after) >= minGain;
+}
+
                                             
                                   
                      
