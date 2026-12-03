@@ -402,6 +402,31 @@ decode），见 §5.3。
   对照组：HEAD 副本（还原旧行为）上 v084 全 7 套失败（0/9）、result-lifecycle 恰好
   E3/E4 失败（既有 9 断言仍绿）。
 
+- 2026-12-03 **P8 批次一（impl-h1，四条路线，工作区脏状态未提交，HEAD 基准 511db94）**：
+  H1-① 多跳预取——`#maybePrefetchBatch` 改 BFS 队列（深度 ≤2：a→b→c，hop 0/1 展开、hop 2 收敛），
+  总候选仍受 ≤4 文件/批硬上限；台账 batch 事件增 `hops` 字段（只增不改）；门控/静默失败/写失效口径全部不变。
+  H1-② tf-code 内环——沙箱核实结论：宿主 ctx.ptcRuntime（@deepseek-ai/dsh-ptc-runtime）**提供安全沙箱**，
+  tf-code 既有实现即依赖它（isolation 描述符 + bindings 回调 executeTools），故落地为在该通道上叠加而非新建执行基质：
+  `createCodeExecutor` 增 `codeLoop` dep——`ctx.read/grep/glob` 受限只读 API（子调用走同一 runBinding→executeTools，
+  写序/脱敏/并发/审计台账全复用）、总量硬上限（默认 200 次 / 50 万字符，程序吞错也照判 quota-exceeded）、
+  写族默认禁入（tools 命名空间同步过滤为只读白名单；allowWrite 显式放宽）、return 值注入 head 截断（默认 40 行，
+  观测句柄原文可 tf-peek）；协议段 `DEFAULT_CODE_LOOP_PROTOCOL_SECTION` 仅 codeLoop.enabled+codeEnabled 时追加；
+  开关 `codeLoop:{enabled:false}` 默认关。H1-③ 预言式收尾·形态 A——`kernel/delivery.ts` 谓词面扩展
+  `run(cmd, exit=0)` / `run_output_contains(cmd, needle, exit=0)`（**仅 propheticFinal.enabled 时解析**，
+  关闭时 `:: run(...)` 后缀不剥离、逐字节现状）；白名单幂等命令（测试运行器/构建检查类，禁组合/管道/重定向/
+  注入面，fail-closed）；非白名单在 tf-plan 声明时即结构化拒绝（run-predicate-rejected）；收束期代跑经
+  toolMapping+executeTools（超时 60s AbortController、退出码经 `__TF_EXIT=` 标记回读、输出 redactSecrets）；
+  通过 → verified（evidence=run:…）正常收敛，失败 → 证据（退出码+输出尾）随既有 premature-final 回灌（不变量 5）；
+  已知口径：tf-plan 声明步的 plan-diff 注入仍构成一次重入（现状语义），省的是「barrier 跑测试→下一请求 final」边界；
+  开关 `propheticFinal:{enabled:false}` 默认关。H1-④ 瞬时失败重试墙——新增 `kernel/transient.ts`
+  （失败二分：timeout/EBUSY/EPERM/EACCES/ECONNRESET 等瞬时类；幂等面：读族默认可重试、写族/barrier/tf-call
+  不自动重试、tf-bash 仅显式 retry="N"）；`#executeCommand` 映射路径改尝试循环（重试闭合上次 wire 生命周期 +
+  新广告 id `<id>#r<n>`，与 tf-batch op id 同构；台账 plugin:tf-agent/dispatch phase=retry 逐次记账；
+  退避 200/800ms；只把持续失败送过边界——过边界的注入/账本逐字节现状）；开关 `transientRetry:{enabled:true,
+  maxRetries:2}` 默认开（false = 零重试路径）。测试 +34（test/kernel/v087-h1-pure.test.ts、test/v087-h1-batch1.test.ts）：
+  全量 876 tests / 875 pass / 0 fail / 1 skip；check 7/7；gate --offline 3/3；build 45 files 后 dist 同步干净。
+  对照组：旧副本（511db94 worktree）上 v087 两文件 5/5 套红、13/18 测试红（新导出缺失 + 关键断言失败）。
+
 ### 5.2 范围修订记录
 
 - 2026-12-02 **P2 修订**：原计划"delayed 不阻塞下一请求构造"被删除。理由：下一请求必须知道写是否失败

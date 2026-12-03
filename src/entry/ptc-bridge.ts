@@ -260,6 +260,119 @@ export const DEFAULT_CODE_QUOTA: Required<CodeQuota> = {
 /** 宿主 PTC 默认并发（`maxParallelSubCalls` 缺省 10）；只在用户未定义时使用。 */
 export const HOST_DEFAULT_MAX_PARALLEL_BINDINGS = 10;
 
+// ---------------------------------------------------------------------------
+// 0.5.4-P8 批次一（H1-②）：tf-code 程序化执行内环（codeLoop；实验特性，默认关闭）
+// ---------------------------------------------------------------------------
+
+/**
+ * H1-② 生效常量（normalize 后的形态）。
+ *
+ * 沙箱能力核实结论（实现依据）：tf-code 现有实现依赖宿主 `ctx.ptcRuntime`
+ * （@deepseek-ai/dsh-ptc-runtime）提供的隔离代码执行通道（isolation 描述符）——
+ * **安全沙箱存在**，程序经 bindings 命名空间回调 executeTools（宿主 guard/工作区策略/
+ * 凭据全部生效）。本特性在该既有通道上叠加：受限只读 API（ctx.*）+ 总量硬上限 +
+ * 写族禁入 + 只回投影结果——不新建执行基质，不绕开宿主管线。
+ */
+export interface CodeLoopOptions {
+  /** 总开关（默认 **false**——默认关闭的实验特性；关闭 = 零代码路径，逐字节现状）。 */
+  enabled: boolean;
+  /** 内环总步数上限（ctx.* 调用次数，默认 200；0 = 不限制）。 */
+  maxCalls: number;
+  /** 内环总读入字符上限（ctx.* 返回正文累计，默认 500000；0 = 不限制）。 */
+  maxReadChars: number;
+  /** 程序 return 值注入的 head 截断行数（默认 40；0 = 不截断）。 */
+  headLines: number;
+  /** 写族进内环（默认 **false**——写必须模型亲声明；true 为显式放宽）。 */
+  allowWrite: boolean;
+}
+
+export const CODE_LOOP_DEFAULTS: Readonly<Required<CodeLoopOptions>> = Object.freeze({
+  enabled: false,
+  maxCalls: 200,
+  maxReadChars: 500_000,
+  headLines: 40,
+  allowWrite: false,
+});
+
+/** 内环步数硬上限（配置再大也被钳住——防死循环是本特性的存在理由）。 */
+export const CODE_LOOP_MAX_CALLS_HARD_CAP = 2000;
+
+/** codeLoop 开启且未放宽时，tools 命名空间只保留这些**只读**绑定（写族/pwsh 禁入）。 */
+export const CODE_LOOP_READ_ONLY_BINDINGS: ReadonlySet<string> = new Set([
+  'read', 'grep', 'glob', 'read_image', 'list_files', 'pwd',
+  'web_search', 'web_fetch', 'job_list', 'job_output', 'recall',
+]);
+
+export interface NormalizedCodeLoop {
+  options: Required<CodeLoopOptions>;
+  warnings: string[];
+}
+
+/**
+ * H1-② 配置归一（与 normalizePrefetchOptions 同纪律：非法值回默认 + 告警）。
+ * 只有显式 `{ enabled: true }` 才开启；未定义/拼错/false 一律默认关闭（回退点：逐字节现状）。
+ */
+export function normalizeCodeLoopOptions(raw: unknown): NormalizedCodeLoop {
+  const warnings: string[] = [];
+  const out: Required<CodeLoopOptions> = { ...CODE_LOOP_DEFAULTS };
+  if (raw === undefined) return { options: out, warnings };
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    if (raw === false) return { options: out, warnings };
+    warnings.push(`codeLoop 必须是对象或 false，实际 ${Array.isArray(raw) ? 'array' : String(raw)}；已按默认值处理`);
+    return { options: out, warnings };
+  }
+  const src = raw as Record<string, unknown>;
+  if (src['enabled'] !== undefined) {
+    if (typeof src['enabled'] === 'boolean') out.enabled = src['enabled'];
+    else warnings.push(`codeLoop.enabled 必须是布尔值，实际 ${fmtLoop(src['enabled'])}；已按默认 ${CODE_LOOP_DEFAULTS.enabled} 处理`);
+  }
+  if (src['maxCalls'] !== undefined) {
+    const v = src['maxCalls'];
+    if (typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v) && v >= 0) {
+      if (v > CODE_LOOP_MAX_CALLS_HARD_CAP) {
+        out.maxCalls = CODE_LOOP_MAX_CALLS_HARD_CAP;
+        warnings.push(`codeLoop.maxCalls=${v} 超过硬上限 ${CODE_LOOP_MAX_CALLS_HARD_CAP}，已钳制（防死循环）`);
+      } else {
+        out.maxCalls = v;
+      }
+    } else {
+      warnings.push(`codeLoop.maxCalls 必须是 ≥ 0 的整数，实际 ${fmtLoop(v)}；已按默认 ${CODE_LOOP_DEFAULTS.maxCalls} 处理`);
+    }
+  }
+  if (src['maxReadChars'] !== undefined) {
+    const v = src['maxReadChars'];
+    if (typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v) && v >= 0) out.maxReadChars = v;
+    else warnings.push(`codeLoop.maxReadChars 必须是 ≥ 0 的整数，实际 ${fmtLoop(v)}；已按默认 ${CODE_LOOP_DEFAULTS.maxReadChars} 处理`);
+  }
+  if (src['headLines'] !== undefined) {
+    const v = src['headLines'];
+    if (typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v) && v >= 0) out.headLines = v;
+    else warnings.push(`codeLoop.headLines 必须是 ≥ 0 的整数，实际 ${fmtLoop(v)}；已按默认 ${CODE_LOOP_DEFAULTS.headLines} 处理`);
+  }
+  if (src['allowWrite'] !== undefined) {
+    if (typeof src['allowWrite'] === 'boolean') out.allowWrite = src['allowWrite'];
+    else warnings.push(`codeLoop.allowWrite 必须是布尔值，实际 ${fmtLoop(src['allowWrite'])}；已按默认 ${CODE_LOOP_DEFAULTS.allowWrite} 处理`);
+  }
+  return { options: out, warnings };
+}
+
+/**
+ * H1-②：codeLoop 开启时的 return 值投影——head 行截断（只回投影结果；原文仍在
+ * 观测句柄里，tf-peek 可取回）。maxLines ≤ 0 = 不截断。
+ */
+export function headTruncateText(text: string, maxLines: number): string {
+  if (maxLines <= 0) return text;
+  const lines = text.split('\n');
+  if (lines.length <= maxLines) return text;
+  return `${lines.slice(0, maxLines).join('\n')}\n…（内环投影：超出 head ${maxLines} 行截断，共 ${lines.length} 行）`;
+}
+
+function fmtLoop(value: unknown): string {
+  if (value === null) return 'null';
+  if (typeof value === 'string') return `"${value}"`;
+  return String(value);
+}
+
 /**
  * K3 失败分类（八类 kind + 插件级三类）：可重试结论与处置建议的唯一来源。
  * 拒绝与代码错误分开：沙箱拒绝不是"代码写错"，不引导改代码。
@@ -469,6 +582,9 @@ export function createCodeExecutor(
     onDispatch?: (event: PtcDispatchEvent, agent?: unknown) => void;
     /** 运行时可观察描述符的消费方（协议段呈现 / 诊断台账）；构造时读取一次。 */
     onDescriptor?: (descriptor: PtcRuntimeDescriptor) => void;
+    /** 0.5.4-P8（H1-②）：tf-code 内环配置（每次运行现取——归一后形态；undefined/disabled
+     *  = 零代码路径，逐字节现状）。 */
+    codeLoop?: () => CodeLoopOptions | undefined;
   },
 ): CodeExecutor {
   const descriptor = describePtcRuntime(runtime);
@@ -477,6 +593,12 @@ export function createCodeExecutor(
   const classify = deps.classifyBinding ?? defaultBindingLane;
   return async (input) => {
     const quota = new QuotaTracker(deps.quota, hostMaxWallMs);
+    // H1-②：内环配置按次读取（驱动器建好后才有归一值；disabled/缺省 = 全部现状路径）。
+    const loopCfg = deps.codeLoop?.();
+    const loopOn = loopCfg?.enabled === true;
+    const loopMaxCalls = loopOn ? loopCfg!.maxCalls : 0;
+    const loopMaxReadChars = loopOn ? loopCfg!.maxReadChars : 0;
+    const loopState = { calls: 0, chars: 0, exceeded: null as string | null };
     const startedAt = Date.now();
     // K4：自铸 controller —— 回合 signal 触发时同步 abort；墙钟超限也走同一通道。
     const controller = new AbortController();
@@ -558,6 +680,12 @@ export function createCodeExecutor(
     const surfaceNames = deps.surfaceToolNames?.() ?? [];
     const fixedNames = ['write', 'read', 'pwsh'];
     const bindingNames = [...fixedNames, ...surfaceNames.filter((n) => !fixedNames.includes(n))];
+    // H1-②：内环开启且未显式放宽 → tools 命名空间只保留只读绑定（写必须模型亲声明：
+    // tf-write/tf-edit/tf-append 在派发波内走，不经内环——防程序绕过"写亲声明"纪律）。
+    // codeLoop 默认关：disabled 时此过滤不发生（bindingNames 原样，逐字节现状）。
+    const effectiveBindingNames = loopOn && loopCfg!.allowWrite !== true
+      ? bindingNames.filter((n) => CODE_LOOP_READ_ONLY_BINDINGS.has(n))
+      : bindingNames;
     // errorClass 的真实位置是 bindings namespace（宿主 ptc 同一位置），memberNameProperty 必填。
     // 0.5.2：恒在——宿主 SDK 承诺 `catch (e) { e.toolName }`，条件化会让裸程序失去该契约。
     const extForBindings = input.ptc ?? {};
@@ -609,7 +737,7 @@ export function createCodeExecutor(
     // 宿主 ptc.ts 明文要求：注册名 `__proto__` / `constructor` 也要成为普通自有键——
     // 普通对象字面量赋值会命中原型 setter，静默丢掉该绑定。
     const functions: Record<string, (args: unknown) => Promise<unknown>> = Object.create(null);
-    for (const name of bindingNames) {
+    for (const name of effectiveBindingNames) {
       Object.defineProperty(functions, name, {
         enumerable: true,
         configurable: true,
@@ -624,6 +752,61 @@ export function createCodeExecutor(
         errorClass,
       },
     ];
+    // H1-②：ctx 命名空间——内环受限只读 API（ctx.read/ctx.grep/ctx.glob）。子调用走同一
+    // runBinding → 同一 executeTools 通道（写序/脱敏/并发上限/审计台账全部复用）；总量
+    // 硬上限（次数 + 读入字符）防死循环，超限结构化失败（quota-exceeded，程序内部吞掉也
+    // 会在收束期判失败——与 K5 配额同口径）。写族默认禁止进内环（未放宽时显式拒绝并说明）。
+    if (loopOn) {
+      const loopGuard = (): void => {
+        if (loopState.exceeded !== null) throw new Error(`codeLoop-quota: ${loopState.exceeded}`);
+        loopState.calls += 1;
+        if (loopMaxCalls > 0 && loopState.calls > loopMaxCalls) {
+          loopState.exceeded = `calls>${loopMaxCalls}`;
+          throw new Error(`codeLoop-quota: ${loopState.exceeded}`);
+        }
+      };
+      const countResult = (value: unknown): unknown => {
+        const text = typeof value === 'string'
+          ? value
+          : value === undefined || value === null ? '' : JSON.stringify(value) ?? '';
+        loopState.chars += text.length;
+        if (loopMaxReadChars > 0 && loopState.chars > loopMaxReadChars) {
+          loopState.exceeded = `read-chars ${loopState.chars}>${loopMaxReadChars}`;
+        }
+        if (loopState.exceeded !== null) throw new Error(`codeLoop-quota: ${loopState.exceeded}`);
+        return value;
+      };
+      const ctxFunction = (tool: string, argify: (raw: unknown) => unknown) =>
+        async (raw: unknown): Promise<unknown> => {
+          loopGuard();
+          return countResult(await runBinding(tool, argify(raw)));
+        };
+      const ctxFunctions: Record<string, (args: unknown) => Promise<unknown>> = Object.create(null);
+      Object.defineProperty(ctxFunctions, 'read', {
+        enumerable: true, configurable: true, writable: true,
+        value: ctxFunction('read', (raw) => (typeof raw === 'string' ? { path: raw } : (raw ?? {}))),
+      });
+      Object.defineProperty(ctxFunctions, 'grep', {
+        enumerable: true, configurable: true, writable: true,
+        value: ctxFunction('grep', (raw) => (typeof raw === 'string' ? { pattern: raw } : (raw ?? {}))),
+      });
+      Object.defineProperty(ctxFunctions, 'glob', {
+        enumerable: true, configurable: true, writable: true,
+        value: ctxFunction('glob', (raw) => (typeof raw === 'string' ? { pattern: raw } : (raw ?? {}))),
+      });
+      // 未放宽时的显式拒绝面：写族进内环 = 结构化失败（比"ctx.write is not a function"可诊断）。
+      if (loopCfg!.allowWrite !== true) {
+        for (const denied of ['write', 'edit', 'append', 'bash', 'pwsh', 'apply_patch']) {
+          Object.defineProperty(ctxFunctions, denied, {
+            enumerable: true, configurable: true, writable: true,
+            value: async (): Promise<never> => {
+              throw new Error(`codeLoop-disallowed: ${denied} 不在内环白名单（写族默认禁止进内环——写必须模型亲声明；codeLoop.allowWrite 才可放宽）`);
+            },
+          });
+        }
+      }
+      bindings.push({ global: 'ctx', functions: ctxFunctions, errorClass });
+    }
 
     const finishFailure = (kind: string, message: string, logs?: string, sandbox?: SandboxFacts): CodeOutcome => {
       const cls = classifyCodeFailure(kind);
@@ -704,6 +887,11 @@ export function createCodeExecutor(
       if (quota.exceeded !== null) {
         // 程序内部吞掉了配额错误也照样结构化终止：配额是硬终止，不是提示。
         return { ...finishFailure('quota-exceeded', `binding calls: ${quota.exceeded}`, logs, sandbox), logsLines: logLines ?? [] };
+      }
+      // H1-②：内环总量超限（次数/读入字符）——即使程序内部 try/catch 吞掉了
+      // codeLoop-quota 错误，收束期也照样结构化终止（不变量 3：失败必须可见）。
+      if (loopOn && loopState.exceeded !== null) {
+        return { ...finishFailure('quota-exceeded', `code loop: ${loopState.exceeded}`, logs, sandbox), logsLines: logLines ?? [] };
       }
       return {
         ok: true,

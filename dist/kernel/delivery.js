@@ -15,6 +15,15 @@
  *   sha256(path, hex...)      sha256 摘要精确匹配（大小写不敏感）
  *   bytes(path, op, n)        op ∈ {min,max,eq}；字节数比较
  *   regex(path, /pattern/)    文件内容正则命中（flags 由 /.../flags 给出）
+ *
+ * 0.5.4-P8 批次一（H1-③）：**run 类运行谓词**（预言式收尾·形态 A；`propheticFinal.enabled`
+ * 才解析，默认关——关闭时 `:: run(...)` 后缀不剥离、谓词恒 null，行为与现状逐字节一致）：
+ *   run(cmd, exit=0)                代跑白名单幂等命令，退出码等于 exit 才通过
+ *   run_output_contains(cmd, sub, exit=0)  代跑且输出含子串才通过
+ * 代跑由驱动器经 executeTools + toolMapping 走宿主 shell（同一写序/脱敏/并发上限）；
+ * 退出码经 `__TF_EXIT=` 标记回读（appendExitMarker / parseExitMarker）；超时
+ * RUN_PREDICATE_TIMEOUT_MS。非白名单命令（写命令/管道/重定向/注入面）结构化拒绝——
+ * 代跑**通过**才允许 completed（不变量 5：机器谓词是验收证据，不是伪造交付）。
  */
 
                                 
@@ -26,7 +35,10 @@
                                     
                                                   
                                                                         
-                                                                    
+                                                                   
+                                                                                 
+                                              
+                                                                      
 
                                       
                                                    
@@ -44,10 +56,93 @@
  
 
 const PREDICATE_RE = /::\s*(exists|sha256|bytes|regex)\((.*)\)\s*$/;
+/** H1-③：扩展谓词面（含 run 类）。只在 `propheticFinal.enabled` 时使用——关闭时沿用
+ *  PREDICATE_RE，`:: run(...)` 后缀不剥离（解析结果与现状逐字节一致）。 */
+const EXTENDED_PREDICATE_RE = /::\s*(exists|sha256|bytes|regex|run|run_output_contains)\((.*)\)\s*$/;
 
-/** 从验收项文本解析尾部谓词。无谓词返回 null（该验收项仍走回执语义）。 */
-export function parseAcceptancePredicate(text        )                                                          {
-  const m = PREDICATE_RE.exec(text);
+/** run 类谓词代跑超时（毫秒；propheticFinal.timeoutMs 未显式给时的缺省值）。 */
+export const RUN_PREDICATE_TIMEOUT_MS = 60_000;
+
+/**
+ * H1-③：run 类谓词的**幂等白名单**（测试运行器/构建检查类）。显式白名单 + 单条简单命令
+ * ——出现任何 shell 组合/管道/重定向/注入面即拒（写命令进不了收束期代跑）。
+ * 白名单外的命令一律拒（fail-closed）：加白 = 显式改这份表，不静默放行。
+ */
+export const DEFAULT_RUN_COMMAND_WHITELIST                    = Object.freeze([
+  'npm test',
+  'npm run build',
+  'npm run lint',
+  'npm run check',
+  'npm run typecheck',
+  'npx tsc',
+  'node --test',
+  'npx vitest run',
+  'npx jest',
+  'npx eslint',
+  'npx mocha',
+  'pytest',
+  'python -m pytest',
+  'cargo check',
+  'cargo test',
+  'go test',
+  'go build',
+  'go vet',
+  'make',
+  'mvn test',
+  'gradle test',
+  'dotnet test',
+  'dotnet build',
+]);
+
+/**
+ * H1-③：run 谓词命令白名单判定（纯函数）。
+ *  - 出现 `;` `&&` `||` `|` `>` `<` 反引号 / `$(` / 换行 → 拒（组合命令可能夹带写副作用）；
+ *  - 命令（小写化后）必须恰以白名单条目开头（整词：等于或后随空白）。
+ */
+export function isRunCommandWhitelisted(
+  cmd        ,
+  whitelist                    = DEFAULT_RUN_COMMAND_WHITELIST,
+)                                   {
+  const trimmed = cmd.trim();
+  if (trimmed === '') return { ok: false, reason: '空命令' };
+  if (/[;&|<>`\n]|\$\(/.test(trimmed)) {
+    return { ok: false, reason: '包含 shell 组合/管道/重定向字符（只允许单条简单命令）' };
+  }
+  const lowered = trimmed.toLowerCase();
+  for (const entry of whitelist) {
+    if (lowered === entry || lowered.startsWith(`${entry} `)) return { ok: true };
+  }
+  return { ok: false, reason: `不在白名单内（只允许幂等的测试运行器/构建检查类：${whitelist.slice(0, 6).join(' / ')} …）` };
+}
+
+/**
+ * H1-③：给 run 谓词命令追加退出码标记（代跑后由 parseExitMarker 回读）。
+ * 方言按宿主 shell 平台取（win32 → pwsh / 其它 → sh）；追加的只是**输出标记**，
+ * 不改变命令本身的语义（幂等性由白名单保证）。
+ */
+export function appendExitMarker(cmd        , dialect               )         {
+  return dialect === 'pwsh'
+    ? `${cmd}; Write-Output "__TF_EXIT=$LASTEXITCODE"`
+    : `${cmd}; echo "__TF_EXIT=$?"`;
+}
+
+/** H1-③：从代跑输出回读退出码（取**最后一个**标记；无标记返回 null）。 */
+export function parseExitMarker(output        )                {
+  const matches = [...output.matchAll(/__TF_EXIT=(-?\d+)/g)];
+  const last = matches[matches.length - 1];
+  return last === undefined ? null : Number(last[1]);
+}
+
+/**
+ * 从验收项文本解析尾部谓词。无谓词返回 null（该验收项仍走回执语义）。
+ * `options.extended`（H1-③，默认 false）：允许 run / run_output_contains——**只在
+ * propheticFinal.enabled 时开启**；关闭时未知谓词后缀不剥离（与现状逐字节一致）。
+ */
+export function parseAcceptancePredicate(
+  text        ,
+  options                         ,
+)                                                          {
+  const m = (options?.extended === true ? EXTENDED_PREDICATE_RE : PREDICATE_RE).exec(text);
   if (m === null) return { text: text.trim(), predicate: null };
   const base = text.slice(0, m.index).trim();
   const kind = m[1] ;
@@ -75,6 +170,27 @@ export function parseAcceptancePredicate(text        )                          
         const rm = /^\/(.*)\/([gimsuy]*)$/.exec(spec);
         if (rm === null || path === '') return { text: base, predicate: null };
         return { text: base, predicate: { kind: 'regex', path, pattern: rm[1] , flags: rm[2] ?? '' } };
+      }
+      case 'run': {
+        // 语法 run(cmd, exit=0)：末参数若为 `exit=N` 或纯数字则视为期望退出码，
+        // 其余拼回 cmd（cmd 内可含逗号）。
+        if (args.length < 1) return { text: base, predicate: null };
+        const last = args[args.length - 1] .trim();
+        const exitMatch = args.length >= 2 ? /^(?:exit=)?(\d+)$/.exec(last) : null;
+        const cmd = (exitMatch !== null ? args.slice(0, -1) : args).join(',').trim();
+        if (cmd === '') return { text: base, predicate: null };
+        return { text: base, predicate: { kind: 'run', cmd, exit: exitMatch !== null ? Number(exitMatch[1]) : 0 } };
+      }
+      case 'run_output_contains': {
+        // 语法 run_output_contains(cmd, needle, exit=0)：末参数 `exit=N`/纯数字且长度 ≥3 时
+        // 视为 exit，中段拼回 needle（子串内可含逗号）。
+        if (args.length < 2) return { text: base, predicate: null };
+        const last = args[args.length - 1] .trim();
+        const exitMatch = args.length >= 3 ? /^(?:exit=)?(\d+)$/.exec(last) : null;
+        const cmd = args[0] .trim();
+        const needle = (exitMatch !== null ? args.slice(1, -1) : args.slice(1)).join(',').trim();
+        if (cmd === '' || needle === '') return { text: base, predicate: null };
+        return { text: base, predicate: { kind: 'run-output', cmd, needle, exit: exitMatch !== null ? Number(exitMatch[1]) : 0 } };
       }
     }
   } catch {
@@ -163,7 +279,44 @@ export function describePredicate(predicate                     )         {
     case 'sha256': return `sha256(${predicate.path})`;
     case 'bytes': return `bytes(${predicate.path}, ${predicate.op}, ${predicate.n})`;
     case 'regex': return `regex(${predicate.path}, /${predicate.pattern}/${predicate.flags})`;
+    case 'run': return `run(${predicate.cmd}, exit=${predicate.exit})`;
+    case 'run-output': return `run_output_contains(${predicate.cmd}, ${JSON.stringify(predicate.needle)}, exit=${predicate.exit})`;
   }
+}
+
+/**
+ * H1-③ 配置归一（与 normalizePrefetchOptions 同纪律：非法值回默认 + 告警）。
+ * 默认 `{ enabled: false, timeoutMs: 60000 }`——实验特性必须显式 `{ enabled: true }` 才开。
+ */
+export function normalizePropheticFinalOptions(raw         )   
+                                                   
+                     
+  {
+  const warnings           = [];
+  const out = { enabled: false, timeoutMs: RUN_PREDICATE_TIMEOUT_MS };
+  if (raw === undefined) return { options: out, warnings };
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    if (raw === false) return { options: out, warnings };
+    warnings.push(`propheticFinal 必须是对象或 false，实际 ${Array.isArray(raw) ? 'array' : String(raw)}；已按默认值处理`);
+    return { options: out, warnings };
+  }
+  const src = raw                           ;
+  if (src['enabled'] !== undefined) {
+    if (typeof src['enabled'] === 'boolean') out.enabled = src['enabled'];
+    else warnings.push(`propheticFinal.enabled 必须是布尔值，实际 ${fmtOf(src['enabled'])}；已按默认 false 处理`);
+  }
+  if (src['timeoutMs'] !== undefined) {
+    const v = src['timeoutMs'];
+    if (typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v) && v >= 0) out.timeoutMs = v;
+    else warnings.push(`propheticFinal.timeoutMs 必须是 ≥ 0 的整数，实际 ${fmtOf(v)}；已按默认 ${RUN_PREDICATE_TIMEOUT_MS} 处理`);
+  }
+  return { options: out, warnings };
+}
+
+function fmtOf(value         )         {
+  if (value === null) return 'null';
+  if (typeof value === 'string') return `"${value}"`;
+  return String(value);
 }
 
 /**

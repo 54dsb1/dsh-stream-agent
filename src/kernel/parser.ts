@@ -112,7 +112,9 @@ const COMMAND_SCHEMAS: Readonly<Record<TfCommandName, CommandSchema>> = {
   // F2：搜索只回匹配行/路径（宿主 fs-search 的 grep/glob 映射），不回全文。
   'tf-grep': { required: ['pattern'], optional: ['path', 'include'], hasBody: false },
   'tf-glob': { required: ['pattern'], optional: ['path'], hasBody: false },
-  'tf-bash': { required: ['cmd'], optional: [], hasBody: false },
+  // 0.5.4-P8（H1-④）：retry="N" = 模型显式声明该 bash 命令幂等——瞬时失败重试墙只对
+  // 带本属性的 tf-bash 重试（maxRetries 钳制；其余语义不变，未声明时行为与现状逐字节一致）。
+  'tf-bash': { required: ['cmd'], optional: ['retry'], hasBody: false },
   // v1.1.0（2.3）：offset=字符级起点、query=字面续搜串（对齐 thinkflow recall.py:34）。
   // from_line/to_line/symbol 仍为行/符号定位；offset/query 为字符级，二者可共存但以 offset 优先。
   // 0.5.4（P7c）：select/head/count 投影属性（行段取回结果的形状声明；同 tf-read，见上）。

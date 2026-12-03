@@ -40,6 +40,12 @@ import {
   describePredicate,
   buildVerificationPlan,
   scriptFeedback,
+  // 0.5.4-P8 批次一（H1-③）：run 类运行谓词（白名单 + 退出码标记，纯函数半边）
+  isRunCommandWhitelisted,
+  appendExitMarker,
+  parseExitMarker,
+  RUN_PREDICATE_TIMEOUT_MS,
+  normalizePropheticFinalOptions,
 } from '../kernel/delivery.js';
                                                                  
 import { RevisionGuard } from '../kernel/changes.js';
@@ -48,6 +54,9 @@ import { ChangeStore, MAX_GUARDED_FILE_BYTES, planRevert, receiptMetadata, sameP
 import { isSecretPath, secretReadRefusalDetail, redactSecrets, PATH_ARG_KEYS } from '../kernel/security.js';
 // P1（0.5.4）：工具三态分流（delayed / blocking / barrier）——与 family 正交的"边界"轴。
 import { toolFlowOf, shouldInjectResult } from '../kernel/tool-flow.js';
+// 0.5.4-P8 批次一（H1-④）：瞬时失败重试墙（失败二分 + 幂等面，纯函数半边）。
+import { TRANSIENT_RETRY_BACKOFF_MS, normalizeTransientRetryOptions, transientRetryPlan } from '../kernel/transient.js';
+                                                                    
                                                                      
 // P5（0.5.4）：工具结果落文档——超限结果写文件，注入只给预览 + 指针（IO 由本文件承担）。
 import {
@@ -131,7 +140,8 @@ import {
   withEventCapture,
 } from './json-persistence.js';
                                                                 
-import { createCodeExecutor, DEFAULT_CODE_QUOTA, HOST_DEFAULT_MAX_PARALLEL_BINDINGS, looksLikePtcRuntime } from './ptc-bridge.js';
+import { createCodeExecutor, DEFAULT_CODE_QUOTA, HOST_DEFAULT_MAX_PARALLEL_BINDINGS, looksLikePtcRuntime, normalizeCodeLoopOptions, headTruncateText } from './ptc-bridge.js';
+                                                       
 import { defaultBindingLane, describePtcRuntime } from './ptc-bridge.js';
                                                                                                                      
 import { asPluginEffect, getService } from './cordis-compat.js';
@@ -654,6 +664,23 @@ export const DEFAULT_TOOL_MAPPING              = {
                                                                
                                                       
                            
+                                                                       
+                                                            
+                                                         
+                                                           
+                                                              
+                                                              
+                                                                 
+                                                      
+                                                                
+                                                      
+                                                                                                                       
+                                                       
+                                                                                 
+                                                      
+                                                              
+                                                       
+                                                             
  
 
                               
@@ -966,6 +993,20 @@ export const DEFAULT_CODE_VALUE_INJECT_LIMIT = 4000;
  *  0.5.2：不再作为默认值生效（未设 = 0 = 不限制）；参考值见 docs/limits.md。 */
 export const DEFAULT_NATIVE_RESULT_LIMIT = 6000;
 
+/**
+ * 0.5.4-P8（H1-②）：tf-code 内环协议段——**仅在 codeLoop.enabled 且代码通道可用时追加**
+ *（默认关；关闭时本段不出现在任何请求里，金样不变）。给模型声明内环 API 与上限。
+ */
+export const DEFAULT_CODE_LOOP_PROTOCOL_SECTION = `## tf-code 内环（codeLoop，实验特性）
+
+<tf-code id="c1">（async TS 函数体）</tf-code>
+
+- 内环 API（沙箱内循环调用只读工具，依赖链用程序变量接住）：ctx.read(path) / ctx.grep(pattern) / ctx.glob(pattern)。
+- 只 return 投影结果（默认 head 40 行截断；中间结果不进上下文）。
+- 内环上限：总调用次数与总读入字符有硬上限，超限程序结构化失败（quota-exceeded）。
+- 写族默认禁止进内环：写必须用 tf-write/tf-edit/tf-append 亲声明；tools 命名空间同样只保留只读绑定。
+- 账本口径：一次 tf-code 记 1 条命令；内环子调用只记 dispatch 台账，不另记命令。`;
+
 /** F7：长会话段边界阈值的**参考**值（追加区字符数）。160k 字符 ≈ 40k tokens。
  *  0.5.2：不再作为默认值生效（未设 = 0 = 不限制，不做段边界换基）。 */
 export const DEFAULT_SEGMENT_MAX_CHARS = 160_000;
@@ -1203,6 +1244,8 @@ function composeChannelTexts(
     if (descriptor?.timeout !== undefined) hostNotes.push(`- 单次运行超时：默认 ${descriptor.timeout.defaultMs}ms、上限 ${descriptor.timeout.maxMs}ms。`);
     if (descriptor?.executionInstructions !== undefined) hostNotes.push(`- 宿主执行约束：${descriptor.executionInstructions}`);
     if (hostNotes.length > 0) base += `\n\n（宿主运行时事实，来自 runtime 描述符）\n${hostNotes.join('\n')}`;
+    // 0.5.4-P8（H1-②）：codeLoop 开启时追加内环协议段（默认关——不追加，请求逐字节现状）。
+    if (config.codeLoop?.enabled === true) base += `\n\n${DEFAULT_CODE_LOOP_PROTOCOL_SECTION}`;
     return {
       system: systemOverride ?? DEFAULT_CODE_CHANNEL_SYSTEM_PROMPT,
       protocol: base,
@@ -1222,6 +1265,8 @@ function composeChannelTexts(
     });
   const protocolText = baseProtocol
     + (cfg.codeEnabled ? `\n\n${config.codeProtocolText ?? DEFAULT_CODE_PROTOCOL_SECTION}` : '')
+    // 0.5.4-P8（H1-②）：codeLoop 开启且代码通道可用时追加内环协议段（默认关——不追加）。
+    + (cfg.codeEnabled && config.codeLoop?.enabled === true ? `\n\n${DEFAULT_CODE_LOOP_PROTOCOL_SECTION}` : '')
     + (cfg.callCommand ? `\n\n${config.callProtocolText ?? DEFAULT_CALL_PROTOCOL_SECTION}` : '')
     + (config.protocolAppend ? `\n\n${config.protocolAppend}` : '');
   return {
@@ -1453,6 +1498,12 @@ export class SingleStreamDriver {
                                                     
                                                        
                                             
+                                                    
+                                          
+                                                             
+                                        
+                                                               
+                                                            
                                                      
                        
                                        
@@ -2040,6 +2091,24 @@ export class SingleStreamDriver {
       const warn = ports.onWarning ?? (() => {});
       for (const message of lifecycleOptions.warnings) warn(`[stream-loop] ${message}`);
     }
+    // 0.5.4-P8（H1-④）：瞬时重试配置归一（默认开；enabled:false = 逐字节现状）。
+    const transientRetryOptions = normalizeTransientRetryOptions(config.transientRetry);
+    if (transientRetryOptions.warnings.length > 0) {
+      const warn = ports.onWarning ?? (() => {});
+      for (const message of transientRetryOptions.warnings) warn(`[stream-loop] ${message}`);
+    }
+    // 0.5.4-P8（H1-②）：tf-code 内环配置归一（默认 disabled——实验特性必须显式 opt-in）。
+    const codeLoopOptions = normalizeCodeLoopOptions(config.codeLoop);
+    if (codeLoopOptions.warnings.length > 0) {
+      const warn = ports.onWarning ?? (() => {});
+      for (const message of codeLoopOptions.warnings) warn(`[stream-loop] ${message}`);
+    }
+    // 0.5.4-P8（H1-③）：预言式收尾配置归一（默认 disabled——实验特性必须显式 opt-in）。
+    const propheticFinalOptions = normalizePropheticFinalOptions(config.propheticFinal);
+    if (propheticFinalOptions.warnings.length > 0) {
+      const warn = ports.onWarning ?? (() => {});
+      for (const message of propheticFinalOptions.warnings) warn(`[stream-loop] ${message}`);
+    }
     this.#cfg = {
       provider: config.provider,
       model: config.model,
@@ -2098,6 +2167,12 @@ export class SingleStreamDriver {
     speculativePrefetch: prefetchOptions.options,
     // 0.5.4（P7b）：结果生命周期分层（默认 disabled；默认值下行为与 P5 现状等价）。
     resultLifecycle: lifecycleOptions.options,
+    // 0.5.4-P8（H1-④）：瞬时失败重试墙（默认开；false = 零重试路径，逐字节现状）。
+    transientRetry: transientRetryOptions.options,
+    // 0.5.4-P8（H1-②）：tf-code 内环（默认 disabled；关闭 = 零代码路径，逐字节现状）。
+    codeLoop: codeLoopOptions.options,
+    // 0.5.4-P8（H1-③）：预言式收尾·run 谓词（默认 disabled；关闭 = 谓词面现状）。
+    propheticFinal: propheticFinalOptions.options,
       peekIndex: config.peekIndex !== false,
       // 0.5.2：单次读取上限不预设（0 = 不限制，只投全文）；参考 32000（旧默认）。
       maxReadChars: pickLimit(config.maxReadChars, 'maxReadChars'),
@@ -2383,6 +2458,14 @@ export class SingleStreamDriver {
   /** 运行期生效上限（控制栏/状态面/`limits` 子命令读取同一份投影）。 */
   limitsSnapshot()              {
     return this.#cfg.limits;
+  }
+
+  /**
+   * 0.5.4-P8（H1-②）：归一后的 tf-code 内环配置（装配层 createCodeExecutor 每次运行
+   * 经 currentDriverRef 现取——disabled 时执行器走零代码路径，逐字节现状）。
+   */
+  codeLoopConfig()                            {
+    return this.#cfg.codeLoop;
   }
 
   /**
@@ -3853,6 +3936,31 @@ export class SingleStreamDriver {
         if (feedback !== '') {
           this.#ledgerWrite('plugin:tf-agent/final', { verification: 'scripts', detail: feedback.slice(0, 300) });
           this.#pendingNotes.push(feedback);
+        }
+      }
+
+      // ---- 0.5.4-P8（H1-③）：预言式收尾·形态 A —— run 类运行谓词（默认关）----
+      // 收束期 harness 代跑：模型在 tf-plan 里声明 run(cmd, exit=0) / run_output_contains(...)
+      // 谓词并直接 tf-final → 这里代跑（白名单幂等命令、禁写命令、超时 propheticFinal.timeoutMs）。
+      // 通过 → 验收项 verified，final 正常收敛（省掉「barrier 跑测试 → 下一请求 final」的
+      // 1 次边界）；失败 → verification.false，final 被「验收未验证」拒绝，证据（退出码 +
+      // 输出尾部，脱敏）随既有 premature-final 文案回灌——下一轮重收尾（不变量 5：代跑**通过**
+      // 才 completed，机器谓词是验收证据，不是伪造交付；代跑失败必须真实回灌）。
+      if (this.#cfg.propheticFinal.enabled && this.#cfg.enablePlan && this.#cfg.finalCheck && this.#plan !== null) {
+        for (const [id, item] of this.#plan.items) {
+          if (item.status === 'verified' || item.predicate === undefined) continue;
+          if (item.predicate.kind !== 'run' && item.predicate.kind !== 'run-output') continue;
+          const result = await this.#executeRunPredicate(item.predicate);
+          item.verification = result;
+          if (result.ok) {
+            item.status = 'verified';
+            item.evidence = `run:${describePredicate(item.predicate)}`;
+            this.#record({ seq: ++DRIVER_SEQ, kind: 'plan-accept', acceptId: id, cmdId: `machine:${turn}`, evidence: item.evidence });
+            this.#ledgerWrite('plugin:tf-agent/plan', { revision: this.#plan.revision, verified: id, by: 'run-predicate', evidence: item.evidence });
+          } else {
+            this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'acceptance-predicate-failed', detail: `${id}: ${result.detail}` });
+            this.#ledgerWrite('plugin:tf-agent/plan', { revision: this.#plan.revision, rejected: id, reason: 'run-predicate-failed', detail: result.detail });
+          }
         }
       }
 
@@ -5842,6 +5950,12 @@ export class SingleStreamDriver {
    * （相对路径与 `@/` 别名；裸包名不收），解析成 projectDir 相对候选，存在且非密钥路径
    * 才读（上限 maxFiles ≤4 / 批、单文件 ≤ maxCharsPerFile）。
    *
+   * 0.5.4-P8（H1-①）：import 链**多跳**解析——深度 ≤2（a.ts → b.ts → c.ts）：
+   * 第一跳候选读到的正文继续提取其 import 目标（第二跳），总候选仍受同一
+   * ≤4 文件/批硬上限；队列广度优先（先近后远：全部第一跳候选先于第二跳），
+   * 门控、静默失败、台账口径全部不变。写失效（#invalidatePrefetchForWrite /
+   * #prefetchWritten）作用于同一 #prefetchCache，对多跳条目同样生效。
+   *
    * 投机失败**静默丢弃**（记 `plugin:tf-agent/prefetch` 台账，不进 [tf-stream:error]——
    * 预取不是模型声明的命令，不违反不变量 3 的"失败可见"）。读到的内容进 `#prefetchCache`。
    */
@@ -5850,13 +5964,16 @@ export class SingleStreamDriver {
     if (!cfg.enabled) return;
     const projectDir = this.#configRef.projectDir;
     if (projectDir === undefined || projectDir === '') return;
-    const sources                                           = [];
+    // 多跳硬上限（plan §6.6-H1-①：深度 ≤2）；hop=0 是批次命中的源文件本身。
+    const maxHops = 2;
+                                                                         
+    const queue                   = [];
     for (const cmdId of batch.cmdIds) {
       const rec = this.#commands.get(cmdId);
       if (rec === undefined || rec.status !== 'ok') continue;
       if (rec.cmd.name === 'tf-batch') {
         // S2-5：批内成功 tf-read op 的真实路径集合作候选源（含 forEach 展开的每个文件）
-        for (const src of rec.batchReadSources ?? []) sources.push(src);
+        for (const src of rec.batchReadSources ?? []) queue.push({ ...src, hop: 0 });
         continue;
       }
       if (rec.cmd.name !== 'tf-read') continue;
@@ -5866,19 +5983,24 @@ export class SingleStreamDriver {
       if (content === null) continue;
       // S3-6/S2-3（R2）：源路径同样归一到 projectDir 相对根（与 batchReadSources 一致）——
       // sessionCwd ≠ projectDir 时按声明路径直接当 projectDir 相对会错根（候选落空）。
-      sources.push({ path: this.#prefetchRelPathOf(rec.cmd.attrs['path'] ?? ''), content });
+      queue.push({ path: this.#prefetchRelPathOf(rec.cmd.attrs['path'] ?? ''), content, hop: 0 });
     }
     let stored = 0;
     const storedPaths           = [];
+    const storedHops           = [];
     let attempted = 0;
-    for (const src of sources) {
-      if (stored >= cfg.maxFiles) break;
+    const expanded = new Set        ();
+    while (queue.length > 0 && stored < cfg.maxFiles) {
+      const src = queue.shift() ;
+      if (src.hop >= maxHops) continue; // 第二跳条目不再展开（深度 ≤2 硬上限）
+      if (expanded.has(src.path)) continue; // 同一文件不重复展开（环与去重）
+      expanded.add(src.path);
       for (const spec of extractImportSpecifiers(src.content)) {
         if (stored >= cfg.maxFiles) break;
         for (const rel of resolvePrefetchCandidates(spec, src.path)) {
           if (stored >= cfg.maxFiles) break;
           const key = normalizePrefetchKey(rel);
-          if (key === '' || this.#prefetchCache.has(key) || storedPaths.includes(key)) continue;
+          if (key === '' || this.#prefetchCache.has(key) || storedPaths.includes(key) || expanded.has(key)) continue;
           attempted += 1;
           // 密钥路径拒读（与 tf-read 同一套 isSecretPath；预取不豁免安全面——静默跳过并记台账）
           if (this.#configRef.allowSensitivePaths !== true && isSecretPath(key)) {
@@ -5908,7 +6030,10 @@ export class SingleStreamDriver {
             if (text.length > cfg.maxCharsPerFile) text = text.slice(0, cfg.maxCharsPerFile);
             this.#prefetchCache.set(key, { path: key, content: text, seenAssembly: false });
             storedPaths.push(key);
+            storedHops.push(src.hop + 1);
             stored += 1;
+            // 多跳：新读到的正文入队（其 import 目标成为下一跳候选；受同一总上限约束）
+            queue.push({ path: key, content: text, hop: src.hop + 1 });
           } catch {
             // 解析不到/读不到就放弃（plan §3-P7a：不强求）；候选继续
             continue;
@@ -5920,6 +6045,8 @@ export class SingleStreamDriver {
       this.#ledgerWrite('plugin:tf-agent/prefetch', {
         event: 'batch', batchId: batch.batchId, turn: batch.turn, step: batch.step,
         stored, paths: storedPaths, capFiles: cfg.maxFiles, capCharsPerFile: cfg.maxCharsPerFile,
+        // H1-①：逐路径跳深（1=第一跳 / 2=第二跳；台账口径只增不改，旧行为缺省即全 1）
+        ...(storedHops.length > 0 ? { hops: storedHops } : {}),
       });
     }
   }
@@ -6073,6 +6200,34 @@ export class SingleStreamDriver {
       this.#prefetchCache.delete(key);
       this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'invalidated', reason: 'written', path: key });
     }
+  }
+
+  /**
+   * 0.5.4-P8（H1-④）：瞬时失败重试决策 + 簿记。失败二分与幂等面见 kernel/transient.ts。
+   * 允许重试时：闭合**上一次尝试**的 wire 生命周期（repairToolCall——广告-执行-result
+   * 三段齐全）、落 `plugin:tf-agent/dispatch phase=retry` 台账，并返回下一次尝试序号
+   * （调用方按 TRANSIENT_RETRY_BACKOFF_MS 退避后以 `<id>#r<n>` 重派）。不重试返回 null
+   * （调用方走既有失败簿记——只把**持续失败**送过边界，不变量 3）。
+   */
+  #planTransientRetry(cmd           , attempt        , detail        , turn        , step        )                {
+    const plan = transientRetryPlan(cmd.name, cmd.attrs, detail, this.#cfg.transientRetry);
+    if (plan === null || attempt >= plan.retries) return null;
+    const next = attempt + 1;
+    try {
+      this.#ports.events?.repairToolCall?.(turn, step, attempt === 0 ? cmd.id : `${cmd.id}#r${attempt}`);
+    } catch (repairError) {
+      this.#warn('重试前闭合工具生命周期失败（fail-open：重试照常）', repairError);
+    }
+    this.#ledgerWrite('plugin:tf-agent/dispatch', {
+      phase: 'retry',
+      cmdId: cmd.id,
+      name: cmd.name,
+      attempt: next,
+      maxRetries: this.#cfg.transientRetry.maxRetries,
+      delayMs: TRANSIENT_RETRY_BACKOFF_MS[Math.min(attempt, TRANSIENT_RETRY_BACKOFF_MS.length - 1)],
+      detail: detail.slice(0, 200),
+    });
+    return next;
   }
 
   async #executeCommand(rec               , turn        , step        )                {
@@ -6439,7 +6594,22 @@ export class SingleStreamDriver {
       const next = new Map                        ();
       for (const item of items) {
         // 1.2：拆分验收项文本尾部的机器谓词；谓词参与 textHash（改谓词=改验收口径）。
-        const parsed = parseAcceptancePredicate(item.text);
+        // 0.5.4-P8（H1-③）：propheticFinal.enabled 时解析面扩展到 run 类运行谓词
+        //（关闭时沿用现状解析——`:: run(...)` 后缀不剥离，行为逐字节一致）。
+        const parsed = parseAcceptancePredicate(item.text, this.#cfg.propheticFinal.enabled ? { extended: true } : undefined);
+        // H1-③ fail-fast：run 类谓词命令不在白名单 → 整条 tf-plan 结构化失败（不变量 3：
+        // 声明即被拒，模型当轮可见；不等到收束期才发现写命令混进了验收面）。
+        if (parsed.predicate !== undefined && parsed.predicate !== null
+          && (parsed.predicate.kind === 'run' || parsed.predicate.kind === 'run-output')) {
+          const verdict = isRunCommandWhitelisted(parsed.predicate.cmd);
+          if (!verdict.ok) {
+            rec.status = 'failed';
+            rec.detail = `run-predicate-rejected: 验收项 ${item.id} 的 ${describePredicate(parsed.predicate)} 被拒——${verdict.reason}（run 类谓词只允许白名单幂等命令，禁写命令）`;
+            this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+            this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', kind: 'run-predicate-rejected', detail: rec.detail.slice(0, 200) });
+            return;
+          }
+        }
         const textHash = contentFingerprint(item.text);
         const prev = this.#plan?.items.get(item.id);
         const keep = prev !== undefined && prev.status === 'verified' && prev.textHash === textHash;
@@ -6724,9 +6894,19 @@ export class SingleStreamDriver {
       // F3：首成功/变化结果完整注入——值在上限内时挂到 rec.output（need_result 通道），
       // 超限保持骨架 + 句柄形态（中间结果不回灌的红线不破）。
       // 0.5.2：上限 0 = 不限制；logs 与 result 并列注入，超预算只截 logs、不吞 result。
-      if (observation.payload.kind === 'skeleton') {
-        const inject = joinCodeOutput(valueJson, outcome.logs, undefined, this.#cfg.codeValueInjectLimit);
-        if (inject.trim() !== '') rec.output = inject;
+      // F3：首成功/变化结果完整注入——值在上限内时挂到 rec.output（need_result 通道），
+      // 超限保持骨架 + 句柄形态（中间结果不回灌的红线不破）。
+      // 0.5.2：上限 0 = 不限制；logs 与 result 并列注入，超预算只截 logs、不吞 result。
+      // 0.5.4-P8（H1-②）：codeLoop 开启时**只回投影结果**——无论首成功（full）还是骨架，
+      // 注入值一律过 head 行截断（默认 40 行；原文完整在观测句柄里，tf-peek 可取回）。
+      // 关闭时逐字节现状（仅骨架路径注入）。
+      const inject = joinCodeOutput(valueJson, outcome.logs, undefined, this.#cfg.codeValueInjectLimit);
+      if (inject.trim() !== '') {
+        if (this.#cfg.codeLoop.enabled) {
+          rec.output = headTruncateText(inject, this.#cfg.codeLoop.headLines);
+        } else if (observation.payload.kind === 'skeleton') {
+          rec.output = inject;
+        }
       }
       // F5：tf-code 成功（有回执）→ 声明的验收项记为已验证（证据 = 命令 id + 值指纹）
       this.#markAccepts(cmd, rec.handle, contentFingerprint(valueJson));
@@ -6747,7 +6927,7 @@ export class SingleStreamDriver {
 
     // ---- tf-write / tf-read / tf-edit / tf-append / tf-grep / tf-glob / tf-bash / tf-call：映射原生工具，单命令批执行 ----
     let mapped                                                              = null;
-    let result                     ;
+    let result                                 ;
     // v0.4.0（P2/G2）：tf-call 通用调用通道——name 在冻结工具面内校验（unknown-tool 结构化
     // 失败 + 前缀建议），body 必须是 JSON 对象（bad-json-arguments 结构化失败）。校验不占
     // 请求 token（错误只进下一请求注入）；工具面缺席（L2）时引导回 tf-* 命令。
@@ -6821,8 +7001,7 @@ export class SingleStreamDriver {
         this.#warn('F6 写前意图落盘失败（fail-open，继续派发；崩溃窗口内该写入不可判定）', intentError);
       }
     }
-    try {
-      if (mapped === null) {
+    if (mapped === null) {
         // tf-edit body 标记解析失败等：映射层无法产出参数——结构化失败，不静默改全文。
         rec.status = 'failed';
         rec.detail = cmd.name === 'tf-edit'
@@ -6848,47 +7027,86 @@ export class SingleStreamDriver {
       // 先收束（abandoned）再广告：广告与后续 tool/call、落盘消息全部直接 publish。
       this.#frameEndAbandonedIfOpen();
       const advertised                        = { id: cmd.id, name: mapped.name, arguments: JSON.stringify(mapped.arguments) };
-      try {
-        this.#ports.events?.advertiseToolCalls?.(turn, step, [advertised]);
-      } catch (adError) {
-        this.#warn('tool-call 广告写入失败（fail-open：工具照常派发，但该条会话日志可能不可读）', adError);
-      }
-      result = await this.#ports.executeTools({
-        calls: [{ type: 'tool-call', id: cmd.id, name: advertised.name, arguments: advertised.arguments }],
-        // K4：回合 signal（cancel 时传导；不再用独立且永不触发的 AbortController）
-        signal: this.#commandSignal(),
-        maxParallelToolCalls: 1,
-        ...(this.#agentRef === undefined ? {} : { agent: this.#agentRef }),
-        // v0.4.0（R5）：beta 缺省不透传 toolSet（when 门控不收紧）；strictAdmission 开启才带
-        ...(this.#cfg.strictAdmission && this.#currentSurface?.toolSet !== undefined
-          ? { toolSet: this.#currentSurface.toolSet }
-          : {}),
-        log: safeToolLog(this.#ports, turn, step),
-      });
-    } catch (error) {
-      rec.status = 'failed';
-      rec.detail = isAbortError(error) ? `aborted: 回合取消（K4），未产生后置结果` : describeToolError(error);
-      // v0.3.0：广告已落但派发失败 → 闭合工具生命周期（否则 step/end 留下未解调用）
-      try {
-        this.#ports.events?.repairToolCall?.(turn, step, cmd.id);
-      } catch (repairError) {
-        this.#warn('tool-call 生命周期闭合事件写入失败（fail-open）', repairError);
-      }
-      // F6 写后回执（失败路径）：意图闭合为"已发生但失败"，不算"无回执"
-      if (intentOp !== null) {
+      // 0.5.4-P8（H1-④）：波内受限重试（transientRetry 默认开：maxRetries 2 + 退避 200/800ms）。
+      // 只对「瞬时失败 + 幂等命令」重试（失败二分见 kernel/transient.ts）；写族 / barrier 不自动
+      // 重试（防副作用翻倍），tf-bash 仅显式 retry="N" 才重试。每次重试闭合上一次尝试的 wire
+      // 生命周期（repairToolCall）并以新广告 id `<id>#r<n>` 重派（与 tf-batch op id 同构，v4
+      // 三段齐全不撞号）；台账 plugin:tf-agent/dispatch phase=retry 逐次记账。只把**持续失败**
+      // 送过边界——过边界的注入/账本与现状逐字节一致（不变量 3）。
+      let execError          = undefined;
+      let attempt = 0;
+      for (;;) {
+        const wireId = attempt === 0 ? cmd.id : `${cmd.id}#r${attempt}`;
+        const attemptAd                        = { id: wireId, name: mapped.name, arguments: advertised.arguments };
         try {
-          this.#ports.onIntentReceipt?.({ cmdId: cmd.id, ok: false, detail: rec.detail.slice(0, 120) });
-        } catch (receiptError) {
-          this.#warn('F6 意图回执落盘失败（fail-open）', receiptError);
+          this.#ports.events?.advertiseToolCalls?.(turn, step, [attemptAd]);
+        } catch (adError) {
+          this.#warn('tool-call 广告写入失败（fail-open：工具照常派发，但该条会话日志可能不可读）', adError);
         }
+        execError = undefined;
+        result = undefined;
+        try {
+          result = await this.#ports.executeTools({
+            calls: [{ type: 'tool-call', id: wireId, name: attemptAd.name, arguments: attemptAd.arguments }],
+            // K4：回合 signal（cancel 时传导；不再用独立且永不触发的 AbortController）
+            signal: this.#commandSignal(),
+            maxParallelToolCalls: 1,
+            ...(this.#agentRef === undefined ? {} : { agent: this.#agentRef }),
+            // v0.4.0（R5）：beta 缺省不透传 toolSet（when 门控不收紧）；strictAdmission 开启才带
+            ...(this.#cfg.strictAdmission && this.#currentSurface?.toolSet !== undefined
+              ? { toolSet: this.#currentSurface.toolSet }
+              : {}),
+            log: safeToolLog(this.#ports, turn, step),
+          });
+        } catch (error) {
+          execError = error;
+        }
+        if (execError !== undefined) {
+          if (isAbortError(execError)) break; // 回合取消不重试：走下方既有失败簿记
+          const retry = this.#planTransientRetry(cmd, attempt, describeToolError(execError), turn, step);
+          if (retry === null) break; // 最终失败：落下方既有失败簿记（逐字节现状）
+          attempt = retry;
+          await new Promise((r) => setTimeout(r, TRANSIENT_RETRY_BACKOFF_MS[Math.min(attempt - 1, TRANSIENT_RETRY_BACKOFF_MS.length - 1)]));
+          continue;
+        }
+        const probe = result .results[0];
+        if (probe?.result?.isError === true) {
+          // 工具级失败（isError）：瞬时类且幂等 → 波内重试；否则照现状落失败簿记
+          const probeDetail = redactSecrets(blockTextOf(probe.result?.content));
+          const retry = this.#planTransientRetry(cmd, attempt, probeDetail, turn, step);
+          if (retry !== null) {
+            attempt = retry;
+            await new Promise((r) => setTimeout(r, TRANSIENT_RETRY_BACKOFF_MS[Math.min(attempt - 1, TRANSIENT_RETRY_BACKOFF_MS.length - 1)]));
+            continue;
+          }
+        }
+        break;
       }
-      this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
-      this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail.slice(0, 200) });
-      this.#settleChange(cmd, false);
-      return;
-    }
+      if (execError !== undefined) {
+        const error = execError;
+        rec.status = 'failed';
+        rec.detail = isAbortError(error) ? `aborted: 回合取消（K4），未产生后置结果` : describeToolError(error);
+        // v0.3.0：广告已落但派发失败 → 闭合工具生命周期（否则 step/end 留下未解调用）
+        try {
+          this.#ports.events?.repairToolCall?.(turn, step, cmd.id);
+        } catch (repairError) {
+          this.#warn('tool-call 生命周期闭合事件写入失败（fail-open）', repairError);
+        }
+        // F6 写后回执（失败路径）：意图闭合为"已发生但失败"，不算"无回执"
+        if (intentOp !== null) {
+          try {
+            this.#ports.onIntentReceipt?.({ cmdId: cmd.id, ok: false, detail: rec.detail.slice(0, 120) });
+          } catch (receiptError) {
+            this.#warn('F6 意图回执落盘失败（fail-open）', receiptError);
+          }
+        }
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail.slice(0, 200) });
+        this.#settleChange(cmd, false);
+        return;
+      }
 
-    const first = result.results[0];
+    const first = result .results[0];
     // v0.3.0：批次返回里没有本调用的结果（宿主静默丢弃/未派发）→ 补闭合，避免未解广告。
     if (first === undefined) {
       try {
@@ -7539,6 +7757,83 @@ export class SingleStreamDriver {
       });
       this.#warn('验收脚本执行异常', error);
     }
+  }
+
+  /**
+   * 0.5.4-P8（H1-③）：run 类运行谓词的收束期代跑。命令经 toolMapping 走宿主 shell
+   * （与 #hostVerificationRunner 同一 executeTools 通道——写序/脱敏/并发上限全部复用），
+   * 带 60s（propheticFinal.timeoutMs）AbortController 超时；退出码经 __TF_EXIT= 标记回读，
+   * 输出统一 redactSecrets（不变量 6）。fail-closed：runner 缺席 / 映射拒绝 / 超时 /
+   * 退出码不符 → 结构化失败（证据随 verification.detail 回灌，final 不收敛）。
+   */
+  async #executeRunPredicate(
+    predicate                                                              ,
+  )                                           {
+    const label = describePredicate(predicate);
+    const whitelist = isRunCommandWhitelisted(predicate.cmd);
+    if (!whitelist.ok) {
+      return { ok: false, detail: `${label}：命令被拒（${whitelist.reason}）——run 类谓词只允许白名单幂等命令，禁写命令` };
+    }
+    if (this.#ports.executeTools === undefined) {
+      return { ok: false, detail: `${label}：代跑不可用（executeTools 端口缺失，fail-closed 不判通过）` };
+    }
+    const dialect                = process.platform === 'win32' ? 'pwsh' : 'sh';
+    const fullCmd = appendExitMarker(predicate.cmd, dialect);
+    const mapped = this.#cfg.toolMapping.toToolCall({
+      name: 'tf-bash', id: 'run-predicate', attrs: { cmd: fullCmd }, depends_on: [], seq: 0,
+    });
+    if (mapped === null) {
+      return { ok: false, detail: `${label}：toolMapping 拒绝映射（无 shell 工具可用，fail-closed 不判通过）` };
+    }
+    const timeoutMs = this.#cfg.propheticFinal.timeoutMs > 0 ? this.#cfg.propheticFinal.timeoutMs : RUN_PREDICATE_TIMEOUT_MS;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(`run predicate timeout beyond ${timeoutMs}ms`)), timeoutMs);
+    let first                                                                   ;
+    try {
+      const result = await this.#ports.executeTools({
+        calls: [{ type: 'tool-call', id: 'run-predicate', name: mapped.name, arguments: JSON.stringify(mapped.arguments) }],
+        signal: controller.signal,
+        maxParallelToolCalls: 1,
+        ...(this.#agentRef === undefined ? {} : { agent: this.#agentRef }),
+      });
+      first = result.results?.[0]                ;
+    } catch (error) {
+      const timedOut = controller.signal.aborted;
+      const message = redactSecrets(error instanceof Error ? error.message : String(error));
+      return { ok: false, detail: `${label}：代跑异常（${timedOut ? `超过 ${timeoutMs}ms 超时` : message.slice(0, 300)}）` };
+    } finally {
+      clearTimeout(timer);
+    }
+    const output = redactSecrets(blockTextOf(first?.result?.content));
+    const isError = first?.result?.isError === true;
+    const exit = parseExitMarker(output);
+    let exitOk         ;
+    let exitNote        ;
+    if (exit !== null) {
+      exitOk = exit === predicate.exit;
+      exitNote = `exit ${exit}`;
+    } else if (isError) {
+      exitOk = false;
+      exitNote = 'exit 未知（宿主报告工具失败）';
+    } else if (predicate.exit === 0) {
+      exitOk = true;
+      exitNote = 'exit 无标记，按宿主非失败判定为 0';
+    } else {
+      exitOk = false;
+      exitNote = `exit 无标记，无法验证期望 ${predicate.exit}`;
+    }
+    const tail = capTextTail(output, 600);
+    if (predicate.kind === 'run') {
+      return {
+        ok: exitOk,
+        detail: `${label}：${exitOk ? '通过' : '未通过'}（${exitNote}${exitOk ? '' : `；输出尾：${tail}`}）`,
+      };
+    }
+    const hit = output.includes(predicate.needle);
+    return {
+      ok: exitOk && hit,
+      detail: `${label}：${exitOk && hit ? '通过' : '未通过'}（${exitNote}；输出${hit ? '含' : '不含'}声明的子串${exitOk && hit ? '' : `；输出尾：${tail}`}）`,
+    };
   }
 
   #hostVerificationRunner()                                                                                                                                                                            {
@@ -9927,6 +10222,18 @@ export async function attachSessionLedger(
                       
                                   
     
+                                                             
+                                                        
+                                   
+                                                              
+                                                        
+                                                              
+                             
+                                                                                                                       
+                                                            
+                                                                
+                                        
+                                                             
                                                   
                       
                                       
@@ -10393,6 +10700,8 @@ export default function apply(ctx
   const currentDriverRef   
               
                                         
+                                                                       
+                                                   
                                      
                                                                                                    
                                                                        
@@ -10418,6 +10727,8 @@ export default function apply(ctx
         onDispatch: (event, agent) => dispatchTargetOf(agent)?.writeDispatchLedger(event),
         // P5：绑定集 = 固定三绑定 + 本会话冻结工具面（driver 建好后才有面；取不到 = 空）。
         surfaceToolNames: () => currentDriverRef.driver?.surfaceNames() ?? [],
+        // 0.5.4-P8（H1-②）：内环配置按次现取（驱动器建好后才有归一值；disabled = 零代码路径）。
+        codeLoop: () => currentDriverRef.driver?.codeLoopConfig?.(),
         // 用户未设（0）= 跟随宿主默认；显式 0 之外的负数不出现（sanitize 已挡）。
         maxParallelBindings: () => {
           const live = currentDriverRef.driver?.limitsSnapshot();
@@ -10518,6 +10829,11 @@ export default function apply(ctx
         speculativePrefetch: config.speculativePrefetch,
         // 0.5.4（P7b）：结果生命周期分层（默认关；默认值下与 P5 现状等价）
         resultLifecycle: config.resultLifecycle,
+        // 0.5.4-P8 批次一：瞬时重试（H1-④，默认开）/ tf-code 内环（H1-②，默认关）/
+        // 预言式收尾 run 谓词（H1-③，默认关）——归一在驱动器构造期做，装配层只透传原值
+        transientRetry: config.transientRetry,
+        codeLoop: config.codeLoop,
+        propheticFinal: config.propheticFinal,
         peekIndex: config.peekIndex,
         maxReadChars: config.maxReadChars,
         readFeedbackLimit: config.readFeedbackLimit,
