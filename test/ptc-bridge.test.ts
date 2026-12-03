@@ -165,6 +165,9 @@ describe('tf-code：ptc-bridge 适配器', () => {
       },
     };
     const executeCode = createCodeExecutor(runtime, {
+      // P8-r2（S1）：shell 绑定默认 fail-closed——本用例验证的是"绑定走 executeTools /
+      // isError 抛宿主错误文本"的透传语义，故显式 allowShell 打开 shell 面。
+      codeLoop: () => ({ enabled: false, maxCalls: 200, maxReadChars: 500_000, headLines: 40, allowWrite: false, allowShell: true }),
       executeTools: async (input) => {
         lastInput = input as never;
         const args = JSON.parse(input.calls[0]!.arguments) as Record<string, unknown>;

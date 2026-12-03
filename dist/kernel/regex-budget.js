@@ -31,6 +31,10 @@ export const REGEX_BUDGET = Object.freeze({
   maxLinesPerEvaluation: 20_000,
   /** `{n}` / `{n,m}` 的 n 上限（≥ 该值视为拒绝：一次重复上千次足以放大回溯）。 */
   maxRepeatCount: 1_000,
+  /** P8-r2：风险源（量化组内含 alternation，如 `(a|a)+`）的单行输入上限。
+   *  此类源的歧义交替使回溯按输入长度指数增长（实测 `(a|a)+$` 对 24 字符 ≈33.8s），
+   *  2000 字符输入等于必然卡死——压到 256 字符，超限结构化拒绝（不静默不匹配）。 */
+  maxRiskyLineLength: 256,
 });
 
                                     
@@ -38,6 +42,8 @@ export const REGEX_BUDGET = Object.freeze({
                         
                                 
                          
+                                     
+                             
  
 
 /** 预算失败的结构化错误码（调用方原样进 op/命令错误，不静默）。 */
@@ -74,9 +80,25 @@ export class RegexLineBudget {
     return this.#exceeded;
   }
 
+  /** P8-r2：源级/输入级风险拒绝（与行数超限同一条结构化失败通道，不静默）。 */
+  reject(reason        )       {
+    if (this.#exceeded === null) this.#exceeded = reason;
+  }
+
   get used()         {
     return this.#used;
   }
+}
+
+/**
+ * P8-r2：风险源判定——**量化组内含 alternation**（`(a|a)+` / `(?:foo|bar)*` / `(x|y){2,}`）。
+ * 这是 ReDoS 的经典形态：交替让同一子串有多条分解路径，配合外层量词指数回溯。
+ * 注意：**不拒绝**该类源（`(foo|bar)+` 对短输入完全可用），只把输入上限压到
+ * `maxRiskyLineLength`——超限由编译后的 test() 结构化拒绝。
+ */
+export function isAlternationQuantifiedSource(source        )          {
+  // 组内允许嵌套一层括号与转义；组后紧跟量词（+ / * / {n,m}）。
+  return /\((?:[^()\\]|\\.|\([^()]*\))*\|(?:[^()\\]|\\.|\([^()]*\))*\)\s*(?:[*+]|\{\d+(?:,\d*)?\})/.test(source);
 }
 
 /**
@@ -108,9 +130,16 @@ export function judgeRegexSource(source        , limits                    = REG
   return null;
 }
 
-/** 输入行截断（≤ maxLineLength）——超长单行的唯一预算手段。 */
+/**
+ * P8-r2：截断哨兵——超出上限的行截断后补一个 `\u0000`。
+ *
+ * 为什么需要：截断后的行"看起来在截断点结束"，`foo$` 会对一条实际还在继续的行误判命中
+ * （实测：2004 字符行中段的 foo + `re:foo$` → 命中）。哨兵让 `$` 不再成立；
+ * `\b` 类源同样走这条（哨兵是非词字符，截断点的"词边界"不再冒充行尾/真实边界）。
+ * 哨兵不会出现在真实文本里（JSON/文件内容不含 NUL），不会制造命中。
+ */
 export function truncateRegexInput(line        , limits                    = REGEX_BUDGET)         {
-  return line.length > limits.maxLineLength ? line.slice(0, limits.maxLineLength) : line;
+  return line.length > limits.maxLineLength ? `${line.slice(0, limits.maxLineLength)}\u0000` : line;
 }
 
                                 
@@ -139,10 +168,17 @@ export function compileBudgetedRegex(
   } catch (error) {
     return { ok: false, code: REGEX_BUDGET_EXCEEDED, reason: `invalid-regex: ${error instanceof Error ? error.message : String(error)}` };
   }
+  // P8-r2：风险源（量化组含 alternation）→ 输入上限压到 maxRiskyLineLength，超限结构化拒绝。
+  const risky = isAlternationQuantifiedSource(source);
   return {
     ok: true,
     test(line        )          {
       if (!budget.tick()) return false;
+      if (risky && line.length > limits.maxRiskyLineLength) {
+        budget.reject(`regex-budget-exceeded: 风险源（量化组内含 alternation，如 (a|a)+）单行输入 ${line.length} > ${limits.maxRiskyLineLength}`
+          + '——歧义交替使回溯按输入长度指数增长（ReDoS），已结构化拒绝；请收窄正则或先缩短输入（select/head 投影后再匹配）');
+        return false;
+      }
       return re.test(truncateRegexInput(line, limits));
     },
   };

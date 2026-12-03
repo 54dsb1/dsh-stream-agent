@@ -45,7 +45,11 @@ describe('P8 H1-③：run 类运行谓词解析（extended 门控）', () => {
     const b = parseAcceptancePredicate('全部测试通过 :: run(npm test)', { extended: true });
     assert.deepEqual(b.predicate, { kind: 'run', cmd: 'npm test', exit: 0 });
     const c = parseAcceptancePredicate('日志含 ERROR :: run_output_contains(npm test, "0 failures", exit=0)', { extended: true });
-    assert.deepEqual(c.predicate, { kind: 'run-output', cmd: 'npm test', needle: '"0 failures"', exit: 0 });
+    // P8-r2（S3-4）：参数剥引号（与 where 的 unquote 同口径）——引号留在 needle 里会让
+    // 子串匹配永远不命中（模型写法正确却被判失败）。
+    assert.deepEqual(c.predicate, { kind: 'run-output', cmd: 'npm test', needle: '0 failures', exit: 0 });
+    const cq = parseAcceptancePredicate('测试通过 :: run("npm test", exit=0)', { extended: true });
+    assert.deepEqual(cq.predicate, { kind: 'run', cmd: 'npm test', exit: 0 });
     // exit 以外的数字后缀不是 exit（cmd 内含逗号拼回）
     const d = parseAcceptancePredicate('构建通过 :: run(npm run build, --silent)', { extended: true });
     assert.deepEqual(d.predicate, { kind: 'run', cmd: 'npm run build, --silent', exit: 0 });

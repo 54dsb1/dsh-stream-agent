@@ -31,6 +31,11 @@
 //
 // fail-open（红线 5）：runtime 形状不符 → 通道关闭并告警；命令级失败 → 结构化错误注入，
 // 绝不静默。
+//
+// P8-r2（S1-2）：失败诊断（kind/message/沙箱事实）可能夹带程序日志里的密钥赋值——所有
+// 进入 CodeOutcome.error 的文本统一过 redactSecrets（不变量 6；与 loop.ts 的失败面双保险）。
+
+import { redactSecrets } from '../kernel/security.ts';
 
 /**
  * PTC 宿主真实契约（经宿主源码核验）：
@@ -284,6 +289,11 @@ export interface CodeLoopOptions {
   headLines: number;
   /** 写族进内环（默认 **false**——写必须模型亲声明；true 为显式放宽）。 */
   allowWrite: boolean;
+  /** P8-r2（S1）：shell 类绑定（pwsh/bash/terminal…）进 tf-code 的 tools 命名空间。
+   *  默认 **false** = 整体 fail-closed（调用即 `code-loop-shell-disabled`）——shell 命令串
+   *  无法按"文件路径参数"预检，`tools.pwsh("type .env")` 可读密钥并 base64 外带，
+   *  是密钥闸的旁路。显式 `true` 才放行，且命令串仍需过 isSecretPath 检测。 */
+  allowShell: boolean;
 }
 
 export const CODE_LOOP_DEFAULTS: Readonly<Required<CodeLoopOptions>> = Object.freeze({
@@ -292,7 +302,16 @@ export const CODE_LOOP_DEFAULTS: Readonly<Required<CodeLoopOptions>> = Object.fr
   maxReadChars: 500_000,
   headLines: 40,
   allowWrite: false,
+  allowShell: false,
 });
+
+/**
+ * P8-r2（S1）：shell 类绑定名（大小写不敏感）。这些绑定的参数是**命令串**而不是文件路径，
+ * 路径形态的密钥闸对它们无效——必须整体 fail-closed（或显式 allowShell + 命令串检测）。
+ */
+export const CODE_LOOP_SHELL_BINDINGS: ReadonlySet<string> = new Set([
+  'pwsh', 'powershell', 'bash', 'sh', 'shell', 'terminal', 'cmd', 'exec', 'run_shell',
+]);
 
 /** 内环步数硬上限（配置再大也被钳住——防死循环是本特性的存在理由）。 */
 export const CODE_LOOP_MAX_CALLS_HARD_CAP = 2000;
@@ -368,6 +387,10 @@ export function normalizeCodeLoopOptions(raw: unknown): NormalizedCodeLoop {
   if (src['allowWrite'] !== undefined) {
     if (typeof src['allowWrite'] === 'boolean') out.allowWrite = src['allowWrite'];
     else warnings.push(`codeLoop.allowWrite 必须是布尔值，实际 ${fmtLoop(src['allowWrite'])}；已按默认 ${CODE_LOOP_DEFAULTS.allowWrite} 处理`);
+  }
+  if (src['allowShell'] !== undefined) {
+    if (typeof src['allowShell'] === 'boolean') out.allowShell = src['allowShell'];
+    else warnings.push(`codeLoop.allowShell 必须是布尔值，实际 ${fmtLoop(src['allowShell'])}；已按默认 ${CODE_LOOP_DEFAULTS.allowShell} 处理`);
   }
   return { options: out, warnings };
 }
@@ -459,13 +482,15 @@ function extractSandboxFacts(sandbox: PtcRunResultLike['sandbox']): SandboxFacts
   return Object.keys(facts).length > 0 ? facts : undefined;
 }
 
-/** 错误诊断：kind + message + 沙箱事实（沙箱拒绝与代码错误分开）。 */
+/** 错误诊断：kind + message + 沙箱事实（沙箱拒绝与代码错误分开）。
+ *  P8-r2（S1-2）：输出过 redactSecrets——程序 print 密钥再 throw 时，诊断串是唯一
+ *  可能带明文的模型可见面。 */
 function describeRunError(error: NonNullable<PtcRunResultLike['error']>, sandbox?: SandboxFacts): string {
   const message = typeof (error as { message?: unknown }).message === 'string'
     ? (error as { message: string }).message
     : JSON.stringify(error);
   const sandboxText = sandboxLine(sandbox);
-  return `${error.kind}: ${message}${sandboxText === undefined ? '' : `\n${sandboxText}`}`.slice(0, 1200);
+  return redactSecrets(`${error.kind}: ${message}${sandboxText === undefined ? '' : `\n${sandboxText}`}`).slice(0, 1200);
 }
 
 /** K5 配额状态（单次 tf-code 执行一个实例）。 */
@@ -608,7 +633,7 @@ export function createCodeExecutor(
     /** P8-r1（S1）：装配侧 allowSensitivePaths（true = 显式放宽，与 tf-read 同口径）。 */
     allowSensitivePaths?: () => boolean;
     /** P8-r1：代码通道策略拒绝台账出口（失败必须可见且可复核，不静默）。 */
-    onCodeLoopPolicy?: (event: { kind: 'code-loop-secret-path' | 'code-loop-secret-write'; name: string; path: string }) => void;
+    onCodeLoopPolicy?: (event: { kind: 'code-loop-secret-path' | 'code-loop-secret-write' | 'code-loop-secret-shell'; name: string; path: string }) => void;
   },
 ): CodeExecutor {
   const descriptor = describePtcRuntime(runtime);
@@ -708,7 +733,7 @@ export function createCodeExecutor(
     // tf-write/tf-edit/tf-append 在派发波内走，不经内环——防程序绕过"写亲声明"纪律）。
     // codeLoop 默认关：disabled 时此过滤不发生（bindingNames 原样，逐字节现状）。
     const effectiveBindingNames = loopOn && loopCfg!.allowWrite !== true
-      ? bindingNames.filter((n) => CODE_LOOP_READ_ONLY_BINDINGS.has(n))
+      ? bindingNames.filter((n) => CODE_LOOP_READ_ONLY_BINDINGS.has(n) || CODE_LOOP_SHELL_BINDINGS.has(n.trim().toLowerCase()))
       : bindingNames;
     // errorClass 的真实位置是 bindings namespace（宿主 ptc 同一位置），memberNameProperty 必填。
     // 0.5.2：恒在——宿主 SDK 承诺 `catch (e) { e.toolName }`，条件化会让裸程序失去该契约。
@@ -736,6 +761,43 @@ export function createCodeExecutor(
       }
       return null;
     };
+    /**
+     * P8-r2（S1）：shell 绑定的命令串密钥检测。命令串里的路径以**词元**形态出现
+     *（`type .env` / `cat ~/.ssh/id_rsa` / `--env-file=.env` / `base64 .env`）——按空白与
+     * 常见 shell 分隔符切词，逐个过 isSecretPath（只看 basename，与 tf-read 同一套）。
+     * 命中返回该词元（用于错误文案与台账），否则 null。
+     */
+    const shellSecretPathOf = (args: unknown): string | null => {
+      if (isSecretOf === undefined) return null;
+      const texts: string[] = [];
+      if (typeof args === 'string') texts.push(args);
+      else if (args !== null && typeof args === 'object' && !Array.isArray(args)) {
+        const record = args as Record<string, unknown>;
+        for (const key of ['command', 'cmd', 'script', 'args', 'lines']) {
+          const value = record[key];
+          if (typeof value === 'string') texts.push(value);
+        }
+        const argv = record['argv'];
+        if (Array.isArray(argv)) for (const item of argv) if (typeof item === 'string') texts.push(item);
+      }
+      for (const text of texts) {
+        for (const token of text.split(/[\s;|&<>()`"'=]+/)) {
+          const trimmed = token.replace(/^[-/]+/, '').replace(/[,.]+$/, '');
+          if (trimmed !== '' && isSecretOf(trimmed)) return trimmed;
+        }
+      }
+      return null;
+    };
+    const isShellBinding = (name: string): boolean => CODE_LOOP_SHELL_BINDINGS.has(name.trim().toLowerCase());
+    const rejectShell = (name: string, path: string, detail: string): Error => {
+      try {
+        deps.onCodeLoopPolicy?.({ kind: 'code-loop-secret-shell', name, path });
+      } catch {
+        // 台账写失败不改变拒绝结论（fail-closed 优先）。
+      }
+      return new Error(detail);
+    };
+
     const secretArgOf = (name: string, args: unknown): { path: string; write: boolean } | null => {
       if (loopSecretsAllowed || isSecretOf === undefined) return null;
       if (name === 'apply_patch') {
@@ -758,6 +820,23 @@ export function createCodeExecutor(
       const over = quota.onSubcall();
       if (over !== null) return Promise.reject(new Error(`quota-exceeded: ${over}`));
       if (runOver()) return Promise.reject(new Error('tf-code run is over; binding call not dispatched'));
+      // P8-r2（S1）：shell 类绑定整体 fail-closed（默认）——命令串无法按路径参数预检，
+      // `tools.pwsh("type .env")` 是密钥闸的旁路。显式 codeLoop.allowShell=true（或装配
+      // allowSensitivePaths=true）才放行；放行后命令串仍按词元过 isSecretPath。
+      if (isShellBinding(name)) {
+        const shellAllowed = loopSecretsAllowed || loopCfg?.allowShell === true;
+        if (!shellAllowed) {
+          return Promise.reject(rejectShell(name, '', `code-loop-shell-disabled: ${name} 不在 tf-code 绑定面（shell 默认禁用：命令串无法按文件路径预检密钥，等同于密钥闸旁路）。`
+            + '如确需在程序内执行 shell，请在装配 config 显式设置 codeLoop.allowShell: true（命令串仍受密钥路径检测）；否则改道 tf-bash（模型亲声明）。'));
+        }
+        if (!loopSecretsAllowed) {
+          const hit = shellSecretPathOf(args);
+          if (hit !== null) {
+            return Promise.reject(rejectShell(name, hit, `code-loop-shell-disabled: 拒绝执行含疑似密钥路径的 shell 命令（命中 ${hit}；默认密钥保护，与 tf-read/tf-call 同一套 isSecretPath）。`
+              + '如确需读取，请在装配 config 显式设置 allowSensitivePaths: true；否则请改用不含密钥的副本或脱敏后的内容。'));
+          }
+        }
+      }
       // P8-r1：密钥路径拒读/拒写（内环与 tools 绑定面同闸——ctx.read / tools.read / tools.write 都是文件操作）。
       const secret = secretArgOf(name, args);
       if (secret !== null) {
@@ -892,7 +971,8 @@ export function createCodeExecutor(
       return {
         ok: false,
         kind,
-        error: `${kind}: ${message}${sandboxText === undefined ? '' : `\n${sandboxText}`}`.slice(0, 1200),
+        // P8-r2（S1-2）：诊断面统一脱敏（程序日志/异常消息可能夹带密钥赋值）。
+        error: redactSecrets(`${kind}: ${message}${sandboxText === undefined ? '' : `\n${sandboxText}`}`).slice(0, 1200),
         retryable: cls.retryable,
         advice: cls.advice,
         ...(logs === undefined ? {} : { logs }),

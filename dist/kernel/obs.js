@@ -464,6 +464,13 @@ export class ObservationLedger {
           drySteps = 0;
   /** 0.6.0（PE-3）：句柄 → 外部文件绑定（read 时登记的 mtime+size 快照）。 */
                    fileBindings = new Map                     ();
+  /**
+   * P8-r2（S3-8）：fileBindings 的**容量上限**（512）。绑定随 tf-read 增长、生命周期横跨
+   * 整个会话——不设上限时长会话会无限积累。超限按登记序淘汰最旧（LRU 近似：重登记即回尾）。
+   */
+  static          FILE_BINDINGS_MAX = 512;
+  /** 登记序（handle，最近登记在尾）——contentIdentityEntries 倒序遍历用，不整表拷贝。 */
+                   fileBindingOrder           = [];
 
   constructor(options                   = {}) {
     const t = options.starvationThreshold ?? DEFAULT_STARVATION_THRESHOLD;
@@ -874,6 +881,15 @@ export class ObservationLedger {
   /** PE-3：登记/更新句柄的文件绑定（tf-read 成功时调用；旧绑定被覆盖）。 */
   registerFileBinding(handle        , binding             )       {
     this.fileBindings.set(handle, binding);
+    // P8-r2（S3-8）：登记序维护（重登记移到尾部）+ 上限淘汰最旧——绑定是加速/校验面，
+    // 淘汰只影响内容状态块的来源清单，不影响任何正确性（哈希按磁盘现算）。
+    const at = this.fileBindingOrder.indexOf(handle);
+    if (at !== -1) this.fileBindingOrder.splice(at, 1);
+    this.fileBindingOrder.push(handle);
+    while (this.fileBindingOrder.length > ObservationLedger.FILE_BINDINGS_MAX) {
+      const oldest = this.fileBindingOrder.shift();
+      if (oldest !== undefined) this.fileBindings.delete(oldest);
+    }
   }
 
   /** PE-3：读取句柄的文件绑定（无绑定 = 该句柄不是文件读取产物，peek 不做 stat 校验）。 */
@@ -891,12 +907,15 @@ export class ObservationLedger {
     // S3-4（P8-r1）：**惰性**取前 max 条——倒序遍历插入序，每路径首次遇到即它的最后登记
     //（= 原 lastPos 排序的降序口径），凑满 max 立即停。此前是对全部绑定 sort 再 slice，
     // 绑定多时压缩边界每次装配都要排一遍全表。
+    // P8-r2（S3-8）：不再 `[...fileBindings.entries()]` 整表拷贝（长会话绑定数 = 观测数）；
+    // 直接倒序遍历登记序数组（已受 FILE_BINDINGS_MAX 约束），逐条取 Map。
     const limit = Math.max(0, max);
-    const entries = [...this.fileBindings.entries()];
     const out                                          = [];
     const seen = new Set        ();
-    for (let i = entries.length - 1; i >= 0 && out.length < limit; i--) {
-      const [handle, binding] = entries[i] ;
+    for (let i = this.fileBindingOrder.length - 1; i >= 0 && out.length < limit; i--) {
+      const handle = this.fileBindingOrder[i] ;
+      const binding = this.fileBindings.get(handle);
+      if (binding === undefined) continue;
       if (seen.has(binding.path)) continue;
       seen.add(binding.path);
       out.push({ path: binding.path, handle });

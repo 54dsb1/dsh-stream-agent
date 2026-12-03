@@ -531,6 +531,30 @@ decode），见 §5.3。
   为防御面，黑盒不可观测（代码 + 同块审计），已在实现说明；S3-3 以纯函数判据覆盖（压缩边界积分面
   行为保持）。
 
+- 2026-12-04 **P8 审查第二轮修复（fix-p8-r2，2 S1 + 6 S2 + 11 S3 + ReDoS 残留；工作区未提交，HEAD 基准
+  c5be6cf）**：S1-1 shell 绑定（pwsh/bash/terminal…）默认 **fail-closed**（`code-loop-shell-disabled` +
+  `plugin:tf-agent/fault fault=code-loop-secret-shell`）——命令串无法按路径参数预检，`tools.pwsh("type .env")`
+  是密钥闸旁路；新增 `codeLoop.allowShell`（默认 false，显式开才放行，命令串按词元过 `isSecretPath`，
+  命中即拒）。S1-2 tf-code 失败 detail 与 `describeRunError`/`finishFailure` 全过 `redactSecrets`，
+  `#collectIssues` 出口再脱敏一次（不变量 6 双保险）。S2：文件谓词循环跳过 run/run-output（消除
+  predicate-failed 误账 + 与 run 段自相矛盾）；run 谓词缓存键加 `#barrierSuccessSeq`（tf-bash/tf-code
+  成功即推进，旧「通过」不再被复用）；正则截断补 `\u0000` 哨兵（`foo$` 不误命中截断行）；分支预写
+  单独 `.catch`（只记 `branch-prewrite-error` 台账，不改 barrier 结论）；分支命令登记时继承 barrier
+  的 streamSeq（+0.001×i）且同流命令在带 tf-on 的 barrier 落定前不派发（同流写序）；tf-call 写族 /
+  tf-code(allowWrite) 写后统一走 `#noteFileMutation`/`#clearWriteDependentCaches`（预取 + `#diskShaCache`
+  同步失效）。S3：原生 tool_call 成功也 `tool-index-reveal(via=native-call)`；冷行 sha 改取磁盘 sha16
+  （密钥/超大跳过，与状态块同源）；minClearChars 连续推迟 ≤3 次后 `forced-after-deferrals` 强制清理；
+  run 谓词参数剥引号（与 where unquote 同口径）；`#lifecycleMarks` 上限 512、obs `fileBindings` 上限 512
+  且 `contentIdentityEntries` 改遍历登记序（不整表拷贝）；段边界接降冷（推进 `#compactionSeq` 并跑
+  lifecycle）；分支嵌套判定改用 parser 的 `on`/malformed(raw=tf-on 段) 事件（字面量 `<tf-on` 不再误拒）；
+  分支 expect 用未截断观测正文（截断退化时记 `tf-on-expect-truncated`）；`expect="re:"` 空源结构化拒绝；
+  tf-batch forEach 跨 op 累计 items 上限 512（op 级结构化拒绝）。ReDoS 残留：`kernel/regex-budget.ts`
+  对「量化组内含 alternation」的风险源把单行输入上限压到 256（超限 `regex-budget-exceeded`，普通源仍
+  2000/行）。测试 +21（test/v090-p8r2-fixes.test.ts）：全量 977 tests / 976 pass / 0 fail / 1 skip；
+  check 7/7；gate --offline 3/3；build 48 files 后 dist 同步。对照组（HEAD=c5be6cf 副本跑同一文件）：
+  20/21 红（S2-3a 单独为行为保持型，S2-3b ReDoS 断言红）。口径：S3-10 采用「未截断观测正文优先」+ 截断
+  台账（不改注入面）；S2-5 同流写序以「继承序位 + barrier 落定前不派发」实现，跨流读不受影响。
+
 ### 5.2 范围修订记录
 
 - 2026-12-02 **P2 修订**：原计划"delayed 不阻塞下一请求构造"被删除。理由：下一请求必须知道写是否失败

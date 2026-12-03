@@ -210,7 +210,7 @@ export function parseAcceptancePredicate(
         if (args.length < 1) return { text: base, predicate: null };
         const last = args[args.length - 1]!.trim();
         const exitMatch = args.length >= 2 ? /^(?:exit=)?(\d+)$/.exec(last) : null;
-        const cmd = (exitMatch !== null ? args.slice(0, -1) : args).join(',').trim();
+        const cmd = unquoteArg((exitMatch !== null ? args.slice(0, -1) : args).join(',').trim());
         if (cmd === '') return { text: base, predicate: null };
         return { text: base, predicate: { kind: 'run', cmd, exit: exitMatch !== null ? Number(exitMatch[1]) : 0 } };
       }
@@ -220,8 +220,10 @@ export function parseAcceptancePredicate(
         if (args.length < 2) return { text: base, predicate: null };
         const last = args[args.length - 1]!.trim();
         const exitMatch = args.length >= 3 ? /^(?:exit=)?(\d+)$/.exec(last) : null;
-        const cmd = args[0]!.trim();
-        const needle = (exitMatch !== null ? args.slice(1, -1) : args.slice(1)).join(',').trim();
+        // P8-r2（S3-4）：参数剥引号（与 where 的 unquote 同口径）——`run("npm test", exit=0)`
+        // 此前把引号留在 cmd 里，白名单恒不命中（模型写法明明正确却被拒）。
+        const cmd = unquoteArg(args[0]!.trim());
+        const needle = unquoteArg((exitMatch !== null ? args.slice(1, -1) : args.slice(1)).join(',').trim());
         if (cmd === '' || needle === '') return { text: base, predicate: null };
         return { text: base, predicate: { kind: 'run-output', cmd, needle, exit: exitMatch !== null ? Number(exitMatch[1]) : 0 } };
       }
@@ -229,6 +231,17 @@ export function parseAcceptancePredicate(
   } catch {
     return { text: base, predicate: null };
   }
+}
+
+/**
+ * P8-r2（S3-4）：参数剥引号——成对的首尾单/双引号去掉并解转义（与 tool-batch.ts 的
+ * where 参数 unquote 同口径）。不对未成对的引号做任何猜测（保持原文）。
+ */
+function unquoteArg(raw: string): string {
+  if (raw.length >= 2 && ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith('\'') && raw.endsWith('\'')))) {
+    return raw.slice(1, -1).replace(/\\(["'\\])/g, '$1');
+  }
+  return raw;
 }
 
 /**

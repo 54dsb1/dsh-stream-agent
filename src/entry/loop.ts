@@ -695,7 +695,7 @@ export interface StreamDriverConfig {
    *  依赖链在程序内用变量接住，只回投影结果（return 值 head 截断，默认 40 行）；内环
    *  子调用复用同一 executeTools / 写序 / 脱敏 / 并发上限，账本=wire（1 条 command，
    *  子调用只记 dispatch 台账）；总步数/总读入字符上限防死循环；写族默认禁止进内环。 */
-  codeLoop?: { enabled?: boolean; maxCalls?: number; maxReadChars?: number; headLines?: number; allowWrite?: boolean };
+  codeLoop?: { enabled?: boolean; maxCalls?: number; maxReadChars?: number; headLines?: number; allowWrite?: boolean; allowShell?: boolean };
   /** 0.5.4-P8（H1-③）：预言式收尾·形态 A（**默认关闭的实验特性**）。开启后验收谓词面
    *  新增 run 类运行谓词（run(cmd, exit=0) / run_output_contains(cmd, needle, exit=0)）——
    *  只允许白名单幂等命令（测试运行器/构建检查类），收束期 harness 代跑（超时默认 60s，
@@ -1131,6 +1131,13 @@ const EXPECT_SHA_READ_CAP = 8 * 1024 * 1024;
 const CONTENT_STATE_MAX_FILE_BYTES = 1024 * 1024;
 // S3-4（P8-r1）：#diskShaCache 条目上限（超出淘汰最旧；缓存只是加速面，淘汰不影响正确性）。
 const DISK_SHA_CACHE_MAX = 256;
+// P8-r2（S3-3）：minClearChars 连续推迟上限（超过即强制清理——否则小块永远不降冷）。
+const COLD_DEFERRAL_MAX = 3;
+// P8-r2（S3-8）：#lifecycleMarks 条目上限（超出淘汰最旧插入项——龄期表是加速/判定面，
+// 淘汰只会让极旧块重新计龄，不会泄漏也不会误判"更冷"）。
+const LIFECYCLE_MARKS_MAX = 512;
+// P8-r2（S3-6）：tf-batch forEach 展开的 items 总数上限（跨 op 累计；超限 op 级结构化拒绝）。
+const BATCH_TOTAL_ITEMS_MAX = 512;
 
 /** v0.4.2：可转正进追加区的易变尾前缀（事实类）。瞬态指令（nudge/degraded/error）不转正。
  *  v0.4.2 新增 plan / plan-diff / receipt：计划清单与验证回执都是"发生过的事实"，
@@ -1894,6 +1901,8 @@ export class SingleStreamDriver {
   #compactionSeq = 0;
   /** 0.5.4（P7b）：handle → 首次存活压缩边界的序号（降冷龄期表；P7b 关闭时不增长）。 */
   #lifecycleMarks = new Map<string, number>();
+  /** P8-r2（S3-3）：连续"低于 minClearChars 推迟"的次数（超过 COLD_DEFERRAL_MAX 强制清理）。 */
+  #lifecycleDeferrals = 0;
   // ---- 0.5.4-P8 批次二 ----
   /** H2-⑨：会话级 L2 笔记清单（内存检索面；台账 plugin:tf-agent/note 是全量事实账）。
    *  每条 = { turn, step, text }（正文尾部的 [note: ...] 行，不进命令流）。
@@ -1906,6 +1915,10 @@ export class SingleStreamDriver {
    *  计划修订 + 成功写计数 + 谓词身份）。避免同一条 run 谓词在每个请求边界重跑全量测试
    *  （20 轮任务 × 全量测试 = 20 次）。任务边界清空；写族成功后键变化 → 自然失效。 */
   #runPredicateCache = new Map<string, { ok: boolean; detail: string; aborted?: boolean }>();
+  /** P8-r2（S2-2）：barrier（tf-bash / tf-code）成功序号——进 run 谓词缓存键。
+   *  此前键只含写族计数 + 写路径 revision：tf-bash / tf-code 改了代码（不写文件/写的是
+   *  未跟踪路径）时键不变 → 命中上一次的「通过」→ premature verified（不变量 5 边缘）。 */
+  #barrierSuccessSeq = 0;
   /** S3-4（P8-r1）：磁盘 sha16 缓存（abs path + mtime + size → 哈希）。压缩边界的状态块
    *  每路径算一遍全文件 sha 会阻塞事件循环；mtime/size 未变即复用。 */
   #diskShaCache = new Map<string, { mtimeMs: number; size: number; sha: string | null }>();
@@ -3015,10 +3028,24 @@ export class SingleStreamDriver {
     // 校验后再决定是否重读（H2-⑥ 联动）。
     const resolveMeta = (handle: string): { path?: string; sha?: string } | undefined => {
       const binding = this.#obs.fileBindingOf(handle);
-      const content = this.#obs.contentOf(handle);
       const meta: { path?: string; sha?: string } = {};
-      if (binding !== undefined && binding.path !== '') meta.path = binding.path;
-      if (content !== null) meta.sha = contentFingerprint(content);
+      if (binding !== undefined && binding.path !== '') {
+        meta.path = binding.path;
+        // P8-r2（S3-2）：冷行 sha 与压缩边界内容状态块**同源**（磁盘 sha16，且与 tf-read
+        // 同闸：密钥/超大跳过）。此前用句柄正文指纹——内容是登记时的旧文，与磁盘现状
+        // 不一致时冷行给出的 sha 是假证据（tf-verify 会误判）。
+        try {
+          const rel = relative(this.#fileRoot, binding.path);
+          const disk = this.#diskSha16Detailed(rel !== '' && !rel.startsWith('..') ? rel : binding.path);
+          if (disk.sha !== null) meta.sha = disk.sha;
+        } catch {
+          // 解析/读取失败 → 退化到句柄指纹（不编造）。
+        }
+      }
+      if (meta.sha === undefined) {
+        const content = this.#obs.contentOf(handle);
+        if (content !== null) meta.sha = contentFingerprint(content);
+      }
       return Object.keys(meta).length > 0 ? meta : undefined;
     };
     const rewrites = lifecycleColdRewrites(
@@ -3028,6 +3055,15 @@ export class SingleStreamDriver {
       cfg.coldAfterCompactions,
       { resolveMeta },
     );
+    // P8-r2（S3-8）：龄期表有界（512；超出淘汰最旧插入项）。键是句柄、长会话可无界增长。
+    if (this.#lifecycleMarks.size > LIFECYCLE_MARKS_MAX) {
+      let overflow = this.#lifecycleMarks.size - LIFECYCLE_MARKS_MAX;
+      for (const key of this.#lifecycleMarks.keys()) {
+        if (overflow <= 0) break;
+        this.#lifecycleMarks.delete(key);
+        overflow -= 1;
+      }
+    }
     // H2-⑧②：先算"本批可清字节"，低于阈值整批推迟（改写不发生——历史逐字节不变）。
     // 推迟时 marks 已推进（龄期照常增长，不会死锁），下一压缩边界重新尝试。
     // S3-3（P8-r1）：占位行可能比原块还长（短观测块）——那类块**降冷即负收益**（saved 为负、
@@ -3053,14 +3089,27 @@ export class SingleStreamDriver {
     const plannedCount = effective.filter((r) => r !== null).length;
     const plannedSaved = effective.reduce((n, r, i) => (r !== null ? n + Math.max(0, before[i]!.content.length - r.length) : n), 0);
     if (plannedCount > 0 && cfg.minClearChars > 0 && plannedSaved < cfg.minClearChars) {
+      // P8-r2（S3-3）：minClearChars 推迟有**次数上限**——推迟不冻结龄期，但若每个边界都
+      // 只清一点点，历史永远不降冷（缓存反复失效 + 上下文永不收缩）。连续推迟 3 次后
+      // 强制清理（超限即执行），并落 forced-after-deferrals 台账。
+      this.#lifecycleDeferrals += 1;
+      if (this.#lifecycleDeferrals <= COLD_DEFERRAL_MAX) {
+        this.#ledgerWrite('plugin:tf-agent/cache', {
+          cause: 'result-lifecycle-cold', compactionSeq: this.#compactionSeq,
+          event: 'deferred-below-threshold', savedChars: plannedSaved,
+          minClearChars: cfg.minClearChars,
+          coldAfterCompactions: cfg.coldAfterCompactions,
+          deferral: this.#lifecycleDeferrals,
+        });
+        return;
+      }
       this.#ledgerWrite('plugin:tf-agent/cache', {
         cause: 'result-lifecycle-cold', compactionSeq: this.#compactionSeq,
-        event: 'deferred-below-threshold', savedChars: plannedSaved,
-        minClearChars: cfg.minClearChars,
-        coldAfterCompactions: cfg.coldAfterCompactions,
+        event: 'forced-after-deferrals', savedChars: plannedSaved,
+        minClearChars: cfg.minClearChars, deferrals: this.#lifecycleDeferrals,
       });
-      return;
     }
+    this.#lifecycleDeferrals = 0;
     const saved = this.#renderer.rewriteAppendContents((_block, index) => effective[index] ?? null);
     const coldedHandles = effective
       .map((r, i) => (r !== null ? extractObservationFields(before[i]!.content)?.handle ?? '' : ''))
@@ -3741,6 +3790,11 @@ export class SingleStreamDriver {
         // 0.5.4-P8 批次二（H2-⑥c + H2-⑨）：段边界同样是压缩边界（合法改写点之后）——
         // durable 重放内容状态块与最近笔记块（空条目不产生块）。
         this.#appendDurableReplayBlocks();
+        // P8-r2（S3-7）：段边界**接降冷**（与 P7b 的承诺一致：dropAppendHead 与压缩同属
+        // 合法改写点）。此前段边界只重置基线、不推进 #compactionSeq、不跑 lifecycle——
+        // 长期靠段边界收缩的会话里，观测结果块永远不降冷（冷行只在 maxInputTokens 触顶时出现）。
+        // #applyResultLifecycleCold 内部推进 #compactionSeq（仅开关开时执行；默认关 = 零路径）。
+        this.#applyResultLifecycleCold();
       }
       this.#segmentKeepFrom = 0;
     }
@@ -4142,6 +4196,11 @@ export class SingleStreamDriver {
       if (facts !== undefined && this.#cfg.enablePlan && this.#cfg.finalCheck && this.#plan !== null) {
         for (const [id, item] of this.#plan.items) {
           if (item.status === 'verified' || item.predicate === undefined) continue;
+          // P8-r2（S2-1）：run 类谓词由下面的代跑段评估（需要 executeTools + 白名单 +
+          // nonce）——文件谓词面**跳过**它们。此前这里对 kind:'run'|'run-output' 也调
+          // evaluatePredicate（predicate.path 为 undefined → TypeError 被吞），留下一条
+          // predicate-failed 台账，随后代跑段又写 verified（台账自相矛盾）。
+          if (item.predicate.kind === 'run' || item.predicate.kind === 'run-output') continue;
           const result = evaluatePredicate(item.predicate, facts);
           item.verification = result;
           if (result.ok) {
@@ -4213,7 +4272,7 @@ export class SingleStreamDriver {
           if (item.status === 'verified' || item.predicate === undefined) continue;
           if (item.predicate.kind !== 'run' && item.predicate.kind !== 'run-output') continue;
           const cacheKey = [
-            plan.revision, this.#mutationOkCount(), revisionProbe, describePredicate(item.predicate),
+            plan.revision, this.#mutationOkCount(), this.#barrierSuccessSeq, revisionProbe, describePredicate(item.predicate),
           ].join('|');
           const cached = this.#runPredicateCache.get(cacheKey);
           const result = cached ?? await this.#executeRunPredicate(item.predicate);
@@ -5179,7 +5238,7 @@ export class SingleStreamDriver {
     }
   }
 
-  #onCommand(cmd: TfCommand, turn: number, step: number): void {
+  #onCommand(cmd: TfCommand, turn: number, step: number, streamSeqOverride?: number): void {
     // 0.5.0（§5.2/§5.3 让位）：代码通道下本插件不执行 tf-* 命令——
     //  · preset 来源：完全不接管命令面（§5.3"输出解析 = 否"），任何 tf-* 标记记账丢弃；
     //  · bridge 来源：只放行 tf-code（受限窄桥，0.4.x 行为），其余 tf-* 记账丢弃。
@@ -5264,7 +5323,7 @@ export class SingleStreamDriver {
       this.#commands.delete(cmd.id);
     }
     const record: CommandRecord = { cmd, status: 'pending' };
-    record.streamSeq = ++this.#streamSeqCounter;
+    record.streamSeq = streamSeqOverride ?? ++this.#streamSeqCounter;
     this.#commands.set(cmd.id, record);
     if (cmd.name === 'tf-write') {
       // 同流写序（上游 DESIGN：信息工具先等之前的写入）——#dispatchReady 里的隐式依赖
@@ -5839,6 +5898,10 @@ export class SingleStreamDriver {
    * 超预算 → 结构化失败（调用方按 tf-on-refused 处理，不当作"不匹配"静默跳过）。
    */
   #matchBranchExpect(source: string, content: string): { ok: true; hit: boolean } | { ok: false; reason: string } {
+    // P8-r2（S3-11）：`re:` 空源 = 空正则（匹配一切）——不是证据，按空 expect 同口径结构化拒绝。
+    if (source.trim() === '') {
+      return { ok: false, reason: 'expect 的 re: 正则源为空（空正则匹配一切，不能作为分支条件；请写具体模式或改用子串 expect）' };
+    }
     const verdict = testTextBudgeted(content, source, '');
     return verdict.ok ? verdict : { ok: false, reason: verdict.reason };
   }
@@ -5904,7 +5967,17 @@ export class SingleStreamDriver {
       this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, kind: 'tf-on-skip', reason: 'barrier-failed' });
       return;
     }
-    const content = rec.output ?? (rec.observation !== undefined ? (this.#obs.contentOf(rec.observation.handle ?? '') ?? '') : '');
+    // P8-r2（S3-10）：expect 匹配用**未截断原文**（obs 观测正文——注入面才截断/head 投影）；
+    // 仅在观测正文不可得时退回 rec.output（此时可能已被 codeLoop head 截断，显式记台账，
+    // 不让"截断导致静默 miss"）。
+    const obsHandle = rec.observation?.handle ?? null;
+    const obsText = obsHandle !== null ? this.#obs.contentOf(obsHandle) : null;
+    const content = obsText ?? rec.output ?? '';
+    if (obsText === null && rec.output !== undefined && rec.output.includes('（内环投影：')) {
+      this.#ledgerWrite('plugin:tf-agent/command', {
+        cmdId: cmd.id, name: cmd.name, kind: 'tf-on-expect-truncated', chars: rec.output.length,
+      });
+    }
     let matched = false;
     if (cmd.on.expect.startsWith('re:')) {
       // S2-14（P8-r1）：分支 expect 也是模型可控正则——过预算（源长/嵌套量词/输入按行截断/
@@ -5927,17 +6000,21 @@ export class SingleStreamDriver {
     // 解析分支体（独立 parser 实例；分支体是 tf-* 命令文本）。S2-7：分支体内**一律**
     // 禁嵌套 tf-on（分支体只承载"确定性命令"，再嵌分支 = 谓词套谓词，深度无护栏且失败面
     // 不可枚举）。tf-on 无深度配对语义（第一个 </tf-on> 即收口），嵌套段在外层只能表现为
-    // "半截 span"——所以先按原文判 `<tf-on` 起始标记，命中即整体拒绝（零执行）。
-    const nestedOnRaw = /<tf-on(?=[\s/>])/.test(cmd.on.body);
+    // "半截 span"——所以以 **parser 产出的 `on` 事件**为唯一判据（P8-r2/S3-9：不再用原文
+    // 正则扫 `<tf-on`——分支体正文里出现这串字面量（如 echo 文本、字符串常量）会被误拒）。
     const branchParser = new TfStreamParser({ branchPrewrite: true });
-    const events = nestedOnRaw ? [] : [...branchParser.feed(cmd.on.body), ...branchParser.end()];
+    const events = [...branchParser.feed(cmd.on.body), ...branchParser.end()];
     const branchCmds: TfCommand[] = [];
     let parseError: string | null = null;
-    let nestedOn = nestedOnRaw;
+    let nestedOn = false;
     for (const ev of events) {
       if (ev.type === 'command') { branchCmds.push(ev.command); continue; }
       if (ev.type === 'text' || ev.type === 'done') continue; // 分支体内的散文/空白不是命令
       if (ev.type === 'on') { nestedOn = true; continue; }
+      // P8-r2（S3-9）：parser 把"命令体位置的完整 tf-on 段"以 malformed(unexpected-body)
+      // 报出（raw 就是该段）——这是嵌套的结构证据（分支体内的 tf-on 无合法位置）。
+      // 只判 parser 已识别出的段起点，不扫原文里的任意字面量。
+      if (ev.type === 'malformed' && /^\s*<tf-on(?=[\s/>])/.test(ev.raw)) { nestedOn = true; continue; }
       // S2-6（P8-r1）：任何非 command 事件（malformed / truncated / cycle）→ **整体拒绝**，
       // 不部分执行。此前只认 malformed：截断的分支体（半截命令）与依赖环会被静默忽略，
       // 已解析出的前几条命令照常执行 —— 半截分支被执行比不执行更危险。
@@ -5985,7 +6062,13 @@ export class SingleStreamDriver {
         depends_on: [],
         seq: 0,
       };
-      this.#onCommand(branch, turn, step);
+      // P8-r2（S2-5）：分支命令**继承 barrier 的 streamSeq 序位**（+ 小数偏移保持分支内
+      // 顺序），且必须在登记时（#onCommand 内 → #dispatchReady 之前）就生效——否则同一次
+      // 派发循环里后续读先看到"没有待写"，读仍可能先于分支写（不变量 2 破）。
+      this.#onCommand(
+        branch, turn, step,
+        rec.streamSeq === undefined ? undefined : rec.streamSeq + (i + 1) * 0.001,
+      );
     }
   }
 
@@ -6203,7 +6286,8 @@ export class SingleStreamDriver {
       if (this.#ports.revisionFacts !== undefined) this.#revisionGuard.noteWrite(entry.path, restored.hash);
       rec.status = 'ok';
       // S2-2（不变量 2）：回滚成功 = 该路径被改写 → 预取缓存同路径条目失效。
-      this.#invalidatePrefetchForWrite(entry.path);
+      // P8-r2（S3-5）：连带 #diskShaCache 条目作废（同入口 #noteFileMutation）。
+      this.#noteFileMutation(entry.path);
       rec.output = `reverted ${entry.path} → ${entry.beforeHash.slice(0, 12)}（undo 回执 ${undoId}；原回执 ${entry.id}）`;
       rec.detail = rec.output;
       this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: rec.detail });
@@ -6534,6 +6618,10 @@ export class SingleStreamDriver {
       if (this.#inFlight.size >= this.#cfg.maxParallelToolCalls) return;
       const depsMet = rec.cmd.depends_on.every((d) => this.#commands.get(d)?.status === 'ok');
       if (!depsMet) continue;
+      // P8-r2（S2-5）：同流后声明的命令不得越过"尚未落定且带 tf-on 分支"的 barrier——
+      // 分支写要到 barrier 落定时才登记，此刻写序闸看不见它；等它落定后再判（届时分支写
+      // 已带继承序位进 #streamWrites，读会继续等）。
+      if (this.#awaitingBranchBarrierBefore(rec)) continue;
       const pendingWrites = rec.streamSeq !== undefined
         ? this.#streamWrites.filter((w) => w.seq < rec.streamSeq! && this.#commands.get(w.id)?.status !== 'ok')
         : [];
@@ -6547,15 +6635,27 @@ export class SingleStreamDriver {
       rec.batchId = batch.batchId;
       this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: rec.cmd.id, name: rec.cmd.name, status: 'dispatched' });
       const task: Promise<void> = this.#executeCommand(rec, turn, step)
-        // 0.5.4-P8 批次二（H2-⑩）：barrier 结果落定后处理 tf-on 分支预写（默认关 = 零路径；
-        // expect 命中 → 分支命令经 #onCommand 正常派发执行，不匹配 → 丢弃照常回灌）。
-        .then(async () => { await this.#maybeRunBranchPrewrite(rec, turn, step); })
         .catch((error) => {
           // 驱动器自身异常（fail-open）：结构化失败 + 告警，不静默吞
           rec.status = 'failed';
           rec.detail = error instanceof Error ? error.message : String(error);
           this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: rec.cmd.id, name: rec.cmd.name, status: 'failed', detail: rec.detail });
           this.#warn(`命令 ${rec.cmd.id} 执行异常`, error);
+        })
+        // 0.5.4-P8 批次二（H2-⑩）：barrier 结果落定后处理 tf-on 分支预写（默认关 = 零路径；
+        // expect 命中 → 分支命令经 #onCommand 正常派发执行，不匹配 → 丢弃照常回灌）。
+        // P8-r2（S2-4）：预写**单独** catch——预写内部异常此前与命令异常共用同一个 catch，
+        // 把已成功的 barrier 改判 failed（台账与 wire 矛盾）。现在只记 fault 台账；
+        // 分支体自身的拒绝走 #branchRefusals（结构化注入），不改 barrier 结论。
+        .then(async () => {
+          try {
+            await this.#maybeRunBranchPrewrite(rec, turn, step);
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'branch-prewrite-error', detail: redactSecrets(detail).slice(0, 300) });
+            this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'branch-prewrite-error', cmdId: rec.cmd.id, detail: detail.slice(0, 200) });
+            this.#warn(`命令 ${rec.cmd.id} 的分支预写异常（barrier 结论不变）`, error);
+          }
         })
         .finally(() => {
           this.#inFlight.delete(task);
@@ -6568,6 +6668,25 @@ export class SingleStreamDriver {
         });
       this.#inFlight.add(task);
     }
+  }
+
+  /**
+   * P8-r2（S2-5）：本条待派发命令之前，是否有一个**尚未落定**的 tf-on 分支 barrier？
+   * 是 → 推迟派发（分支命令尚未登记，写序闸此刻不可见；见 #maybeRunBranchPrewrite 的
+   * 序位继承）。只判 tf-bash / tf-code（分支只允许附着在它们上）。
+   */
+  #awaitingBranchBarrierBefore(rec: CommandRecord): boolean {
+    if (!this.#cfg.branchPrewrite.enabled) return false;
+    const seq = rec.streamSeq;
+    if (seq === undefined) return false;
+    for (const other of this.#commands.values()) {
+      if (other.cmd.on === undefined) continue;
+      if (other.cmd.name !== 'tf-bash' && other.cmd.name !== 'tf-code') continue;
+      if (other.status !== 'pending' && other.status !== 'dispatched') continue;
+      if (other.streamSeq === undefined || other.streamSeq >= seq) continue;
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -6875,6 +6994,51 @@ export class SingleStreamDriver {
       if (prefetchAbsKey(absEntry) !== targetKey) continue;
       this.#prefetchCache.delete(key);
       this.#ledgerWrite('plugin:tf-agent/prefetch', { event: 'invalidated', reason: 'written', path: key });
+    }
+  }
+
+  /**
+   * P8-r2（S2-6 + S3-5）：插件自身写入成功后的一切"写后失效"统一入口——
+   *  ① 预取缓存同路径条目（#invalidatePrefetchForWrite，写序主闸）；
+   *  ② #diskShaCache 同路径条目（S3-5：插件写后 mtime 精度不足/同 ms 同 size 双写时，
+   *     mtime+size 判定会命中旧哈希——直接删条目，下次数磁盘现算）。
+   */
+  #noteFileMutation(rawPath: string): void {
+    if (rawPath === '') return;
+    this.#invalidatePrefetchForWrite(rawPath);
+    try {
+      this.#diskShaCache.delete(this.#changePath(rawPath));
+    } catch {
+      // 路径不可解析 → 缓存键也不存在，无需处理。
+    }
+  }
+
+  /** P8-r2（S2-6）：tf-call 的写族落定 → 按参数路径失效；路径不可得 → 整表失效（保守）。 */
+  #noteCallMutation(args: Record<string, unknown> | undefined): void {
+    const pathKeys = ['path', 'file', 'file_path', 'filepath', 'filename', 'target', 'target_path'];
+    let invalidated = 0;
+    if (args !== undefined) {
+      for (const key of pathKeys) {
+        const value = args[key];
+        if (typeof value === 'string' && value !== '') {
+          this.#noteFileMutation(value);
+          invalidated += 1;
+        }
+      }
+    }
+    if (invalidated > 0) return;
+    // 内环/写类工具改的是未知路径 → 预取与 sha 缓存整表失效（宁可重读，不读旧文）。
+    this.#clearWriteDependentCaches('unknown-path-write-tool');
+  }
+
+  /** P8-r2（S2-6）：写路径不可枚举（tf-code 内环写 / tf-call 无路径参数）→ 整表失效。 */
+  #clearWriteDependentCaches(reason: string): void {
+    const hadPrefetch = this.#prefetchCache.size > 0;
+    const hadSha = this.#diskShaCache.size > 0;
+    this.#prefetchCache.clear();
+    this.#diskShaCache.clear();
+    if (hadPrefetch || hadSha) {
+      this.#ledgerWrite('plugin:tf-agent/cache', { cause: 'write-invalidation', event: 'cleared-all', reason });
     }
   }
 
@@ -7625,7 +7789,9 @@ export class SingleStreamDriver {
         const retryable = outcome.retryable === true;
         const head = `[kind=${kind} retry=${retryable ? 'yes' : 'no'}] ${outcome.error ?? 'unknown'}`;
         const logsBody = codeLogsBody(outcome.logs, this.#cfg.codeValueInjectLimit);
-        rec.detail = logsBody === null ? head : `${head}\n${logsBody}`;
+        // P8-r2（S1-2）：失败 detail 过 redactSecrets——程序 print 密钥再 throw 时，
+        // 这段（error 诊断 + logs 正文）经 #collectIssues 进 [tf-stream:error]（不变量 6）。
+        rec.detail = redactSecrets(logsBody === null ? head : `${head}\n${logsBody}`);
         this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
         this.#ledgerWrite('plugin:tf-agent/command', {
           cmdId: cmd.id, name: cmd.name, status: 'failed', kind, retryable,
@@ -7635,6 +7801,13 @@ export class SingleStreamDriver {
         return;
       }
       rec.status = 'ok';
+      // P8-r2（S2-2）：barrier 成功 = 代码/环境事实变化 → run 谓词缓存键推进（下一 verdict 必重跑）。
+      this.#barrierSuccessSeq += 1;
+      // P8-r2（S2-6）：内环允许写（allowWrite）时程序可改任意路径——写路径不可枚举，
+      // 预取/sha 缓存整表失效（不变量 2/3：写后读必须看到新内容）。
+      if (this.#cfg.codeLoop.enabled && this.#cfg.codeLoop.allowWrite) {
+        this.#clearWriteDependentCaches('code-loop-write');
+      }
       const valueJson = outcome.valueJson ?? '';
       const logsBody = codeLogsBody(outcome.logs, this.#cfg.codeValueInjectLimit);
       rec.detail = `${valueJson.length} chars${logsBody === null ? '' : ` + logs ${(outcome.logs ?? '').length} chars`}`;
@@ -7932,6 +8105,9 @@ export class SingleStreamDriver {
     }
 
     rec.status = 'ok';
+    // P8-r2（S2-2）：barrier 成功 → run 谓词缓存键推进（tf-bash 可能改代码/环境；
+    // 旧「通过」结论不得被下一条 final 复用）。
+    if (cmd.name === 'tf-bash') this.#barrierSuccessSeq += 1;
     // 0.5.1（1.1）：阻塞式提问的 pending 形态 → 本回合 awaiting（用户在 UI 里还能回答）。
     // 宿主 dsh-tool-ask-user 的 timed ask 在等待超时后返回 {pending:true,...}；
     // 有答案批次时返回 {answers:[...]}——后者不是 awaiting，模型应继续工作。
@@ -7949,8 +8125,13 @@ export class SingleStreamDriver {
       this.#writtenPaths.add(normalizeTaskPath(cmd.attrs['path']));
     }
     // S2-2（不变量 2）：写族成功落定 → 预取缓存同路径条目立即失效（写序不破）。
+    // P8-r2（S2-6）：tf-call 的写族工具（write/edit/apply_patch/office…）同样失效；
+    // 路径不可得（内环写 / 无路径参数写类工具）→ 整表失效。全部统一走 #noteFileMutation
+    //（连带 #diskShaCache 条目作废，S3-5）。
     if (cmd.name === 'tf-write' || cmd.name === 'tf-edit' || cmd.name === 'tf-append') {
-      this.#invalidatePrefetchForWrite(cmd.attrs['path'] ?? '');
+      this.#noteFileMutation(cmd.attrs['path'] ?? '');
+    } else if (cmd.name === 'tf-call' && this.#isMutationOk(rec)) {
+      this.#noteCallMutation(mapped === null ? undefined : mapped.arguments as Record<string, unknown>);
     }
     // F6 写后回执（成功路径）
     if (intentOp !== null) {
@@ -8074,7 +8255,16 @@ export class SingleStreamDriver {
           continue;
         }
         // 0 命中不是失败：op ok、正文为空（"未命中文件不产生正文"）
+        const expandStart = items.length;
         for (const rel of files) {
+          // P8-r2（S3-6）：items 总数上限（跨 op 累计 512）。多个 forEach op 各自不超过
+          // maxItems、但合起来可无限膨胀（每次派发上百个工具调用 + 观测块）。超限按
+          // **op 级结构化拒绝**处理，不部分执行（半截展开比拒绝更难诊断）。
+          if (items.length >= BATCH_TOTAL_ITEMS_MAX) {
+            items.length = expandStart;
+            pushErr(`too-many-items: forEach 展开累计超过上限 ${BATCH_TOTAL_ITEMS_MAX} 个文件（本 op 贡献 ${files.length}）——收窄 glob、减少 forEach op 或调大 toolBatch.maxItems`);
+            break;
+          }
           const callId = `${cmd.id}#op${i}#${items.length}`;
           // S1-1：forEach 展开的每个文件与顶层 tf-read 同一套密钥拒读闸（默认拒读；
           // 命中 → 该文件项 failed 带拒读原因，其余文件照常，无正文泄漏）。
@@ -8324,6 +8514,17 @@ export class SingleStreamDriver {
       content: redactSecrets(blockTextOf(r.result?.content)),
       isError: r.result?.isError === true,
     }));
+    // P8-r2（S3-1）：原生 tool_call 成功 = 该工具已被真实使用 → 同样"揭示"（下一请求保留
+    // 完整 schema）。此前只有 tf-call 声明面记 reveal，原生调用成功后被索引展开撤回——
+    // 模型刚用过的工具下一请求只剩一行索引（自相矛盾，且再调用只能走 tf-call）。
+    if (this.#cfg.toolIndexing.enabled) {
+      for (const r of results) {
+        if (r.isError || r.name === 'unknown' || r.name === 'run_code') continue;
+        if (this.#toolIndexRevealed.has(r.name)) continue;
+        this.#toolIndexRevealed.add(r.name);
+        this.#ledgerWrite('plugin:tf-agent/surface', { event: 'tool-index-reveal', name: r.name, via: 'native-call' });
+      }
+    }
     for (const _call of calls) this.#ports.onToolSettled?.();
     // 0.5.0（§5.6(1)）：代码通道的效果压缩单元 = run_code 整次调用（一次 = 一条效果）。
     // 记录来自程序的返回值声明（返回值文本长度），不来自子调用事件（§5.5：子调用不产生
@@ -8737,7 +8938,9 @@ export class SingleStreamDriver {
           cmdId: rec.cmd.id,
           name: rec.cmd.name,
           target: rec.cmd.attrs['path'] ?? rec.cmd.attrs['cmd'] ?? rec.cmd.attrs['handle'] ?? '',
-          reason: rec.detail ?? 'unknown',
+          // P8-r2（S1-2）：出口双保险——任何失败 detail 进模型可见错误块前统一脱敏
+          //（不变量 6：错误块是模型可见面；局部拼装可能漏过 redactSecrets）。
+          reason: redactSecrets(rec.detail ?? 'unknown'),
           suggestion: suggestFor(rec.cmd),
         });
       } else if (rec.status === 'pending') {
@@ -8755,7 +8958,7 @@ export class SingleStreamDriver {
             cmdId: rec.cmd.id,
             name: rec.cmd.name,
             target: rec.cmd.attrs['path'] ?? rec.cmd.attrs['cmd'] ?? '',
-            reason: rec.detail,
+            reason: redactSecrets(rec.detail),
             suggestion: `依赖 ${missing.join(', ')} 未成功（失败或不存在）。请检查依赖 id 是否正确，或改道重发本命令。`,
           });
         }
@@ -11082,7 +11285,7 @@ export interface LoopEntryConfig {
   /** 0.5.4-P8（H1-②）：tf-code 内环（默认关；实验特性 opt-in）。开启后程序可用
    *  ctx.read/ctx.grep/ctx.glob 在沙箱内循环调用只读工具，只回投影结果（head 截断）；
    *  总步数/总读入字符硬上限；写族默认禁入。 */
-  codeLoop?: { enabled?: boolean; maxCalls?: number; maxReadChars?: number; headLines?: number; allowWrite?: boolean };
+  codeLoop?: { enabled?: boolean; maxCalls?: number; maxReadChars?: number; headLines?: number; allowWrite?: boolean; allowShell?: boolean };
   /** 0.5.4-P8（H1-③）：预言式收尾·形态 A（默认关；实验特性 opt-in）。开启后 tf-plan
    *  验收项可用 run 类运行谓词（run/run_output_contains，白名单幂等命令 + 60s 超时），
    *  收束期代跑：通过即收敛，失败回灌证据（不变量 5 口径不变）。 */
