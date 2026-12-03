@@ -17,6 +17,16 @@
 //
 // `enabled: false`（默认）= 不做任何分层，行为与 P5 现状**逐字节等价**（默认分层不比
 // 现状更激进）。显式 `{ enabled: true }` 才生效；`coldAfterCompactions` 缺省 2。
+//
+// ## 双账本口径（H2-⑧③，文档化）
+//
+// 「客户端完整历史」与「模型视图」自本模块起是两个刻意分离的账本：
+//  - 客户端完整历史 = policyLog / obs 台账 / P5 落盘文件 / DriverRecord——**永不因降冷
+//    丢失任何事实**：原文在 obs store / 落盘文件里原样保留，台账逐条可复算；
+//  - 模型视图 = 追加区（请求装配面）——降冷只改写这里的字节（占位行 + 取回指引），
+//    是前缀不变量下唯一合法的压缩边界改写。
+// 二者的一致性由句柄保证：模型视图里的占位行 handle/path/sha 都能从完整历史侧复核
+// （tf-peek / tf-verify / 台账），账本与 wire 不脱节（不变量 4）。
 
 /** P7b 生效常量（normalize 后的形态）。 */
                                          
@@ -24,11 +34,19 @@
                    
                                      
                                
+     
+                                                                   
+                                                 
+                                               
+                                       
+     
+                        
  
 
 export const RESULT_LIFECYCLE_DEFAULTS                                   = Object.freeze({
   enabled: false,
   coldAfterCompactions: 2,
+  minClearChars: 2000,
 });
 
                                             
@@ -58,6 +76,11 @@ export function normalizeResultLifecycleOptions(raw         )                   
     if (typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v) && v >= 1) out.coldAfterCompactions = v;
     else warnings.push(`resultLifecycle.coldAfterCompactions 必须是 ≥ 1 的整数，实际 ${fmt(v)}；已按默认 ${RESULT_LIFECYCLE_DEFAULTS.coldAfterCompactions} 处理`);
   }
+  if (src['minClearChars'] !== undefined) {
+    const v = src['minClearChars'];
+    if (typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v) && v >= 0) out.minClearChars = v;
+    else warnings.push(`resultLifecycle.minClearChars 必须是 ≥ 0 的整数，实际 ${fmt(v)}；已按默认 ${RESULT_LIFECYCLE_DEFAULTS.minClearChars} 处理`);
+  }
   return { options: out, warnings };
 }
 
@@ -65,22 +88,33 @@ export function normalizeResultLifecycleOptions(raw         )                   
 // 冷指针行（cold = 仅指针 + 取回指引）
 // ---------------------------------------------------------------------------
 
-/** 冷行标记（写进块头，幂等改写的判据——已冷块不再二次改写，杜绝字节抖动）。 */
-export const COLD_RESULT_MARKER = ' cold=1]';
-
 /**
- * 冷指针行（**整行替换原块**，不保留任何预览/正文）：
- * `[tf-stream:observation handle=<h> key=<k> cold=1]（结果已按生命周期降冷：…tf-peek handle="<h>" …取回）`
- * tf-peek 的原文在 obs store / P5 落盘文件里原样保留——降冷只动历史字节，不动原文。
+ * 0.5.4-P8 批次二（H2-⑧）：占位行协议化——降冷/清除后的占位行统一为
+ * `[cleared tool-result handle=… path=… sha=…（可用 tf-peek 取回原文）]`
+ * （对齐 Anthropic context editing 语义：模型知道被清了什么、如何恢复）。
+ * sha = 被清原文的内容指纹（sha256 前 16 位），path = 该结果关联的文件路径（可得时）。
+ * 旧格式标记（cold=1）保留识别——跨版本 resume 的历史块仍按已冷幂等跳过。
  */
-export function coldResultLine(handle        , key        , store         )         {
-  const storePart = store !== undefined && store !== '' ? ` store=${store}` : '';
-  return `[tf-stream:observation handle=${handle} key=${key}${storePart}${COLD_RESULT_MARKER}`
-    + `（结果已按生命周期降冷：预览不再保留；原文行段用 tf-peek handle="${handle}" from_line=.. to_line=.. 取回）`;
+export const COLD_RESULT_MARKER = ' cold=1]';
+export const CLEARED_RESULT_MARKER = '[cleared tool-result';
+
+/** 冷指针行（**整行替换原块**，不保留任何预览/正文）。meta.path / meta.sha 可得时写入——
+ * 模型可用 tf-verify path=.. sha=.. 校验后再决定是否重读（H2-⑥ 联动）。 */
+export function coldResultLine(
+  handle        ,
+  meta                                                               ,
+)         {
+  const parts = [`handle=${handle}`];
+  if (meta.path !== undefined && meta.path !== '') parts.push(`path=${meta.path}`);
+  if (meta.sha !== undefined && meta.sha !== '') parts.push(`sha=${meta.sha}`);
+  if (meta.key !== undefined && meta.key !== '') parts.push(`key=${meta.key}`);
+  if (meta.store !== undefined && meta.store !== '') parts.push(`store=${meta.store}`);
+  return `${CLEARED_RESULT_MARKER} ${parts.join(' ')}（可用 tf-peek handle="${handle}" 取回原文）]`;
 }
 
-/** 已是冷指针行（幂等判据）。 */
+/** 已是冷指针行 / 清除占位行（幂等判据——不再二次改写，杜绝字节抖动）。 */
 export function isColdResultLine(content        )          {
+  if (content.startsWith(CLEARED_RESULT_MARKER)) return true;
   return content.startsWith('[tf-stream:observation') && content.includes(COLD_RESULT_MARKER);
 }
 
@@ -93,19 +127,25 @@ export function isColdResultLine(content        )          {
 
 /**
  * 从历史观测块提取 handle/key（无句柄的观测块不可安全降冷——tf-peek 无取回地址，
- * 返回 null 调用方保持原样）。
+ * 返回 null 调用方保持原样）。同时识别清除占位行（`[cleared tool-result`，H2-⑧）。
  *
  * S3-10：头界与 key 解析不再以**第一个** `]` 截断——key 值（命令签名，如 tf-peek 的
  * symbol/行段签名）可含 `]`。改为：头界取**首行**（块头恒在第一行；单行形态的冷行
  * 描述尾注不含 `]`），key 取 `key=` 之后**贪婪到最后一个 `]`**、再从段尾回推已知的
  * 尾随属性（store/lines/bytes=<token>、cold=1）——属性值均不含空白，回推是确定的。
  */
-const TRAILING_ATTR_RE = /\s+(?:store|lines|bytes)=\S+$|\s+cold=1$/;
+const TRAILING_ATTR_RE = /\s+(?:store|lines|bytes)=\S+$|\s+cold=1$|\s*（可用 tf-peek handle=\S+ 取回原文）$/;
 
 export function extractObservationFields(content        )                                {
-  if (!content.startsWith('[tf-stream:observation')) return null;
+  if (!content.startsWith('[tf-stream:observation') && !content.startsWith(CLEARED_RESULT_MARKER)) return null;
   const nl = content.indexOf('\n');
-  const head = nl === -1 ? content : content.slice(0, nl);
+  let head = (nl === -1 ? content : content.slice(0, nl));
+  // 清除占位行（H2-⑧）：尾注 `（可用 tf-peek handle="..." 取回原文）` 与属性值之间无空白
+  // 分隔——剥掉尾注文本但**保留终结 `]`**（S3-10 的头界/回推启发式依赖它），再解析属性
+  //（否则 store= 的 `[^\s\]]+` 会把 `（可用` 一起吞进来）。
+  if (content.startsWith(CLEARED_RESULT_MARKER)) {
+    head = head.replace(/\s*（可用 tf-peek handle=[^ ]+ 取回原文）\]$/, ']');
+  }
   const handle = /\bhandle=([^\s\]]+)/.exec(head)?.[1];
   if (handle === undefined || handle === '') return null;
   // key 值可含空格（命令签名）：取 `key=` 之后到最后一个 `]` 的整段，回推尾随属性
@@ -141,6 +181,7 @@ export function lifecycleColdRewrites(
   marks                     ,
   seq        ,
   coldAfterCompactions        ,
+  opts                                                                                    = {},
 )                       {
   const out                       = [];
   for (const content of contents) {
@@ -157,7 +198,15 @@ export function lifecycleColdRewrites(
     const age = prev === undefined ? 1 : seq - prev + 1;
     marks.set(fields.handle, seq);
     if (age >= Math.max(1, coldAfterCompactions)) {
-      out.push(coldResultLine(fields.handle, fields.key, fields.store));
+      // H2-⑧：占位行协议化——path/sha 由调用方按句柄解析（obs 绑定 + 内容指纹），
+      // 模型可用 tf-verify 校验后再决定是否重读（H2-⑥ 联动）；解析失败时字段缺省。
+      const meta = opts.resolveMeta?.(fields.handle);
+      out.push(coldResultLine(fields.handle, {
+        path: meta?.path,
+        sha: meta?.sha,
+        key: fields.key !== '' ? fields.key : undefined,
+        store: fields.store,
+      }));
     } else {
       out.push(null);
     }

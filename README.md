@@ -160,7 +160,7 @@ STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...   # 一次性试跑�
 
 ---
 
-## 命令参考：18 条命令
+## 命令参考：19 条命令
 
 语法权威是 `src/kernel/parser.ts`（`COMMAND_NAMES`）；闭环语义见 [docs/protocol.md](docs/protocol.md)。
 
@@ -184,6 +184,7 @@ STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...   # 一次性试跑�
 | `tf-diff` | 某次回执的快照 diff（`change` = 回执 id） | 结果完整注入 |
 | `tf-revert` | 守卫式回滚（`change` + `expected` 双重校验） | 恢复 before 内容；undo 回执登记；冲突结构化失败 |
 | `tf-batch` | 声明式批量执行（body = JSON `{"ops":[...],"head":N}`；N 个只读操作合成 1 次调用） | 逐操作投影（select/head/lines/count）合成一个观测块；超阈值落盘给指针 |
+| `tf-verify` | 内容寻址校验：`path` 当前内容 sha256 前 16 位与 `sha` 比对 | 只回一行匹配/失配结果，不回正文（一致即免重读） |
 
 公共属性：`id`（缺省自动编号）、`depends_on`（成环具名失败）、`accepts`（验收关联）。
 两条协议纪律：**不要读自己刚写过的文件**、**不要用 `tf-bash` 做搜索**。

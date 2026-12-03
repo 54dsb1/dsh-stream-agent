@@ -7,6 +7,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  CLEARED_RESULT_MARKER,
   COLD_RESULT_MARKER,
   RESULT_LIFECYCLE_DEFAULTS,
   coldResultLine,
@@ -30,7 +31,7 @@ describe('P7b 结果生命周期：配置归一', () => {
 
   it('N2. 显式开启 + coldAfterCompactions：合法值生效；非法值回默认并告警（不静默）', () => {
     const on = normalizeResultLifecycleOptions({ enabled: true, coldAfterCompactions: 1 });
-    assert.deepEqual(on.options, { enabled: true, coldAfterCompactions: 1 });
+    assert.deepEqual(on.options, { enabled: true, coldAfterCompactions: 1, minClearChars: RESULT_LIFECYCLE_DEFAULTS.minClearChars });
     assert.deepEqual(on.warnings, []);
     const bad = normalizeResultLifecycleOptions({ enabled: true, coldAfterCompactions: 0 });
     assert.equal(bad.options.coldAfterCompactions, RESULT_LIFECYCLE_DEFAULTS.coldAfterCompactions);
@@ -38,6 +39,20 @@ describe('P7b 结果生命周期：配置归一', () => {
     const badType = normalizeResultLifecycleOptions('yes');
     assert.equal(badType.options.enabled, false);
     assert.ok(badType.warnings.length > 0);
+  });
+
+  it('N3. H2-⑧ minClearChars：默认 2000；显式值生效；非法值回默认并告警；0 = 现状逐次清理', () => {
+    const d = normalizeResultLifecycleOptions({ enabled: true });
+    assert.equal(d.options.minClearChars, 2000);
+    assert.deepEqual(d.warnings, []);
+    const on = normalizeResultLifecycleOptions({ enabled: true, minClearChars: 0 });
+    assert.equal(on.options.minClearChars, 0);
+    assert.deepEqual(on.warnings, []);
+    const on2 = normalizeResultLifecycleOptions({ enabled: true, minClearChars: 5000 });
+    assert.equal(on2.options.minClearChars, 5000);
+    const bad = normalizeResultLifecycleOptions({ enabled: true, minClearChars: -1 });
+    assert.equal(bad.options.minClearChars, RESULT_LIFECYCLE_DEFAULTS.minClearChars);
+    assert.ok(bad.warnings.length > 0);
   });
 });
 
@@ -61,36 +76,48 @@ describe('P7b 结果生命周期：观测块字段提取', () => {
     // 旧实现（头界=第一个 `]`）会把 key 截成 `tf-peek a[0`——修复后完整保留
   });
 
-  it('E4. S3-10：落盘块与冷行的 key 含 `]`——store/lines/bytes/cold 属性完整回推不丢', () => {
+  it('E4. S3-10：落盘块与清除占位行的 key 含 `]`——store/lines/bytes 属性完整回推不丢', () => {
     const stored = '[tf-stream:observation handle=obs:bash:b1@v1 key=npm run build[all] store=.dsh-stream/obs/x.txt lines=3 bytes=9]\n预览';
     assert.deepEqual(
       extractObservationFields(stored),
       { handle: 'obs:bash:b1@v1', key: 'npm run build[all]', store: '.dsh-stream/obs/x.txt' },
     );
-    const cold = coldResultLine('obs:bash:b1@v1', 'npm run build[all]', '.dsh-stream/obs/x.txt');
+    const cold = coldResultLine('obs:bash:b1@v1', { key: 'npm run build[all]', store: '.dsh-stream/obs/x.txt' });
     const fields = extractObservationFields(cold);
     assert.ok(fields !== null);
     assert.equal(fields.handle, 'obs:bash:b1@v1');
     assert.equal(fields.key, 'npm run build[all]');
     assert.equal(fields.store, '.dsh-stream/obs/x.txt');
-    // 含 `]` 的 key 参与降冷龄期判定端到端不变形（两次存活 → 冷）
+    // 含 `]` 的 key 参与降冷龄期判定端到端不变形（两次存活 → 清除占位行）
     const marks = new Map<string, number>();
     lifecycleColdRewrites([stored], marks, 1, 2);
     const r = lifecycleColdRewrites([stored], marks, 2, 2);
-    assert.ok(r[0] !== null && r[0]!.includes('cold=1'));
+    assert.ok(r[0] !== null && r[0]!.startsWith('[cleared tool-result'));
     assert.ok(r[0]!.includes('handle=obs:bash:b1@v1'));
+  });
+
+  it('E5. H2-⑧ 占位行协议化：清除行识别（幂等判据）——旧 cold=1 格式仍按已冷跳过', () => {
+    const cleared = coldResultLine('obs:read:r1@v1', { path: 'src/app.ts', sha: '0123456789abcdef' });
+    assert.ok(cleared.startsWith('[cleared tool-result handle=obs:read:r1@v1 path=src/app.ts sha=0123456789abcdef'));
+    assert.ok(cleared.includes('tf-peek handle="obs:read:r1@v1"'), '占位行含取回指引（Anthropic context editing 语义）');
+    assert.equal(isColdResultLine(cleared), true);
+    // 跨版本兼容：旧 cold=1 历史块仍按已冷幂等跳过
+    const legacy = '[tf-stream:observation handle=obs:read:x@v1 key=k cold=1]（已降冷）';
+    assert.equal(isColdResultLine(legacy), true);
+    assert.equal(isColdResultLine(HOT_BLOCK), false);
+    assert.ok(COLD_RESULT_MARKER.length > 0 && CLEARED_RESULT_MARKER.length > 0);
   });
 });
 
 describe('P7b 结果生命周期：冷指针行', () => {
-  it('C1. 冷行只留指针 + tf-peek 取回指引；不保留任何正文', () => {
-    const cold = coldResultLine('obs:read:r1@v1', 'src/app.ts');
-    assert.ok(cold.startsWith('[tf-stream:observation handle=obs:read:r1@v1 key=src/app.ts cold=1]'));
+  it('C1. 清除占位行只留指针 + tf-peek 取回指引；不保留任何正文（H2-⑧ 协议化格式）', () => {
+    const cold = coldResultLine('obs:read:r1@v1', { key: 'src/app.ts' });
+    assert.ok(cold.startsWith('[cleared tool-result handle=obs:read:r1@v1 key=src/app.ts'));
     assert.ok(cold.includes('tf-peek handle="obs:read:r1@v1"'));
-    assert.ok(!cold.includes('filler line'), '冷行不携带正文');
+    assert.ok(!cold.includes('filler line'), '占位行不携带正文');
     assert.equal(isColdResultLine(cold), true);
     assert.equal(isColdResultLine(HOT_BLOCK), false);
-    assert.ok(cold.includes(COLD_RESULT_MARKER.trim()));
+    assert.ok(cold.endsWith('（可用 tf-peek handle="obs:read:r1@v1" 取回原文）]'));
   });
 });
 
@@ -100,10 +127,10 @@ describe('P7b 结果生命周期：降冷龄期判定', () => {
     // 压缩边界 #1：r1 首次存活 → 标记，保持 hot
     let r = lifecycleColdRewrites([HOT_BLOCK], marks, 1, 2);
     assert.equal(r[0], null);
-    // 压缩边界 #2：第二次存活 → 龄期 2 ≥ 2 → 冷
+    // 压缩边界 #2：第二次存活 → 龄期 2 ≥ 2 → 清除占位行
     r = lifecycleColdRewrites([HOT_BLOCK], marks, 2, 2);
-    assert.ok(r[0] !== null && r[0]!.includes('cold=1'));
-    // 压缩边界 #3：冷行幂等（不再二次改写 → 无字节抖动）
+    assert.ok(r[0] !== null && r[0]!.startsWith('[cleared tool-result'));
+    // 压缩边界 #3：占位行幂等（不再二次改写 → 无字节抖动）
     r = lifecycleColdRewrites([r[0]!], marks, 3, 2);
     assert.equal(r[0], null);
   });
@@ -111,7 +138,7 @@ describe('P7b 结果生命周期：降冷龄期判定', () => {
   it('L2. coldAfterCompactions=1：首次存活即冷（显式最激进档）', () => {
     const marks = new Map<string, number>();
     const r = lifecycleColdRewrites([HOT_BLOCK], marks, 5, 1);
-    assert.ok(r[0] !== null && r[0]!.includes('cold=1'));
+    assert.ok(r[0] !== null && r[0]!.startsWith('[cleared tool-result'));
   });
 
   it('L3. 只有观测结果块参与：summary / error / prose 一律原样（null）', () => {
@@ -122,8 +149,8 @@ describe('P7b 结果生命周期：降冷龄期判定', () => {
     assert.equal(r[1], null);
     assert.equal(r[2], null);
     assert.equal(r[3], null);
-    assert.equal(r[4] !== null, true, '落盘观测块同样冷（指针行替换，原文在 store 文件里）');
-    assert.ok(r[4]!.includes('store='), '冷行丢失 store 字段可接受，但 handle 必须保留');
+    assert.equal(r[4] !== null, true, '落盘观测块同样冷（占位行替换，原文在 store 文件里）');
+    assert.ok(r[4]!.includes('store='), '占位行保留 store 字段（tf-read store 文件仍可全文取回）');
     assert.ok(r[4]!.includes('handle=obs:bash:b1@v1'));
   });
 
@@ -131,7 +158,16 @@ describe('P7b 结果生命周期：降冷龄期判定', () => {
     const marks = new Map<string, number>();
     lifecycleColdRewrites([HOT_BLOCK], marks, 1, 2); // r1 龄期 1
     const r = lifecycleColdRewrites([HOT_BLOCK, STORED_BLOCK], marks, 2, 2);
-    assert.ok(r[0]!.includes('cold=1'), 'r1 第二次存活 → 冷');
+    assert.ok(r[0]!.startsWith('[cleared tool-result'), 'r1 第二次存活 → 冷');
     assert.equal(r[1], null, 'b1 首次存活 → 只标记');
+  });
+
+  it('L5. H2-⑧：resolveMeta 注入 path/sha——占位行携带内容指纹供 tf-verify 校验', () => {
+    const marks = new Map<string, number>();
+    const r = lifecycleColdRewrites([HOT_BLOCK], marks, 2, 1, {
+      resolveMeta: (handle) => (handle === 'obs:read:r1@v1' ? { path: 'src/app.ts', sha: 'a1b2c3d4e5f60718' } : undefined),
+    });
+    assert.ok(r[0]!.includes('path=src/app.ts'));
+    assert.ok(r[0]!.includes('sha=a1b2c3d4e5f60718'));
   });
 });

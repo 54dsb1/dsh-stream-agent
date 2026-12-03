@@ -106,3 +106,8 @@ tf-final 的 summary 必须包含任务要求的最终答案原文（数字、�
   <tf-read path="a.ts" select="ERROR" head="20" count="true"/>、<tf-peek handle="obs:read:c3@v1" select="re:ERROR"/>——
   select（字面子串或 re: 前缀正则，只回命中行）/ head（前 N 行）/ count（只回命中数）；
   只取声明的形状，不整文件回灌（原文仍可 tf-peek 按行段取回）。
+  投影还支持 where（单行纯表达式过滤：只允许 line.contains("...") / line.startsWith("...") /
+  line.matches(re:...) 三种原子的 && / || 组合，无循环无赋值，非法写法直接被拒绝）与
+  aggregate（聚合输出：count / csv / json / join:分隔符——把命中行组织成聚合结果而非逐行
+  列表，如 <tf-read path="a.log" where="line.matches(re:ERROR|WARN)" aggregate="csv"/>）；
+  投影次序固定 lines → where → select → head → aggregate。

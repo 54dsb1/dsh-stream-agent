@@ -83,7 +83,8 @@
                                                               
                                      
                                           
-               
+              
+                
 
                          
                               
@@ -102,7 +103,7 @@ const COMMAND_SCHEMAS                                                 = {
   // `lines="a-b"` 仍同时按下方既有规则归一为 from_line/to_line（tf-peek 的行段读取语义）；
   // tf-read 上 from_line/to_line 无消费者，`lines` 由驱动器投影算子接管（P7c 行段投影）。
   // 属性值都是字符串；归一与校验（re: 正则合法性）在驱动器（kernel/tool-batch.ts）。
-  'tf-read': { required: ['path'], optional: ['offset', 'limit', 'select', 'head', 'lines', 'count'], hasBody: false },
+  'tf-read': { required: ['path'], optional: ['offset', 'limit', 'select', 'head', 'lines', 'count', 'expect_sha', 'where', 'aggregate'], hasBody: false },
   // F1：精确替换（body 用 OLD/NEW 标记行分隔两段字面量）与追加（body = 追加正文；
   // anchor 给出插入锚点字面量，缺省 = 追加到文件末尾）。两者都映射宿主 edit/apply_patch，
   // 不自建文件 IO。
@@ -118,7 +119,7 @@ const COMMAND_SCHEMAS                                                 = {
   // v1.1.0（2.3）：offset=字符级起点、query=字面续搜串（对齐 thinkflow recall.py:34）。
   // from_line/to_line/symbol 仍为行/符号定位；offset/query 为字符级，二者可共存但以 offset 优先。
   // 0.5.4（P7c）：select/head/count 投影属性（行段取回结果的形状声明；同 tf-read，见上）。
-  'tf-peek': { required: ['handle'], optional: ['from_line', 'to_line', 'symbol', 'offset', 'query', 'select', 'head', 'count'], hasBody: false },
+  'tf-peek': { required: ['handle'], optional: ['from_line', 'to_line', 'symbol', 'offset', 'query', 'select', 'head', 'count', 'expect_sha', 'where', 'aggregate'], hasBody: false },
   'tf-final': { required: [], optional: ['summary'], hasBody: false },
   // F5：计划与验收——body 按行声明验收项（`- [id] 描述`）；计划状态在驱动器（宿主侧）持有，
   // 请求只注差分；tf-final 在存在未验证验收项时判定为过早。
@@ -146,10 +147,14 @@ const COMMAND_SCHEMAS                                                 = {
   // N 个只读操作合成一次工具调用。语义校验（只读族白名单 / maxOps / 投影）在驱动器，
   // parser 只做 schema 校验（body 非空 JSON 的判定在 kernel/tool-batch.ts）。
   'tf-batch': { required: [], optional: [], hasBody: true },
+  // 0.5.4-P8 批次二（H2-⑥）：内容寻址校验——path 的当前磁盘内容 sha256 前 16 位与 sha 属性
+  // 比对，只回一行匹配/失配结果，不回正文（blocking；开关 contentIdentity.enabled=false 时
+  // 命令级结构化失败）。语义校验（哈希格式）在驱动器。
+  'tf-verify': { required: ['path', 'sha'], optional: [], hasBody: false },
 };
 
 const COMMAND_NAMES                           =
-  ['tf-write', 'tf-read', 'tf-edit', 'tf-append', 'tf-grep', 'tf-glob', 'tf-bash', 'tf-peek', 'tf-final', 'tf-code', 'tf-plan', 'tf-call', 'tf-ask', 'tf-skill', 'tf-changes', 'tf-diff', 'tf-revert', 'tf-batch'];
+  ['tf-write', 'tf-read', 'tf-edit', 'tf-append', 'tf-grep', 'tf-glob', 'tf-bash', 'tf-peek', 'tf-final', 'tf-code', 'tf-plan', 'tf-call', 'tf-ask', 'tf-skill', 'tf-changes', 'tf-diff', 'tf-revert', 'tf-batch', 'tf-verify'];
 
                             
                       
@@ -163,6 +168,10 @@ const COMMAND_NAMES                           =
                                 
              
               
+                                                              
+                                                    
+                                                
+                                        
  
 
                          
@@ -171,13 +180,16 @@ const COMMAND_NAMES                           =
                                                       
                                                       
                                                
+                                                                          
+                                                                   
+                                                                        
                      
 
 // ---------------------------------------------------------------------------
 // 流式解析器
 // ---------------------------------------------------------------------------
 
-                                                            
+                                                                   
                                                                                     
 
 /** 围栏状态（0.5.1 / 2.1）：marker 字符 + 开启行长度（闭合行长度必须 ≥ 它）。 */
@@ -203,6 +215,14 @@ export class TfStreamParser {
   /** DSML 参数式调用块缓冲（v0.3.2）：从无内联属性的 invoke 开标签起，缓冲到块闭合。 */
           dsmlBuf = '';
           dsmlName                       = null;
+
+  // 0.5.4-P8（H2-⑩）：tf-on 兄弟段缓冲（自闭合 barrier 命令之后的 <tf-on ...>...</tf-on>）。
+          onBuf = '';
+  /** tf-on 段打开时最近一条闭合命令（仅 tf-bash / tf-code 可附着；否则 null = 孤儿段）。 */
+          onAfterId                = null;
+  /** 最近一条闭合命令的 id / 名（tf-on 附着判据）。 */
+          lastCommandId                = null;
+          lastCommandName                       = null;
 
   // body 中间态
           bodyName                       = null;
@@ -267,6 +287,14 @@ export class TfStreamParser {
       if (this.buf !== '') events.push({ type: 'text', text: this.buf });
       this.buf = '';
       this.fence = null;
+      this.mode = 'ground';
+    } else if (this.mode === 'on') {
+      // 0.5.4-P8（H2-⑩）：tf-on 兄弟段未闭合即流终止——按 malformed 记账丢弃（与 DSML
+      // 同纪律，不作为 prose 泄漏；分支体永远不写半截）。
+      events.push({ type: 'malformed', raw: this.onBuf + this.buf, reason: 'unclosed-tf-on' });
+      this.onBuf = '';
+      this.onAfterId = null;
+      this.buf = '';
       this.mode = 'ground';
     } else if (this.mode === 'body') {
       if (!COMMAND_SCHEMAS[this.bodyName ].hasBody) {
@@ -348,6 +376,7 @@ export class TfStreamParser {
     if (this.mode === 'header') return this.stepHeader(events);
     if (this.mode === 'dsml') return this.stepDsml(events);
     if (this.mode === 'fence') return this.stepFence(events);
+    if (this.mode === 'on') return this.stepOn(events);
     return this.stepBody(events);
   }
 
@@ -434,6 +463,20 @@ export class TfStreamParser {
     if (inlineAtLt) {
       this.pushText(events, this.buf.slice(0, lt + 1));
       this.buf = this.buf.slice(lt + 1);
+      this.atLineStart = false;
+      return true;
+    }
+    // 0.5.4-P8（H2-⑩）：tf-on 兄弟段（自闭合 barrier 命令之后）。必须在 probeTag 之前
+    // 拦截——否则 '<tf-on' 会被判 tf-unknown 按 malformed 丢弃。缓冲到 </tf-on> 闭合后
+    // 发 'on' 事件（附 afterId = 打开时最近一条闭合命令，仅 tf-bash/tf-code）。
+    if (/^<tf-on(?=[\s/>])/.test(this.buf.slice(lt))) {
+      if (lt > 0) this.pushText(events, this.buf.slice(0, lt));
+      this.onBuf = this.buf.slice(lt);
+      this.onAfterId = this.lastCommandName === 'tf-bash' || this.lastCommandName === 'tf-code'
+        ? this.lastCommandId
+        : null;
+      this.buf = '';
+      this.mode = 'on';
       this.atLineStart = false;
       return true;
     }
@@ -622,7 +665,7 @@ export class TfStreamParser {
     // `<tf-` / `</tf-` 即视为本命令结束，命令照常派发，剩余文本回到 ground 继续解析。
     // v0.4.2 补充：DSML 标签同样是边界（包装残片立即露出，不吞到流末）。
     if (!schema.hasBody) {
-      const boundary = findNonBodyBoundaryWithDsml(this.buf);
+      const boundary = findNonBodyBoundarySkipOn(this.buf);
       if (boundary !== -1 && (closeIdx === -1 || boundary < closeIdx)) {
         const body = this.bodyBuf + this.buf.slice(0, boundary);
         const raw = this.bodyRawOpen + body;
@@ -635,6 +678,13 @@ export class TfStreamParser {
         this.bodyDeps = null;
         this.bodyRawOpen = '';
         this.bodyBuf = '';
+        // 0.5.4-P8（H2-⑩）：body 恰好是一个完整 tf-on 段（barrier 分支预写，嵌套形态）→
+        // 提取为 cmd.on，命令照常发（不算 unexpected-body）。
+        const onFromBoundary = tryExtractTfOnCommandBody(name, body);
+        if (onFromBoundary !== null) {
+          this.emitCommand(events, name, attrs, deps, undefined, raw, onFromBoundary);
+          return true;
+        }
         if (body.trim() !== '') {
           events.push({ type: 'malformed', raw: body, reason: 'unexpected-body' });
           // 非正文命令后面的文本是模型 prose（不是命令输入）——归还正文，避免"输出变少"。
@@ -666,13 +716,34 @@ export class TfStreamParser {
     this.bodyBuf = '';
 
     if (!schema.hasBody && body !== '') {
-      // 非正文命令带正文：命令本身仍有效（属性齐），正文只记账不当作命令输入。
+      // 非正文命令带正文：0.5.4-P8（H2-⑩）先尝试 tf-on 段提取（barrier 分支预写，
+      // 嵌套形态 `<tf-bash ...><tf-on ...>...</tf-on></tf-bash>`）——提取成功且 body 除该段
+      // 外无其它内容 → 命令照常发（附 cmd.on），不算 unexpected-body；
+      // 否则维持现状：正文只记账不当作命令输入（命令仍有效，0.3.2 起不丢弃）。
+      const onFromBody = tryExtractTfOnCommandBody(name, body);
+      if (onFromBody !== null) {
+        this.emitCommand(events, name, attrs, deps, undefined, raw, onFromBody);
+        return true;
+      }
       // v0.3.2 起不再丢弃命令——0.3.1 会整条判 malformed，模型侧表现为"命令没执行"。
       events.push({ type: 'malformed', raw, reason: 'unexpected-body' });
       this.emitCommand(events, name, attrs, deps, undefined, raw);
       return true;
     }
-    this.emitCommand(events, name, attrs, deps, schema.hasBody ? body : undefined, raw);
+    // 0.5.4-P8（H2-⑩）：tf-code 程序体内嵌 tf-on 段 → 剥离出 cmd.on（分支体不属于程序
+    // 本身）；剥离后程序体首尾各去一个换行（与嵌套写法的换行习惯对齐）。无 tf-on 段时
+    // 逐字节现状。
+    let emittedBody = schema.hasBody ? body : undefined;
+    let emittedOn                                              ;
+    if (name === 'tf-code' && emittedBody !== undefined) {
+      const ext = extractTfOnFromBody(emittedBody);
+      if (ext !== null) {
+        emittedBody = (emittedBody.slice(0, ext.blockStart) + emittedBody.slice(ext.blockEnd))
+          .replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+        emittedOn = { expect: ext.expect, body: ext.inner };
+      }
+    }
+    this.emitCommand(events, name, attrs, deps, emittedBody, raw, emittedOn);
     return true;
   }
 
@@ -705,6 +776,32 @@ export class TfStreamParser {
     return true;
   }
 
+  /**
+   * 0.5.4-P8（H2-⑩）：tf-on 兄弟段模式——缓冲到 `</tf-on>` 闭合，一次性解析为 'on' 事件。
+   * 头部不合法（缺 expect 等）按 malformed 记账丢弃，绝不作为 prose 泄漏。
+   */
+          stepOn(events               )          {
+    this.onBuf += this.buf;
+    this.buf = '';
+    const close = this.onBuf.indexOf('</tf-on>');
+    if (close === -1) return false;
+    const end = close + '</tf-on>'.length;
+    const block = this.onBuf.slice(0, end);
+    const rest = this.onBuf.slice(end);
+    this.onBuf = '';
+    const afterId = this.onAfterId;
+    this.onAfterId = null;
+    this.mode = 'ground';
+    this.buf = rest;
+    const parsed = parseTfOnBlock(block);
+    if (parsed === null) {
+      events.push({ type: 'malformed', raw: block.slice(0, 200), reason: 'bad-tf-on' });
+      return true;
+    }
+    events.push({ type: 'on', expect: parsed.expect, body: parsed.inner, afterId });
+    return true;
+  }
+
           emitCommand(
     events               ,
     name               ,
@@ -712,6 +809,7 @@ export class TfStreamParser {
     deps                   ,
     body                    ,
     raw        ,
+    on                                   ,
   )       {
     const seq = ++this.seqCounter;
     const id = attrs['id'] ?? `cmd${++this.autoIdCounter}`;
@@ -720,8 +818,11 @@ export class TfStreamParser {
     // "parser 仅在语义校验成功后登记 id"，id 幂等是 context/账本层职责）。
     const isDuplicate = this.commands.has(id);
     const { id: _ignored, ...rest } = attrs;
-    const command            = { name, id, attrs: rest, body, depends_on: deps, seq };
+    const command            = { name, id, attrs: rest, body, depends_on: deps, seq, ...(on === undefined ? {} : { on }) };
     this.commands.set(id, command);
+    // H2-⑩：tf-on 兄弟段附着判据（最近一条闭合命令；仅 tf-bash/tf-code 可附）。
+    this.lastCommandId = id;
+    this.lastCommandName = name;
     events.push({ type: 'command', command });
 
     // 命令闭合后立即做环检测（depends_on 图只含已闭合命令）
@@ -1070,6 +1171,89 @@ function findNonBodyBoundaryWithDsml(buf        )         {
     if (min === -1 || v < min) min = v;
   }
   return min;
+}
+
+// ---------------------------------------------------------------------------
+// 0.5.4-P8（H2-⑩）：tf-on 分支段（barrier 命令 tf-bash / tf-code 可附）
+// ---------------------------------------------------------------------------
+
+/** `<tf-on` 开头且后跟空白 / '>' / '/'（完整开标签起始，与 prose 里的 `<tf-onx` 区分）。 */
+function findTfOnStart(s        , from = 0)         {
+  let at = s.indexOf('<tf-on', from);
+  while (at !== -1) {
+    const next = s[at + 6];
+    if (next === undefined) return -1;
+    if (next === '>' || next === '/' || /\s/.test(next)) return at;
+    at = s.indexOf('<tf-on', at + 6);
+  }
+  return -1;
+}
+
+/** tf-on 段结束位置（`</tf-on>` 之后的切片终点）；未闭合返回 -1。 */
+function tfOnSpanEnd(buf        , at        )         {
+  const close = buf.indexOf('</tf-on>', at);
+  if (close === -1) return -1;
+  return close + '</tf-on>'.length;
+}
+
+/**
+ * 非正文命令的边界查找（H2-⑩ 扩展版）：在既有 tf/DSML 边界之上，把**完整**的
+ * `<tf-on ...>...</tf-on>` 段视为透明（跨过去继续找）——嵌套形态
+ * `<tf-bash ...><tf-on ...>...<tf-write .../>...</tf-on></tf-bash>` 的分支体内含
+ * tf-* 标签，不能被当成边界提前截断。段未闭合 → 返回 -1（body 模式继续缓冲等闭合）。
+ */
+function findNonBodyBoundarySkipOn(buf        )         {
+  let pos = 0;
+  for (;;) {
+    const base = findNonBodyBoundaryWithDsml(buf.slice(pos));
+    const baseAbs = base === -1 ? -1 : pos + base;
+    const onAt = findTfOnStart(buf, pos);
+    if (onAt === -1) return baseAbs;
+    if (baseAbs !== -1 && baseAbs < onAt) return baseAbs;
+    const spanEnd = tfOnSpanEnd(buf, onAt);
+    if (spanEnd === -1) return -1; // tf-on 未闭合：等更多数据（不把半截分支当边界）
+    pos = spanEnd;
+  }
+}
+
+/** 解析一个完整 tf-on 块（`<tf-on ...>...</tf-on>`）；缺 expect 或头不合法返回 null。 */
+function parseTfOnBlock(block        )                                           {
+  const close = scanHeaderClose(block);
+  if (close === null) return null;
+  const header = block.slice(0, close.end + 1);
+  if (!/^<tf-on(?=[\s/>])/.test(header)) return null;
+  const innerEnd = block.length - '</tf-on>'.length;
+  if (innerEnd < close.end + 1) return null;
+  const attrs = parseAttrPairs(header.slice(1));
+  const expect = attrs['expect'];
+  if (expect === undefined || expect === '') return null;
+  return { expect, inner: block.slice(close.end + 1, innerEnd) };
+}
+
+/**
+ * 在任意正文（tf-code 程序体 / tf-bash 的误配对正文）里找第一个完整 tf-on 段。
+ * 返回段跨度与解析结果；找不到 / 未闭合 / 头不合法返回 null（调用方维持现状语义）。
+ */
+function extractTfOnFromBody(body        )                                                                                 {
+  const at = findTfOnStart(body);
+  if (at === -1) return null;
+  const spanEnd = tfOnSpanEnd(body, at);
+  if (spanEnd === -1) return null;
+  const parsed = parseTfOnBlock(body.slice(at, spanEnd));
+  if (parsed === null) return null;
+  return { expect: parsed.expect, inner: parsed.inner, blockStart: at, blockEnd: spanEnd };
+}
+
+/**
+ * tf-bash（非正文命令）的 body 通路：body 恰好是一个完整 tf-on 段（允许首尾空白）时
+ * 返回分支规格，否则返回 null（调用方维持 unexpected-body 现状）。
+ */
+function tryExtractTfOnCommandBody(name               , body        )                                          {
+  if (name !== 'tf-bash' && name !== 'tf-code') return null;
+  const ext = extractTfOnFromBody(body);
+  if (ext === null) return null;
+  if (body.slice(0, ext.blockStart).trim() !== '' || body.slice(ext.blockEnd).trim() !== '') return null;
+  return { expect: ext.expect, body: ext.inner };
 }
 
 /** DSML 段结束位置（含结束标签本身）：`</invoke>` / `</tf-name>` / （非正文）下一个 tf 标签。 */

@@ -84,7 +84,7 @@ const STREAMS = [
 ];
 
 const COMPACT_CONFIG: Partial<StreamDriverConfig> = {
-  maxInputTokens: 6_400,
+  maxInputTokens: 7_200,
   compactAggressiveness: 'balanced',
   // keepRecent=3：压缩 #1 的可丢额（旧小块）不足以丢 obs:r1 → r1 存活保留区 → 走降冷路径
   keepRecent: 3,
@@ -112,9 +112,10 @@ describe('P7b 结果生命周期分层', () => {
       const req3 = h.wireRequests[2]!.contentTexts.join('\n');
       assert.ok(req3.includes('[tf-stream:summary]'), '压缩 #1 已触发（摘要存在）');
       assert.ok(req3.includes('[tf-stream:context-rebased]'), '计划性换基照常（与既有压缩共存）');
-      const coldLine = /\[tf-stream:observation handle=obs:read:r1@v1 key=f-a\.txt[^\]]*cold=1\][^\n]*/.exec(req3);
-      assert.ok(coldLine !== null, `冷指针行存在于 req3 历史（cold=1）`);
-      assert.ok(coldLine![0]!.includes('tf-peek handle="obs:read:r1@v1"'), '冷行带 tf-peek 取回指引');
+      const coldLine = /\[cleared tool-result handle=obs:read:r1@v1[^\]]*\][^\n]*/.exec(req3);
+      assert.ok(coldLine !== null, `清除占位行存在于 req3 历史（H2-⑧ 协议化格式）`);
+      assert.ok(coldLine![0]!.includes('key=f-a.txt'), '占位行保留 key');
+      assert.ok(coldLine![0]!.includes('tf-peek handle="obs:read:r1@v1"'), '占位行带 tf-peek 取回指引');
       assert.ok(!req3.includes('filler line 111 of a'), '冷块的 a 文件正文已从历史移除（只留指针）');
       // 之后的请求恒不含 a 的正文（冷行幂等，无字节抖动）
       for (const req of h.wireRequests.slice(3)) {

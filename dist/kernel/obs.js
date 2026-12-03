@@ -881,6 +881,27 @@ export class ObservationLedger {
     return this.fileBindings.get(handle);
   }
 
+  /**
+   * 0.5.4-P8 批次二（H2-⑥）：会话内已登记的文件绑定清单（path → 最近 handle）。
+   * 按"最近登记优先"排序、上限 max 条——压缩边界内容状态块的数据源（哈希由调用方
+   * 按磁盘现状计算，本方法只提供 path/handle 对照）。
+   */
+  contentIdentityEntries(max        )                                          {
+    // Map 插入序 = 登记序；同路径重复登记时后者覆盖 → 用"最后出现的位置"判最近。
+    const lastPos = new Map                ();
+    const byPath = new Map                ();
+    let i = 0;
+    for (const [handle, binding] of this.fileBindings) {
+      byPath.set(binding.path, handle);
+      lastPos.set(binding.path, i);
+      i += 1;
+    }
+    return [...byPath.entries()]
+      .sort((a, b) => (lastPos.get(b[0]) ?? 0) - (lastPos.get(a[0]) ?? 0))
+      .slice(0, Math.max(0, max))
+      .map(([path, handle]) => ({ path, handle }));
+  }
+
   /** 句柄目录差分（O3）：added / changed / stale 三列表，按 seq 升序。 */
   directoryDelta(sinceSeq        )                 {
     const delta                 = { added: [], changed: [], stale: [] };

@@ -67,6 +67,10 @@ export interface BatchOpSpec {
   head?: number;
   lines?: string;
   count?: boolean;
+  /** 0.5.4-P8（H2-⑤）：单行纯表达式过滤（line.contains/startsWith/matches 三种原子与/或组合）。 */
+  where?: string;
+  /** 0.5.4-P8（H2-⑤）：聚合输出（count / csv / json / join:分隔符）。 */
+  aggregate?: string;
   forEach?: { glob: string; path?: string };
 }
 
@@ -124,6 +128,14 @@ export function parseBatchBody(body: string): ParsedBatch {
     if (typeof o['head'] === 'number' && Number.isInteger(o['head']) && o['head'] > 0) op.head = o['head'];
     if (typeof o['lines'] === 'string' && /^\d+\s*-\s*\d+$/.test(o['lines'])) op.lines = o['lines'];
     if (o['count'] === true) op.count = true;
+    // 0.5.4-P8（H2-⑤）：where / aggregate 进 op 规格。where 在解析期静态验证（非法即整条
+    // 拒绝——结构化 error，不静默）；aggregate 的合法性在投影期判定（与 select 的 re: 同口径）。
+    if (typeof o['where'] === 'string' && o['where'].trim() !== '') {
+      const where = parseWhereExpr(o['where']);
+      if (!where.ok) return { ok: false, error: `bad-where-expr (ops[${i}]): ${where.error}` };
+      op.where = o['where'].trim();
+    }
+    if (typeof o['aggregate'] === 'string' && o['aggregate'] !== '') op.aggregate = o['aggregate'];
     if (tool === 'tf-call') {
       const name = typeof o['name'] === 'string' ? o['name'].trim() : '';
       if (name !== '') op.callName = name;
@@ -153,18 +165,183 @@ export interface ProjectionSpec {
   head?: number;
   lines?: string;
   count?: boolean;
+  /** 0.5.4-P8（H2-⑤）：单行纯表达式过滤（静态验证的表达式，见 parseWhereExpr）。 */
+  where?: string;
+  /** 0.5.4-P8（H2-⑤）：聚合输出——`count`（=count 别名）/ `join:<分隔符>` / `csv` / `json`。 */
+  aggregate?: string;
 }
 
 export interface ProjectionResult {
-  /** 投影正文（count=true 时是纯数字串）。 */
+  /** 投影正文（count=true 或聚合形态时不是逐行列表）。 */
   text: string;
   /** select 命中行数（无 select 时 = 总行数；投影后计入 head 截断**之前**）。 */
   matched: number;
 }
 
+// ---------------------------------------------------------------------------
+// H2-⑤：where 单行纯表达式（静态验证的解析器；无循环、无赋值、无任意代码）
+// ---------------------------------------------------------------------------
+
+/** where 表达式的解析结果：ok=true 给出可直接调用的谓词；ok=false 给出结构化错误。 */
+export type WhereParse =
+  | { ok: true; test: (line: string) => boolean }
+  | { ok: false; error: string };
+
+/**
+ * where 表达式（0.5.4-P8 H2-⑤）——**解析期静态验证**的纯表达式过滤器。
+ *
+ * 只允许三种原子形式与/或组合（无括号、无循环、无赋值、无函数定义、无任意代码）：
+ *   line.contains("子串")        —— 字面子串（引号可省：line.contains(ERROR)）
+ *   line.startsWith("前缀")      —— 字面前缀
+ *   line.matches(re:正则)        —— re: 前缀正则（正则源非法 = 结构化错误）
+ * 组合词：`&&` / `and`、`||` / `or`（大小写不敏感）；优先级 and > or，与主流语言一致。
+ * 任何不符合上述文法的输入（括号组合、赋值、分号、未知函数、循环……）一律解析失败，
+ * 返回结构化 error——绝不 eval、绝不静默放行。
+ */
+export function parseWhereExpr(expr: string): WhereParse {
+  const src = expr.trim();
+  if (src === '') return { ok: false, error: 'where 表达式为空' };
+  // 引号感知 tokenizer：产出 ATOM 原子串与操作符（&& / ||）序列。
+  const tokens: Array<{ kind: 'atom'; text: string } | { kind: 'op'; op: '&&' | '||' }> = [];
+  let i = 0;
+  while (i < src.length) {
+    // 跳过空白
+    while (i < src.length && /\s/.test(src[i]!)) i += 1;
+    if (i >= src.length) break;
+    if (src.startsWith('&&', i)) { tokens.push({ kind: 'op', op: '&&' }); i += 2; continue; }
+    if (src.startsWith('||', i)) { tokens.push({ kind: 'op', op: '||' }); i += 2; continue; }
+    // 词面 and / or（大小写不敏感；必须独立成词——两侧是空白或端点）
+    const rest = src.slice(i);
+    const wordOp = /^(and|or)(?=[\s(]|$)/i.exec(rest);
+    if (wordOp !== null && i > 0 && /\s/.test(src[i - 1]!)) {
+      tokens.push({ kind: 'op', op: wordOp[1]!.toLowerCase() === 'and' ? '&&' : '||' });
+      i += wordOp[1]!.length;
+      continue;
+    }
+    if (!rest.startsWith('line.')) {
+      return { ok: false, error: `非法片段「${rest.slice(0, 24)}」：只允许 line.contains(...) / line.startsWith(...) / line.matches(re:...) 三种原子与 && / || 组合` };
+    }
+    // 原子读取：到右括号为止，引号内任意内容（含括号）原样保留
+    const open = src.indexOf('(', i);
+    if (open === -1) return { ok: false, error: '原子缺少左括号：line.xxx(...)' };
+    let j = open + 1;
+    let inQuote: string | null = null;
+    for (;;) {
+      if (j >= src.length) return { ok: false, error: '原子缺少右括号（引号感知扫描到结尾仍未闭合）' };
+      const c = src[j]!;
+      if (inQuote !== null) {
+        if (c === '\\') { j += 2; continue; }
+        if (c === inQuote) inQuote = null;
+        j += 1;
+        continue;
+      }
+      if (c === '"' || c === '\'') { inQuote = c; j += 1; continue; }
+      if (c === ')') { j += 1; break; }
+      j += 1;
+    }
+    tokens.push({ kind: 'atom', text: src.slice(i, j) });
+    i = j;
+  }
+  if (tokens.length === 0) return { ok: false, error: 'where 表达式不含任何原子' };
+  // 相邻两个原子之间必须有操作符；首尾不得是操作符；两个操作符不得相邻。
+  for (let k = 0; k < tokens.length; k++) {
+    const t = tokens[k]!;
+    if (t.kind === 'op') {
+      if (k === 0 || k === tokens.length - 1) return { ok: false, error: '操作符不能出现在表达式首尾' };
+      if (tokens[k - 1]!.kind === 'op' || tokens[k + 1]!.kind === 'op') return { ok: false, error: '操作符相邻（缺原子）' };
+    }
+  }
+  // 编译原子 → 谓词（非法原子/非法正则 = 结构化错误，绝不 eval）
+  const compileAtom = (atom: string): { ok: true; test: (line: string) => boolean } | { ok: false; error: string } => {
+    const m = /^line\.(contains|startsWith|matches)\(([\s\S]*)\)$/.exec(atom);
+    if (m === null) return { ok: false, error: `非法原子「${atom.slice(0, 40)}」：只允许 line.contains / line.startsWith / line.matches` };
+    const fn = m[1]!;
+    const rawArg = m[2]!.trim();
+    const unquote = (s: string): { quoted: boolean; value: string } => {
+      if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith('\'') && s.endsWith('\'')))) {
+        return { quoted: true, value: s.slice(1, -1).replace(/\\(["'\\])/g, '$1') };
+      }
+      return { quoted: false, value: s };
+    };
+    if (fn === 'matches') {
+      const { quoted, value } = unquote(rawArg);
+      if (!value.startsWith('re:')) return { ok: false, error: `line.matches 参数必须以 re: 前缀开头（实际「${value.slice(0, 24)}」）` };
+      let re: RegExp;
+      try {
+        re = new RegExp(value.slice(3));
+      } catch (error) {
+        return { ok: false, error: `bad-where-regex: ${error instanceof Error ? error.message : String(error)}` };
+      }
+      return { ok: true, test: (line) => re.test(line) };
+    }
+    const { value } = unquote(rawArg);
+    if (value === '') return { ok: false, error: `line.${fn} 参数不能为空` };
+    if (fn === 'contains') return { ok: true, test: (line) => line.includes(value) };
+    return { ok: true, test: (line) => line.startsWith(value) };
+  };
+  const atoms: Array<(line: string) => boolean> = [];
+  for (const t of tokens) {
+    if (t.kind !== 'atom') continue;
+    const compiled = compileAtom(t.text);
+    if (!compiled.ok) return compiled;
+    atoms.push(compiled.test);
+  }
+  // 求值树：and 优先于 or（左结合）。op 序列夹在原子之间。
+  const ops: Array<'&&' | '||'> = tokens.filter((t): t is { kind: 'op'; op: '&&' | '||' } => t.kind === 'op').map((t) => t.op);
+  const evalGroup = (start: number, end: number): ((line: string) => boolean) => {
+    // [start, end) 原子区间全为 &&
+    return (line) => {
+      for (let k = start; k < end; k++) if (!atoms[k]!(line)) return false;
+      return true;
+    };
+  };
+  const orGroups: Array<(line: string) => boolean> = [];
+  let groupStart = 0;
+  for (let k = 0; k < ops.length; k++) {
+    if (ops[k] === '||') {
+      orGroups.push(evalGroup(groupStart, k + 1));
+      groupStart = k + 1;
+    }
+  }
+  orGroups.push(evalGroup(groupStart, atoms.length));
+  return {
+    ok: true,
+    test: (line) => orGroups.some((g) => g(line)),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// H2-⑤：aggregate 聚合输出（count / csv / json / join:分隔符）
+// ---------------------------------------------------------------------------
+
+/**
+ * 把命中行组织为聚合输出（而非逐行列表）。合法取值：
+ *  - `count`      —— count 的别名（行数）；
+ *  - `join:<sep>` —— 命中行用分隔符连接（sep 可为空串 = 直接拼接）；
+ *  - `csv`        —— 每个命中行作为一个 CSV 字段行（RFC 4180 引号转义，一行一字段）；
+ *  - `json`       —— 命中行的 JSON 字符串数组。
+ * 非法取值 → 结构化 error（不静默回退）。
+ */
+export function applyAggregate(lines: readonly string[], aggregate: string): { text: string } | { error: string } {
+  if (aggregate === 'count') return { text: String(lines.length) };
+  if (aggregate === 'csv') {
+    return { text: lines.map((l) => `"${l.replace(/"/g, '""')}"`).join('\n') };
+  }
+  if (aggregate === 'json') {
+    return { text: JSON.stringify([...lines]) };
+  }
+  if (aggregate.startsWith('join:')) {
+    return { text: lines.join(aggregate.slice(5)) };
+  }
+  return { error: `bad-aggregate: "${aggregate.slice(0, 24)}"（只允许 count / csv / json / join:<分隔符>）` };
+}
+
 /**
  * 对一段工具输出做投影。行切分口径与 result-store.countLines 一致（末尾换行不算空行）。
  * select：字面子串，或 `re:` 前缀的正则（正则源非法时返回 error，由调用方作 op 失败处理）。
+ * 0.5.4-P8（H2-⑤）：次序固定 **lines → where → select → head → aggregate**——
+ * where 在 select 之前（先按表达式收窄行集，select 再按子串/正则过滤），aggregate 在
+ * head 之后（截断后的行集整体聚合成一份输出，不再是逐行列表）。
  */
 export function projectOutput(text: string, spec: ProjectionSpec, defaultHead: number): ProjectionResult | { error: string } {
   const body = text.endsWith('\n') ? text.slice(0, -1) : text;
@@ -176,6 +353,11 @@ export function projectOutput(text: string, spec: ProjectionSpec, defaultHead: n
       const to = parseInt(m[2]!, 10);
       lines = from > to ? [] : lines.slice(from - 1, to);
     }
+  }
+  if (spec.where !== undefined && spec.where !== '') {
+    const where = parseWhereExpr(spec.where);
+    if (!where.ok) return { error: `bad-where-expr: ${where.error}` };
+    lines = lines.filter(where.test);
   }
   let matcher: ((line: string) => boolean) | null = null;
   if (spec.select !== undefined && spec.select !== '') {
@@ -197,6 +379,12 @@ export function projectOutput(text: string, spec: ProjectionSpec, defaultHead: n
   if (spec.count === true) return { text: String(matched), matched };
   const headN = spec.head !== undefined && spec.head > 0 ? spec.head : (Number.isInteger(defaultHead) && defaultHead > 0 ? defaultHead : TOOL_BATCH_DEFAULTS.defaultHead);
   if (lines.length > headN) lines = lines.slice(0, headN);
+  // 0.5.4-P8（H2-⑤）：aggregate 在 head 之后（对截断后的行集聚合）。
+  if (spec.aggregate !== undefined && spec.aggregate !== '') {
+    const agg = applyAggregate(lines, spec.aggregate);
+    if ('error' in agg) return agg;
+    return { text: agg.text, matched };
+  }
   return { text: lines.join('\n'), matched };
 }
 
@@ -279,7 +467,18 @@ export function projectionSpecFromAttrs(attrs: Readonly<Record<string, string>>,
   const lines = attrs['lines'];
   if (lines !== undefined && /^\d+\s*-\s*\d+$/.test(lines)) spec.lines = lines;
   if (attrs['count'] === 'true') spec.count = true;
-  const hasAny = spec.select !== undefined || spec.head !== undefined || spec.lines !== undefined || spec.count === true;
+  // 0.5.4-P8（H2-⑤）：where / aggregate 属性（两面同步：tf-batch op 与 tf-read/tf-peek 属性
+  // 共用同一投影规格）。where 解析期静态验证——非法表达式立即结构化失败（不静默）。
+  const where = attrs['where'];
+  if (typeof where === 'string' && where.trim() !== '') {
+    const parsed = parseWhereExpr(where);
+    if (!parsed.ok) return { spec: null, error: `bad-where-expr: ${parsed.error}` };
+    spec.where = where.trim();
+  }
+  const aggregate = attrs['aggregate'];
+  if (typeof aggregate === 'string' && aggregate !== '') spec.aggregate = aggregate;
+  const hasAny = spec.select !== undefined || spec.head !== undefined || spec.lines !== undefined
+    || spec.count === true || spec.where !== undefined || spec.aggregate !== undefined;
   return hasAny ? { spec, error: null } : { spec: null, error: null };
 }
 

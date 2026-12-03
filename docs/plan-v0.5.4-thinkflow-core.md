@@ -426,6 +426,46 @@ decode），见 §5.3。
   maxRetries:2}` 默认开（false = 零重试路径）。测试 +34（test/kernel/v087-h1-pure.test.ts、test/v087-h1-batch1.test.ts）：
   全量 876 tests / 875 pass / 0 fail / 1 skip；check 7/7；gate --offline 3/3；build 45 files 后 dist 同步干净。
   对照组：旧副本（511db94 worktree）上 v087 两文件 5/5 套红、13/18 测试红（新导出缺失 + 关键断言失败）。
+- 2026-12-03 **P8 批次二（impl-h2，六条路线，工作区脏状态未提交，HEAD 基准 a7dea85）**：
+  H2-⑤ 结构化表达式投影——`projectOutput` 扩展 `where`（line.contains/startsWith/matches(re:) 三原子
+  与/或组合的解析期静态验证，无循环无赋值无任意代码，非法即结构化错误）与 `aggregate`
+  （count 别名 / join:分隔符 / csv（RFC4180 引号转义）/ json）；次序固定 lines→where→select→head→aggregate；
+  tf-batch op 与 tf-read/tf-peek 属性两面同步（projectionSpecFromAttrs + parseBatchBody 双入口）；
+  协议 flow 段纯追加要点（金样 7912→8269 字节纯尾部追加已断言，full 4443 / lean 3376）。
+  H2-⑥ 内容寻址状态面——tf-read/tf-peek 新属性 `expect_sha`（16-hex；匹配 → 一行
+  `[tf-stream:receipt] unchanged sha=…` 零正文按 handle 计，失配 → 全文照给）；新命令 `tf-verify`
+  （parser 18→19 + check5 上限 18→19 + README 命令表同步；两态一行结果不回正文）；压缩边界
+  （dropAppendHead 后）重放 `[tf-stream:content-state]` 内容状态块（path→磁盘 sha→句柄，最近优先
+  上限 64 行，obs 绑定 + 磁盘现状哈希，durable appendHistory）+ 段边界同挂。开关 `contentIdentity`
+  默认开；false = 属性忽略/无状态块/tf-verify 命令级失败（逐字节现状）。
+  H2-⑦ 工具定义按需展开——**核实结论：插件可控**（nativeTools=true 时 wireTools 由本插件从
+  冻结面 schemas 装配，loop.ts 请求装配点即控制面；默认 false 时请求本就不带 tools 数组）。
+  落地 `kernel/tool-index.ts`：总量超阈值（默认 10K 字符或 15 定义）→ 请求 tools 只放已声明
+  （tf-call）工具的完整 schema（保序）+ `[tf-tool-index]` 一行式索引；声明后下一请求展开。
+  索引行挂**实际发请求**装配路径（#turnLoop，同预取指针纪律——不构成额外重入事由，否则回合
+  永不收敛）。开关 `toolIndexing:{enabled:false}` 默认关（实验特性）；关闭 = tools 数组逐字节现状。
+  H2-⑧ 占位符摊销（P7b 增强）——占位行协议化：降冷行改 `[cleared tool-result handle=… path=…
+  sha=…（可用 tf-peek …取回原文）]`（旧 cold=1 格式保留识别，幂等不抖动）；`minClearChars`
+  （默认 2000；0 = 逐次清理）低于阈值整批推迟（台账 event=deferred-below-threshold；推迟不冻结
+  龄期，不会死锁）；双账本口径（完整历史 vs 模型视图）写入 result-lifecycle 头注。
+  H2-⑨ Folio L1 顺带笔记——协议新增 `notes` 段（默认不进 LEVEL_SECTIONS，noteLog 装配注入，
+  金样不变；关=协议不追加/不捕获）；parser/驱动器捕获正文尾部 `[note: …]` 行（≤120 字符，
+  不进命令流）入会话级清单 + 台账 `plugin:tf-agent/note`（附轮次号）；压缩/段边界把最近
+  keepRecent（默认 8）条以 `[tf-stream:notes]` 紧凑块保留进 durable 区。开关默认开。
+  H2-⑩ 预言式收尾·形态 B——parser 支持 tf-bash/tf-code 内嵌 `<tf-on expect>分支体</tf-on>`
+  （嵌套配对 + 自闭合后兄弟段两种形态；tf-code 程序体剥离分支段）+ 新 'on' 事件；结果匹配
+  expect（子串或 re: 正则）→ 分支命令由 harness 权威执行（id `<barrier id>#on<n>`，走 #onCommand
+  正常派发/账本/脱敏/写序，绝不伪造）；不匹配/barrier 失败 → 分支丢弃照常回灌（fail-safe）；
+  分支含 tf-final → 结构化拒绝（不变量 5 边界）；>4 条 → 拒绝不部分执行。开关
+  `branchPrewrite:{enabled:false}` 默认关（false = 忽略 + 告警，kind=tf-on-ignored）。
+  测试 +40（test/kernel/v088-h2-pure.test.ts 22 例、test/v088-h2-batch2.test.ts 15 例）：
+  全量 916 tests / 915 pass / 0 fail / 1 skip；check 7/7（检查5 口径 19/19）；gate --offline 3/3；
+  build 47 files 后 dist 同步干净。对照组：a7dea85 干净副本（临时 worktree）上 v088 两文件
+  14/16 红（pure 文件新导出缺失、E2E 六套目标断言全红：expect_sha 回执/tf-verify 两态/状态块/
+  deferred-below-threshold/清除占位行/分支执行）。如实申报：expect_sha 的 tf-peek 判定源 =
+  obs 存储正文（非二次磁盘读，与注入面同源）；H2-⑦ 索引行首请求不出现（冻结面时序与现状
+  "首请求不声明工具"一致，req2 起生效）；工具索引仅 host 装配路径（assemblyPolicy='plan' 的
+  ≤7 名声明面无索引增益，不套用）；H2-⑨ 笔记行保留在 prose 原文（不改写模型历史，账本另记）。
 
 ### 5.2 范围修订记录
 

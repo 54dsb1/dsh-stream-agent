@@ -270,5 +270,8 @@ test('E1. 对照组：新断言不是恒真——关段与开段必须不同，�
   assert.notEqual(on, off, '若 flow 没接进 LEVEL_SECTIONS，本断言会失败（段没生效）');
   assert.equal(on.split(FLOW_TITLE).length - 1, 1, '段标题唯一（不得被重复拼进去）');
   assert.ok(PROTOCOL_SECTION_IDS.includes('flow'), 'canonical 段序里必须有 flow');
-  assert.equal(PROTOCOL_SECTION_IDS[PROTOCOL_SECTION_IDS.length - 1], 'flow', 'flow 追加在段序末尾（金样 = 纯尾部追加）');
+  // H2-⑨：notes 段（默认不进档位，金样不受影响）追加在 flow 之后；flow 仍是**默认装配**
+  // 的最后一个段（金样 = 纯尾部追加的判据不变）。
+  const defaultLast = PROTOCOL_SECTION_IDS.filter((id) => LEVEL_SECTIONS.full.includes(id)).at(-1);
+  assert.equal(defaultLast, 'flow', '默认装配段序的最后一段仍是 flow（金样纯追加口径）');
 });

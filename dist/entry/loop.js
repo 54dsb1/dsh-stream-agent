@@ -98,6 +98,19 @@ import {
   normalizeResultLifecycleOptions,
 } from '../kernel/result-lifecycle.js';
                                                                             
+// 0.5.4-P8 批次二（H2-⑥）：内容寻址会话状态面——expect_sha / tf-verify / 压缩边界内容状态块。
+import {
+  CONTENT_STATE_MAX_LINES,
+  normalizeContentIdentityOptions,
+  normalizeSha16,
+  renderContentStateBlock,
+  renderReceiptUnchangedLine,
+  renderVerifyLine,
+} from '../kernel/content-identity.js';
+                                                                       
+// 0.5.4-P8 批次二（H2-⑦）：工具定义按需展开（默认关——实验特性）。
+import { normalizeToolIndexOptions, planToolIndex } from '../kernel/tool-index.js';
+                                                                              
 import {
   compactItems,
   renderStateDigest,
@@ -488,6 +501,9 @@ export const DEFAULT_TOOL_MAPPING              = {
                      
                       
                                   
+                                                                  
+                                                                          
+                           
     
                                                                     
                       
@@ -681,6 +697,28 @@ export const DEFAULT_TOOL_MAPPING              = {
                                                               
                                                        
                                                              
+                                                       
+                                                                   
+                                                   
+                                       
+                                          
+                                                              
+                                                       
+                                                         
+                                                                    
+                                                     
+                                                                            
+                                                           
+                                                                        
+                                                          
+                                                   
+                                                              
+                                         
+                                                               
+                                                        
+                                                  
+                                       
+                                                       
  
 
                               
@@ -1075,6 +1113,15 @@ export const MAX_PREFIX_AUTO_CONTINUES = 2;
 /** 0.6.0（PE-2）：read 索引行锚的默认间隔（行）。用户可用 limits.peekAnchorEvery 收紧
  *  （例如 100）；未设时保持 0.5.0 的 200——默认行为逐字节不变。 */
 export const DEFAULT_PEEK_ANCHOR_EVERY = 200;
+// 0.5.4-P8 批次二（H2-⑨）：压缩折叠时保留进 durable 区的最近笔记条数（默认 8），
+// 笔记清单内存上限（超限淘汰最旧；台账恒有全量事实，内存只是检索面）。
+const DEFAULT_NOTE_LOG_KEEP_RECENT = 8;
+const NOTE_LOG_MAX = 200;
+// 0.5.4-P8 批次二（H2-⑩）：分支体命令数硬上限（主控口径；超限整支拒绝，不部分执行）。
+const BRANCH_MAX_COMMANDS = 4;
+// 0.5.4-P8 批次二（H2-⑥）：expect_sha / 状态块的磁盘哈希读取上限（字节）——超大文件跳过
+// 摘要（返回 null，不编造哈希；口径与下方事实读取面一致）。
+const EXPECT_SHA_READ_CAP = 8 * 1024 * 1024;
 
 /** v0.4.2：可转正进追加区的易变尾前缀（事实类）。瞬态指令（nudge/degraded/error）不转正。
  *  v0.4.2 新增 plan / plan-diff / receipt：计划清单与验证回执都是"发生过的事实"，
@@ -1199,7 +1246,7 @@ function truncationNudge(truncation                                 )         {
 function composeChannelTexts(
   channel           ,
   codeSource                                          ,
-  cfg                                                                                                                ,
+  cfg                                                                                                                                               ,
   config                    ,
   descriptor                       ,
 )                                                                                {
@@ -1246,6 +1293,8 @@ function composeChannelTexts(
     if (hostNotes.length > 0) base += `\n\n（宿主运行时事实，来自 runtime 描述符）\n${hostNotes.join('\n')}`;
     // 0.5.4-P8（H1-②）：codeLoop 开启时追加内环协议段（默认关——不追加，请求逐字节现状）。
     if (config.codeLoop?.enabled === true) base += `\n\n${DEFAULT_CODE_LOOP_PROTOCOL_SECTION}`;
+    // 0.5.4-P8 批次二（H2-⑨）：顺带笔记说明（noteLog 默认开；false = 不追加，逐字节现状）。
+    if (cfg.noteLog.enabled && config.protocolText === undefined) base += `\n\n${enhancedSectionTexts(['notes'])}`;
     return {
       system: systemOverride ?? DEFAULT_CODE_CHANNEL_SYSTEM_PROMPT,
       protocol: base,
@@ -1257,10 +1306,14 @@ function composeChannelTexts(
     };
   }
   // 标准通道：0.4.x 组装 + 0.5.0 peek 段（kernel/protocol.ts LEVEL_SECTIONS 已含）
+  // 0.5.4-P8 批次二（H2-⑨）：noteLog 默认开时注入 notes 段（显式 sections.notes=false 仍可关）。
+  const sectionsWithNotes                                                          = config.protocolSections === undefined && !cfg.noteLog.enabled
+    ? config.protocolSections
+    : { ...(config.protocolSections ?? {}), ...(cfg.noteLog.enabled ? {} : { notes: false          }) };
   const baseProtocol = config.protocolText
     ?? composeProtocolText({
       level: config.protocolLevel ?? 'full',
-      sections: config.protocolSections,
+      sections: sectionsWithNotes,
       enablePlan: cfg.enablePlan,
     });
   const protocolText = baseProtocol
@@ -1504,6 +1557,14 @@ export class SingleStreamDriver {
                                         
                                                                
                                                             
+                                                          
+                                          
+                                                               
+                                   
+                                                                        
+                                         
+                                                                  
+                                                      
                                                      
                        
                                        
@@ -1812,6 +1873,16 @@ export class SingleStreamDriver {
   #compactionSeq = 0;
   /** 0.5.4（P7b）：handle → 首次存活压缩边界的序号（降冷龄期表；P7b 关闭时不增长）。 */
   #lifecycleMarks = new Map                ();
+  // ---- 0.5.4-P8 批次二 ----
+  /** H2-⑨：会话级 L2 笔记清单（内存检索面；台账 plugin:tf-agent/note 是全量事实账）。
+   *  每条 = { turn, step, text }（正文尾部的 [note: ...] 行，不进命令流）。 */
+  #noteLog                                                      = [];
+  /** H2-⑩：分支预写拒绝暂存（tf-final 混入 / 超 4 条 / 解析失败）——下一装配注入结构化拒绝。 */
+  #branchRefusals                                           = [];
+  /** H2-⑦：模型已声明使用（tf-call）的宿主工具名——下一请求装配这些工具的完整 schema。 */
+  #toolIndexRevealed = new Set        ();
+  /** H2-⑧：降冷清理的推迟标记（台账 deferred-below-threshold 后下一个压缩边界强制尝试）。 */
+  #lifecycleDeferredBelowThreshold = false;
   /** ok 的 tf-final 候选（解析序）；任务最终答案取最后一个（过早 final 可被后继覆盖） */
   #finalCandidates                                                                        = [];
   /** v0.3.1 截断修复：回合级命令序（跨请求单调递增）。
@@ -2109,6 +2180,37 @@ export class SingleStreamDriver {
       const warn = ports.onWarning ?? (() => {});
       for (const message of propheticFinalOptions.warnings) warn(`[stream-loop] ${message}`);
     }
+    // 0.5.4-P8 批次二（H2-⑥）：内容寻址配置归一（默认开；enabled:false = 逐字节现状）。
+    const contentIdentityOptions = normalizeContentIdentityOptions(config.contentIdentity);
+    if (contentIdentityOptions.warnings.length > 0) {
+      const warn = ports.onWarning ?? (() => {});
+      for (const message of contentIdentityOptions.warnings) warn(`[stream-loop] ${message}`);
+    }
+    // 0.5.4-P8 批次二（H2-⑦）：工具定义按需展开配置归一（默认 disabled——实验特性 opt-in）。
+    const toolIndexOptions = normalizeToolIndexOptions(config.toolIndexing);
+    if (toolIndexOptions.warnings.length > 0) {
+      const warn = ports.onWarning ?? (() => {});
+      for (const message of toolIndexOptions.warnings) warn(`[stream-loop] ${message}`);
+    }
+    // 0.5.4-P8 批次二（H2-⑩）：分支预写配置归一（默认 disabled——实验特性必须显式 opt-in）。
+    const branchPrewriteOptions                       = { enabled: config.branchPrewrite?.enabled === true };
+    // 0.5.4-P8 批次二（H2-⑨）：顺带笔记配置归一（默认开；enabled:false = 协议不追加/不捕获；
+    // keepRecent 默认 8 = 压缩折叠时保留进 durable 区的最近笔记条数）。
+    const noteLogKeepRecentRaw = config.noteLog?.keepRecent;
+    const noteLogOptions                                           = {
+      enabled: config.noteLog?.enabled !== false,
+      keepRecent: typeof noteLogKeepRecentRaw === 'number' && Number.isInteger(noteLogKeepRecentRaw) && noteLogKeepRecentRaw >= 1
+        ? noteLogKeepRecentRaw
+        : DEFAULT_NOTE_LOG_KEEP_RECENT,
+    };
+    if (config.noteLog !== undefined && config.noteLog.keepRecent !== noteLogKeepRecentRaw) {
+      // keepRecent 非法（含 undefined 缺省）：静默回落默认值属于"静默改语义"——这里只在
+      // 显式给了非法值时告警一次。
+      if (noteLogKeepRecentRaw !== undefined
+        && !(typeof noteLogKeepRecentRaw === 'number' && Number.isInteger(noteLogKeepRecentRaw) && noteLogKeepRecentRaw >= 1)) {
+        (ports.onWarning ?? (() => {}))(`[stream-loop] noteLog.keepRecent 必须是 ≥ 1 的整数，实际 ${String(noteLogKeepRecentRaw)}；已按默认 ${DEFAULT_NOTE_LOG_KEEP_RECENT} 处理`);
+      }
+    }
     this.#cfg = {
       provider: config.provider,
       model: config.model,
@@ -2173,6 +2275,14 @@ export class SingleStreamDriver {
     codeLoop: codeLoopOptions.options,
     // 0.5.4-P8（H1-③）：预言式收尾·run 谓词（默认 disabled；关闭 = 谓词面现状）。
     propheticFinal: propheticFinalOptions.options,
+    // 0.5.4-P8 批次二（H2-⑥）：内容寻址会话状态面（默认开；false = 属性忽略/无状态块/命令级失败）。
+    contentIdentity: contentIdentityOptions.options,
+    // 0.5.4-P8 批次二（H2-⑦）：工具定义按需展开（默认 disabled；关闭 = 请求 tools 数组逐字节现状）。
+    toolIndexing: toolIndexOptions.options,
+    // 0.5.4-P8 批次二（H2-⑩）：barrier 分支预写·形态 B（默认 disabled；关闭 = tf-on 忽略 + 告警）。
+    branchPrewrite: branchPrewriteOptions,
+    // 0.5.4-P8 批次二（H2-⑨）：Folio L1 顺带笔记（默认开；false = 协议不追加/不捕获）。
+    noteLog: noteLogOptions,
       peekIndex: config.peekIndex !== false,
       // 0.5.2：单次读取上限不预设（0 = 不限制，只投全文）；参考 32000（旧默认）。
       maxReadChars: pickLimit(config.maxReadChars, 'maxReadChars'),
@@ -2808,6 +2918,9 @@ export class SingleStreamDriver {
     // 计划性换基（§8.3）：基线重置 + 模型可见一行 + 记账
     this.#renderer.rebase({ reason: '上下文压缩（maxInputTokens 触顶）', contextTokens: estimated });
     this.#renderer.appendHistory({ role: 'user', content: rebasedLine });
+    // 0.5.4-P8 批次二（H2-⑥c + H2-⑨）：压缩边界 durable 重放——内容状态块 + 最近笔记块
+    //（rebase 之后、下一请求 render 之前；空条目不产生块 = 前缀逐字节不变）。
+    this.#appendDurableReplayBlocks();
     this.#lastRequest = null;
     this.#resetSeq += 1;
     this.#resetCause = 'compaction';
@@ -2828,26 +2941,62 @@ export class SingleStreamDriver {
    * 0.5.4（P7b）：结果生命周期降冷（只在压缩边界内被调用）。
    *
    * 龄期判定（kernel/result-lifecycle.ts 纯函数）：历史观测结果块每存活一次压缩边界
-   * 记一次龄期；存活 ≥ coldAfterCompactions → 历史中改写为冷指针行（handle/key +
-   * tf-peek 取回指引，不保留任何预览）。原文在 obs store / P5 落盘文件里原样保留——
-   * 降冷只动历史字节，tf-peek 恒可取回。冷行幂等（cold=1 标记），无字节抖动。
+   * 记一次龄期；存活 ≥ coldAfterCompactions → 历史中改写为清除占位行（handle/path/sha +
+   * tf-peek 取回指引，不保留任何预览；H2-⑧ 占位行协议化——模型知道被清了什么、如何恢复）。
+   * 原文在 obs store / P5 落盘文件里原样保留——降冷只动历史字节，tf-peek 恒可取回。
+   * 占位行幂等（cleared 标记），无字节抖动。
    * 默认 enabled=false → 本方法立即返回（与 P5 现状逐字节等价）。
+   *
+   * H2-⑧② clear_at_least 摊销（minClearChars，默认 2000；0 = 现状逐次清理）：本批可清
+   * 字节 < 阈值 → **整批推迟**到下一压缩边界（台账 reason=deferred-below-threshold）——
+   * 避免「每次清一点 → 历史反复改写 → 缓存反复失效」。推迟**不冻结龄期**（marks 照常
+   * 推进，下次边界龄期继续增长——单一小块最终仍会清出，不会死锁）。
+   *
+   * H2-⑧③ 双账本口径：客户端完整历史（policyLog / obs 台账 / P5 落盘）与模型视图（追加区）
+   * 刻意分离——降冷只改写模型视图，完整历史永不丢事实；一致性由句柄/path/sha 可复核保证
+   * （详见 kernel/result-lifecycle.ts 头注）。
    */
   #applyResultLifecycleCold()       {
     const cfg = this.#cfg.resultLifecycle;
     if (!cfg.enabled) return;
     this.#compactionSeq += 1;
     const before = this.#renderer.stableMessages().slice(1); // 追加区（去 system 前缀）
+    // H2-⑧：占位行的 path/sha 由句柄解析（obs 文件绑定 + 内容指纹）——模型可用 tf-verify
+    // 校验后再决定是否重读（H2-⑥ 联动）。
+    const resolveMeta = (handle        )                                              => {
+      const binding = this.#obs.fileBindingOf(handle);
+      const content = this.#obs.contentOf(handle);
+      const meta                                  = {};
+      if (binding !== undefined && binding.path !== '') meta.path = binding.path;
+      if (content !== null) meta.sha = contentFingerprint(content);
+      return Object.keys(meta).length > 0 ? meta : undefined;
+    };
     const rewrites = lifecycleColdRewrites(
       before.map((m) => m.content),
       this.#lifecycleMarks,
       this.#compactionSeq,
       cfg.coldAfterCompactions,
+      { resolveMeta },
     );
+    // H2-⑧②：先算"本批可清字节"，低于阈值整批推迟（改写不发生——历史逐字节不变）。
+    // 推迟时 marks 已推进（龄期照常增长，不会死锁），下一压缩边界重新尝试。
+    const plannedCount = rewrites.filter((r) => r !== null).length;
+    const plannedSaved = rewrites.reduce((n, r, i) => (r !== null ? n + Math.max(0, before[i] .content.length - r.length) : n), 0);
+    if (plannedCount > 0 && cfg.minClearChars > 0 && plannedSaved < cfg.minClearChars) {
+      this.#lifecycleDeferredBelowThreshold = true;
+      this.#ledgerWrite('plugin:tf-agent/cache', {
+        cause: 'result-lifecycle-cold', compactionSeq: this.#compactionSeq,
+        event: 'deferred-below-threshold', savedChars: plannedSaved,
+        minClearChars: cfg.minClearChars,
+        coldAfterCompactions: cfg.coldAfterCompactions,
+      });
+      return;
+    }
     const saved = this.#renderer.rewriteAppendContents((_block, index) => {
       const next = rewrites[index];
       return next ?? null;
     });
+    if (saved.rewritten > 0) this.#lifecycleDeferredBelowThreshold = false;
     const coldedHandles = rewrites
       .map((r, i) => (r !== null ? extractObservationFields(before[i] .content)?.handle ?? '' : ''))
       .filter((h) => h !== '');
@@ -2855,6 +3004,7 @@ export class SingleStreamDriver {
       cause: 'result-lifecycle-cold', compactionSeq: this.#compactionSeq,
       coldBlocks: saved.rewritten, savedChars: saved.savedChars,
       coldAfterCompactions: cfg.coldAfterCompactions,
+      minClearChars: cfg.minClearChars,
       ...(coldedHandles.length > 0 ? { handles: coldedHandles } : {}),
     });
   }
@@ -3486,6 +3636,9 @@ export class SingleStreamDriver {
       // 只会把 appendChars 推得更高（每回合 +1 行，永远压不下去）。
       if (dropped.length > 0) {
         this.#renderer.appendHistory({ role: 'user', content: contextRebasedLine('段边界（追加区超限，旧段整块移出）') });
+        // 0.5.4-P8 批次二（H2-⑥c + H2-⑨）：段边界同样是压缩边界（合法改写点之后）——
+        // durable 重放内容状态块与最近笔记块（空条目不产生块）。
+        this.#appendDurableReplayBlocks();
       }
       this.#segmentKeepFrom = 0;
     }
@@ -4365,7 +4518,18 @@ export class SingleStreamDriver {
       // S2-6/S3-9：预取窗口消费只在**实际发请求**的装配路径执行（上面所有收束 break
       // 分支都到不了这里）——不发请求的装配不再白烧一次消费窗口。
       const prefetchBlocks = this.#consumePrefetchWindow(level);
-      let tail = [...injections.blocks, ...prefetchBlocks];
+      // 0.5.4-P8 批次二（H2-⑦）：工具定义按需展开的索引行（nativeTools 通道；默认关）。
+      // 同预取指针纪律：只在**实际发请求**的装配路径注入（纯内容函数，无状态消费，
+      // 不构成额外重入事由——否则索引块会把每次装配都变成重入，回合永不收敛）。
+      const toolIndexBlocks                                           = [];
+      if (this.#cfg.toolIndexing.enabled && this.#cfg.nativeTools && this.#currentSurface !== undefined && this.#currentSurface.schemas.length > 0) {
+        const plan = planToolIndex(this.#currentSurface.schemas                  , [...this.#toolIndexRevealed], this.#cfg.toolIndexing);
+        if (plan.mode === 'index') {
+          toolIndexBlocks.push({ role: 'user', content: plan.indexLine });
+          this.#noteFeedback('handle', plan.indexLine);
+        }
+      }
+      let tail = [...injections.blocks, ...prefetchBlocks, ...toolIndexBlocks];
       // v0.3.1：重复命令的原结果回灌。只在此处（确实要发下一请求）才物化——
       // 上面所有收敛/阻断分支都已 break，不会白记账、也不会白读内容。
       const replays = this.#materializeReplays();
@@ -4561,11 +4725,16 @@ export class SingleStreamDriver {
       const wireStreamUsage = limitOf(effLimits, 'streamUsage');
       const wireMaxRetries = limitOf(effLimits, 'maxRetries');
       const wireRetryBackoffMs = limitOf(effLimits, 'retryBackoffMs');
-      const wireTools = this.#cfg.assemblyPolicy === 'plan'
+      const rawWireTools = this.#cfg.assemblyPolicy === 'plan'
         ? (this.#lastPlan === null || this.#lastPlan.tools === null ? undefined : this.#lastPlan.tools)
         : (this.#cfg.nativeTools && this.#currentSurface !== undefined && this.#currentSurface.schemas.length > 0
           ? this.#currentSurface.schemas
           : undefined);
+      // 0.5.4-P8 批次二（H2-⑦）：工具定义按需展开（nativeTools 通道；默认关 = 逐字节现状）。
+      // plan 投影模式不套用——它的声明面本就 ≤7 名（RA-3），索引无增益。
+      const wireTools = rawWireTools === undefined || this.#cfg.assemblyPolicy === 'plan'
+        ? rawWireTools
+        : this.#toolIndexForWire(rawWireTools).tools                       ;
       const wireThinkingMode = this.#cfg.thinkingMode;
       // xuxiang 默认 reasoning_effort='high'：思考开启且用户未显式给 effort 时补默认。
       const wireEffort = this.#cfg.reasoningEffort
@@ -4777,6 +4946,9 @@ export class SingleStreamDriver {
     if (reasoningChars > 0) {
       this.#ledgerWrite('plugin:tf-agent/step', { turn, step, reasoningChars });
     }
+    // 0.5.4-P8 批次二（H2-⑨）：捕获正文尾部的 [note: ...] 行（每次回复末尾；不进命令流、
+    // 不算命令，只入会话级 L2 清单 + 台账）。noteLog.enabled=false 时零路径（逐字节现状）。
+    this.#captureNotes(turn, step);
 
     // 原生 tool_call 通道（阻塞式回灌）：只在流正常终止时执行；中断/错误的残缺调用如实丢弃
     if (natives.size > 0) {
@@ -4835,6 +5007,20 @@ export class SingleStreamDriver {
           }
         }
         break;
+      case 'on':
+        // 0.5.4-P8 批次二（H2-⑩）：tf-on 兄弟段（自闭合 barrier 命令之后）。附着到
+        // afterId 命令（仅 tf-bash/tf-code 可附；孤儿段只记账不执行——不静默也不误执行）。
+        {
+          const target = event.afterId !== null ? this.#commands.get(event.afterId) : undefined;
+          if (target !== undefined && (target.cmd.name === 'tf-bash' || target.cmd.name === 'tf-code') && target.cmd.on === undefined) {
+            target.cmd = { ...target.cmd, on: { expect: event.expect, body: event.body } };
+            this.#ledgerWrite('plugin:tf-agent/command', { cmdId: event.afterId, kind: 'tf-on-attached', expect: event.expect.slice(0, 80) });
+          } else {
+            this.#ledgerWrite('plugin:tf-agent/command', { cmdId: event.afterId ?? '', kind: 'tf-on-orphan', reason: 'no-barrier-command-to-attach' });
+            this.#warn('[stream-loop] tf-on 分支段无附着目标（非 tf-bash/tf-code 或无前导命令）：已忽略');
+          }
+        }
+        break;
       case 'done':
         break;
     }
@@ -4862,6 +5048,15 @@ export class SingleStreamDriver {
     // v0.3.2：本步摘要（含重复 id 的命令——模型确实发过它们，历史要如实）
     this.#stepCommandIds.push(cmd.id);
     if (cmd.name !== 'tf-final') this.#lastNonFinalOrder = order;
+    // 0.5.4-P8 批次二（H2-⑦）：模型声明使用某宿主工具 → 下一请求装配该工具的完整 schema
+    //（工具定义按需展开；默认关 = 本段零路径）。
+    if (cmd.name === 'tf-call' && this.#cfg.toolIndexing.enabled) {
+      const callName = cmd.attrs['name'] ?? '';
+      if (callName !== '' && !this.#toolIndexRevealed.has(callName)) {
+        this.#toolIndexRevealed.add(callName);
+        this.#ledgerWrite('plugin:tf-agent/surface', { event: 'tool-index-reveal', name: callName });
+      }
+    }
     const prev = this.#commands.get(cmd.id);
     if (prev !== undefined) {
       // ---- 重复 id 语义（对齐上游 ThinkFlow DESIGN.md：重复 id 不能伪造成功）----
@@ -5328,6 +5523,189 @@ export class SingleStreamDriver {
    */
   #changePath(raw        )         {
     return resolve(this.#fileRoot, raw);
+  }
+
+  // ---------------- 0.5.4-P8 批次二（H2-⑥）：内容寻址（expect_sha / tf-verify / 状态块）
+
+  /**
+   * 磁盘内容 sha256 前 16 位（相对路径按 #fileRoot 解析；缺失 / 非文件 / 超大 → null，
+   * 不编造哈希——与事实读取面同口径）。哈希源复用 node:crypto sha256（不重写第二份哈希）。
+   */
+  #diskSha16(rawPath        )                {
+    try {
+      const abs = this.#changePath(rawPath);
+      const info = statSync(abs);
+      if (!info.isFile() || info.size > EXPECT_SHA_READ_CAP) return null;
+      const buf = readFileSync(abs);
+      return createHash('sha256').update(buf).digest('hex').slice(0, 16);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * expect_sha 的判定源（内容指纹口径，16-hex）：tf-read = 磁盘文件；tf-peek = 句柄原文
+   * （obs 存储——与注入面同源，模型声明"我以为的内容"对照的就是它将看到的内容）。
+   */
+  #contentSha16For(cmd           )                {
+    if (cmd.name === 'tf-read') return this.#diskSha16(cmd.attrs['path'] ?? '');
+    const handle = cmd.attrs['handle'] ?? '';
+    if (handle === '') return null;
+    for (const h of this.#obs.resolveHandleRef(handle)) {
+      const content = this.#obs.contentOf(h);
+      if (content !== null) return contentFingerprint(content);
+    }
+    return null;
+  }
+
+  /**
+   * 压缩边界 durable 重放块（H2-⑥c + H2-⑨）：内容状态块 + 最近笔记块。
+   * 只在 dropAppendHead / rebase 之后、下一请求 render 之前调用（durable 前缀一部分，
+   * appendHistory 只追加——前缀不变量不破）。空条目不产生块（前缀逐字节不变）。
+   */
+  #appendDurableReplayBlocks()       {
+    // H2-⑥(c)：内容状态块（path → 当前 sha → 句柄，最近优先，上限 64 行）。
+    // 哈希源 = 磁盘现状（tf-verify / expect_sha 同一口径）；句柄 = 该路径最近一次登记的观测。
+    if (this.#cfg.contentIdentity.enabled) {
+      const entries                      = [];
+      for (const e of this.#obs.contentIdentityEntries(CONTENT_STATE_MAX_LINES)) {
+        const sha = this.#diskSha16(e.path);
+        if (sha === null) continue; // 文件已消失：不进状态块（不编造哈希）
+        entries.push({ path: e.path, sha, handle: e.handle });
+      }
+      const block = renderContentStateBlock(entries);
+      if (block !== null) {
+        this.#renderer.appendHistory({ role: 'user', content: block });
+        this.#ledgerWrite('plugin:tf-agent/cache', { cause: 'content-state-replay', paths: entries.length });
+      }
+    }
+    // H2-⑨：最近 N 条笔记以紧凑块保留进 durable 区（检索索引——「哪一轮知道什么」）。
+    if (this.#cfg.noteLog.enabled && this.#noteLog.length > 0) {
+      const recent = this.#noteLog.slice(-this.#cfg.noteLog.keepRecent);
+      const lines = recent.map((n) => `t${n.turn}s${n.step}: ${n.text}`);
+      const block = ['[tf-stream:notes] 压缩前最近笔记（轮次:内容；供检索，非命令）', ...lines].join('\n');
+      this.#renderer.appendHistory({ role: 'user', content: block });
+      this.#ledgerWrite('plugin:tf-agent/note', { event: 'compacted', kept: lines.length, total: this.#noteLog.length });
+    }
+  }
+
+  /**
+   * H2-⑨：捕获正文尾部的 [note: ...] 行（流末调用；不进命令流、不算命令）。
+   * noteLog.enabled=false 时不捕获（逐字节现状）。台账 plugin:tf-agent/note 附轮次号。
+   */
+  #captureNotes(turn        , step        )       {
+    if (!this.#cfg.noteLog.enabled) return;
+    const m = /\[note: ([^\]\n]{1,120})\]\s*$/.exec(this.#streamProse);
+    if (m === null) return;
+    const text = m[1] .trim();
+    if (text === '') return;
+    this.#noteLog.push({ turn, step, text });
+    if (this.#noteLog.length > NOTE_LOG_MAX) this.#noteLog.shift();
+    this.#ledgerWrite('plugin:tf-agent/note', { turn, step, chars: text.length, text });
+  }
+
+  /**
+   * H2-⑩：barrier 结果落定后的分支预写（形态 B）。口径（主控已定）：
+   *  - expect 匹配（子串或 re: 正则）→ 分支体命令由 harness 权威执行（走 #onCommand 正常
+   *    派发/账本/脱敏/写序——模型手笔、机器可审计，绝不伪造）；
+   *  - 不匹配 / barrier 失败 → 分支体丢弃、照常边界回灌（fail-safe）；
+   *  - 分支体含 tf-final → 结构化拒绝（收尾必须模型亲见结果后亲声明——不变量 5 边界）；
+   *  - 分支体命令数 > 4 → 结构化拒绝；解析失败 → 结构化拒绝（不部分执行）。
+   *  branchPrewrite=false → tf-on 忽略 + 告警（不执行、不注入）。
+   */
+  async #maybeRunBranchPrewrite(rec               , turn        , step        )                {
+    const cmd = rec.cmd;
+    if (cmd.on === undefined) return;
+    if (cmd.name !== 'tf-bash' && cmd.name !== 'tf-code') return;
+    if (!this.#cfg.branchPrewrite.enabled) {
+      this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, kind: 'tf-on-ignored', reason: 'branchPrewrite-disabled' });
+      this.#warn(`[stream-loop] tf-on 分支段已忽略（branchPrewrite 未启用）：${cmd.id}`);
+      return;
+    }
+    if (rec.status !== 'ok') {
+      // fail-safe：barrier 失败时分支体一律丢弃（不做谓词判定——失败结果不预写）。
+      this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, kind: 'tf-on-skip', reason: 'barrier-failed' });
+      return;
+    }
+    const content = rec.output ?? (rec.observation !== undefined ? (this.#obs.contentOf(rec.observation.handle ?? '') ?? '') : '');
+    let matched = false;
+    if (cmd.on.expect.startsWith('re:')) {
+      let re        ;
+      try {
+        re = new RegExp(cmd.on.expect.slice(3));
+      } catch (error) {
+        this.#branchRefusals.push({ cmdId: cmd.id, reason: `branch-bad-expect-regex: ${error instanceof Error ? error.message : String(error)}` });
+        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, kind: 'tf-on-refused', reason: 'bad-expect-regex' });
+        return;
+      }
+      matched = re.test(content);
+    } else {
+      matched = content.includes(cmd.on.expect);
+    }
+    if (!matched) {
+      // 不匹配 → 分支体丢弃、照常边界回灌（无执行、无额外注入——fail-safe）。
+      this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, kind: 'tf-on-skip', reason: 'expect-miss', expect: cmd.on.expect.slice(0, 80) });
+      return;
+    }
+    // 解析分支体（独立 parser 实例；分支体是 tf-* 命令文本）。
+    const branchParser = new TfStreamParser();
+    const events = [...branchParser.feed(cmd.on.body), ...branchParser.end()];
+    const branchCmds              = [];
+    let parseError                = null;
+    for (const ev of events) {
+      if (ev.type === 'command') branchCmds.push(ev.command);
+      else if (ev.type === 'malformed' && parseError === null) parseError = ev.reason;
+    }
+    if (parseError !== null) {
+      this.#branchRefusals.push({ cmdId: cmd.id, reason: `branch-parse-error: ${parseError}` });
+      this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, kind: 'tf-on-refused', reason: 'parse-error', detail: parseError.slice(0, 120) });
+      return;
+    }
+    if (branchCmds.some((c) => c.name === 'tf-final')) {
+      this.#branchRefusals.push({ cmdId: cmd.id, reason: 'branch-final-forbidden: 分支体不得包含 tf-final（收尾必须模型亲见结果后亲声明）' });
+      this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, kind: 'tf-on-refused', reason: 'final-in-branch' });
+      return;
+    }
+    if (branchCmds.length > BRANCH_MAX_COMMANDS) {
+      this.#branchRefusals.push({ cmdId: cmd.id, reason: `branch-too-many: 分支体命令数 ${branchCmds.length} > ${BRANCH_MAX_COMMANDS}（上限 4，不部分执行）` });
+      this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, kind: 'tf-on-refused', reason: 'too-many-commands', count: branchCmds.length });
+      return;
+    }
+    if (branchCmds.length === 0) {
+      this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, kind: 'tf-on-skip', reason: 'empty-branch' });
+      return;
+    }
+    // expect 命中 → 分支命令真实执行（正常命令派发/账本/写序；id = <barrier id>#on<n>，
+    // 与重试/批 op 的 id 后缀同构，不撞号）。无额外模型请求：分支命令在本边界内落定，
+    // delayed 写成功零回执、失败走既有失败可见路径（不变量 3）。
+    this.#ledgerWrite('plugin:tf-agent/command', {
+      cmdId: cmd.id, name: cmd.name, kind: 'tf-on-run', expect: cmd.on.expect.slice(0, 80),
+      commands: branchCmds.map((c) => c.name),
+    });
+    for (let i = 0; i < branchCmds.length; i++) {
+      const bc = branchCmds[i] ;
+      const branch            = {
+        name: bc.name,
+        id: `${cmd.id}#on${i + 1}`,
+        attrs: bc.attrs,
+        ...(bc.body !== undefined ? { body: bc.body } : {}),
+        ...(bc.on !== undefined ? { on: bc.on } : {}),
+        depends_on: [],
+        seq: 0,
+      };
+      this.#onCommand(branch, turn, step);
+    }
+  }
+
+  /**
+   * H2-⑦：本请求的工具定义按需展开（nativeTools 通道；默认关 = 逐字节现状）。
+   * 返回进请求的 tools 数组（full 模式 = 原数组）与索引行（index 模式；进易变尾）。
+   */
+  #toolIndexForWire(schemas                    )                                                          {
+    if (!this.#cfg.toolIndexing.enabled || !this.#cfg.nativeTools) return { tools: schemas, indexLine: null };
+    const plan = planToolIndex(schemas                  , [...this.#toolIndexRevealed], this.#cfg.toolIndexing);
+    if (plan.mode === 'full') return { tools: schemas, indexLine: null };
+    return { tools: plan.schemas, indexLine: plan.indexLine };
   }
 
   /** 受守卫文件事实（utf-8 文本 + sha256；不存在 = missing；>8MiB / 二进制如实标注）。 */
@@ -5874,6 +6252,9 @@ export class SingleStreamDriver {
       rec.batchId = batch.batchId;
       this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: rec.cmd.id, name: rec.cmd.name, status: 'dispatched' });
       const task                = this.#executeCommand(rec, turn, step)
+        // 0.5.4-P8 批次二（H2-⑩）：barrier 结果落定后处理 tf-on 分支预写（默认关 = 零路径；
+        // expect 命中 → 分支命令经 #onCommand 正常派发执行，不匹配 → 丢弃照常回灌）。
+        .then(async () => { await this.#maybeRunBranchPrewrite(rec, turn, step); })
         .catch((error) => {
           // 驱动器自身异常（fail-open）：结构化失败 + 告警，不静默吞
           rec.status = 'failed';
@@ -6274,6 +6655,68 @@ export class SingleStreamDriver {
       rec.detail = secretReadRefusalDetail(cmd.attrs['path'] ?? '');
       this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
       this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', kind: 'secret-path', detail: rec.detail.slice(0, 200) });
+      return;
+    }
+
+    // ---- 0.5.4-P8 批次二（H2-⑥）：内容寻址 expect_sha（tf-read / tf-peek）。执行前算内容
+    // 哈希（tf-read = 磁盘文件；tf-peek = 句柄原文），匹配 → 一行回执零正文（反馈按 handle
+    // 类计）；失配 → 照常执行（正文照给，不做 delta_only——保持简单，失配 = 全文）。
+    // 开关关（contentIdentity.enabled=false）= 属性忽略，逐字节现状。----
+    if (this.#cfg.contentIdentity.enabled && (cmd.name === 'tf-read' || cmd.name === 'tf-peek') && cmd.attrs['expect_sha'] !== undefined) {
+      const expectSha = normalizeSha16(cmd.attrs['expect_sha'] ?? '');
+      if (expectSha === null) {
+        rec.status = 'failed';
+        rec.detail = `bad-expect-sha: "${cmd.attrs['expect_sha']}" 不是 16 位十六进制（sha256 截断口径）`;
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', kind: 'bad-expect-sha', detail: rec.detail.slice(0, 200) });
+        return;
+      }
+      const actual = this.#contentSha16For(cmd);
+      if (actual !== null && actual === expectSha) {
+        rec.status = 'ok';
+        rec.output = renderReceiptUnchangedLine(expectSha);
+        rec.detail = 'unchanged-sha: 内容与 expect_sha 一致（零正文回执）';
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: rec.detail });
+        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'ok', kind: 'unchanged-sha', sha: expectSha });
+        return;
+      }
+      // 失配 / 哈希不可得（文件缺失、超大）→ 照常执行（正文照给）。
+      this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'expect-sha-miss', expected: expectSha, actual: actual ?? null });
+    }
+
+    // ---- 0.5.4-P8 批次二（H2-⑥）：tf-verify（内容寻址校验，blocking）——只回一行匹配/
+    // 失配结果，不回正文。开关关 = 命令级结构化失败（协议不声明一个会被静默忽略的命令）。----
+    if (cmd.name === 'tf-verify') {
+      if (!this.#cfg.contentIdentity.enabled) {
+        rec.status = 'failed';
+        rec.detail = 'content-identity-disabled: tf-verify 未启用（contentIdentity.enabled=false）';
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', kind: 'content-identity-disabled' });
+        return;
+      }
+      const declared = normalizeSha16(cmd.attrs['sha'] ?? '');
+      if (declared === null) {
+        rec.status = 'failed';
+        rec.detail = `bad-sha: "${cmd.attrs['sha'] ?? ''}" 不是 16 位十六进制（sha256 截断口径）`;
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', kind: 'bad-sha', detail: rec.detail.slice(0, 200) });
+        return;
+      }
+      const verifyPath = cmd.attrs['path'] ?? '';
+      if (this.#configRef.allowSensitivePaths !== true && isSecretPath(verifyPath)) {
+        rec.status = 'failed';
+        rec.detail = secretReadRefusalDetail(verifyPath);
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', kind: 'secret-path', detail: rec.detail.slice(0, 200) });
+        return;
+      }
+      const actual = this.#diskSha16(verifyPath);
+      const match = actual !== null && actual === declared;
+      rec.status = 'ok';
+      rec.output = renderVerifyLine(verifyPath, match ? declared : (actual ?? declared), match);
+      rec.detail = match ? 'verify: match' : `verify: mismatch（磁盘哈希 ${actual ?? 'unavailable'}）`;
+      this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: rec.detail });
+      this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'ok', kind: 'verify', path: verifyPath, match, sha: declared, actual: actual ?? null });
       return;
     }
 
@@ -8060,6 +8503,21 @@ export class SingleStreamDriver {
       }
     }
 
+    // 1.5 0.5.4-P8 批次二（H2-⑩）：分支预写结构化拒绝（tf-final 混入 / 超 4 条 / 解析失败
+    // / expect 正则非法）——失败可见（不变量 3），不静默不部分执行。
+    if (level !== 'final-only') {
+      for (const refusal of this.#branchRefusals) {
+        const block = `[tf-stream:error id=${refusal.cmdId} cmd=tf-on] branch-refused: ${refusal.reason}\n建议：修正分支体（去掉 tf-final / 缩减到 4 条以内 / 修正 expect）后重发 barrier 命令。`;
+        blocks.push({ role: 'user', content: block });
+        // S3-5 纪律：状态消费随确认发送延迟（不发请求的收束装配不吞块、不虚报反馈字节）。
+        stage(() => this.#noteFeedback('handle', block));
+      }
+      if (this.#branchRefusals.length > 0) {
+        const consumed = this.#branchRefusals.length;
+        stage(() => { this.#branchRefusals.splice(0, consumed); });
+      }
+    }
+
     // 2. full 观测反馈（info_gain=full；dedup/handle 永不注入；final-only 停止）
     //    v0.2 语义对齐上游 ThinkFlow："成功结果按序完整反馈一次"（省 token 的主因是消灭回合数，
     //    不是骨架——2026-11-15 真连证据：模型不 peek 直接幻觉确认，R2/R4/C1 因此失败）。
@@ -8286,6 +8744,24 @@ export class SingleStreamDriver {
       const dedupLocal = new Map                ();
       for (const rec of this.#commands.values()) {
         if (rec.status !== 'ok') continue;
+        // 0.5.4-P8 批次二（H2-⑥）：expect_sha 匹配回执 / tf-verify 结果——一行块，零正文
+        // （反馈按 handle 类计：账本口径 [tf-stream:receipt] / verify 行都是指针形态）。
+        if ((rec.cmd.name === 'tf-read' || rec.cmd.name === 'tf-peek') && (rec.output ?? '').startsWith('[tf-stream:receipt] unchanged')) {
+          if (this.#reportedPeeks.has(rec.cmd.id)) continue;
+          stage(() => this.#reportedPeeks.add(rec.cmd.id));
+          const content = rec.output ?? '';
+          blocks.push({ role: 'user', content });
+          stage(() => this.#noteFeedback('handle', content));
+          continue;
+        }
+        if (rec.cmd.name === 'tf-verify') {
+          if (this.#reportedPeeks.has(rec.cmd.id)) continue;
+          stage(() => this.#reportedPeeks.add(rec.cmd.id));
+          const content = rec.output ?? '';
+          blocks.push({ role: 'user', content });
+          stage(() => this.#noteFeedback('handle', content));
+          continue;
+        }
         // 0.5.4（P1）：delayed 成功不回执。本通道承载 tf-peek / tf-changes / tf-diff（blocking，
         // 结果决定下一步，必须可见）与 tf-revert（delayed：回滚成功 = 动作已生效；
         // 失败走结构化错误块，不在这里）。barrier-all 时本守卫不生效（= 0.5.3 语义）。
@@ -8402,6 +8878,7 @@ export class SingleStreamDriver {
     // 改在**实际发请求**的装配路径执行（#consumePrefetchWindow，#turnLoop 重入段调用）。
     // 理由：#buildInjections 的装配结果会被不发请求的收束分支（final/awaiting/blocked）
     // 与非 normal 档白烧——hits 被清、缓存条目被标 seenAssembly，指针块却从未进请求。
+    // （H2-⑦ 工具索引行同纪律：在 #turnLoop 发送路径注入，不构成额外重入事由。）
 
     return {
       blocks,
@@ -10221,7 +10698,19 @@ export async function attachSessionLedger(
                      
                       
                                   
+                                                                  
+                                                                          
+                           
     
+                                                                  
+                       
+                                          
+                                                      
+                                                                            
+                                                               
+                                         
+                                                                 
+                                                       
                                                              
                                                         
                                    
@@ -10834,6 +11323,10 @@ export default function apply(ctx
         transientRetry: config.transientRetry,
         codeLoop: config.codeLoop,
         propheticFinal: config.propheticFinal,
+        contentIdentity: config.contentIdentity,
+        toolIndexing: config.toolIndexing,
+        branchPrewrite: config.branchPrewrite,
+        noteLog: config.noteLog,
         peekIndex: config.peekIndex,
         maxReadChars: config.maxReadChars,
         readFeedbackLimit: config.readFeedbackLimit,

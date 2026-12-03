@@ -20,7 +20,7 @@
 //   （minimal 是"语法铁律面"、解释性散文一律落选，故不含；需 `sections: { flow: true }` 显式加回）。
 //   回退面：`sections: { flow: false }` 的输出与 0.5.3 逐字节一致（见 test/v076-protocol-flow.test.ts）。
 
-export const PROTOCOL_SECTION_IDS = ['syntax', 'plan', 'results', 'selfread', 'timing', 'finalSummary', 'rules', 'peek', 'v11', 'v12', 'v14', 'v15', 'flow']         ;
+export const PROTOCOL_SECTION_IDS = ['syntax', 'plan', 'results', 'selfread', 'timing', 'finalSummary', 'rules', 'peek', 'v11', 'v12', 'v14', 'v15', 'flow', 'notes']         ;
                                                                       
 
 export const PROTOCOL_LEVELS = ['full', 'lean', 'minimal']         ;
@@ -326,7 +326,12 @@ const FULL_FLOW = `## 批处理与边界（关键）
   单条读命令也支持投影属性（与 tf-batch 同一算子、同一固定次序，P7c）：
   <tf-read path="a.ts" select="ERROR" head="20" count="true"/>、<tf-peek handle="obs:read:c3@v1" select="re:ERROR"/>——
   select（字面子串或 re: 前缀正则，只回命中行）/ head（前 N 行）/ count（只回命中数）；
-  只取声明的形状，不整文件回灌（原文仍可 tf-peek 按行段取回）。`;
+  只取声明的形状，不整文件回灌（原文仍可 tf-peek 按行段取回）。
+  投影还支持 where（单行纯表达式过滤：只允许 line.contains("...") / line.startsWith("...") /
+  line.matches(re:...) 三种原子的 && / || 组合，无循环无赋值，非法写法直接被拒绝）与
+  aggregate（聚合输出：count / csv / json / join:分隔符——把命中行组织成聚合结果而非逐行
+  列表，如 <tf-read path="a.log" where="line.matches(re:ERROR|WARN)" aggregate="csv"/>）；
+  投影次序固定 lines → where → select → head → aggregate。`;
 
 /** lean 档的 flow 段：六条要点一条不落，只压掉换行与重复措辞（lean 章程：关键语义不减）。 */
 const LEAN_FLOW = `## 批处理与边界（关键）
@@ -337,7 +342,23 @@ const LEAN_FLOW = `## 批处理与边界（关键）
 - 反例：先读 a.ts 再按内容改 a.ts（依赖）→ 分两次声明。
 - 正例：同时读 a.ts / b.ts / c.ts，或同时写 3 个互不依赖的文件 → 一次声明。
 - 大批独立读取用 tf-batch（读类可同批声明的批量形态）：N 个只读操作合成 1 次调用，只回投影结果（select 命中行 / head 前 N 行 / lines 行段 / count 计数；forEach 一个声明覆盖一批文件）；写类与需单独声明的命令不得进批。
-  单条读命令（tf-read / tf-peek）也支持投影属性 select（字面或 re: 正则）/ head / count（与 tf-batch 同一算子同一固定次序）：只取声明的形状，不整文件回灌。`;
+  单条读命令（tf-read / tf-peek）也支持投影属性 select（字面或 re: 正则）/ head / count（与 tf-batch 同一算子同一固定次序）：只取声明的形状，不整文件回灌。
+  投影另支持 where（单行纯表达式过滤：仅 line.contains / line.startsWith / line.matches(re:...) 三种原子与 && / || 组合，无循环无赋值，非法即被拒）与 aggregate（count / csv / json / join:分隔符——聚合输出而非逐行列表）；次序固定 lines → where → select → head → aggregate。`;
+
+/**
+ * notes 段（0.5.4-P8 批次二 / H2-⑨ Folio L1 顺带笔记）：默认**不进任何档位**
+ * （LEVEL_SECTIONS 不含它）——金样逐字节不变；由 noteLog.enabled 在装配面注入
+ * （false = 协议段不追加、parser 不捕获，逐字节现状）。
+ * 语义：模型每次回复末尾可附一行 [note: ...]，这行免费（不构成命令、不算取回），
+ * harness 捕获入会话级清单，压缩折叠时把最近 N 条保留进 durable 区作检索索引。
+ */
+const FULL_NOTES = `## 顺带笔记（免费，可选）
+- 每次回复的最后一行可附一行 [note: 当前状态/关键事实/下一步]（≤120 字符）。
+- 这一行**免费**：不需要额外调用、不构成命令、不影响任何命令语义，仅供 harness 记账——
+  上下文压缩后，最近的笔记会以紧凑清单保留，作为「哪一轮知道什么」的检索索引。`;
+
+const LEAN_NOTES = `## 顺带笔记（免费，可选）
+- 回复最后一行可附 [note: 状态/关键事实/下一步]（≤120 字符）：免费、不构成命令、仅供 harness 记账；压缩后最近笔记以紧凑清单保留作检索索引。`;
 
 /** 各档各段文本；缺项回退 full（composeProtocolText 负责回退）。 */
 export const SECTION_TEXTS                                                                    = {
@@ -355,6 +376,7 @@ export const SECTION_TEXTS                                                      
     v14: FULL_V14,
     v15: FULL_V15,
     flow: FULL_FLOW,
+    notes: FULL_NOTES,
   },
   lean: {
     syntax: LEAN_SYNTAX,
@@ -366,6 +388,7 @@ export const SECTION_TEXTS                                                      
     rules: LEAN_RULES,
     peek: FULL_PEEK,
     flow: LEAN_FLOW,
+    notes: LEAN_NOTES,
   },
   minimal: {
     syntax: MINIMAL_SYNTAX,
@@ -472,7 +495,7 @@ export function protocolPreview(opts                         = {})              
  */
 export function enhancedSectionTexts(ids                              )         {
   return ids
-    .filter((id) => id === 'v11' || id === 'v12' || id === 'v14' || id === 'v15')
+    .filter((id) => id === 'v11' || id === 'v12' || id === 'v14' || id === 'v15' || id === 'notes')
     .map((id) => SECTION_TEXTS.full[id] ?? '')
     .filter((s) => s !== '')
     .join('\n\n');

@@ -45,7 +45,7 @@ export type ToolFlowMode = 'auto' | 'barrier-all';
 export const DEFAULT_TOOL_FLOW: ToolFlow = 'barrier';
 
 /**
- * 命令名 → flow 的唯一权威表（`tf-` 前缀的全量命令，18 条，与 parser COMMAND_NAMES 一致）。
+ * 命令名 → flow 的唯一权威表（`tf-` 前缀的全量命令，19 条，与 parser COMMAND_NAMES 一致）。
  *
  * 表驱动的原因：分类、单测、文档共用一份数据，避免"注释说 A、代码做 B"的漂移。
  * 主机工具名（宿主工具经 tf-call 透传）不在表内 → 走 `tf-` 前缀以外的未知分支（barrier）。
@@ -68,6 +68,9 @@ export const TOOL_FLOW_TABLE: Readonly<Record<string, ToolFlow>> = Object.freeze
   // 0.5.4（P6）：声明式批量执行——N 个只读操作合成 1 次调用，结果合成一个观测块
   // （结果决定后续，属 blocking；ops 白名单只收只读族，写类/barrier 类在批内 op 级报错）。
   'tf-batch': 'blocking',
+  // 0.5.4-P8 批次二（H2-⑥）：内容寻址校验——只回一行匹配/失配结果（结果决定模型要不要
+  // 重读，同 peek 语义属 blocking）。
+  'tf-verify': 'blocking',
   // ---- barrier：结果/状态本身就是回合边界（0.5.3 现状语义）----
   'tf-bash': 'barrier',
   'tf-code': 'barrier',
