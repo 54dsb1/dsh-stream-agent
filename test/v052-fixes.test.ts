@@ -62,6 +62,10 @@ test('F2. tf-edit body：三行标记与上游 <old>/<new> 都接受', () => {
   // 只有一半标签 → 结构化失败（不猜、不改全文）
   assert.equal(splitEditBodyByTags('<old>a</old>'), null);
   assert.equal(splitEditBody('随便写点什么'), null);
+
+  // 0.6.0：CRLF 标记行要能切分，但 old/new 的 \r\n 必须原样保留（否则 CRLF 仓库匹配不到）。
+  const crlf = splitEditBody('<<<<<<< OLD\r\nold line\r\n=======\r\nnew line\r\n>>>>>>> NEW');
+  assert.deepEqual(crlf, { old: 'old line\r', new: 'new line\r' });
 });
 
 test('F3. 版本守卫：目标文件不存在 + 无读观察 = 新建，放行；已存在且未读 = read_required', () => {

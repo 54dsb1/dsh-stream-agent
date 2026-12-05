@@ -480,6 +480,10 @@ export class ObservationLedger {
   static readonly FILE_BINDINGS_MAX = 512;
   /** 登记序（handle，最近登记在尾）——contentIdentityEntries 倒序遍历用，不整表拷贝。 */
   private readonly fileBindingOrder: string[] = [];
+  /** 0.6.0 审查 P2：任务纪元。绑定保留给 PE-3 的 stat 校验（跨任务仍须判 stale），
+   *  但内容状态块只取**本任务**登记的文件（旧任务的 path 不得进入新任务）。 */
+  private taskEpoch = 0;
+  private readonly fileBindingEpoch = new Map<string, number>();
 
   constructor(options: ObsKernelOptions = {}) {
     const t = options.starvationThreshold ?? DEFAULT_STARVATION_THRESHOLD;
@@ -582,14 +586,18 @@ export class ObservationLedger {
       };
     }
     const missing = subtractSpans(from, to, spans);
-    const overlapChars = spans.reduce((n, s) => n + (Math.min(s.to, to) - Math.max(s.from, from) + 1 > 0 ? Math.min(s.to, to) - Math.max(s.from, from) + 1 : 0), 0);
-    if (missing.length > 0 && overlapChars > 0) {
+    // 0.6.0 审查 P3：spans/from/to 都是**行号**，此前把交集行数当"字符"写进说明（单位错误）；
+    // 且跨 span 求和会重复计数。省略量 = 请求区间总行数 − 新增行数。
+    const requestedLines = to - from + 1;
+    const missingLines = missing.reduce((n, [a, b]) => n + (b - a + 1), 0);
+    const overlapLines = requestedLines - missingLines;
+    if (missing.length > 0 && overlapLines > 0) {
       // 部分重叠：仅返回新增区间并附一行说明（§7.3(2)）
       const text = missing.map(([a, b]) => lines.slice(a - 1, b).join('\n')).join('\n');
       const missingDesc = missing.map(([a, b]) => (a === b ? `L${a}` : `L${a}-${b}`)).join(', ');
       this.derefBytes += Buffer.byteLength(text, 'utf8');
       this.injectedTotal++;
-      return { kind: 'partial', handle, from, to, text, note: `已投递区间不重发（${overlapChars} 字符省略）；新增区间 ${missingDesc}` };
+      return { kind: 'partial', handle, from, to, text, note: `已投递区间不重发（${overlapLines} 行省略）；新增区间 ${missingDesc}` };
     }
     // 无重叠：正常返回正文
     const text = lines.slice(from - 1, to).join('\n');
@@ -890,6 +898,7 @@ export class ObservationLedger {
   /** PE-3：登记/更新句柄的文件绑定（tf-read 成功时调用；旧绑定被覆盖）。 */
   registerFileBinding(handle: string, binding: FileBinding): void {
     this.fileBindings.set(handle, binding);
+    this.fileBindingEpoch.set(handle, this.taskEpoch);
     // P8-r2（S3-8）：登记序维护（重登记移到尾部）+ 上限淘汰最旧——绑定是加速/校验面，
     // 淘汰只影响内容状态块的来源清单，不影响任何正确性（哈希按磁盘现算）。
     const at = this.fileBindingOrder.indexOf(handle);
@@ -897,13 +906,21 @@ export class ObservationLedger {
     this.fileBindingOrder.push(handle);
     while (this.fileBindingOrder.length > ObservationLedger.FILE_BINDINGS_MAX) {
       const oldest = this.fileBindingOrder.shift();
-      if (oldest !== undefined) this.fileBindings.delete(oldest);
+      if (oldest !== undefined) {
+        this.fileBindings.delete(oldest);
+        this.fileBindingEpoch.delete(oldest);
+      }
     }
   }
 
   /** PE-3：读取句柄的文件绑定（无绑定 = 该句柄不是文件读取产物，peek 不做 stat 校验）。 */
   fileBindingOf(handle: string): FileBinding | undefined {
     return this.fileBindings.get(handle);
+  }
+
+  /** 0.6.0 审查 P2：进入新任务——内容状态块只看本任务登记（PE-3 的跨任务 stale 校验不受影响）。 */
+  beginTaskEpoch(): void {
+    this.taskEpoch += 1;
   }
 
   /**
@@ -925,6 +942,8 @@ export class ObservationLedger {
       const handle = this.fileBindingOrder[i]!;
       const binding = this.fileBindings.get(handle);
       if (binding === undefined) continue;
+      // 只重放本任务登记的文件；旧任务绑定仍保留给 PE-3 的 stat 校验（stale 判定）。
+      if ((this.fileBindingEpoch.get(handle) ?? 0) !== this.taskEpoch) continue;
       if (seen.has(binding.path)) continue;
       seen.add(binding.path);
       out.push({ path: binding.path, handle });
@@ -1024,6 +1043,11 @@ export class ObservationLedger {
     this.derefBytes = 0;
     this.producedBytes = 0;
     this.peekCountByHandle.clear();
+    // 0.6.0 审查 P2：文件绑定同属每任务状态——不清会把上一任务的 path/handle 带进
+    // 新任务的内容状态块（陈旧来源），也会让 FILE_BINDINGS_MAX 的登记序失真。
+    this.fileBindings.clear();
+    this.fileBindingOrder.length = 0;
+    this.fileBindingEpoch.clear();
   }
 }
 

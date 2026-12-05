@@ -13,18 +13,21 @@
 //  - 压缩边界重放「内容状态块」（path → 当前 sha → 句柄，每路径一行，上限 64 行最近优先）
 //    —— durable 前缀的一部分（appendHistory），跨换基存活。
 //
-// ## 回退
+// ## 回退与默认值（0.6.0 成本审计后调整）
 //
-// `contentIdentity: { enabled: true }` 默认开；false = expect_sha 属性忽略（逐字节现状）、
-// 无状态块、tf-verify 命令级结构化错误。
+// `contentIdentity: { enabled: false }` **默认关**（0.6.0 起）。成本审计见
+// `docs/cost-benefit-hash-prediction.md`：内容状态块会在**每个压缩边界**重放（每路径一行，
+// 上限 64 行），而 expect_sha / tf-verify 的收益取决于模型是否主动使用哈希核对；
+// 在模型不主动使用的会话里，状态块是纯经常性支出。因此默认关闭，按需显式开启。
+// 关闭 = expect_sha 属性忽略（逐字节现状）、无状态块、tf-verify 命令级结构化错误。
 
 /** H2-⑥ 生效常量（normalize 后的形态）。 */
                                          
-                                                             
+                                                              
                    
  
 
-export const CONTENT_IDENTITY_DEFAULTS                                   = Object.freeze({ enabled: true });
+export const CONTENT_IDENTITY_DEFAULTS                                   = Object.freeze({ enabled: false });
 
                                             
                                   
@@ -40,7 +43,11 @@ export function normalizeContentIdentityOptions(raw         )                   
     out.enabled = false;
     return { options: out, warnings };
   }
-  if (raw === true) return { options: out, warnings };
+  if (raw === true) {
+    // 0.6.0：默认已改为 false，true 必须显式落到 enabled（旧实现靠"默认 true"碰巧正确）。
+    out.enabled = true;
+    return { options: out, warnings };
+  }
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     warnings.push(`contentIdentity 必须是对象、true 或 false，实际 ${Array.isArray(raw) ? 'array' : String(raw)}；已按默认值处理`);
     return { options: out, warnings };
@@ -66,11 +73,13 @@ export function normalizeSha16(value        )                {
  * 会登记一次 obs 观测，见 loop.ts #receiptObservationHandle）；确实拿不到句柄时如实说明，
  * 不再给出不可执行的指引。
  */
-export function renderReceiptUnchangedLine(sha        , handle         )         {
+export function renderReceiptUnchangedLine(sha        , handle         , source                    = 'disk')         {
   const tail = handle !== undefined && handle !== ''
     ? `需要行段用 tf-peek handle="${handle}" from_line=.. to_line=..`
     : '本条为零正文回执（未登记观测句柄：文件过大/不可读；需要正文请重新 tf-read）';
-  return `[tf-stream:receipt] unchanged sha=${sha}（内容与 expect_sha 一致：磁盘内容未变，正文不重灌；${tail}）`;
+  // 0.6.0 审查 P3：tf-peek 的 expect_sha 比的是句柄原文而非磁盘——文案不能再说"磁盘内容未变"。
+  const what = source === 'handle' ? '句柄原文未变' : '磁盘内容未变';
+  return `[tf-stream:receipt] unchanged sha=${sha}（内容与 expect_sha 一致：${what}，正文不重灌；${tail}）`;
 }
 
 /** tf-verify 结果行（只回一行匹配/失配结果，不回正文）。 */

@@ -91,8 +91,15 @@ export function planToolIndex(
   opts                  ,
 )                {
   if (!opts.enabled || schemas.length === 0) return { mode: 'full' };
+  // 0 = 该阈值不启用（0.6.0 审查 P3）：maxChars/maxDefs 任一为 0 时只按另一维判定；
+  // 两者都为 0 则没有可触发索引的条件（始终 full），避免 0 被当成"必超阈值"。
+  const charsActive = opts.maxChars > 0;
+  const defsActive = opts.maxDefs > 0;
+  if (!charsActive && !defsActive) return { mode: 'full' };
   const totalChars = JSON.stringify(schemas).length;
-  if (totalChars <= opts.maxChars && schemas.length <= opts.maxDefs) return { mode: 'full' };
+  const overChars = charsActive && totalChars > opts.maxChars;
+  const overDefs = defsActive && schemas.length > opts.maxDefs;
+  if (!overChars && !overDefs) return { mode: 'full' };
   const revealedSet = new Set(revealed);
   const deferredNames           = [];
   const kept                 = [];

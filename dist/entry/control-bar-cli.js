@@ -34,10 +34,15 @@ import { VERSION } from '../version.js';
 import { controlFileOf, parseSwitchValue, readPersistedControl, updatePersistedLimits, writePersistedControl } from './control-state.js';
 import {
   LIMIT_SPECS,
+  THINKFLOW_ALIGNED_LIMITS,
+  defaultLimitValue,
   formatLimitValue,
+  limitNote,
+  mergeLimits,
   parseLimitAssignments,
   publicLimitCatalog,
 } from '../kernel/limits.js';
+                                                                 
 import { ControlSession } from './control-session.js';
 import { resolveStateDir } from './json-persistence.js';
 import { appendIntentRecord, intentFileOf, loadIntentRecords, pendingIntents } from './intent-log.js';
@@ -207,7 +212,10 @@ export function protocolCommand(args                   , lang      )            
     return { code: 2, lines: [zh ? '--append 缺参' : '--append needs a value'] };
   }
 
-  const opts                         = { level, sections, enablePlan: noPlan ? false : undefined };
+  // 0.6.0 审查 P2：预览必须与默认装配同文——contentIdentity 默认关，协议已剥掉 expect_sha 句。
+  // 默认按关闭预览；想查看开启后的成本加 --expect-sha。
+  const expectSha = args.includes('--expect-sha');
+  const opts                         = { level, sections, enablePlan: noPlan ? false : undefined, expectSha };
   const preview = protocolPreview(opts);
 
   // 通道段与追加段（与驱动器组装同序：基座 + code + call + append；这里如实计入总量）
@@ -226,6 +234,7 @@ export function protocolCommand(args                   , lang      )            
       lines: [JSON.stringify({
         level,
         enablePlan: opts.enablePlan !== false,
+        expectSha,
         channels: { code: withCode, call: !noCall },
         appendChars: appendSection.length > 0 ? appendSection.length - 2 : 0,
         sections: preview.sections,
@@ -270,16 +279,34 @@ export function protocolCommand(args                   , lang      )            
 // 命令分发
 // ---------------------------------------------------------------------------
 
-/** limits 子命令的分组展示（与 kernel/limits.ts 的 group 一一对应）。 */
-function renderLimitsLines(limits                                    , zh         )           {
+/**
+ * limits 子命令的分组展示（与 kernel/limits.ts 的 group 一一对应）。
+ * 0.6.0（面板显式化）：每行同时给出「用户值（未设/数值）· 默认值 · 生效值」——
+ * 用户不必再靠文档推断"留空等于多少"，也不必猜装配/档位覆盖后的最终值。
+ */
+function renderLimitsLines(
+  limits                                    ,
+  zh         ,
+  effective              ,
+)           {
   const groups                                                = [
     { id: 'budget', zh: '预算（轮数/token）', en: 'Budget (rounds/tokens)' },
     { id: 'retrieval', zh: '取回与回灌', en: 'Retrieval & feedback' },
     { id: 'compaction', zh: '压缩', en: 'Compaction' },
     { id: 'rebase', zh: '换基与重入', en: 'Rebase & re-entry' },
     { id: 'execution', zh: '并行', en: 'Concurrency' },
+    { id: 'transport', zh: '传输（wire）', en: 'Transport (wire)' },
     { id: 'code', zh: 'tf-code 配额', en: 'tf-code quota' },
   ];
+  const mergedEffective = { ...(effective ?? mergeLimits(THINKFLOW_ALIGNED_LIMITS, limits)) };
+  // 0.6.0 审查 P2：运行期 stallReentries 缺省跟随用户 maxReentries（loop #applyLimitValues），
+  // CLI 的 effective 展示必须同规则，否则用户以为"没有停滞上限"。
+  if (limits['stallReentries'] === undefined && limits['maxReentries'] !== undefined) {
+    mergedEffective.stallReentries = limits['maxReentries'];
+  }
+  const fmt = (key          , value                    )         => (
+    value === undefined ? '—' : formatLimitValue(key, value)
+  );
   const lines           = [];
   for (const group of groups) {
     const specs = LIMIT_SPECS.filter((s) => s.group === group.id);
@@ -287,8 +314,14 @@ function renderLimitsLines(limits                                    , zh       
     lines.push(`  ${zh ? group.zh : group.en}`);
     for (const spec of specs) {
       const value = limits[spec.key];
-      const shown = value === undefined ? (zh ? '未设（不限制）' : 'unset (no cap)') : formatLimitValue(spec.key, value);
-      lines.push(`    ${spec.key.padEnd(28)} ${shown.padEnd(14)} ${zh ? spec.zh : spec.en}`);
+      const shown = value === undefined ? (zh ? '未设' : 'unset') : formatLimitValue(spec.key, value);
+      const def = defaultLimitValue(spec.key);
+      const eff = mergedEffective[spec.key] ?? def;
+      const note = limitNote(spec.key, zh ? 'zh' : 'en');
+      const extra = zh
+        ? `默认 ${fmt(spec.key, def)} · 生效 ${fmt(spec.key, eff)}`
+        : `default ${fmt(spec.key, def)} · effective ${fmt(spec.key, eff)}`;
+      lines.push(`    ${spec.key.padEnd(28)} ${shown.padEnd(14)} ${extra.padEnd(26)} ${zh ? spec.zh : spec.en}${note === null ? '' : `（${note}）`}`);
     }
   }
   return lines;
@@ -516,19 +549,29 @@ function main(argv                   )         {
     }
 
     case 'limits': {
-      // 0.5.2：所有行为上限由用户定义（插件不预设）。未出现的键 = 不限制。
+      // 未出现的键 = 沿用默认层（thinkflow 对齐）；0 = 显式不限制（并行度/锚间隔例外，0=用默认）。
       const zh = state.lang === 'zh';
       const tail = rest.slice(1);
       const setIndex = tail.indexOf('--set') >= 0 ? tail.indexOf('--set') : tail.indexOf('--replace');
       const replace = tail.includes('--replace');
       if (tail.includes('--reset')) {
         const { file, limits } = updatePersistedLimits({}, { replace: true });
-        print([zh ? `已清空全部上限（= 不限制）：${file}` : `Cleared every limit (= no caps): ${file}`]);
+        if (json) {
+          const effective = mergeLimits(THINKFLOW_ALIGNED_LIMITS, limits);
+          process.stdout.write(`${JSON.stringify({ limits, effective, file }, null, 2)}\n`);
+        } else {
+          print([zh ? `已清空全部上限（= 回默认层，不是“不限制”）：${file}` : `Cleared every limit (= back to the default layer, not “no caps”): ${file}`]);
+        }
         assertEmptyLimits(limits);
         return 0;
       }
       if (setIndex >= 0) {
-        const raw = tail.slice(setIndex + 1).join(' ').replace(/[,;]/g, ' ').trim();
+        // 标志词不能混进 key=value（`--set k=v --replace` 是文档写法；不剥离会解析成 "--replace"）。
+        const raw = tail.slice(setIndex + 1)
+          .filter((token) => !token.startsWith('--'))
+          .join(' ')
+          .replace(/[,;]/g, ' ')
+          .trim();
         const assignments = raw.split(/\s+/).filter((s) => s !== '');
         const parsed = parseLimitAssignments(assignments);
         if (parsed.errors.length > 0) {
@@ -540,21 +583,31 @@ function main(argv                   )         {
           return 2;
         }
         const { file, limits } = updatePersistedLimits(parsed.patch, { replace });
-        print([
-          zh ? `已写入 ${Object.keys(parsed.patch).length} 项上限${replace ? '（整组替换）' : '（增量）'}：${file}` : `Wrote ${Object.keys(parsed.patch).length} limit(s)${replace ? ' (replaced)' : ' (merged)'}: ${file}`,
-          ...renderLimitsLines(limits, zh),
-        ]);
+        const effective = mergeLimits(THINKFLOW_ALIGNED_LIMITS, limits);
+        if (limits['stallReentries'] === undefined && limits['maxReentries'] !== undefined) effective.stallReentries = limits['maxReentries'];
+        if (json) {
+          process.stdout.write(`${JSON.stringify({ limits, effective, file, catalog: publicLimitCatalog(limits, { defaults: THINKFLOW_ALIGNED_LIMITS, effective }) }, null, 2)}\n`);
+        } else {
+          print([
+            zh ? `已写入 ${Object.keys(parsed.patch).length} 项上限${replace ? '（整组替换）' : '（增量）'}：${file}` : `Wrote ${Object.keys(parsed.patch).length} limit(s)${replace ? ' (replaced)' : ' (merged)'}: ${file}`,
+            ...renderLimitsLines(limits, zh),
+          ]);
+        }
         return 0;
       }
       const { limits } = readPersistedControl();
+      const effective = mergeLimits(THINKFLOW_ALIGNED_LIMITS, limits);
+      if (limits['stallReentries'] === undefined && limits['maxReentries'] !== undefined) effective.stallReentries = limits['maxReentries'];
       if (json) {
-        process.stdout.write(`${JSON.stringify({ limits, catalog: publicLimitCatalog(limits) }, null, 2)}\n`);
+        process.stdout.write(`${JSON.stringify({ limits, effective, catalog: publicLimitCatalog(limits, { defaults: THINKFLOW_ALIGNED_LIMITS, effective }) }, null, 2)}\n`);
         return 0;
       }
       print([
-        zh ? '行为上限（未设 = 不限制；0 = 显式不限制）' : 'Behavior limits (unset = no cap; 0 = explicitly no cap)',
-        ...renderLimitsLines(limits, zh),
+        zh ? '行为上限（未设 = 沿用默认层；0 = 显式不限制；maxParallelToolCalls/peekAnchorEvery 的 0 = 用默认 3/200）' : 'Behavior limits (unset = default layer; 0 = no cap; 0 for maxParallelToolCalls/peekAnchorEvery = default 3/200)',
+        ...renderLimitsLines(limits, zh, effective),
         '',
+        zh ? '「生效」= 默认层 + 本文件；装配 config / 档位 / 通道覆盖只在运行时可见（dsh-stream-agent status --json 的 effective）'
+          : 'effective = default layer + this file; assembly/tier/channel overrides are runtime-only (see status --json effective)',
         zh ? '定义方式：--set maxSteps=40,maxInputTokens=48000   清空：--reset' : 'Define: --set maxSteps=40,maxInputTokens=48000   Clear: --reset',
         zh ? '也可写进 preset 的 config.limits / config.limitsByChannel' : 'Or set config.limits / config.limitsByChannel in the preset',
       ]);
@@ -562,6 +615,10 @@ function main(argv                   )         {
     }
 
     case 'bar': {
+      if (json) {
+        process.stdout.write(`${renderJson(state, { version: VERSION, columns: columns() })}\n`);
+        return 0;
+      }
       const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true && !once;
       if (!interactive) {
         print(renderPanel(state, { version: VERSION, columns: columns() }));

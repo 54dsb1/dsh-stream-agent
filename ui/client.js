@@ -120,6 +120,7 @@ window.__ModuleLoader__.load({
 				useWhen: "什么时候选",
 				tradeoff: "代价",
 				saved: "已保存。通道对新会话立即生效，会话内在下一个任务边界生效。",
+				savedNotPersisted: "已在本进程生效，但落盘失败（重启后会丢）。",
 				noticeConflict: "状态已被其他窗口或 CLI 修改，已刷新为最新值。",
 				writeFailed: "写入失败",
 				params: {
@@ -131,6 +132,16 @@ window.__ModuleLoader__.load({
 					maxSummaryChars: "摘要上限",
 					surfacePolicy: "工具面策略",
 				},
+				paramsTitle: "生效参数",
+				limitsDefault: "默认",
+				limitsEffective: "生效",
+				limitsUnlimited: "不限",
+				compactionTitle: "压缩水位（模型反馈驱动）",
+				compactionMode: "模式",
+				compactionWater: "高/低水位",
+				compactionSamples: "反馈样本",
+				compactionOverflow: "溢出",
+				compactionPending: "待压缩",
 				cli: "命令行等价操作",
 				cliHint: "dsh-stream-agent channel <standard|code> · tier <light|standard|deep> · fold/final/raw <on|off> · lang <zh|en> · limits --set k=v · bar",
 				docs: "说明文档：README.md#桌面客户端控制页",
@@ -225,6 +236,7 @@ window.__ModuleLoader__.load({
 				useWhen: "When to choose",
 				tradeoff: "Trade-off",
 				saved: "Saved. Applies to new sessions immediately; running sessions switch at the next task boundary.",
+				savedNotPersisted: "Applied in this process, but persisting to disk failed (lost after restart).",
 				noticeConflict: "Another window or the CLI changed the state; refreshed to the latest value.",
 				writeFailed: "Write failed",
 				params: {
@@ -236,6 +248,16 @@ window.__ModuleLoader__.load({
 					maxSummaryChars: "Summary cap",
 					surfacePolicy: "Surface policy",
 				},
+				paramsTitle: "Effective parameters",
+				limitsDefault: "default",
+				limitsEffective: "effective",
+				limitsUnlimited: "unlimited",
+				compactionTitle: "Compaction watermarks (model-feedback driven)",
+				compactionMode: "Mode",
+				compactionWater: "High/low",
+				compactionSamples: "Samples",
+				compactionOverflow: "Overflows",
+				compactionPending: "Pending",
 				cli: "CLI equivalents",
 				cliHint: "dsh-stream-agent channel <standard|code> · tier <light|standard|deep> · fold/final/raw <on|off> · lang <zh|en> · limits --set k=v · bar",
 				docs: "Docs: README.en.md#desktop-control-page",
@@ -312,7 +334,7 @@ window.__ModuleLoader__.load({
 			}, [load]);
 
 			const mutate = useCallback(async (patch) => {
-				if (busy) return;
+				if (busy) return false;
 				setBusy(true);
 				setNotice(null);
 				try {
@@ -323,21 +345,30 @@ window.__ModuleLoader__.load({
 					setError(null);
 					const copy = copyFor(payload?.status?.lang ?? status?.lang);
 					const warnings = Array.isArray(payload?.warnings) ? payload.warnings : [];
+					const notPersisted = payload?.persisted === false;
 					setNotice({
-						kind: warnings.length > 0 ? "warn" : "ok",
-						text: `${payload?.notice ?? copy.saved}${warnings.length > 0 ? ` (${copy.limitsWarn}: ${warnings.join("; ")})` : ""}`,
+						kind: warnings.length > 0 || notPersisted ? "warn" : "ok",
+						text: `${notPersisted ? copy.savedNotPersisted : (payload?.notice ?? copy.saved)}${warnings.length > 0 ? ` (${copy.limitsWarn}: ${warnings.join("; ")})` : ""}`,
 					});
+					return true;
 				} catch (cause) {
 					if (cause?.status === 409 && cause?.payload?.status) {
 						setStatus(cause.payload.status);
 						setPhase("ready");
 						setError(null);
-						setNotice({ kind: "warn", text: copyFor(cause.payload.status.lang).noticeConflict });
+						const copy = copyFor(cause.payload.status.lang);
+						setNotice({
+							kind: "warn",
+							text: cause?.payload?.error?.code === "locked"
+								? `${copy.locked}：${copy.lockedConfig}`
+								: copy.noticeConflict,
+						});
 					} else {
 						setError(cause);
 						setPhase((current) => (current === "ready" ? current : "error"));
 						setNotice({ kind: "error", text: `${copyFor(status?.lang).writeFailed}: ${cause?.message ?? cause}` });
 					}
+					return false;
 				} finally {
 					setBusy(false);
 				}
@@ -447,11 +478,13 @@ window.__ModuleLoader__.load({
 			const [dirty, setDirty] = useState(false);
 
 			useEffect(() => {
+				// 0.6.0（审查 P1）：有未保存编辑时不要覆盖草稿——否则切换任一开关/刷新
+				// 就会把用户正在输入的上限静默回滚。
+				if (dirty) return;
 				const next = {};
 				for (const item of catalog) next[item.key] = item.value === undefined ? "" : String(item.value);
 				setDraft(next);
-				setDirty(false);
-			}, [status.updatedAt, status.lang]);
+			}, [status.updatedAt, status.lang, dirty]);
 
 			if (catalog.length === 0) return h("div", { className: "sa-hint" }, t.limitsEmpty);
 
@@ -460,15 +493,22 @@ window.__ModuleLoader__.load({
 				setDraft((current) => ({ ...current, [key]: value }));
 				setDirty(true);
 			};
-			const commit = () => {
+			const commit = async () => {
 				const patch = {};
 				for (const item of catalog) {
 					const raw = draft[item.key];
 					if (raw === undefined || String(raw).trim() === "") continue;
 					patch[item.key] = Number(String(raw).trim());
 				}
-				onApply(patch);
-				setDirty(false);
+				const ok = await onApply(patch);
+				if (ok !== false) setDirty(false); // 失败保留草稿（此前无条件清 dirty → effect 回填旧值）
+			};
+			const clear = async () => {
+				const ok = await onClear();
+				if (ok !== false) {
+					setDraft({});
+					setDirty(false); // 清空成功后必须落 dirty=false，否则草稿会被旧值重新写回
+				}
 			};
 			const groups = [];
 			for (const item of catalog) {
@@ -477,13 +517,16 @@ window.__ModuleLoader__.load({
 				else groups.push({ group: item.group, items: [item] });
 			}
 			const groupLabel = (group) => t[`limitsGroup${group[0].toUpperCase()}${group.slice(1)}`] ?? group;
+			// 0.6.0：默认层/生效值显式展示（undefined = 0 = 不限制，按数字呈现，避免空白歧义）。
+			// undefined = 该键没有数字默认（语义由 note 说明），不能伪造 0（0 常有别的含义）。
+			const fmtLimit = (value) => (value === undefined || value === null ? "—" : String(value));
 
 			return h("div", null,
 				h("div", { className: "sa-limits-head" },
 					h(Badge, { tone: configured > 0 ? "ok" : "neutral" }, `${t.limitsCount} ${configured}/${catalog.length}`),
 					h("button", { type: "button", className: "sa-button", disabled: busy, onClick: commit },
 						busy ? t.applying : t.limitsApply),
-					h("button", { type: "button", className: "sa-button sa-button-ghost", disabled: busy, onClick: onClear },
+					h("button", { type: "button", className: "sa-button sa-button-ghost", disabled: busy, onClick: clear },
 						t.limitsClear),
 					dirty ? h("span", { className: "sa-limits-dirty" }, "●") : null,
 				),
@@ -498,12 +541,18 @@ window.__ModuleLoader__.load({
 								min: 0,
 								step: 1,
 								inputMode: "numeric",
-								placeholder: t.limitsUnset,
+								// 0.6.0：留空 = 沿用默认层；placeholder 把默认值直接显示出来（不再让用户猜）。
+								placeholder: `${t.limitsDefault} ${fmtLimit(item.default)}`,
 								value: draft[item.key] ?? "",
 								disabled: busy,
 								onChange: (event) => edit(item.key, event.target.value),
 							}),
-							h("span", { className: "sa-limit-key" }, item.unit === "count" ? item.key : `${item.key} · ${item.unit}`),
+							h("span", { className: "sa-limit-key" },
+								`${item.key}${item.unit === "count" ? "" : ` · ${item.unit}`}`,
+								h("span", { className: "sa-limit-meta" },
+									` · ${t.limitsDefault} ${fmtLimit(item.default)} · ${t.limitsEffective} ${fmtLimit(item.effective ?? item.default)}${item.note ? ` · ${item.note[status.lang === "en" ? "en" : "zh"]}` : ""}`,
+								),
+							),
 						)),
 					),
 				)),
@@ -520,6 +569,10 @@ window.__ModuleLoader__.load({
 			return h("div", null,
 				rows.map(([key, label, on]) => {
 					const inert = key === "finalCheck" && status.channel === "code";
+					const source = key === "contextFold"
+						? status.contextFoldSource
+						: key === "finalCheck" ? status.finalCheckSource : status.contextRawSource;
+					const locked = source === "config" || source === "env";
 					return h("div", { className: "sa-mode-row", key, style: { marginTop: "8px" } },
 						h("span", { className: "sa-mode-row-label" }, label),
 						h("span", null,
@@ -527,19 +580,20 @@ window.__ModuleLoader__.load({
 								h("button", {
 									type: "button",
 									className: `sa-segment-button${on ? " sa-segment-active" : ""}`,
-									disabled: busy || inert,
+									disabled: busy || inert || locked,
 									"aria-pressed": on,
 									onClick: () => onToggle(key, true),
 								}, t.switchOn),
 								h("button", {
 									type: "button",
 									className: `sa-segment-button${!on ? " sa-segment-active" : ""}`,
-									disabled: busy || inert,
+									disabled: busy || inert || locked,
 									"aria-pressed": !on,
 									onClick: () => onToggle(key, false),
 								}, t.switchOff),
 							),
 							inert ? h("div", { className: "sa-hint" }, t.finalInert) : null,
+							locked ? h("div", { className: "sa-hint" }, `${t.locked}：${source === "env" ? t.lockedEnv : t.lockedConfig}`) : null,
 						),
 					);
 				}),
@@ -746,6 +800,16 @@ window.__ModuleLoader__.load({
 								h("span", { className: "sa-param-key" }, t.surface),
 								h("span", { className: "sa-param-value" }, runtime.surface ?? "—"),
 							),
+							runtime.compaction ? h("div", { className: "sa-param" },
+								h("span", { className: "sa-param-key" }, t.compactionMode),
+								h("span", { className: "sa-param-value" },
+									`${runtime.compaction.mode} · ${t.compactionWater} ${runtime.compaction.highWater}/${runtime.compaction.lowWater}`),
+							) : null,
+							runtime.compaction ? h("div", { className: "sa-param" },
+								h("span", { className: "sa-param-key" }, t.compactionSamples),
+								h("span", { className: "sa-param-value" },
+									`${runtime.compaction.samples ?? 0} · ${t.compactionOverflow} ${runtime.compaction.overflows ?? 0}${runtime.compaction.overflowPending ? ` · ${t.compactionPending}` : ""}`),
+							) : null,
 						),
 					) : null,
 
@@ -848,6 +912,7 @@ window.__ModuleLoader__.load({
 .sa-limit-input{width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.16));border-radius:8px;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#202124);font:inherit;font-size:13px;}
 .sa-limit-input::placeholder{color:var(--dsw-alias-label-tertiary,#9aa0a6);}
 .sa-limit-key{font-size:11px;color:var(--dsw-alias-label-tertiary,#9aa0a6);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;}
+.sa-limit-meta{color:var(--dsw-alias-label-secondary,#5f6368);}
 .sa-section{margin:0 0 26px;padding:18px 18px 16px;border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-alias-bg-layer-1,#fff);}
 .sa-section-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:12px;}
 .sa-section-title{margin:0 0 12px;font-size:14px;font-weight:650;letter-spacing:.01em;}

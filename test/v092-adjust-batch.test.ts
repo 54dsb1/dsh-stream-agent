@@ -24,9 +24,17 @@ import { SingleStreamDriver, normalizeStreamShim } from '../src/entry/loop.ts';
 import { composeProtocolText } from '../src/kernel/protocol.ts';
 import {
   DEFAULT_COMPACTION_WATERMARKS,
+  FIXED_COMPACTION_WATERMARKS,
   compactionArmed,
+  compactionArmedRatio,
+  createCompactionFeedback,
+  feedbackCalibration,
+  feedbackEffectiveWatermarks,
+  markCompactionPerformed,
   normalizeCompactionWatermarks,
+  observeCompactionUsage,
   shouldCompact,
+  shouldCompactByFeedback,
 } from '../src/kernel/governor.ts';
 import type { DriverPorts, StreamChunkLike, StreamDriverConfig, ToolBatchInputLike, ToolBatchResultLike } from '../src/entry/loop.ts';
 
@@ -34,6 +42,7 @@ type Chunk = StreamChunkLike;
 const text = (t: string): Chunk => ({ type: 'text-delta', index: 0, text: t }) as Chunk;
 const stop = (): Chunk => ({ type: 'finish', reason: { kind: 'stop' } }) as Chunk;
 const say = (t: string): readonly Chunk[] => [text(`${t}\n`), stop()];
+const usage = (inputTokens: number): Chunk => ({ type: 'usage', usage: { inputTokens, outputTokens: 8 } }) as Chunk;
 type Script = (call: number) => Iterable<Chunk> | AsyncIterable<Chunk>;
 async function* toAsync(source: Iterable<Chunk> | AsyncIterable<Chunk>): AsyncGenerator<Chunk> {
   for await (const chunk of source as AsyncIterable<Chunk>) yield chunk;
@@ -155,23 +164,29 @@ const bigFile = (name: string): string =>
 // ---------------------------------------------------------------------------
 
 describe('调整① 压缩区间归一 normalizeCompactionWatermarks', () => {
-  it('a. 缺省 → 默认 0.75/0.25，无告警', () => {
+  it('a. 缺省 → feedback 模式安全网 0.95/0.25，无告警', () => {
     const n = normalizeCompactionWatermarks(undefined);
-    assert.deepEqual(n.options, { highWater: 0.75, lowWater: 0.25 });
+    assert.deepEqual(n.options, { mode: 'feedback', highWater: 0.95, lowWater: 0.25 });
     assert.deepEqual(n.options, DEFAULT_COMPACTION_WATERMARKS);
     assert.equal(n.warnings.length, 0);
   });
 
-  it('b. 合法自定义 → 原样通过', () => {
+  it('b. 显式水位键且未写 mode → fixed（旧配置逐字节兼容）', () => {
     const n = normalizeCompactionWatermarks({ highWater: 0.9, lowWater: 0.4 });
-    assert.deepEqual(n.options, { highWater: 0.9, lowWater: 0.4 });
+    assert.deepEqual(n.options, { mode: 'fixed', highWater: 0.9, lowWater: 0.4 });
     assert.equal(n.warnings.length, 0);
   });
 
   it('c. 非法（非数 / 越界 / low ≥ high / 非对象）→ 回默认 + 告警（不静默改语义，也不拒载）', () => {
-    for (const raw of ['x', 42, null, [1], { highWater: 1.2 }, { lowWater: 0 }, { highWater: 0.3, lowWater: 0.8 }, { highWater: Number.NaN }]) {
+    for (const raw of ['x', 42, null, [1]]) {
       const n = normalizeCompactionWatermarks(raw);
-      assert.deepEqual(n.options, DEFAULT_COMPACTION_WATERMARKS, `非法值回默认：${JSON.stringify(raw)}`);
+      assert.deepEqual(n.options, DEFAULT_COMPACTION_WATERMARKS, `非法值回 feedback 默认：${JSON.stringify(raw)}`);
+      assert.ok(n.warnings.length >= 1, `非法值必须告警：${JSON.stringify(raw)}`);
+    }
+    // 显式水位键（含非法值）→ mode 推断为 fixed，回 fixed 默认区间。
+    for (const raw of [{ highWater: 1.2 }, { lowWater: 0 }, { highWater: 0.3, lowWater: 0.8 }, { highWater: Number.NaN }]) {
+      const n = normalizeCompactionWatermarks(raw);
+      assert.deepEqual(n.options, FIXED_COMPACTION_WATERMARKS, `非法水位回 fixed 默认：${JSON.stringify(raw)}`);
       assert.ok(n.warnings.length >= 1, `非法值必须告警：${JSON.stringify(raw)}`);
     }
   });
@@ -200,6 +215,109 @@ describe('调整① shouldCompact 水位语义', () => {
   });
 });
 
+describe('0.6.0 模型反馈驱动水位（feedback）', () => {
+  const limits = {
+    maxInputTokens: 10_000, maxSteps: 0, aggressiveness: 'balanced' as const,
+    compaction: { mode: 'feedback' as const, highWater: 0.95, lowWater: 0.25 },
+  };
+
+  it('F1. 无反馈：固定高水位不触发；估算到安全网 95% 才压', () => {
+    const empty = createCompactionFeedback();
+    assert.equal(shouldCompactByFeedback(empty, 7_500, limits).compact, false, '75% 只是配置参考值，不触发');
+    assert.equal(shouldCompactByFeedback(empty, 9_400, limits).compact, false);
+    const d = shouldCompactByFeedback(empty, 9_600, limits);
+    assert.equal(d.compact, true);
+    assert.equal(d.basedOn, 'estimate');
+    assert.equal(d.highWater, 0.95);
+  });
+
+  it('F2. usage 反馈学习高水位：实测 60% → 高水位 70%；预计占用越线才压（校准参与判定）', () => {
+    const s = observeCompactionUsage(createCompactionFeedback(), {
+      promptTokens: 6_000, estimatedTokens: 5_000, maxInputTokens: 10_000, overflow: false,
+    });
+    assert.equal(s.samples, 1);
+    assert.equal(s.lastRatio, 0.6);
+    assert.equal(s.highWater, 0.7);
+    assert.equal(feedbackCalibration(s), 1.2, '校准 = 实测 6000 / 估算 5000');
+    // 预计占用 = 估算 × 1.2：5000 → 60%（< 70%）不压；6000 → 72%（≥ 70%）压。
+    assert.equal(shouldCompactByFeedback(s, 5_000, limits).compact, false);
+    assert.equal(shouldCompactByFeedback(s, 6_000, limits).compact, true);
+    // 再收一个 71% 样本 → 高水位抬到 81%（71% + 10 个点余量）。
+    const s2 = observeCompactionUsage(s, {
+      promptTokens: 7_100, estimatedTokens: 7_000, maxInputTokens: 10_000, overflow: false,
+    });
+    assert.equal(s2.highWater, 0.81);
+    assert.equal(shouldCompactByFeedback(s2, 8_100, limits).compact, true);
+  });
+
+  it('F3. 溢出（硬信号）→ overflowPending 立即压；压缩后清旗标并等低水位反馈', () => {
+    const s = observeCompactionUsage(createCompactionFeedback(), {
+      promptTokens: 9_800, estimatedTokens: 9_000, maxInputTokens: 10_000, overflow: true,
+    });
+    assert.equal(s.overflowPending, true);
+    assert.equal(s.highWater, 0.93, '高水位回退到溢出点之下（0.98 - 0.05）');
+    const d = shouldCompactByFeedback(s, 100, limits);
+    assert.equal(d.compact, true);
+    assert.equal(d.basedOn, 'overflow');
+    const after = markCompactionPerformed(s);
+    assert.equal(after.overflowPending, false);
+    assert.equal(after.awaitingPostCompaction, true);
+    // 压缩后首个 usage 尚未回来：lastRatio 是压缩前陈旧值，不得据此再压。
+    assert.equal(shouldCompactByFeedback(after, 2_000, limits).compact, false, '压缩后不因陈旧实测连续 rebase');
+    const learned = observeCompactionUsage(after, {
+      promptTokens: 3_000, estimatedTokens: 2_800, maxInputTokens: 10_000, overflow: false,
+    });
+    assert.equal(learned.awaitingPostCompaction, false);
+    assert.equal(learned.lowWater, 0.3, '低水位 = 压缩后实际占用率（模型反馈）');
+    assert.equal(feedbackEffectiveWatermarks(learned, limits.compaction).lowWater, 0.3);
+  });
+
+  it('F5. E2E 供应商报告溢出 → 下一次装配立即压缩，台账 basedOn=overflow', async () => {
+    const bigFile = (name: string): string => Array.from({ length: 200 }, (_, i) => `filler ${i + 1} of ${name} padding padding padding`).join('\n');
+    const h = makeHarness({
+      task: '溢出反馈演练：读两个大文件后供应商报告上下文溢出。',
+      files: { 'a.txt': bigFile('a'), 'b.txt': bigFile('b'), 'c.txt': bigFile('c') },
+      config: {
+        maxInputTokens: 8_000, keepRecent: 1, maxSummaryChars: 4_000,
+        surfaceCompaction: true, effectElision: false, stateDigest: false,
+        noteLog: { enabled: false }, observeBudgetTokens: 0,
+      },
+      script: (call) => {
+        if (call === 0) return say('<tf-read path="a.txt" id="r1"/>');
+        if (call === 1) return say('<tf-read path="b.txt" id="r2"/>');
+        if (call === 2) {
+          return [
+            usage(7_900),
+            { type: 'finish', reason: { kind: 'error', message: 'maximum context length exceeded', code: 'context_length_exceeded' } } as Chunk,
+          ];
+        }
+        if (call === 3) return say('<tf-read path="c.txt" id="r3"/>');
+        return say('<tf-final id="f9" summary="溢出反馈演练完成"/>');
+      },
+    });
+    try {
+      await h.driver.runTurn();
+      const faults = ledgerOf(h, 'plugin:tf-agent/fault').filter((d) => d['fault'] === 'context-overflow-feedback');
+      assert.ok(faults.length >= 1, `溢出反馈入账：${JSON.stringify(faults)}`);
+      const compactions = ledgerOf(h, 'plugin:tf-agent/cache')
+        .filter((d) => d['cause'] === 'compaction' && d['compactionCount'] !== undefined);
+      assert.ok(compactions.length >= 1, '溢出后确实发生压缩（不是只在下一任务）');
+      assert.ok(compactions.some((d) => d['basedOn'] === 'overflow'), '台账 basedOn=overflow（硬信号）');
+      assert.ok(compactions.every((d) => Number(d['lowWater']) < Number(d['highWater'])), '水位关系成立');
+    } finally { h.cleanup(); }
+  });
+
+  it('F4. 校准系数 = 实测 / 估算（0.5–2 夹逼）；迟滞比率版', () => {
+    const s = observeCompactionUsage(createCompactionFeedback(), {
+      promptTokens: 5_000, estimatedTokens: 4_000, maxInputTokens: 10_000, overflow: false,
+    });
+    assert.equal(feedbackCalibration(s), 1.25);
+    assert.equal(compactionArmedRatio(0.2, { mode: 'feedback', highWater: 0.7, lowWater: 0.25 }), true);
+    assert.equal(compactionArmedRatio(0.5, { mode: 'feedback', highWater: 0.7, lowWater: 0.25 }), false);
+    assert.equal(compactionArmedRatio(0.7, { mode: 'feedback', highWater: 0.7, lowWater: 0.25 }), true);
+  });
+});
+
 describe('调整② compactionArmed 迟滞（两个重新武装口）', () => {
   const wm = { highWater: 0.75, lowWater: 0.25 };
   it('a. ≤ 低水位（达成目标）→ 武装', () => {
@@ -219,7 +337,7 @@ describe('调整② compactionArmed 迟滞（两个重新武装口）', () => {
 });
 
 describe('调整①/② E2E：默认水位压缩入账 + 单次无进展不停摆', () => {
-  it('a. 默认 compaction → 台账带 highWater 0.75 / lowWater 0.25，且至少一次真实缩小', async () => {
+  it('a. 默认 compaction（feedback）→ 台账带 mode/basedOn/学习水位，且至少一次真实缩小', async () => {
     const h = makeHarness({
       task: '默认水位压缩演练：连续读三个大文件后收尾。',
       files: { 'f-a.txt': bigFile('a'), 'f-b.txt': bigFile('b'), 'f-c.txt': bigFile('c') },
@@ -238,7 +356,12 @@ describe('调整①/② E2E：默认水位压缩入账 + 单次无进展不停�
       await h.driver.runTurn();
       const compactions = ledgerOf(h, 'plugin:tf-agent/cache').filter((d) => d['cause'] === 'compaction' && d['compactionCount'] !== undefined);
       assert.ok(compactions.length >= 1, '前置：确实发生压缩');
-      assert.ok(compactions.every((d) => d['highWater'] === 0.75 && d['lowWater'] === 0.25), '台账如实带默认区间 0.75/0.25');
+      assert.ok(compactions.every((d) => d['mode'] === 'feedback'), '台账如实带 mode=feedback');
+      assert.ok(compactions.every((d) => typeof d['basedOn'] === 'string'), '台账如实带判定依据（overflow/feedback/estimate）');
+      assert.ok(
+        compactions.every((d) => Number(d['lowWater']) > 0 && Number(d['lowWater']) < Number(d['highWater'])),
+        '台账水位满足 0 < low < high（学习值或安全网）',
+      );
       assert.ok(
         compactions.some((d) => Number(d['estimatedAfter']) < Number(d['estimatedBefore'])),
         '至少一次压缩后估算真实下降（压缩后缓存命中不降的汇报证据）',
@@ -291,6 +414,8 @@ describe('调整③ 无进展护栏两条台账路径', () => {
       files: { 'a.txt': bigFile('a'), 'b.txt': bigFile('b') },
       config: {
         maxInputTokens: 7_000, keepRecent: 50, maxSummaryChars: 4_000,
+        // 本用例考 fixed 口径的护栏；feedback 水位会让触发点随反馈漂移，显式钉死。
+        compaction: { mode: 'fixed', highWater: 0.75, lowWater: 0.25 },
         surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0,
       },
       script: (call) => {
@@ -314,6 +439,7 @@ describe('调整③ 无进展护栏两条台账路径', () => {
       files: { 'a.txt': bigFile('a'), 'b.txt': bigFile('b'), 'c.txt': bigFile('c') },
       config: {
         maxInputTokens: 7_000, keepRecent: 1, maxSummaryChars: 16_000,
+        compaction: { mode: 'fixed', highWater: 0.75, lowWater: 0.25 },
         surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0,
       },
       script: (call) => {
@@ -461,6 +587,7 @@ describe('调整⑥ expect_sha ≥2KB 门控', () => {
     const h = makeHarness({
       task: '小文件门控演练。',
       files: { 'small.txt': body },
+      config: { contentIdentity: { enabled: true } },
       script: (call) => (call === 0
         ? say(`<tf-read path="small.txt" id="r1" expect_sha="${sha16(body)}"/>`)
         : say('<tf-final id="f9" summary="done"/>')),
@@ -481,6 +608,7 @@ describe('调整⑥ expect_sha ≥2KB 门控', () => {
     const h = makeHarness({
       task: '门控边界演练。',
       files: { 'edge.txt': body },
+      config: { contentIdentity: { enabled: true } },
       script: (call) => (call === 0
         ? say(`<tf-read path="edge.txt" id="r1" expect_sha="${sha16(body)}"/>`)
         : say('<tf-final id="f9" summary="done"/>')),

@@ -285,6 +285,11 @@ function splitArgs(raw: string): string[] {
 
 /** 求值一条谓词。文件事实缺失一律判 false（fail-closed），不猜测。 */
 export function evaluatePredicate(predicate: AcceptancePredicate, facts: DeliveryFacts): PredicateResult {
+  // 0.6.0 审查 P2：run 类谓词没有 path 字段，必须先分流——否则 predicate.path 为
+  // undefined 时 facts.stat 抛 TypeError（驱动器侧虽已过滤，内核入口仍应自守）。
+  if (predicate.kind === 'run' || predicate.kind === 'run-output') {
+    return { ok: false, detail: `${describePredicate(predicate)}：运行谓词由驱动器代跑，不能按文件事实求值` };
+  }
   const stat = facts.stat(predicate.path);
   const label = describePredicate(predicate);
   if (stat === null || !stat.exists) {

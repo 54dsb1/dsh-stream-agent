@@ -205,6 +205,8 @@ const ledgerOf = (h: Harness, type: string): Array<Record<string, unknown>> =>
 const allPrompts = (h: Harness): string => h.prompts.join('\n');
 const COMPACT: Partial<StreamDriverConfig> = {
   maxInputTokens: 7_200,
+  // 0.6.0：内容寻址默认关（成本审计），本文件考状态块，显式开启。
+  contentIdentity: { enabled: true },
   // 0.5.4 调整批次：显式沿用旧水位（0.7/0.56）——既有断言以旧触发阈值为前提。
   compaction: { highWater: 0.7, lowWater: 0.56 },
   compactAggressiveness: 'balanced',
@@ -599,7 +601,7 @@ describe('S3-10 expect_sha 回执带真实 tf-peek 句柄', () => {
     const h = makeHarness({
       task: '回执句柄演练。',
       files: { 'a.txt': body },
-      config: {},
+      config: { contentIdentity: { enabled: true } },
       script: (call) => (call === 0
         ? say(`<tf-read path="a.txt" id="r1" expect_sha="${sha16(body)}"/>`)
         : say('<tf-final id="f9" summary="done"/>')),

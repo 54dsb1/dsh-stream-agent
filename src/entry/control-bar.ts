@@ -17,7 +17,7 @@ import type { ChannelId, TierId } from '../kernel/modes.ts';
 import { VERSION } from '../version.ts';
 import { asPluginEffect } from './cordis-compat.ts';
 import type { HostCtxLike } from './adapter-kit.ts';
-import { resolveControlState, writePersistedControl } from './control-state.ts';
+import { readPersistedControl, resolveControlState, writePersistedControl } from './control-state.ts';
 import { isTakeoverActive, takeover, onTakeover } from './takeover-registry.ts';
 
 export interface ControlBarConfig {
@@ -74,13 +74,16 @@ export default function apply(ctx: HostCtxLike, config: ControlBarConfig = {}): 
     warn(`control-bar 收到旧模式值 mode="${config.mode}"，已按别名映射为 channel=${resolved.channel}/tier=${resolved.tier}（0.5.x 保留别名，0.6.0 移除）`);
   }
   // 0.6.0：状态里必须带上三维开关（落盘会整体写回；漏带 = 关掉的开关被写回默认 true）。
+  // 上限只取**落盘用户层**：resolved.limits 含 env/config 合并值，写回会把它物化进文件。
+  const fileLimits = readPersistedControl(config.stateDir).limits ?? {};
   let state: ControlState = createControlState({
     channel: resolved.channel,
     tier: resolved.tier,
     lang: resolved.lang,
-    ...(resolved.limits === undefined ? {} : { limits: resolved.limits }),
+    ...(Object.keys(fileLimits).length === 0 ? {} : { limits: fileLimits }),
     contextFold: resolved.contextFold,
     finalCheck: resolved.finalCheck,
+    contextRaw: resolved.contextRaw,
   });
   const file = resolved.file;
 

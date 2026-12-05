@@ -13,13 +13,34 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `0.5.2`（协议规范 v1.5.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
+| 当前版本 | `0.6.0`（协议规范 v1.6.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（类型锚点 / 运行时实测 rc.3） |
 | 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |
-| 测试 | 637 用例 / 636 通过 / 0 失败 / 1 预置跳过（零 API） |
-| 构建 | `dist/` 49 个文件（提交入库，patch 直接引用 `../dist/`） |
+| 测试 | 1,026 用例 / 1,025 通过 / 0 失败 / 1 预置跳过（零 API） |
+| 构建 | `dist/` 50 个文件（提交入库，patch 直接引用 `../dist/`） |
 | 许可 | Apache-2.0（第三方归属见 [NOTICE](./NOTICE)） |
+
+## 0.6.0 的三个变化
+
+1. **压缩水位不再固定，改由模型侧反馈决定。** 静态 `highWater` 不再触发压缩
+   （"高水位不压缩"）：插件从每次响应的 `usage`（实际 prompt token）学习高水位，
+   从"压缩后首个请求的实际占用率"学习低水位；供应商明确报告上下文溢出时立即压缩，
+   并把高水位回退到溢出点之下。没有 `usage` 反馈时只有 95% 安全网才压。
+   **前提：必须设置 `maxInputTokens > 0`**——它是占用率的分母；未设置（默认）时插件不做
+   预算压缩，水位与反馈只用于观测。显式写 `highWater`/`lowWater` 且不写 `mode` 时自动落回
+   旧的 `fixed` 语义，旧配置零迁移。
+2. **内置哈希预测默认关闭。** `contentIdentity`（`expect_sha` / `tf-verify` / 压缩边界
+   内容状态块）的经常性支出大于常见使用方式下的收益——完整审计见
+   [docs/cost-benefit-hash-prediction.md](./docs/cost-benefit-hash-prediction.md)。
+   需要"长会话反复确认同一批文件未变"时再显式 `contentIdentity: { enabled: true }`。
+   span 账本去重（无额外注入的哈希去重）不受影响，仍默认开。
+3. **控制面板把默认值显式化。** 30 个 limits 键在桌面控制页与
+   `dsh-stream-agent limits` 中逐键显示「用户值 · 默认值 · 生效值」；输入框 placeholder
+   就是默认值。控制页运行状态新增压缩水位（模式 / 高 / 低 / 反馈样本 / 溢出 / 待压缩）。
+
+功能全表与"哪些功能在理论与常见用法下是 token/工具调用负增益"的审计见
+[docs/features-and-cost-audit-0.6.0.md](./docs/features-and-cost-audit-0.6.0.md)。
 
 ---
 
@@ -29,11 +50,25 @@
 会被前置校验拒绝，绕过则以 `E_DOUBLE_LOOP` 具名失败——不静默共存）：
 
 ```bash
-cp -r profiles/stream ~/.dsh/profiles/stream                  # 1) 复制模板（本地开发用 link:）
-node scripts/install-check.mjs --profile ~/.dsh/profiles/stream --dry-run   # 2) 只读前置校验
-dsh --profile stream                                          # 3) 启动自证：stderr 出现 TAKEOVER-ACTIVE … profile=stream
-dsh plugin remove @hugesb/dsh-stream-agent --profile stream   # 卸载：bundle 整层消失，宿主 loop 原子恢复
+# 1) 复制模板到宿主 profiles 目录
+cp -r profiles/stream ~/.dsh/profiles/stream
+# 2) 模板默认的 link: 依赖只指向“复制前的位置”——复制后改成绝对 file: 并安装
+cd ~/.dsh/profiles/stream
+npm pkg set "dependencies.@hugesb/dsh-stream-agent=file:<本仓库绝对路径>"
+npm pkg set "dependencies.@hugesb/dsh-stream-agent-preset-stream=file:<本仓库绝对路径>/preset/stream"
+npm install
+# 3) 回到本仓库做只读前置校验
+cd <本仓库绝对路径>
+node scripts/install-check.mjs --profile ~/.dsh/profiles/stream --dry-run
+# 4) 启动自证：stderr 出现 TAKEOVER-ACTIVE … profile=stream
+dsh --profile stream
+# 5) 卸载：bundle 整层消失，宿主 loop 原子恢复
+dsh plugin remove @hugesb/dsh-stream-agent --profile stream
 ```
+
+> npm 正式安装：`dsh plugin add @hugesb/dsh-stream-agent --profile stream`（目标 profile 需已存在）。
+> `@hugesb/dsh-stream-agent-preset-stream` 目前仍是仓库内私有子包、未单独发布——`stream`
+> 模板的 preset bundle 请按上面的 `file:` 方式从本包目录引入；headless 形态不引 preset。
 
 headless 入口用 `profiles/stream-headless` 模板（不引 preset bundle）。装卸回归演练（可选）：
 `node scripts/install-cycle.mjs --dsh dsh --profile stream --rounds 10`。
@@ -52,7 +87,7 @@ dsh-stream-agent bar                      # 想先调上限再跑任务：按 u 
 
 ```bash
 node eval/tools/four-arm-real.mjs --plan                    # 只打印将执行的命令，零请求
-DEEPSEEK_API_KEY=... node eval/tools/four-arm-real.mjs --stamp 2026-11-24
+DEEPSEEK_API_KEY=... node eval/tools/four-arm-real.mjs --stamp 2026-12-05
 ```
 
 ---
@@ -65,7 +100,7 @@ DEEPSEEK_API_KEY=... node eval/tools/four-arm-real.mjs --stamp 2026-11-24
 | --- | --- | --- |
 | 模型侧入口 | `tf-*` 命令（逐条 XML 标签） | 单一 `run_code` 程序（或受限的 `tf-code`） |
 | 谁执行 | 插件驱动器：解析 → 派发 → 映射宿主工具 | `preset` 来源：宿主 PTC 全权；`bridge` 来源：插件窄桥 |
-| 协议注入 | 8 段基础协议（full 实测 3,673 字符） | `preset` 0 字符（完全让位）；`bridge` 222 + 117 字符 |
+| 协议注入 | 8 段基础协议（full 实测 4,632 字符） | `preset` 0 字符（完全让位）；`bridge` 222 + 117 字符 |
 | 验收闸 | 有（`tf-plan` + `accepts` 回执 + 过早 final 拦截） | 无（流正常终止且无事由即完成） |
 | 适用 | 日常读写改查、需要"可验收"的任务 | 多步数据加工、批处理、写程序算 |
 
@@ -76,11 +111,19 @@ A**（不静默降级）。`bridge` 来源支持 `sandbox_permissions` **单次�
 经宿主审批，只覆盖本次执行）。
 
 **上下文治理**（两条通道共用）：观测句柄化（大结果只回句柄 + 摘要，`tf-peek` 按需取回）、
-span 账本去重、行锚索引、确定性压缩、效果折叠、计划性换基、前缀逐字节断言。0.5.2 起触顶压缩
-**只丢弃回到低水位所需的最少旧块**，不再一次丢光全部可压缩历史，降低冷请求频率与重复
-cacheWrite；前缀不单调在发送前**接受为缓存重置点**继续对话：同一份请求照常发送（0 额外请求 /
-0 注入文本），基线随本请求推进，后续请求恢复单调、缓存恢复命中；仅显式
-`prefixPolicy: 'fail'` 保留拒发 + 同轮自动续跑 ≤2 次。
+span 账本去重、行锚索引、确定性压缩、效果折叠、计划性换基、前缀逐字节断言。
+
+**压缩水位（0.6.0）**：
+
+| 模式 | 触发 | 高水位 | 低水位 |
+| --- | --- | --- | --- |
+| `feedback`（默认） | 模型侧反馈：`usage` 实际占用 ≥ 学习高水位，或供应商报告上下文溢出 | 实测占用率 + 10 个百分点（上限 95%）；溢出后回退到溢出点之下 | 压缩后首个请求的实际占用率（反馈学习） |
+| `fixed`（显式水位键） | 输入估算 ≥ `highWater × maxInputTokens` | 用户配置 | 用户配置 |
+
+无 `usage` 反馈时（如 `streamUsage=0`）feedback 模式只在估算到 95% 安全网时压缩，避免硬溢出。
+以上所有水位判定都要求 `maxInputTokens > 0`（占用率分母）；未设置时不做预算压缩。
+压缩仍走"只丢到低水位所需的最少旧块 + 摘要 + 原文句柄化 + planned-rebase"；压缩投影不变小
+（摘要/换基开销 ≥ 被丢块）时跳过并记 `compaction-no-progress`，不做无收益 rebase。
 
 **wire 传输面**（对齐 thinkflow 的请求装配语义，数值默认即 thinkflow 出厂预设，随时可改）：
 
@@ -89,7 +132,7 @@ cacheWrite；前缀不单调在发送前**接受为缓存重置点**继续对话
 | 输出预算 | `maxTokens` | `0` | `>0` 时请求携带 `max_tokens`；`0` = 委托给 provider，不发字段 |
 | 思考预算 | `thinkingBudget` | `0` | `>0` 时请求携带 `thinking.budget_tokens`（≥1024 才生效） |
 | 思考形态 | `thinkingMode`（装配） | `disabled` | `enabled` 或 provider 特定 type → 请求携带 `thinking`；`enabled` 且未显式给 effort 时取 `high` |
-| 流式用量 | `streamUsage` | `0` | `1` → 请求携带 `stream_options: {include_usage: true}` |
+| 流式用量 | `streamUsage` | `0` | `1` → 请求携带 `stream_options: {include_usage: true}`；也是 feedback 水位的数据源 |
 | 建连重试 | `maxRetries` / `retryBackoffMs` | `2` / `1000` | 连接建立失败按预算重试（只覆盖建连，流中途错误不重试——半截流重发会重复计费） |
 
 原生工具声明在面内 → 请求携带 `tools` + `tool_choice: 'auto'`；未声明 → 两者都不发。
@@ -109,7 +152,7 @@ cacheWrite；前缀不单调在发送前**接受为缓存重置点**继续对话
 **安全**：默认密钥保护拒读 `.env` / `*.pem` / `*.key` 等 15 类敏感文件（结构化失败 `[secret]`），
 模型可见输出在登记前脱敏（密钥类赋值 → `[REDACTED]`）；变更类命令写前落意图（fsync），
 强杀三时点语义明确，resume 发现"有意图无回执" → 回合 `blocked`，人工 `intents --ack` 闭合。
-**行为变更（0.5.4）**：`tf-code` 的 shell 绑定（`tools.pwsh` / `tools.bash` 等）默认 **fail-closed**
+**行为变更（0.5.4 起）**：`tf-code` 的 shell 绑定（`tools.pwsh` / `tools.bash` 等）默认 **fail-closed**
 （命令串无法按文件路径预检密钥，等于密钥闸旁路；结构化失败 `code-loop-shell-disabled`）——
 需要在装配 config 显式设置 `codeLoop.allowShell: true` 才放行（放行后命令串仍按词元过密钥路径检测
 且拒绝 `-EncodedCommand`）；写族绑定同样默认禁入，需 `codeLoop.allowWrite: true`。
@@ -133,10 +176,25 @@ cacheWrite；前缀不单调在发送前**接受为缓存重置点**继续对话
 只读/新信息进展与实际文件修改分开计数；只有至少一次成功的 `tf-write` / `tf-edit` /
 `tf-append` / `tf-revert` 或写入族 `tf-call` 才能满足交付门槛，只读 final 与只读 prose 都不会被当作完成。
 
+### 实验开关（默认关，按需开启）
+
+| 开关 | 作用 | 0.6.0 默认 |
+| --- | --- | --- |
+| `contentIdentity` | `expect_sha` / `tf-verify` / 压缩边界内容状态块（哈希预测） | **关**（成本审计不划算，见专项文档） |
+| `speculativePrefetch` | 批次读后按 import 目标投机预取 | 关 |
+| `resultLifecycle` | 老结果块降冷为清除占位行 | 关 |
+| `toolIndexing` | 大工具面只展开已用 schema | 关 |
+| `branchPrewrite` | `tf-on` 分支预写（形态 B） | 关 |
+| `codeLoop` | `tf-code` 程序内受限循环调用 | 关 |
+| `propheticFinal` | 验收谓词 `run(...)` 代跑 | 关 |
+| `verifyScript` | 交付前跑工作区验收脚本 | 关 |
+| `mergeBatchFeedback` | 同批同族成功块合并 | 关 |
+| `noteLog` | 顺带笔记 / durable 笔记块 | `auto`（首次压缩后才开） |
+
 ### 用户上限（30 个键）
 
 ```bash
-dsh-stream-agent limits                                   # 列出 30 个键与当前值
+dsh-stream-agent limits                                   # 列出 30 个键 + 默认值 + 生效值
 dsh-stream-agent limits --set maxTokens=8192,maxRetries=3
 dsh-stream-agent limits --replace codeMaxWallMs=120000    # 整组替换
 dsh-stream-agent limits --reset
@@ -188,14 +246,14 @@ STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...   # 一次性试跑�
 | `tf-diff` | 某次回执的快照 diff（`change` = 回执 id） | 结果完整注入 |
 | `tf-revert` | 守卫式回滚（`change` + `expected` 双重校验） | 恢复 before 内容；undo 回执登记；冲突结构化失败 |
 | `tf-batch` | 声明式批量执行（body = JSON `{"ops":[...],"head":N}`；N 个只读操作合成 1 次调用） | 逐操作投影（select/head/lines/count）合成一个观测块；超阈值落盘给指针 |
-| `tf-verify` | 内容寻址校验：`path` 当前内容 sha256 前 16 位与 `sha` 比对 | 只回一行匹配/失配结果，不回正文（一致即免重读） |
+| `tf-verify` | 内容寻址校验：`path` 当前内容 sha256 前 16 位与 `sha` 比对（需 `contentIdentity.enabled: true`） | 只回一行匹配/失配结果，不回正文（一致即免重读） |
 
 公共属性：`id`（缺省自动编号）、`depends_on`（成环具名失败）、`accepts`（验收关联）。
 两条协议纪律：**不要读自己刚写过的文件**、**不要用 `tf-bash` 做搜索**。
 `tf-write` / `tf-edit` / `tf-append` 成功后自动登记可回滚的变更回执（快照持久化在模型输入之外）。
 
-**协议注入成本**（源文本实测字符数，非 token 折算）：`protocolLevel: 'full'`（默认）4,108 →
-`lean` 3,163 → `minimal` 2,283 → `minimal` + 关计划段 1,998。三个可选增强段（v11/v12/v14/v15）
+**协议注入成本**（源文本实测字符数，非 token 折算）：`protocolLevel: 'full'`（默认）4,632 →
+`lean` 3,508 → `minimal` 1,748 → `minimal` + 关计划段 1,463。三个可选增强段（v11/v12/v14/v15）
 默认不进装配。预览与统计：
 
 ```bash
@@ -215,7 +273,9 @@ dsh-stream-agent protocol --level minimal --no-plan    # 预览瘦身
   `lang` / `limits` / `intents` / `protocol` / `status --json` / `help`。
   例：`dsh-stream-agent channel code && dsh-stream-agent status --json`。
 - **桌面控制页**：左侧栏「控制栏」——接管状态、通道与来源、生效参数、通道/档位卡、
-  30 键编辑区（留空 = 未设，含传输组）、开关区块（PTC兼容模式验收闸置灰）、宿主 preset 名册只读展示、中英切换。
+  **30 键编辑区（逐键显示默认值与生效值，placeholder = 默认值，含传输组）**、
+  开关区块（PTC兼容模式验收闸置灰）、**压缩水位（模式 / 高 / 低 / 反馈样本 / 溢出 / 待压缩）**、
+  宿主 preset 名册只读展示、中英切换。
   写路径经 runtime 回 loop，多窗口并发 409 冲突提示刷新，装配锁定的控件置灰，未接管时只读降级。
 
 **装配里显式写的配置永远压过面板选择。**
@@ -225,10 +285,10 @@ dsh-stream-agent protocol --level minimal --no-plan    # 预览瘦身
 ## 质量门禁
 
 ```bash
-npm test          # 637 用例 / 636 通过 / 1 预置跳过（零 API；node --test 原生 TS 类型擦除）
-npm run build     # dist/ 49 个文件 + 全量 smoke import
+npm test          # 零 API；node --test 原生 TS 类型擦除
+npm run build     # dist/ 50 个文件 + 全量 smoke import
 npm run check     # 装配与文档一致性 7 项（entry 集 / inject / 装载顺序 / README 命令表 /
-                  #   命令表 ≤17 上限 / preset ↔ 矩阵一致 / NOTICE 两栏制）
+                  #   命令表 ≤19 上限 / preset ↔ 矩阵一致 / NOTICE 两栏制）
 npm run gate -- --offline   # 发布门禁离线三项（G1–G3）；真机项如实标待复测
 npm run release:dry         # 发布演练
 ```
@@ -236,9 +296,16 @@ npm run release:dry         # 发布演练
 构建是**纯类型擦除**（不做类型检查）——未声明变量只会在运行时炸；改完 `src/` 必须重跑
 `npm run build`（`dist/` 入库且被 patch 直接引用，CI 校验 src ↔ dist 同步）。
 
+**发布流程**：`node scripts/release.mjs` 是唯一发布器——构建 → 测试 → 版本（同步
+`src/version.ts`）→ commit/tag/push → `npm publish --access public`（prerelease 自动用
+`alpha` dist-tag）。推 `v*` 标签会触发 `.github/workflows/release.yml` 做同一套离线校验并
+创建 GitHub Release（不重复 npm publish，避免双发）。演练：`npm run release:dry`。
+真机项 G5/G6 仍须按 `eval/GATE-<version>.md` 人工回填，未回填前按项目纪律不得发布。
+
 ```
 src/kernel/   零依赖、无 IO：parser / render / obs / gate / state / limits / control-bar /
-              protocol / compaction / assembly / changes / change-store / security / delivery ...
+              protocol / compaction / assembly / changes / change-store / security / delivery /
+              governor / content-identity ...
 src/entry/    Cordis 薄壳：loop（驱动器）/ ptc-bridge / intent-log / json-persistence /
               control-state / control-session / control-bar-cli / obs-broker / context-render /
               tool-surface / ra0-probe ...
@@ -257,7 +324,8 @@ profiles/ preset/ patches/ eval/ docs/ scripts/ test/
 | 证据面 | 四臂 benchmark / R3 双臂 / 真机五场景数据未在本 README 回填；本文不写任何"省 X%"结论 |
 | 执行面 | B 模式 `preset` 来源下插件完全不执行代码；B 模式无验收闸；单次提权说明只在可选 v14 段（默认不注入）；沙箱只覆盖文件效果、Windows 档 `partial` |
 | 传输面 | max_tokens / stream_options / thinking 等字段经宿主 `llm.stream` 透传——宿主识别即落到 HTTP body，不识别则忽略；插件控制的是请求装配与取值，不直连 HTTP |
-| 语义面 | `tf-plan` 验收项只存内存（resume 后要重新声明）；协议档位构造期冻结（改了要新会话）；不提供 `tf-python` 与 diff 统计（用 `tf-bash python3` / `git diff --stat`） |
+| 水位面 | feedback 模式依赖模型侧 `usage`；适配器不上报且 `streamUsage=0` 时只有 95% 安全网，等价于"非常晚才压"。要完整反馈请设 `streamUsage=1` 或确认 provider 默认上报 usage；另需 `maxInputTokens > 0`（未设 = 不做预算压缩） |
+| 语义面 | `tf-plan` 验收项只存内存（resume 要重新声明）；协议档位构造期冻结（改了要新会话）；不提供 `tf-python` 与 diff 统计（用 `tf-bash python3` / `git diff --stat`） |
 | 文案面 | 两处协议稳定前缀文本与实际行为不一致（自读回执 vs 全文回灌；`tf-final` 必需 vs 同轮交付）——改动会推翻前缀断言与金样，属协议版本升级，暂列不改 |
 | 显示面 | 实时帧只送思考过程，正文在该步落盘后一次性出现 |
 
@@ -271,12 +339,14 @@ profiles/ preset/ patches/ eval/ docs/ scripts/ test/
 | --- | --- |
 | [PROTOCOL-v1.md](PROTOCOL-v1.md) | 协议规范（命令 / 属性 / 增强段，含 `sandbox_permissions`） |
 | [docs/protocol.md](docs/protocol.md) | 协议语法与闭环语义 |
-| [docs/limits.md](docs/limits.md) | 30 键全表、三级来源、结构性收敛、开关 |
+| [docs/limits.md](docs/limits.md) | 30 键全表、三级来源、压缩水位、结构性收敛、开关 |
+| [docs/features-and-cost-audit-0.6.0.md](docs/features-and-cost-audit-0.6.0.md) | **功能全表 + token/工具调用负增益审计（0.6.0）** |
+| [docs/cost-benefit-hash-prediction.md](docs/cost-benefit-hash-prediction.md) | **内置哈希预测成本审计（为什么默认关）** |
 | [docs/channel-matrix.md](docs/channel-matrix.md) | 通道 × 档位能力矩阵 |
 | [docs/porting-matrix.md](docs/porting-matrix.md) | thinkflow 47 模块处置 + PTC 契约对齐 |
 | [docs/architecture.md](docs/architecture.md) | 分层与装配（kernel 零 IO / sidecar 顺序） |
 | [docs/limitations.md](docs/limitations.md) | 已知限制长清单 |
-| [docs/adr-001-segment-boundary.md](docs/adr-001-segment-boundary.md) / [adr-002-change-commands.md](docs/adr-002-change-commands.md) | 段边界 / 变更命令 ADR |
+| [docs/adr-001-segment-boundary.md](docs/adr-001-segment-boundary.md) / [adr-002-change-commands.md](docs/adr-002-change-commands.md) / [adr-003-tf-verify-command.md](docs/adr-003-tf-verify-command.md) | 段边界 / 变更命令 / tf-verify ADR |
 | [eval/METRICS.md](eval/METRICS.md) · [eval/RESULTS.md](eval/RESULTS.md) | 计量口径与实测数字 |
 | [profiles/stream/README.md](profiles/stream/README.md) | 专用 profile 安装 / 卸载 / 回退 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 提交纪律 |
@@ -298,12 +368,12 @@ Apache-2.0。第三方归属与派生声明见 [NOTICE](./NOTICE)（thinkflow �
 | --- | --- |
 | 请求装配 | 全权装配模型看到的每个请求：8 段协议注入、`tf-*` 工具面声明、块序与系统提示、逐字节前缀断言 |
 | 命令执行 | 解析流内 XML 命令 → 独立命令并行派发 → 映射宿主工具执行 → 结果句柄化（大结果只回句柄 + 摘要） |
-| 上下文治理 | span 账本去重、行锚索引、确定性压缩、效果折叠、`tf-peek` 按需取回、计划性换基；前缀不单调在发送前接受为缓存重置点继续对话 |
+| 上下文治理 | span 账本去重、行锚索引、确定性压缩（feedback/fixed 水位）、效果折叠、`tf-peek` 按需取回、计划性换基；前缀不单调在发送前接受为缓存重置点继续对话 |
 | 验收 | `tf-plan` 声明 + `accepts` 回执 + 过早 `tf-final` 拦截；未达标不收场 |
 | wire 传输字段 | 每请求从生效 limits 组装 `max_tokens` / `thinking` / `stream_options` / `tool_choice` / 建连重试 |
 | 推理回传 | `reasoningStrategy` 决定 assistant source 是否携带 replayState（`drop-stale` 剥离） |
 | 交付与台账 | 兜底交付（收场写事实消息，不伪造结论）、意图台账、变更回执与守卫式回滚（`tf-changes` / `tf-diff` / `tf-revert`） |
-| 计量 | 七列尺子（请求/段级，外部可复算） |
+| 计量 | 七列尺子（请求/段级，外部可复算）+ 模型反馈水位（usage/溢出） |
 
 **PTC兼容模式（B，`code`）· preset 来源**——模型侧入口是宿主 PTC 的单一 `run_code`，
 插件**让位执行、保留装配**：协议段 0 字符，代码执行与沙箱完全归宿主 PTC，无验收闸；
@@ -316,9 +386,9 @@ Apache-2.0。第三方归属与派生声明见 [NOTICE](./NOTICE)（thinkflow �
 单次提权（与 `justification` 成对，经宿主审批）。其余参与面同 A。
 
 **控制面（两通道共用，不参与对话内容）**：控制栏 / CLI / 桌面控制页只读写控制状态——
-执行通道、上下文档位（仅参考值）、语言、30 键上限（含 wire 传输组）、三个行为开关——
-经 `control.json` 落盘，装配 config / 环境变量 / 文件三层合并，插件不往对话里注入任何
-控制面文本。
+执行通道、上下文档位（仅参考值）、语言、30 键上限（含 wire 传输组）、三个行为开关、
+压缩水位（只读展示）——经 `control.json` 落盘，装配 config / 环境变量 / 文件三层合并，
+插件不往对话里注入任何控制面文本。
 
 ## 致谢
 
@@ -329,7 +399,7 @@ thinkflow（Python → TypeScript 语义重写，逐模块清单见 [docs/portin
 thinkflow 的出厂预设是本插件**默认数值面与 wire 传输面的直接来源**：`keepRecent=30`、
 `maxSummaryChars=16000`、`maxReadChars=200000`、`maxReentries=8`，以及 `max_tokens` /
 `thinking.budget_tokens` / `stream_options.include_usage` / 建连重试的请求组装语义——
-插件开箱即呈现 thinkflow 的行为面，用户可随时逐项覆盖。双通道化、控制面与上下文治理
-增强为本插件自有工作，与上游无关。
+插件开箱即呈现 thinkflow 的行为面，用户可随时逐项覆盖。双通道化、控制面、模型反馈水位
+与上下文治理增强为本插件自有工作，与上游无关。
 
 感谢沐雪清泽与 thinkflow 社区。完整归属与派生声明见 [NOTICE](./NOTICE)。

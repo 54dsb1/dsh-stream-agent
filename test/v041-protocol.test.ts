@@ -309,8 +309,8 @@ test('E2. protocolCommand：stats 与 --json；--stats-only 不含组装全文',
   assert.equal(zh.code, 0);
   // 0.5.0：minimal 基座 1748（含 peek 段）+ call 段 535（含连接符）
   assert.ok(zh.lines.some((l) => l.includes('合计 2283 字符')), 'minimal 基座 1748 + call 段 535（含连接符）');
-  // 0.5.4-P8 批次二（H2-⑤）/ 0.5.4 调整批次：full 缺省装配基准 4632 + call 段 = 5167，minimal 预览省 2884 / 55.8%。
-  assert.ok(zh.lines.some((l) => l.includes('省 2884 / 55.8%')), '对 full 缺省装配基准（5167，含 call 段）的节省实测');
+  // 0.6.0：contentIdentity 默认关，协议不再含 expect_sha 句——full 基准 5093，minimal 省 2810 / 55.2%。
+  assert.ok(zh.lines.some((l) => l.includes('省 2810 / 55.2%')), '对 full 缺省装配基准（5093，含 call 段）的节省实测');
   assert.ok(!zh.lines.some((l) => l.includes('—— 组装全文 ——')), 'stats-only 不出全文');
 
   const noPlan = protocolCommand(['--level', 'minimal', '--no-plan', '--stats-only'], 'zh');
@@ -326,7 +326,7 @@ test('E2. protocolCommand：stats 与 --json；--stats-only 不含组装全文',
   // 0.5.4-P8 批次二（H2-⑨）：新增 notes 段（默认不进档位），13 → 14。
   assert.equal(payload.sections.length, 14);
   // 0.5.4-P8 批次二（H2-⑤）/ 0.5.4 调整批次：lean flow 段纯追加要点（3163 → 3376 → 3508）。
-  assert.equal(payload.totalChars, 3508 + 535, 'lean 基座 + call 段（含连接符）');
+  assert.equal(payload.totalChars, 3457 + 535, 'lean 基座（0.6.0 去 expect_sha 句后 3457）+ call 段（含连接符）');
 });
 
 test('E3. protocolCommand：错误档位/错误段开关 → code=2', () => {

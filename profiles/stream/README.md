@@ -21,17 +21,23 @@ profile cordis.patch.yml       ← 只承载覆盖声明（registry default → 
 ## 安装（web 入口变体）
 
 ```bash
-# 1. 复制模板到宿主 profiles 目录（版本精确锁定；不用 ^/~ 浮动范围）
+# 1. 复制模板到宿主 profiles 目录
 cp -r profiles/stream "$HOME/.dsh/profiles/stream"
-# 2. 本地开发用 link:（模板默认）；npm 安装改为精确版本号：
-#    "@hugesb/dsh-stream-agent": "0.3.0"
-#    "@hugesb/dsh-stream-agent-preset-stream": "0.3.0"（npm 源未发布该子包前用 link:/复制目录）
-# 3. 前置校验（S2）：目标 profile 必须在允许列表（stream / stream-headless）
+# 2. 模板默认 link: 依赖只指向复制前的位置——复制后改成绝对 file: 并安装
+cd "$HOME/.dsh/profiles/stream"
+npm pkg set "dependencies.@hugesb/dsh-stream-agent=file:<本仓库绝对路径>"
+npm pkg set "dependencies.@hugesb/dsh-stream-agent-preset-stream=file:<本仓库绝对路径>/preset/stream"
+npm install
+# 3. 回到本仓库做前置校验（S2）：目标 profile 必须在允许列表（stream / stream-headless）
+cd <本仓库绝对路径>
 node scripts/install-check.mjs --profile "$HOME/.dsh/profiles/stream" --dry-run
-# 4. 在 profile 内安装依赖后启动自证：
+# 4. 启动自证：
 dsh --profile stream --version
 dsh --profile stream        # 装载横幅应含 TAKEOVER-ACTIVE … code=off … profile=stream
 ```
+
+> npm 正式安装：`dsh plugin add @hugesb/dsh-stream-agent --profile stream`（目标 profile 需已存在）。
+> `@hugesb/dsh-stream-agent-preset-stream` 目前未单独发布，仍用上面的 `file:` 方式引入。
 
 选择：启动时 `dsh --profile stream`（web 入口）或 `dsh --profile stream-headless`。
 **不要**把本插件 `plugin add` 进 web / desktop——`install-check` 会拒绝，宿主侧也会以

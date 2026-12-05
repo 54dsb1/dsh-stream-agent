@@ -122,6 +122,8 @@ describe('H2-⑥ 内容寻址会话状态面', () => {
         say('<tf-final id="f9" summary="done"/>'),
       ],
       files,
+      // 0.6.0：内容寻址默认关（成本审计），本用例考机制，显式开启。
+      config: { contentIdentity: { enabled: true } },
     });
     try {
       const reason = await h.driver.runTurn();
@@ -150,6 +152,7 @@ describe('H2-⑥ 内容寻址会话状态面', () => {
         say('<tf-final id="f9" summary="done"/>'),
       ],
       files,
+      config: { contentIdentity: { enabled: true } },
     });
     try {
       await h.driver.runTurn();
@@ -169,6 +172,7 @@ describe('H2-⑥ 内容寻址会话状态面', () => {
         say('<tf-final id="f9" summary="done"/>'),
       ],
       files,
+      config: { contentIdentity: { enabled: true } },
     });
     try {
       await h.driver.runTurn();
@@ -233,7 +237,8 @@ describe('H2-⑥(c) 压缩边界内容状态块 + H2-⑨ 笔记折叠', () => {
       task: '状态块演练：连续读三个大文件，收尾。',
       streams: STREAMS,
       files: FILES,
-      config: { ...COMPACT, noteLog: true },
+      // 0.6.0：内容寻址默认关（成本审计），本组考状态块重放，显式开启。
+      config: { ...COMPACT, noteLog: true, contentIdentity: { enabled: true } },
     });
     try {
       const reason = await h.driver.runTurn();

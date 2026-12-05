@@ -411,6 +411,8 @@ export interface ComposeProtocolOptions {
   sections?: Partial<Record<ProtocolSectionId, boolean>>;
   /** 计划与验收总开关（驱动器 enablePlan）：false 硬联动去 plan 段。 */
   enablePlan?: boolean;
+  /** expect_sha 提示开关（默认 true 保持全文逐字节不变；contentIdentity 关闭时传 false 省 token）。 */
+  expectSha?: boolean;
 }
 
 /** 组装协议文本（段间空行连接，canonical 段序；缺省调用 = 0.4.0-beta.1 原文逐字节）。 */
@@ -431,10 +433,18 @@ export function composeProtocolText(opts: ComposeProtocolOptions = {}): string {
     else if (value === false) included.delete(key as ProtocolSectionId);
   }
   if (opts.enablePlan === false) included.delete('plan');
-  return PROTOCOL_SECTION_IDS
+  const text = PROTOCOL_SECTION_IDS
     .filter((id) => included.has(id))
     .map((id) => SECTION_TEXTS[level][id] ?? SECTION_TEXTS.full[id]!)
     .join('\n\n');
+  // 0.6.0：contentIdentity 默认关闭时，协议里不再宣传 expect_sha（默认装配省 token）；
+  // 缺省（undefined）= true，保持 full 档原文逐字节不变（金样兼容）。
+  if (opts.expectSha === false) {
+    return text
+      .replace(/\n[ \t]*expect_sha（tf-read \/ tf-peek 的属性）[^\n]*/g, '')
+      .replace(/[ \t]*expect_sha（tf-read \/ tf-peek）仅对 ≥2KB 内容有效，小文件直接读更省。/g, '');
+  }
+  return text;
 }
 
 export interface ProtocolPreviewSection {
@@ -474,14 +484,16 @@ export function protocolPreview(opts: ComposeProtocolOptions = {}): ProtocolPrev
     if (!baseSet.has(id)) return { id, included: false, chars: null, source: level };
     const levelText = SECTION_TEXTS[level][id];
     // 来源如实标注：档位文本缺省回退、或与 full 同文（如 lean/minimal 的 plan）时标 full
+    // 0.6.0 审查 P3：levelText 缺失时实际用的是 full 文本，source 不能标成当前档位。
     return {
       id,
       included: true,
       chars: (levelText ?? SECTION_TEXTS.full[id]!).length,
-      source: level !== 'full' && levelText !== SECTION_TEXTS.full[id] ? level : 'full',
+      source: levelText === undefined || level === 'full' || levelText === SECTION_TEXTS.full[id] ? 'full' : level,
     };
   });
-  const fullChars = composeProtocolText().length;
+  // 基准必须与本次预览使用同一 expectSha 口径，否则 savedChars 把开关差异算成节省。
+  const fullChars = composeProtocolText({ expectSha: opts.expectSha }).length;
   return {
     level,
     text,

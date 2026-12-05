@@ -18,7 +18,7 @@
 // 刻意不引入任何 npm 依赖：只 import 本包 dist/ 里已有的内核模块。
 
 import { readPersistedControl, writePersistedControl, parseSwitchValue } from '../dist/entry/control-state.js';
-import { isChannelId, isTierId, publicChannelCatalog, publicTierCatalog, publicLegacyModeCatalog, getTier } from '../dist/kernel/modes.js';
+import { isChannelId, isTierId, isLegacyModeId, publicChannelCatalog, publicTierCatalog, publicLegacyModeCatalog, getTier } from '../dist/kernel/modes.js';
 import { isLang, switchSummaryLine } from '../dist/kernel/control-bar.js';
 // 0.5.2：降级视图要给"生效参数"报账，语义必须与运行时同源（0 = 不限制）
 import { limitOf, mergeLimits, publicLimitCatalog, sanitizeLimitPatch, THINKFLOW_ALIGNED_LIMITS } from '../dist/kernel/limits.js';
@@ -52,25 +52,37 @@ function fallbackStatus() {
   // 0.6.1：状态文件 = 纯用户层（默认层不物化进盘）；"生效参数"投影 = thinkflow 对齐层 + 用户 limits
   const limits = persisted.limits ?? {};
   const effectiveLimits = mergeLimits(THINKFLOW_ALIGNED_LIMITS, limits);
+  // 0.6.0 审查 P2：降级视图也要报告开关来源，否则 UI 无法禁用被 env 锁定的开关。
+  const switchEnv = {
+    contextFold: process.env.STREAM_AGENT_CONTEXT_FOLD !== undefined,
+    finalCheck: process.env.STREAM_AGENT_FINAL_CHECK !== undefined,
+    contextRaw: process.env.STREAM_AGENT_CONTEXT_RAW !== undefined,
+  };
+  const switchSource = (locked) => (locked ? 'env' : (persisted.found ? 'file' : 'default'));
   return {
     version: VERSION,
     takeover: false,
     degraded: true,
     channel: persisted.state.channel,
     channelSource: persisted.found ? 'file' : 'default',
-    channelLocked: isChannelId(process.env.STREAM_AGENT_CHANNEL) || isChannelId(process.env.STREAM_AGENT_MODE),
+    channelLocked: isChannelId(process.env.STREAM_AGENT_CHANNEL) || isLegacyModeId(process.env.STREAM_AGENT_MODE),
     tier: persisted.state.tier,
     tierSource: persisted.found ? 'file' : 'default',
-    tierLocked: isTierId(process.env.STREAM_AGENT_TIER) || isTierId(process.env.STREAM_AGENT_MODE),
+    tierLocked: isTierId(process.env.STREAM_AGENT_TIER) || isLegacyModeId(process.env.STREAM_AGENT_MODE),
     aliased: persisted.aliased === true,
     lang: persisted.state.lang,
     langSource: persisted.found ? 'file' : 'default',
     langLocked: isLang(process.env.STREAM_AGENT_LANG),
     // 0.6.0：降级视图也要暴露两个开关（否则面板无法显示"关了没有"，写回也拿不到现值）
-    contextFold: persisted.state.contextFold !== false,
+    // 原样开启时折叠强制关（与 resolveControlState / 驱动器同一口径）。
+    contextFold: persisted.state.contextRaw !== true && persisted.state.contextFold !== false,
     finalCheck: persisted.state.finalCheck !== false,
     // 0.6.0 正式版：原样档（0.6.1：行为预设已移除——默认面 = thinkflow 对齐层）
     contextRaw: persisted.state.contextRaw === true,
+    contextFoldSource: switchSource(switchEnv.contextFold),
+    finalCheckSource: switchSource(switchEnv.finalCheck),
+    contextRawSource: switchSource(switchEnv.contextRaw),
+    switchesLocked: switchEnv.contextFold || switchEnv.finalCheck || switchEnv.contextRaw,
     switchSummary: switchSummaryLine(persisted.state, persisted.state.lang),
     effective: {
       maxSteps: limitOf(effectiveLimits, 'maxSteps'),
@@ -82,7 +94,7 @@ function fallbackStatus() {
       surfacePolicy: 'reserved-only',
     },
     limits,
-    limitCatalog: publicLimitCatalog(limits),
+    limitCatalog: publicLimitCatalog(limits, { defaults: THINKFLOW_ALIGNED_LIMITS, effective: effectiveLimits }),
     channels: publicChannelCatalog(),
     tiers: publicTierCatalog(),
     legacyModes: publicLegacyModeCatalog(),
@@ -292,10 +304,14 @@ export async function handleControlRequest(ctx, req, res) {
     }
     const parsed = sanitizeLimitPatch(body.limits ?? {}, 'control-page');
     limitsWarnings = parsed.warnings;
-    if (Object.keys(parsed.values).length === 0 && !limitsReplace && limitsWarnings.length > 0) {
+    // 0.6.0 审查 P1：清空契约保持“空对象 + limitsReplace”= 清空（30 个输入框全清后提交）；
+    // 只有“给了键但全部校验失败”才 400。此前空对象也被拒，且 message 为空字符串。
+    const providedKeys = body.limits === null ? 0 : Object.keys(body.limits).length;
+    const emptyReplace = limitsReplace && providedKeys === 0;
+    if (!emptyReplace && Object.keys(parsed.values).length === 0 && (limitsReplace || limitsWarnings.length > 0)) {
       sendJson(res, 400, {
         ok: false,
-        error: { code: 'invalid-limits', message: limitsWarnings.join('; ') },
+        error: { code: 'invalid-limits', message: limitsWarnings.join('; ') || 'limits 没有可用的键（未识别的键已被忽略）' },
         status: live,
       });
       return;
@@ -306,7 +322,11 @@ export async function handleControlRequest(ctx, req, res) {
   // 锁定判断放在路由层：运行时服务即使实现有出入，也不会绕过装配配置/环境变量。
   if ((wantsChannel && live.channelLocked === true) || (wantsTier && live.tierLocked === true)
     || (wantsMode && (live.channelLocked === true || live.tierLocked === true))
-    || (wantsLang && live.langLocked === true)) {
+    || (wantsLang && live.langLocked === true)
+    || (wantsSwitches && (live.switchesLocked === true
+      || ['env', 'config'].includes(live.contextFoldSource)
+      || ['env', 'config'].includes(live.finalCheckSource)
+      || ['env', 'config'].includes(live.contextRawSource)))) {
     sendJson(res, 409, {
       ok: false,
       error: { code: 'locked', message: '当前值由装配配置或环境变量锁定' },
@@ -332,7 +352,8 @@ export async function handleControlRequest(ctx, req, res) {
           const accepted = (applied !== null && typeof applied === 'object' && (applied.accepted ?? applied.limits)) || limitsPatch;
           result = {
             ok: true,
-            persisted: true,
+            // 0.6.0（审查 P3）：落盘失败必须如实回报（运行期生效但重启会丢）。
+            persisted: applied === null || typeof applied !== 'object' || applied.persisted !== false,
             limits: accepted,
             ...(applied !== null && typeof applied === 'object' && applied.ignored !== undefined
               ? { ignored: applied.ignored }
@@ -349,7 +370,7 @@ export async function handleControlRequest(ctx, req, res) {
     if (result.ok !== false && wantsSwitches) {
       if (typeof runtime.setSwitches === 'function') {
         const applied = runtime.setSwitches(switchPatch);
-        if (applied !== null && typeof applied === 'object' && applied.ok === false) result = applied;
+        if (applied !== null && typeof applied === 'object') result = applied;
       } else {
         result = { ok: false, code: 'unsupported', detail: '运行时没有 setSwitches（请升级插件运行时）' };
       }
@@ -397,6 +418,14 @@ export async function handleControlRequest(ctx, req, res) {
     next.limits = limitsReplace ? limitsPatch : mergeLimits(live.limits, limitsPatch);
   } else if (live.limits !== undefined) {
     next.limits = live.limits;
+  }
+  // 0.6.0（审查 P3）：降级分支此前把 budget 当合法请求却什么都不写——静默 no-op。
+  // 没有 runtime 时把 maxSteps/maxInputTokens 落进用户上限层（与 setBudget 同义）。
+  if (wantsBudget) {
+    const budgetPatch = {};
+    if (typeof body.budget?.maxSteps === 'number') budgetPatch.maxSteps = body.budget.maxSteps;
+    if (typeof body.budget?.maxInputTokens === 'number') budgetPatch.maxInputTokens = body.budget.maxInputTokens;
+    if (Object.keys(budgetPatch).length > 0) next.limits = mergeLimits(next.limits ?? live.limits, budgetPatch);
   }
   // 0.6.0：同样的坑在行为开关上——writePersistedControl 对缺字段按默认 true 落盘，
   // 降级分支只写 channel/tier/lang 会把关掉的 contextFold/finalCheck 重置回开。

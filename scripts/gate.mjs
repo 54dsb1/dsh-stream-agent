@@ -8,7 +8,7 @@
 //
 // 记录文件 eval/GATE-<version>.md：自动项每次重判，真机项保留既有勾选（不覆盖人工记录）。
 
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
@@ -48,7 +48,7 @@ function gate(id, name, pass, evidence) {
   let nums = null;
   let ok = false;
   try {
-    out = execSync('node scripts/check-consistency.mjs', { cwd: pkgRoot, encoding: 'utf8' });
+    out = execFileSync(process.execPath, ['scripts/check-consistency.mjs'], { cwd: pkgRoot, encoding: 'utf8' });
     nums = out.match(/(\d+)\/(\d+)\s*全绿/);
     ok = nums !== null && nums[1] === nums[2];
   } catch (error) {
@@ -85,7 +85,10 @@ if (offlineOnly) {
 } else {
   let tag = '';
   try {
-    tag = execSync(`git describe --tags --exact-match 2>nul`, { cwd: pkgRoot, encoding: 'utf8', shell: true }).trim();
+    // 不用 shell 重定向（`2>nul` 在 POSIX 会建出名为 nul 的文件）；stderr 由 execFileSync 捕获。
+    tag = execFileSync('git', ['describe', '--tags', '--exact-match'], {
+      cwd: pkgRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
   } catch {
     tag = '';
   }
@@ -182,9 +185,12 @@ function newestMtime(dir) {
 function readRollbackDrill() {
   const dir = join(pkgRoot, 'eval', 'runs');
   if (!existsSync(dir)) return { ok: false, reason: 'eval/runs 不存在（先跑 node eval/tools/rollback-drill.mjs）' };
-  const files = readdirSync(dir).filter((n) => /^rollback-.*\.json$/.test(n)).sort();
+  const files = readdirSync(dir).filter((n) => /^rollback-.*\.json$/.test(n))
+    // 0.6.0 审查：按 mtime 取最新（名字典序不保证 stamp 单调；产物新旧以写入时间为准）。
+    .map((n) => ({ n, mtime: statSync(join(dir, n)).mtimeMs }))
+    .sort((a, b) => a.mtime - b.mtime);
   if (files.length === 0) return { ok: false, reason: '无 rollback-*.json（先跑 node eval/tools/rollback-drill.mjs）' };
-  const file = files[files.length - 1];
+  const file = files[files.length - 1].n;
   let data;
   try {
     data = JSON.parse(readFileSync(join(dir, file), 'utf8'));

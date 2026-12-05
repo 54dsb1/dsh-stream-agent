@@ -35,7 +35,7 @@ import {
 } from './modes.js';
                                                                            
                                                          
-import { formatLimitValue, hasLimit, limitSpecOf } from './limits.js';
+import { THINKFLOW_ALIGNED_LIMITS, formatLimitValue, hasLimit, limitSpecOf, mergeLimits, publicLimitCatalog } from './limits.js';
 
                                
 export const LANGS                  = ['zh', 'en'];
@@ -745,9 +745,11 @@ export function renderHelp(state              , options               )         
 /** 机器可读状态（--json / status --json）。 */
 export function renderJson(state              , options               )         {
   const tier = getTier(state.tier);
+  const effective = mergeLimits(THINKFLOW_ALIGNED_LIMITS, state.limits);
   return JSON.stringify({
     version: options.version,
-    active: options.active !== false,
+    // undefined = 无从得知（CLI 独立进程不臆断）：输出 null，不再谎报 true。
+    active: options.active === undefined ? null : options.active,
     channel: { id: state.channel, label: getChannel(state.channel).label[state.lang] },
     tier: {
       id: state.tier,
@@ -759,6 +761,10 @@ export function renderJson(state              , options               )         
     lang: state.lang,
     /** 0.5.2：用户定义的上限（未出现的键 = 不限制） */
     limits: state.limits ?? {},
+    /** 0.6.0：默认层 + 用户层的生效投影（CLI 独立进程不含装配/档位运行期覆盖）。 */
+    effective,
+    /** 0.6.0：逐键目录（用户值 / 默认值 / 生效值 / 注记）。 */
+    limitCatalog: publicLimitCatalog(state.limits, { defaults: THINKFLOW_ALIGNED_LIMITS, effective }),
     /** 0.6.0：行为开关（缺省 = 开；只有显式 false 才是关） */
     contextFold: state.contextFold !== false && state.contextRaw !== true,
     finalCheck: state.finalCheck !== false,

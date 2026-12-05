@@ -15,6 +15,7 @@
 // 落实（loop.ts #executeCommand → observe / #buildInjections）；本 entry 的 ledger 是
 // ToolsService 通道的全量旁证口径（含驱动器映射命令与原生 tool_call，供 08 号对账）。
 
+import { createHash } from 'node:crypto';
 import { ObservationLedger } from '../kernel/obs.ts';
 import type { BlobSink as StateBlobSink } from '../kernel/state.ts';
 import { makeWarn, EntryLedger, contentTextOf, wireMessageText } from './adapter-kit.ts';
@@ -124,20 +125,58 @@ export default function apply(ctx: HostCtxLike, config: ObsBrokerConfig = {}): O
 
   // ---- llm/stream：泄漏扫描 + 指标落账（只读，不阻断不改写）-------------------
   let requestSeq = 0;
+  /**
+   * 0.6.0 审查 P2：泄漏扫描按**会话**分桶的"记录新旧 × 消息新旧"两轴增量：
+   *  - 新记录 × 全部消息；旧记录 × 新消息；
+   *  - 消息只存 sha256（不存正文，避免长会话常驻数十 MB），每会话上限 4096；
+   *  - 已泄漏句柄按会话幂等。
+   */
+  interface ScanState { scanned: number; seen: Set<string>; leaked: Set<string> }
+  const scanStates = new Map<string, ScanState>();
+  const stateFor = (session: string): ScanState => {
+    let s = scanStates.get(session);
+    if (s === undefined) {
+      s = { scanned: 0, seen: new Set(), leaked: new Set() };
+      scanStates.set(session, s);
+    }
+    return s;
+  };
   const onStream: StreamListener = (options, next) => {
     try {
       if (config.faultInjection === 'scan') throw new Error('injected broker fault (scan)');
       const messages = options.messages ?? [];
       const leaks: Array<{ handle: string; message: number }> = [];
       if (messages.length > 0) {
+        const session = options.sessionId ?? '';
+        const st = stateFor(session);
         const texts = messages.map((m) => wireMessageText(m as { content: readonly { type: string; text?: string }[] }));
-        for (const record of ledger.records()) {
-          if (record.handle === '') continue;
-          const blob = bridge.readRaw(record.handle);
-          if (blob === undefined || blob.length < (config.leakMinChars ?? 64)) continue;
-          texts.forEach((text, index) => {
-            if (text.includes(blob)) leaks.push({ handle: record.handle, message: index });
-          });
+        const all = ledger.records();
+        const freshRecords = all.slice(st.scanned);
+        const oldRecords = all.slice(0, st.scanned);
+        st.scanned = all.length;
+        const hashes = texts.map((t) => createHash('sha256').update(t, 'utf8').digest('hex'));
+        const newHashSet = new Set(hashes.filter((h) => !st.seen.has(h)));
+        for (const h of hashes) st.seen.add(h);
+        const newTexts = texts.filter((_, i) => newHashSet.has(hashes[i]!));
+        const maxTextChars = texts.reduce((m, t) => Math.max(m, t.length), 0);
+        const scan = (records: ReadonlyArray<(typeof all)[number]>, targets: readonly string[]): void => {
+          if (targets.length === 0) return;
+          for (const record of records) {
+            if (record.handle === '' || st.leaked.has(record.handle)) continue;
+            const blob = bridge.readRaw(record.handle);
+            if (blob === undefined || blob.length < (config.leakMinChars ?? 64) || blob.length > maxTextChars) continue;
+            const hit = targets.findIndex((text) => text.includes(blob));
+            if (hit !== -1) {
+              leaks.push({ handle: record.handle, message: texts.indexOf(targets[hit]!) });
+              st.leaked.add(record.handle); // 一个句柄每会话只记一次泄漏证据
+            }
+          }
+        };
+        scan(freshRecords, texts);
+        scan(oldRecords, newTexts);
+        if (st.seen.size > 4096) {
+          st.seen.clear();
+          st.scanned = 0; // 下一请求全量重扫，事实不受影响
         }
       }
       for (const leak of leaks) faults.push('leak', { ...leak, session: options.sessionId ?? '' });

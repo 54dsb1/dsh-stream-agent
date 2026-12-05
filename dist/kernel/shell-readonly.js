@@ -34,6 +34,11 @@ const GIT_READONLY_SUBCOMMANDS                      = new Set([
 /** 会在"只读命令"名下写盘的选项（命中任一 → 非只读）。`-i` 覆盖 sed -i / 原地改写。 */
 const MUTATING_OPTION_RE = /(^|\s)(?:-delete|-exec|-execdir|-ok|-okdir|--output\b)|(^|\s)-i(?:\s|$)|--in-place/;
 
+/** `find` 的写文件动作（-fprint/-fls/-fprintf 与 -delete/-exec 同属写盘）。 */
+const FIND_MUTATING_RE = /(^|\s)(?:-fprint0?|-fls|-fprintf|-delete|-exec(?:dir)?|-ok(?:dir)?)(?:\s|$)/;
+/** `tree -o file` / `-oFILE`（getopt 连写）/ `tree --output file` 写文件（tree 默认只打印目录树）。 */
+const TREE_MUTATING_RE = /(^|\s)(?:-o\S*|--output(?:=|\s|$))/;
+
 /** 命令替换/串联/重定向/后台：任何一条都足够写盘，一律非只读。 */
 const SHELL_METACHAR_RE = /[|&;<>`]|\$\(|\$\{|\n/;
 
@@ -59,6 +64,10 @@ export function isReadonlyShellCommand(command        )          {
     return false;
   }
   if (MUTATING_OPTION_RE.test(text)) return false;
+  // `-fprint` / `-fls` / `-fprintf` 与 `tree -o` 都写文件，但不在通用选项表里
+  // （通用表里的 `--output` 不覆盖短选项）。
+  if (head === 'find' && FIND_MUTATING_RE.test(text)) return false;
+  if (head === 'tree' && TREE_MUTATING_RE.test(text)) return false;
   // `sort -o file` 写盘（`-o` 不在通用选项表里，避免误伤 `grep -o`）。
   if (head === 'sort' && /(^|\s)-o/.test(text)) return false;
   if (head === 'git') {

@@ -230,7 +230,11 @@ export function unifiedDiff(before               , after               , path   
       if (op.kind !== '+') oldCount += 1;
       if (op.kind !== '-') newCount += 1;
     }
-    hunks.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@\n${body.join('\n')}`);
+    // 0.6.0 审查 P3：unified diff 约定——count=0 时起始行写"插入点前一行"（新文件为 0），
+    // 否则 `+5,0` 会被解读成在第 5 行之后追加、而实际生成的是在第 5 行之前。
+    const oldHeaderStart = oldCount === 0 ? Math.max(0, oldStart - 1) : oldStart;
+    const newHeaderStart = newCount === 0 ? Math.max(0, newStart - 1) : newStart;
+    hunks.push(`@@ -${oldHeaderStart},${oldCount} +${newHeaderStart},${newCount} @@\n${body.join('\n')}`);
     cursor = next;
   }
   const from = before === null ? '/dev/null' : `a/${path}`;

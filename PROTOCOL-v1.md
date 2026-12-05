@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 文档性质 | 自有协议语义规范（权威来源；实现与本规范冲突时，先修实现，规范变更须走变更记录） |
-| 适用规范版本 | v1.5.0（命令表 17 条，ADR-002；v1.0 为语义基，后续为可选段与加属性；演进见 §8） |
+| 适用规范版本 | v1.6.0（命令表 19 条：v1.5.0 的 17 条 + tf-batch + tf-verify；v1.0 为语义基，后续为可选段与加属性；演进见 §8） |
 | 上游关系 | `xuxiang/thinkflow` 0.10.3（PROTOCOL 1.14）为**参考实现**；本规范不跟随上游变更，差异登记于 `docs/upstream-delta.md` |
 | 兼容承诺 | 仅对本规范承诺；`tf-*` 命令名保留以兼容既有装配与习惯 |
 | 迁移窗口 | 宽松解析仅限 §7 所述迁移形态；运行语义以本规范为准 |
@@ -18,7 +18,7 @@
 4. **失败可见**：命令失败一定以结构化错误注入下一请求（`[tf-stream:error]`）；没有错误注入即成功。
 5. **禁止原生调用格式**：`<｜｜DSML｜｜…>`、`<think>` 包裹、JSON tool_call 等原生格式不会被解析为命令——按协议违规丢弃并记账（见 §7）。
 
-## 1. 命令表（17 条；v1.5.0 起，ADR-002）
+## 1. 命令表（19 条；v1.5.0 起 ADR-002，v1.6.0 加 P6/P8 两命令）
 
 | 命令 | 必需属性 | 可选属性 | 正文 | 语义 |
 |---|---|---|---|---|
@@ -39,6 +39,8 @@
 | `tf-changes` | — | `path` | 无 | 变更回执目录（v1.5.0）：id/操作/路径/状态/可否回滚/expected 哈希；可选段 v15 开启后模型可见 |
 | `tf-diff` | `change` | — | 无 | 回执快照 unified diff（v1.5.0；快照对快照，不是对当前文件断言） |
 | `tf-revert` | `change`, `expected` | — | 无 | 守卫式回滚（v1.5.0）：expected 必须 == 回执 after_hash 且 == 当前文件哈希；恢复 before + undo 回执；冲突结构化失败 |
+| `tf-batch` | — | `head` | 有 | 声明式批量执行（v1.6.0，P6）：正文 = JSON `{"ops":[...],"head":N}`；N 个只读操作合成 1 次调用，逐操作投影后合成一个观测块；≤3 个操作直接用裸命令更短 |
+| `tf-verify` | `path`, `sha` | — | 无 | 内容寻址校验（v1.6.0，P8 H2-⑥；需 `contentIdentity.enabled: true`）：`sha` = sha256 前 16 位十六进制；只回一行匹配/失配，不回正文 |
 
 公共属性（所有命令）：`id`（建议显式、全任务唯一；缺省自动编号）、`depends_on`（逗号分隔依赖 id）、`accepts`（逗号分隔验收项 id——命令成功回执即验证对应验收项）。
 
@@ -263,7 +265,7 @@
 
 ### 8.1 加语法评审流程（v1.1 起生效）
 
-本协议命令表上限 17 条（G2/§6.4；v1.5.0 起，ADR-002：14 条基线 + 变更回执三命令）；再加命令必须经 §8.1 流程 + 新 ADR，故常规能力扩展**只增属性、不增命令**。
+本协议命令表上限 19 条（G2/§6.4；v1.5.0 起 ADR-002：14 条基线 + 变更回执三命令；v1.6.0 加 tf-batch 与 tf-verify）；再加命令必须经 §8.1 流程 + 新 ADR，故常规能力扩展**只增属性、不增命令**。
 "新增属性"按以下流程办理，任一缺项不得进 `parser.ts` 的 schema：
 
 1. **规范先行**：在 §1 命令表该行的"可选属性"列出新属性名；在 §2 对应小节写明取值域、缺省行为、错误码与状态影响。
@@ -282,4 +284,5 @@
 | v1.2.0（本轮） | b 通道 PTC 对齐（审查修正版）：`tf-code` 加 `state`/`sandbox`/`release`/`format` 属性（§2.8）；按宿主真实契约仅 `stateOwner`/`sandboxPolicy` 进 resolve、`errorClass` 进 bindings、`release` 为 runtime async 方法、执行形态由 `runtime.programFormat` 决定；新增可选 v12 协议段（bridge 通道显式开启可达）；子调用审计只写私有 ledger。 | 清单 3.1/3.2/3.3；宿主 ptc-runtime/types.ts:76-110 + index.ts:126-138 |
 | v1.3.0（0.5.2-beta） | 未新增命令/属性（命令表仍 14 条）：① `sandbox` 取值收为白名单三值并新增错误码 `invalid-attribute`（§2.8）；② `sandboxPolicy` 派生改 `{session, mode}`（不再丢会话策略）；③ 沙箱策略变化 ⇒ 同名 `state` 保留态作废；会话结束时逐 owner release（§2.8）；④ 版本守卫与验收谓词**默认装配**，并明确"目标不存在 + 无读观察 = 新建放行"（§2.7）；⑤ `tf-peek query` 未命中改为**正常结果正文**（原为结构化失败，误入错误通道）；⑥ 新增 `receipt:N` 引用空间（自写回执可用 `tf-peek handle="receipt:N"` 复读）；⑦ 行内代码（`…`）内的 `<tf-*>` 只作散文（§7）；⑧ tf-edit body 兼容上游 `<old>/<new>`（§1 备注）。双通道：①–⑥⑧ 仅 a 通道生效；⑦ 两通道共用解析器。 | 0.5.2 审计（PTC 契约 M1–M17 / thinkflow 缺口 C1–C20）；§8.1 全流程 |
 | v1.4.0（0.5.3-beta） | 加属性（命令表仍 14 条）：`tf-code` 增 `sandbox_permissions` + `justification`（成对、白名单、宿主 `approveEscalation` 审批、只覆盖本次、提权时忽略 `state`），新增可选 v14 协议段；`limits` 语义定型（23 键、未设/0 = 不限制、三层来源），缺省不再预设 stallReentries / closeOutRequests；收敛改为**结构性**（同一 premature-final 事由 + 零新增产出 → blocked；收束期按撞墙事由去重）。双通道：属性仅 b（bridge）通道生效，v14 段仅显式开启可达。 | 0.5.3 修复轮（V1.3-1/2/3 实抓的无界重入 / 上限 UI）；§8.1 全流程 |
+| v1.6.0（0.6.0） | **加命令**（命令表 17 → 19）：`tf-batch`（P6：声明式批量执行，JSON `ops` 合成一次调用）/ `tf-verify`（P8 H2-⑥：内容寻址校验，只回一行；需 `contentIdentity.enabled: true`）。同轮配套：`tf-read` / `tf-peek` 新增投影属性 `select`/`head`/`count`；`expect_sha` 属性（2KB 门控）；compaction 水位改为模型反馈驱动（协议文本不变）。 |
 | v1.5.0（0.5.0 正式版） | **加命令**（ADR-002，命令表 14 → 17）：`tf-changes`（回执目录）/`tf-diff`（快照差分）/`tf-revert`（守卫式回滚，expected 双重校验 + undo 回执），对齐 `[TF]/changes.py:157-272`；新增可选 v15 协议段（默认不进装配，金样逐字节不变）。同轮配套（不加语法）：`request:N` 别名补登记到任务起点与段边界丢弃（原仅压缩路径）；默认密钥文件拒读 + 模型可见输出脱敏（`[TF]/security.py`，装配 `allowSensitivePaths`/`redactOutput` 回退点）；行为预设与上下文"完全不处理"开放选项（控制面，不进协议）。双通道：三命令与 v15 段两通道共用解析器；preset 让位形态下模型可见性由宿主 preset 决定。 | 0.6.0 覆盖核验（changes/security/conversation 缺口）；ADR-002；§8.1 全流程 |

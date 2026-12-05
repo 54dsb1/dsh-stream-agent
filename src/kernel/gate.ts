@@ -44,7 +44,9 @@ export type CredentialRejectionReason =
   | 'hash_mismatch'
   | 'expired'
   | 'already_used'
-  | 'unknown';
+  | 'unknown'
+  /** 0.6.0 审查 P2：凭据被跨 action / 跨 task / 改写 specHash 复用。 */
+  | 'binding_mismatch';
 
 /** 凭据校验失败必须返回结构化原因，不允许只给 "denied"。 */
 export interface CredentialRejection {
@@ -363,11 +365,17 @@ export class ActionGate {
 
   /**
    * commit 级动作：必须携带有效一次性凭据。
-   * 校验顺序（确定性）：unknown → already_used → expired → hash_mismatch。
+   * 校验顺序（确定性）：unknown → already_used → expired → binding_mismatch → hash_mismatch。
    * 任一失败返回结构化原因；凭据不被消费（hash_mismatch 不烧凭据，但凭据已被用过则 already_used 优先）。
    */
   commit(req: CommitRequest): CommitResult {
     this.#assertUsable(req.action);
+    if (req.credential === null || typeof req.credential !== 'object' || typeof req.credential.id !== 'string') {
+      return {
+        verdict: 'deny',
+        rejection: { reason: 'unknown', detail: 'commit 缺少有效凭据（credential.id 必须是字符串）' },
+      };
+    }
     const rec = this.#credentials.get(req.credential.id);
     if (!rec) {
       return {
@@ -394,6 +402,22 @@ export class ActionGate {
         rejection: {
           reason: 'expired',
           detail: `凭据 ${rec.credential.id} 已于 ${rec.credential.expiresAt} 过期（当前 ${now}）`,
+        },
+      };
+    }
+    // 0.6.0 审查 P2：凭据绑定签发时的 taskId / specHash——调用方传入的 credential 对象
+    // 即使被改写或跨任务复用，也必须在 commit 处被识破（不消费凭据）。
+    // 注：action 允许从 spec 级动作转到配对的 commit 级动作（两段式语义），故不比对 action。
+    // 入参来自模型参数，任何字段都可能缺失/非字符串——commit() 只返回结构化拒绝，不抛异常
+    // （否则 action-gate 的 fail-open catch 会放行未验证的 commit 级工具）。
+    const providedTaskId = typeof req.taskId === 'string' ? req.taskId : '';
+    const providedSpecHash = typeof req.credential?.specHash === 'string' ? req.credential.specHash : '';
+    if (rec.credential.taskId !== providedTaskId || rec.credential.specHash !== providedSpecHash) {
+      return {
+        verdict: 'deny',
+        rejection: {
+          reason: 'binding_mismatch',
+          detail: `凭据 ${rec.credential.id} 绑定 taskId="${rec.credential.taskId}" specHash=${rec.credential.specHash.slice(0, 8)}…，与本次 commit（action="${req.action}" taskId="${providedTaskId}" specHash=${providedSpecHash.slice(0, 8) || '(缺失)'}…）不一致`,
         },
       };
     }

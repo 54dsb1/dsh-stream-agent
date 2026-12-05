@@ -15,6 +15,7 @@
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
+import { safeFileName } from './json-persistence.js';
 
 /** 写前意图记录（写入发生前 fsync 落盘）。 */
                                
@@ -57,9 +58,9 @@ export function intentFingerprint(content        )         {
   return createHash('sha256').update(content, 'utf8').digest('hex').slice(0, 16);
 }
 
-/** 会话的意图日志路径：<stateRoot>/intents/<sessionId>.jsonl。 */
+/** 会话的意图日志路径：<stateRoot>/intents/<sessionId>.jsonl（sessionId 安全化，防路径字符）。 */
 export function intentFileOf(stateRoot        , sessionId        )         {
-  return join(stateRoot, 'intents', `${sessionId}.jsonl`);
+  return join(stateRoot, 'intents', `${safeFileName(sessionId)}.jsonl`);
 }
 
 /** 追加一条记录并 fsync（崩溃安全的关键：写入发生前意图必须已到盘）。 */

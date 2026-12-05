@@ -50,7 +50,15 @@ function loadJsonKv(file        , warn      )             {
     const raw = JSON.parse(readFileSync(file, 'utf8'))                       ;
     return { tables: (raw.tables ?? {})                                            };
   } catch (error) {
-    warn(`本地 KvUnit 文件损坏，按空库打开（原文件保留在 ${file}.corrupt 语义之外，不做改写）`, error);
+    // 0.6.0 审查 P2：坏文件先备份再按空库打开——否则下一次 putRecord 的全量重写会
+    // 静默覆盖唯一的原始数据（此前文案说"原文件保留"，实际并未落任何备份）。
+    const backup = existsSync(`${file}.corrupt`) ? `${file}.corrupt-${Date.now()}` : `${file}.corrupt`;
+    try {
+      renameSync(file, backup);
+    } catch (backupError) {
+      warn(`本地 KvUnit 文件损坏且备份失败（原文件 ${file}）`, backupError);
+    }
+    warn(`本地 KvUnit 文件损坏，已备份到 ${backup} 并按空库打开`, error);
     return { tables: {} };
   }
 }

@@ -365,6 +365,8 @@ function bigFile(name: string): string {
 
 const COMPACT: Partial<StreamDriverConfig> = {
   maxInputTokens: 7_200,
+  // 0.6.0：内容寻址默认关（成本审计），本组考状态块重放纪律，显式开启。
+  contentIdentity: { enabled: true },
   // 0.5.4 调整批次：显式沿用旧水位（0.7/0.56）——本组断言重放去重/相对路径口径。
   compaction: { highWater: 0.7, lowWater: 0.56 },
   compactAggressiveness: 'balanced',
@@ -691,7 +693,7 @@ describe('候选 expect_sha 早退：accepts 命中、无 premature-final 误报
     const h = makeHarness({
       task: '内容寻址验收演练。',
       files: FILES,
-      config: { enablePlan: true, finalCheck: true },
+      config: { enablePlan: true, finalCheck: true, contentIdentity: { enabled: true } },
       script: (call) => {
         if (call === 0) {
           return say([

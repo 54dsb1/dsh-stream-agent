@@ -128,12 +128,20 @@ import type { CompactAggressiveness } from '../kernel/compaction.ts';
 import {
   checkTaskBudgetFloor,
   compactionArmed,
+  compactionArmedRatio,
+  createCompactionFeedback,
+  feedbackCalibration,
+  feedbackEffectiveWatermarks,
+  feedbackFillRatio,
+  markCompactionPerformed,
   normalizeCompactionWatermarks,
   observeBudget,
+  observeCompactionUsage,
   shouldCompact,
+  shouldCompactByFeedback,
   shouldStopForSteps,
 } from '../kernel/governor.ts';
-import type { CompactionWatermarks } from '../kernel/governor.ts';
+import type { CompactionFeedbackState, CompactionWatermarks } from '../kernel/governor.ts';
 import {
   CHANNELS,
   TIERS,
@@ -152,7 +160,7 @@ import {
 } from '../kernel/modes.ts';
 import type { ChannelId, TierId, TierValues } from '../kernel/modes.ts';
 import { limitOf, mergeLimits, publicLimitCatalog, sanitizeLimitPatch, THINKFLOW_ALIGNED_LIMITS } from '../kernel/limits.ts';
-import type { LimitValues } from '../kernel/limits.ts';
+import type { LimitKey, LimitValues } from '../kernel/limits.ts';
 import { isLang, switchSummaryLine } from '../kernel/control-bar.ts';
 import {
   appendLedgerRecord,
@@ -160,6 +168,7 @@ import {
   ledgerFileOf,
   loadLedgerRecords,
   resolveStateDir,
+  safeFileName,
   withEventCapture,
 } from './json-persistence.ts';
 import type { FileLedgerFallback } from './json-persistence.ts';
@@ -171,6 +180,7 @@ import { asPluginEffect, getService } from './cordis-compat.ts';
 import { parseSwitchValue, readPersistedControl, resolveControlState, writePersistedControl } from './control-state.ts';
 import type { ControlStateWithSource } from './control-state.ts';
 import { appendIntentRecord, intentFileOf, loadIntentRecords, pendingIntents, reconcilePendingIntents } from './intent-log.ts';
+import { markPlannedRebase } from './rebase-registry.ts';
 import { clearTakeover, markTakeover, markDegrade, takeover } from './takeover-registry.ts';
 import { ToolSurfaceHolder, degradedLine } from './tool-surface.ts';
 import type { SurfacePolicy, SurfaceProfile, ToolSurface, ToolsServiceLike } from './tool-surface.ts';
@@ -204,6 +214,19 @@ export type FinishReasonLike =
 export function finishCode(finish: FinishReasonLike): string {
   if (finish.kind !== 'error') return finish.kind;
   return finish.failure?.code ?? finish.code ?? 'UNKNOWN';
+}
+
+/**
+ * 0.6.0：模型/供应商是否明确报告"上下文溢出"（压缩的硬反馈信号）。
+ * 覆盖常见供应商的 code / message 形态；只认明确措辞，避免把普通 400 误判成溢出
+ * （误判会触发一次无收益的 rebase）。
+ */
+const CONTEXT_OVERFLOW_PATTERN = /(context[_ -]?length[_ -]?exceeded|context[_ -]?window|maximum context length|prompt is too long|input is too long|too many tokens|exceeds? the (?:model'?s )?(?:maximum )?context|reduce the length of the (?:messages|prompt)|request too large)/i;
+export function isContextOverflowFinish(finish: FinishReasonLike): boolean {
+  if (finish.kind !== 'error') return false;
+  const code = finishCode(finish);
+  const message = finishMessage(finish);
+  return CONTEXT_OVERFLOW_PATTERN.test(code) || CONTEXT_OVERFLOW_PATTERN.test(message);
 }
 
 /** error/aborted finish 的可读消息。 */
@@ -442,13 +465,16 @@ export interface StreamDriverConfig {
   /** 0.5.0：压缩强度（档位值 aggressive/balanced/conservative）——决定触发压缩的填充率。
    *  0.5.4 调整批次：配了 `compaction` 时触发/目标改由压缩区间决定，本项只影响摘要强度。 */
   compactAggressiveness?: CompactAggressiveness;
-  /** 0.5.4 调整批次：压缩区间（用户可配）。输入估算 ≥ highWater × maxInputTokens 才压缩，
-   *  压缩目标 = ≤ lowWater × maxInputTokens。默认 { highWater: 0.75, lowWater: 0.25 }
-   *  （0.25 参考 flash-presets 惯例，作默认下限）。须 0 < low < high ≤ 1；
-   *  非法（low ≥ high / > 1 / 非数）回默认 + 告警。迟滞：压到 ≤lowWater（达成目标）或
-   *  涨回 ≥highWater（攒够一段新内容）前不二次压缩；压缩无进展（估算未下降）**连续 ≥ 2 次**
-   *  → 记 `compaction-no-progress` 台账并停止本任务后续压缩尝试。 */
-  compaction?: { highWater?: number; lowWater?: number };
+  /** 0.5.4 调整批次 / 0.6.0：压缩水位。
+   *  - `mode: 'feedback'`（默认，不写水位键时）：静态高水位**不触发压缩**；高/低水位由
+   *    模型侧反馈（usage 实测占用率 + 上下文溢出错误）动态学习。无反馈时 95% 安全网才压。
+   *  - `mode: 'fixed'`（显式写 highWater/lowWater 且未写 mode 时自动落到这里）：旧语义——
+   *    输入估算 ≥ highWater × maxInputTokens 触发，压到 ≤ lowWater × maxInputTokens。
+   *  两值须 0 < low < high ≤ 1；非法回默认 + 告警。
+   *  迟滞：压到 ≤lowWater（达成目标）或涨回 ≥highWater（攒够一段新内容）前不二次压缩；
+   *  压缩无进展（估算未下降）**连续 ≥ 2 次** → 记 `compaction-no-progress` 台账并停止本任务
+   *  后续压缩尝试。 */
+  compaction?: { mode?: 'feedback' | 'fixed'; highWater?: number; lowWater?: number };
   /** 0.5.0（§7.6）：压缩保留最近条数（档位值 12/30/60）。 */
   keepRecent?: number;
   /** 0.5.0（§7.6）：摘要总长上限（字符；档位值 8k/16k/32k）。 */
@@ -715,10 +741,11 @@ export interface StreamDriverConfig {
    *  禁写命令）；通过 → 正常收敛（省掉 barrier→final 的 1 次边界）；失败 → 该 final 不
    *  收敛，证据按既有失败可见路径回灌（不变量 5：代跑通过才 completed，不伪造交付）。 */
   propheticFinal?: { enabled?: boolean; timeoutMs?: number };
-  /** 0.5.4-P8 批次二（H2-⑥）：内容寻址会话状态面。默认开（enabled: true）——
-   *  tf-read/tf-peek 可带 expect_sha（16-hex；匹配 → 一行回执零正文，失配 → 全文照给）、
-   *  tf-verify 命令可用、压缩边界重放内容状态块；false = 属性忽略、无状态块、
-   *  tf-verify 命令级结构化失败（逐字节现状，回退点）。 */
+  /** 0.5.4-P8 批次二（H2-⑥）：内容寻址会话状态面。**0.6.0 起默认关**（成本审计：
+   *  状态块在每个压缩边界重放，模型不主动用哈希时是纯经常性支出，见
+   *  docs/cost-benefit-hash-prediction.md）。显式 enabled:true 后：tf-read/tf-peek 可带
+   *  expect_sha（16-hex；匹配 → 一行回执零正文，失配 → 全文照给）、tf-verify 命令可用、
+   *  压缩边界重放内容状态块；false = 属性忽略、无状态块、tf-verify 命令级结构化失败。 */
   contentIdentity?: { enabled?: boolean };
   /** 0.5.4-P8 批次二（H2-⑦）：工具定义按需展开（**默认关闭的实验特性**）。仅 nativeTools
    *  通道有意义（请求携带 tools 数组时）：定义总量超阈值（默认 10K 字符或 15 个定义）→
@@ -947,7 +974,22 @@ export type DriverRecord =
   | { seq: number; kind: 'turn-end'; reason: TurnEndReason };
 
 /** plugin record 通道（真实宿主）。类型语法 plugin:tf-agent/<record>（dsh-session types.d.ts:527）。 */
-export type TfAgentRecordType = 'plugin:tf-agent/command' | 'plugin:tf-agent/final' | 'plugin:tf-agent/fault' | 'plugin:tf-agent/step' | 'plugin:tf-agent/plan' | 'plugin:tf-agent/intent' | 'plugin:tf-agent/surface' | 'plugin:tf-agent/cache' | 'plugin:tf-agent/dispatch' | 'plugin:tf-agent/batch' | 'plugin:tf-agent/prefetch';
+export type TfAgentRecordType =
+  | 'plugin:tf-agent/command'
+  | 'plugin:tf-agent/final'
+  | 'plugin:tf-agent/fault'
+  | 'plugin:tf-agent/step'
+  | 'plugin:tf-agent/plan'
+  | 'plugin:tf-agent/intent'
+  | 'plugin:tf-agent/surface'
+  | 'plugin:tf-agent/cache'
+  | 'plugin:tf-agent/dispatch'
+  | 'plugin:tf-agent/batch'
+  | 'plugin:tf-agent/prefetch'
+  | 'plugin:tf-agent/change'
+  | 'plugin:tf-agent/code'
+  | 'plugin:tf-agent/compaction'
+  | 'plugin:tf-agent/note';
 
 export interface LedgerSink {
   record(type: TfAgentRecordType, data: unknown): void;
@@ -1293,7 +1335,7 @@ function truncationNudge(truncation: { reason: string; raw: string }): string {
 function composeChannelTexts(
   channel: ChannelId,
   codeSource: 'preset' | 'bridge' | 'none' | undefined,
-  cfg: { codeEnabled: boolean; callCommand: boolean; nativeTools: boolean; enablePlan: boolean; finalCheck: boolean; noteLog: { enabled: boolean; section: boolean } },
+  cfg: { codeEnabled: boolean; callCommand: boolean; nativeTools: boolean; enablePlan: boolean; finalCheck: boolean; noteLog: { enabled: boolean; section: boolean }; contentIdentity: { enabled: boolean } },
   config: StreamDriverConfig,
   descriptor?: PtcRuntimeDescriptor,
 ): { system: string; protocol: string; toolSchemas: string; invariants: string } {
@@ -1374,6 +1416,7 @@ function composeChannelTexts(
       level: config.protocolLevel ?? 'full',
       sections: sectionsWithNotes,
       enablePlan: cfg.enablePlan,
+      expectSha: cfg.contentIdentity.enabled,
     });
   const protocolText = baseProtocol
     + (cfg.codeEnabled ? `\n\n${config.codeProtocolText ?? DEFAULT_CODE_PROTOCOL_SECTION}` : '')
@@ -1963,9 +2006,18 @@ export class SingleStreamDriver {
   #barrierDiskDigest = '';
   /** P8-r3（S3-4）：driver records 的滚动上限（超限丢最旧；事实面已由台账落盘承担）。 */
   #recordsTrimNoted = false;
+  /** 0.6.0 审查 P2：cacheStats 的跨 record-trim 累计和（records 滚动丢最旧后仍可外部复算）。 */
+  #cacheProviderInputSum = 0;
+  #cacheRequests = 0;
+  #cacheResetCount = 0;
   /** P8-r3（结构件 A）：压缩边界**无条件**推进的次数（不受 resultLifecycle 开关影响；
    *  resultLifecycle 的 #compactionSeq 仍是它自己的龄期时钟）。L1 auto 的判据来源。 */
   #compactionCount = 0;
+  /** 0.6.0：模型反馈驱动水位的会话级状态（usage 实测占用率 / 溢出信号 / 学习到的
+   *  高水位与压缩后低水位）。feedback 模式的唯一判定输入；fixed 模式不读。 */
+  #compactionFeedback: CompactionFeedbackState = createCompactionFeedback();
+  /** 0.6.0：上一次压缩判定的反馈依据（overflow / feedback / estimate；fixed = null）。 */
+  #lastCompactionBasis: 'overflow' | 'feedback' | 'estimate' | null = null;
   /** 0.5.4 调整批次：迟滞武装位——false = 上次压缩未把估算压回低水位，同一迟滞带内不再
    *  二次压缩（防每请求 rebase、缓存反复重置）；估算回落到 ≤lowWater 时重新武装。 */
   #compactionArmed = true;
@@ -2597,6 +2649,11 @@ export class SingleStreamDriver {
       providerInputSum += rec.providerInputTokens ?? 0;
       resetCount = Math.max(resetCount, rec.resetSeq ?? 0);
     }
+    // 0.6.0 审查 P2：records 超过 RECORDS_MAX 会丢最旧——聚合三元组改用跨 trim 的累计和，
+    // 否则长会话的 ΣproviderInput/请求数会随滚动窗口缩水（与"会话累计"口径不符）。
+    providerInputSum = Math.max(providerInputSum, this.#cacheProviderInputSum);
+    requests = Math.max(requests, this.#cacheRequests);
+    resetCount = Math.max(resetCount, this.#cacheResetCount);
     return {
       inputTokens: this.#usage.inputTokens,
       outputTokens: this.#usage.outputTokens,
@@ -2737,6 +2794,25 @@ export class SingleStreamDriver {
    * 纪律：显式装配字段（config.maxSteps 等）永远压过 limits（装配 > 用户面板），
    * 这是 0.5.0 就定下的层级；其余全部取 limits 或 0（不限制）。
    */
+  /**
+   * 用户层（control/env/config → 档位 → 通道 → 运行期）里**显式定义**的值。
+   * 用于区分"用户设了 maxReentries"与"默认层（thinkflow 8）提供了 maxReentries"——
+   * stallReentries 的派生只能看前者，否则默认层会把"未设 = 不限制"悄悄变成硬上限 8。
+   */
+  #userLimitDefined(key: LimitKey): number | undefined {
+    const layers: Array<LimitValues | undefined> = [
+      this.#sessionLimits,
+      this.#limitLayers.byChannel[this.#cfg.channel],
+      this.#limitLayers.byTier[this.#cfg.tier],
+      this.#limitLayers.global,
+    ];
+    for (const layer of layers) {
+      const value = layer?.[key];
+      if (typeof value === 'number') return value;
+    }
+    return undefined;
+  }
+
   #applyLimitValues(values: LimitValues): void {
     const cfg = this.#cfg;
     const config = this.#configRef;
@@ -2744,11 +2820,12 @@ export class SingleStreamDriver {
       explicit ?? (values[key] !== undefined ? limitOf(values, key) : 0);
     cfg.limits = values;
     cfg.maxReentries = pick(config.maxReentries, 'maxReentries');
+    const userStall = this.#userLimitDefined('stallReentries');
+    const userReentries = this.#userLimitDefined('maxReentries');
     cfg.stallReentries = config.stallReentries
       ?? config.maxReentries
-      ?? (values.stallReentries !== undefined
-        ? limitOf(values, 'stallReentries')
-        : (values.maxReentries !== undefined ? limitOf(values, 'maxReentries') : 0));
+      ?? userStall
+      ?? (userReentries !== undefined ? userReentries : 0);
     cfg.maxSteps = config.maxSteps
       ?? config.maxRequests
       ?? (values.maxSteps !== undefined
@@ -2896,6 +2973,7 @@ export class SingleStreamDriver {
         invariants: texts.invariants,
         contextTokens,
       });
+      markPlannedRebase(this.#sessionId);
       // 模型可见一行（§8.6 实现要求 1）：进追加区（durable，下一请求必然可见）
       this.#renderer.appendHistory({ role: 'user', content: contextRebasedLine(`通道切换 → ${next === 'code' ? '代码' : '标准'}通道`) });
       // wire 承诺基线作废（新时代第一条请求）
@@ -2954,26 +3032,62 @@ export class SingleStreamDriver {
       : 0;
     const estimated = estimatePromptTokens([...stable, ...pendingTail], toolsChars);
     const watermarks = this.#cfg.compaction;
-    // 0.5.4 调整批次（护栏①）：迟滞——上次压缩没压回低水位（armed=false）时，只有估算
-    // 回落到 ≤lowWater 才重新武装；否则同一迟滞带内不二次压缩（防每请求 rebase）。
-    if (this.#compactionNoProgressStreak >= 2) return; // 护栏②：连续两次无进展 → 本任务不再尝试
-    if (!this.#compactionArmed) {
-      if (!compactionArmed(estimated, maxInput, watermarks)) return;
-      this.#compactionArmed = true;
+    const feedbackMode = watermarks.mode === 'feedback';
+    // 0.6.0（feedback 模式）：生效水位 = 模型反馈学习值（没有反馈时回落到配置安全网）。
+    const effectiveWatermarks = feedbackMode
+      ? feedbackEffectiveWatermarks(this.#compactionFeedback, watermarks)
+      : watermarks;
+    // 0.5.4 调整批次（护栏①）：迟滞——上次压缩没压回低水位（armed=false）时，只有占用率
+    // 回落到 ≤lowWater 或涨回 ≥highWater 才重新武装；否则同一迟滞带内不二次压缩。
+    // 护栏②：连续两次无进展 → 本任务不再尝试。但供应商已报溢出的硬信号必须放行
+    // （否则上下文越涨越溢，却因旧的无进展计数永远不压）；放行同时重置计数。
+    if (this.#compactionNoProgressStreak >= 2) {
+      if (!(feedbackMode && this.#compactionFeedback.overflowPending)) return;
+      this.#compactionNoProgressStreak = 0;
     }
-    const decision = shouldCompact(estimated, {
-      maxInputTokens: maxInput,
-      maxSteps: this.effectiveLimits().maxSteps,
-      aggressiveness: this.#cfg.compactAggressiveness,
-      compaction: watermarks,
-    });
+    if (!this.#compactionArmed) {
+      // 硬信号优先：供应商已报上下文溢出 → 迟滞带不阻挡本次压缩（否则可能连发溢出）。
+      if (feedbackMode && this.#compactionFeedback.overflowPending) {
+        this.#compactionArmed = true;
+      } else if (feedbackMode) {
+        // feedback 模式：预计占用 = 估算 × 校准系数（水位本身由模型反馈学习）。
+        const ratio = feedbackFillRatio(this.#compactionFeedback, estimated, maxInput);
+        if (!compactionArmedRatio(ratio, effectiveWatermarks)) return;
+        this.#compactionArmed = true;
+      } else if (!compactionArmed(estimated, maxInput, effectiveWatermarks)) {
+        return;
+      } else {
+        this.#compactionArmed = true;
+      }
+    }
+    const decision = feedbackMode
+      ? shouldCompactByFeedback(this.#compactionFeedback, estimated, {
+          maxInputTokens: maxInput,
+          maxSteps: this.effectiveLimits().maxSteps,
+          aggressiveness: this.#cfg.compactAggressiveness,
+          compaction: watermarks,
+        })
+      : shouldCompact(estimated, {
+          maxInputTokens: maxInput,
+          maxSteps: this.effectiveLimits().maxSteps,
+          aggressiveness: this.#cfg.compactAggressiveness,
+          compaction: watermarks,
+        });
+    this.#lastCompactionBasis = feedbackMode ? (decision.basedOn ?? null) : null;
     if (!decision.compact) return;
+    // 0.6.0：实测/估算校准——目标水位是"实际 token"，扫描用的投影是"估算 token"，
+    // 有校准系数时先把目标换算到估算口径（避免估算系统性偏高/偏低导致丢多/丢少）。
+    const calibration = feedbackMode ? feedbackCalibration(this.#compactionFeedback) : null;
+    const targetEstimateTokens = calibration === null
+      ? decision.targetTokens
+      : Math.max(1, Math.floor(decision.targetTokens / calibration));
     // 可压缩块 = 追加区头部、不越过当前任务块起点（#segmentKeepFrom）、
     // 保底留 keepRecent 块不压（确定性摘要的"保留最近"纪律）。
     const totalBlocks = this.#renderer.appendBlockCount;
     const keepFloor = Math.max(this.#segmentKeepFrom, this.#cfg.keepRecent);
     const droppable = totalBlocks - keepFloor;
     if (droppable <= 0) {
+      this.#clearOverflowPending();
       // 0.5.4 调整批次（护栏②）：可压缩块为 0 = 这次尝试不会产生任何进度。事实落
       // `compaction-no-progress` 台账（本任务只落一条，不每请求刷）——但**不计入连停计数**：
       // 此刻没有 rebase 发生（零缓存重置代价），而历史随后增长即可恢复可压缩块
@@ -2993,6 +3107,7 @@ export class SingleStreamDriver {
     if ((this.#cfg.maxRebasesPerTurn >= 0 && this.#rebasesTurn >= this.#cfg.maxRebasesPerTurn)
       || (this.#cfg.maxRebasesPerSession >= 0 && this.#rebasesSession >= this.#cfg.maxRebasesPerSession)) {
       this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'compaction-skipped', detail: `换基限流（turn ${this.#rebasesTurn}/${this.#cfg.maxRebasesPerTurn}，session ${this.#rebasesSession}/${this.#cfg.maxRebasesPerSession}）——跳过压缩` });
+      this.#clearOverflowPending();
       return;
     }
     // 注：0.6.1 起 rebaseBudgetRatio / §8.4 换基成本判据随"受限换基"一并退役——前缀违约
@@ -3035,6 +3150,9 @@ export class SingleStreamDriver {
       blockPrefix.push(blockPrefix[blockPrefix.length - 1]! + estimatePromptTokens([m]));
     }
     const totalBlockTokens = blockPrefix[blockPrefix.length - 1]!;
+    // 注：0.6.0 审查曾尝试把 keepFloor 尾巴也计入投影，但那会把"只丢少量旧块 + 摘要"
+    // 的合法边际压缩判成负收益而跳过，破坏既有"单次无进展不停摆"语义（多个回归用例
+    // 钉住该行为）。尾巴是否超低水位由下一轮的水位判定处理，这里保持既有代价函数。
     let summaryTokens = estimatePromptTokens([{ role: 'user' as const, content: headerUpper }]);
     let dropCount = droppable;
     for (let d = 1; d <= droppable; d += 1) {
@@ -3042,7 +3160,9 @@ export class SingleStreamDriver {
       if (line === undefined) break; // 摘要行不足以覆盖更多块：停在"全丢"的保守选择上
       summaryTokens += estimatePromptTokens([{ role: 'user' as const, content: line }]);
       const keptTokens = totalBlockTokens - blockPrefix[d]!;
-      if (fixedNoAppend + keptTokens + summaryTokens <= decision.targetTokens) {
+      // 选最少块时不计 keepFloor 尾巴（它不是可丢集合，若尾巴本身已超低水位，计入只会
+      // 把 dropCount 顶到"全丢"）；尾巴只用于下面的"投影确实变小"护栏。
+      if (fixedNoAppend + keptTokens + summaryTokens <= targetEstimateTokens) {
         dropCount = d;
         break;
       }
@@ -3078,11 +3198,12 @@ export class SingleStreamDriver {
             highWater: decision.highWater, lowWater: decision.lowWater, compactionCount: this.#compactionCount,
           });
         }
+        this.#clearOverflowPending();
         return;
       }
     }
     const { dropped } = this.#renderer.dropAppendHead(dropCount, {
-      reason: `maxInputTokens 触顶压缩（estimated≈${estimated} tokens ≥ ${decision.triggerRatio} × ${maxInput}；target≤${decision.targetTokens}；turn ${turn} 装配前）`,
+      reason: `${decision.mode === 'feedback' ? '模型反馈触发压缩' : 'maxInputTokens 触顶压缩'}（${decision.reason}；estimated≈${estimated} tokens；target≤${decision.targetTokens}；turn ${turn} 装配前）`,
     });
     // P8-r1（S2-2 补强）：上次重放块若被这次压缩丢出上下文，指纹必须作废（否则下一轮
     // "内容未变 → 跳过" 会让状态块彻底消失）。
@@ -3130,6 +3251,7 @@ export class SingleStreamDriver {
       contextTokens: estimated,
       ...(noteProtocol === undefined ? {} : { protocol: noteProtocol }),
     });
+    markPlannedRebase(this.#sessionId);
     this.#renderer.appendHistory({ role: 'user', content: rebasedLine });
     // 0.5.4-P8 批次二（H2-⑥c + H2-⑨）：压缩边界 durable 重放——内容状态块 + 最近笔记块
     //（rebase 之后、下一请求 render 之前；空条目不产生块 = 前缀逐字节不变）。
@@ -3152,9 +3274,14 @@ export class SingleStreamDriver {
     const noProgress = estimatedAfter >= estimated;
     if (noProgress) this.#compactionNoProgressStreak += 1;
     else this.#compactionNoProgressStreak = 0;
+    // 压缩已发生：清溢出旗标（fixed 模式也要清——否则一次溢出会把状态面永久钉在
+    // "待压缩"）；feedback 模式同时等下一次 usage 学"压缩后低水位"。
+    this.#compactionFeedback = markCompactionPerformed(this.#compactionFeedback);
     // 护栏①：迟滞武装位——压到 ≤lowWater 才算"达到目标"（下次涨到 highWater 才再压）；
     // 未压到低水位 → 解除武装，同一迟滞带内不再二次压缩。
-    this.#compactionArmed = compactionArmed(estimatedAfter, maxInput, watermarks);
+    this.#compactionArmed = feedbackMode
+      ? compactionArmedRatio(feedbackFillRatio(this.#compactionFeedback, estimatedAfter, maxInput), effectiveWatermarks)
+      : compactionArmed(estimatedAfter, maxInput, watermarks);
     this.#record({
       seq: ++DRIVER_SEQ, kind: 'fault', fault: 'compaction',
       detail: `${decision.reason} → 丢弃 ${dropped.length}/${droppable} 个可压缩块（target≤${decision.targetTokens} tokens = ${decision.lowWater}×${maxInput}；原文句柄化 obs:read:cmp-t${turn}-*，可 tf-peek/request:${turn} 取回）；摘要 ${compacted.summaryChars} 字符；换基记账 planned-rebase`,
@@ -3162,8 +3289,14 @@ export class SingleStreamDriver {
     this.#ledgerWrite('plugin:tf-agent/cache', {
       cause: 'compaction', turn, droppedBlocks: dropped.length, droppableBlocks: droppable,
       targetTokens: decision.targetTokens, summaryChars: compacted.summaryChars, estimated, triggerRatio: decision.triggerRatio,
-      // 0.5.4 调整批次：压缩区间（用户可配）如实入账，供汇报核对触发/目标口径。
+      // 0.5.4 调整批次：压缩区间如实入账，供汇报核对触发/目标口径。
+      // 0.6.0：mode/basedOn + 模型反馈快照（feedback 模式下水位是学习值，必须可复算）。
+      mode: decision.mode, basedOn: decision.basedOn,
       highWater: decision.highWater, lowWater: decision.lowWater,
+      feedbackSamples: this.#compactionFeedback.samples,
+      feedbackLastRatio: this.#compactionFeedback.lastRatio,
+      feedbackOverflows: this.#compactionFeedback.overflows,
+      calibration,
       // P8-r3（结构件 A）：压缩**后**估算与前后比值（供"压缩后缓存命中不降"的汇报核对）。
       compactionCount: this.#compactionCount,
       estimatedBefore: estimated,
@@ -3176,6 +3309,76 @@ export class SingleStreamDriver {
         fault: 'compaction-no-progress', turn, reason: 'estimate-not-reduced',
         estimatedBefore: estimated, estimatedAfter,
         highWater: decision.highWater, lowWater: decision.lowWater, compactionCount: this.#compactionCount,
+      });
+    }
+  }
+
+  /** 0.6.0：本次溢出已被"尝试过压缩"消费（跳过/无块/限流也算消费，避免永久 pending）。 */
+  #clearOverflowPending(): void {
+    if (this.#compactionFeedback.overflowPending) {
+      this.#compactionFeedback = { ...this.#compactionFeedback, overflowPending: false };
+    }
+  }
+
+  /**
+   * 0.6.0：吸收一次模型侧反馈。只在 feedback 模式且配置了 maxInputTokens 时有意义
+   * （fixed 模式的水位是用户写死的，反馈不参与判定——但仍然记账，便于对照）。
+   *
+   * 数据源：
+   *  - usage：provider reported 的 input + cacheRead + cacheWrite（与 request 记录
+   *    providerInputTokens 同一口径）；适配器未上报 = null（不臆造 0）。
+   *  - prefixTokensEst：本次请求发出前的本地估算（校准系数 = 实测 / 估算）。
+   *  - finish：模型/供应商明确报告的上下文溢出（硬信号）。
+   */
+  #observeCompactionFeedback(
+    outcome: { finish: FinishReasonLike; usage: null | { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number } },
+    estimatedTokens: number | undefined,
+    turn: number,
+  ): void {
+    // 压缩已关闭（contextFold=off / contextRaw）或没有 C 上限：反馈没有消费者，
+    // 不累计 overflowPending（否则状态面会永远显示"待压缩"、每次溢出都刷台账）。
+    if (!this.#cfg.surfaceCompaction) return;
+    const maxInput = this.effectiveLimits().maxInputTokens;
+    if (maxInput <= 0) return;
+    const promptTokens = outcome.usage === null
+      ? null
+      : outcome.usage.inputTokens + outcome.usage.cacheReadTokens + outcome.usage.cacheWriteTokens;
+    const overflow = isContextOverflowFinish(outcome.finish);
+    const before = this.#compactionFeedback;
+    this.#compactionFeedback = observeCompactionUsage(this.#compactionFeedback, {
+      promptTokens,
+      estimatedTokens: estimatedTokens ?? null,
+      maxInputTokens: maxInput,
+      overflow,
+    });
+    const after = this.#compactionFeedback;
+    if (overflow) {
+      this.#record({
+        seq: ++DRIVER_SEQ, kind: 'fault', fault: 'context-overflow-feedback',
+        detail: `模型侧报告上下文溢出（第 ${after.overflows} 次）→ 高水位回退至 ${after.highWater ?? '未知'}，下次装配立即压缩`,
+      });
+      this.#ledgerWrite('plugin:tf-agent/fault', {
+        fault: 'context-overflow-feedback', turn,
+        code: finishCode(outcome.finish), promptTokens,
+        highWater: after.highWater, lowWater: after.lowWater,
+        overflows: after.overflows,
+      });
+    }
+    // 只在**数值真的变化**时落一条校准台账：每请求都写会把账本刷成噪声
+    // （samples 每次 +1，不能拿它当变化判据）。
+    const material = after.samples === 1
+      || after.highWater !== before.highWater
+      || after.lowWater !== before.lowWater
+      || (after.lastRatio !== null
+        && (before.lastRatio === null || Math.abs(after.lastRatio - before.lastRatio) >= 0.05));
+    if (material && after.lastRatio !== null) {
+      this.#ledgerWrite('plugin:tf-agent/compaction', {
+        event: 'usage-feedback', turn,
+        mode: this.#cfg.compaction.mode ?? 'fixed',
+        samples: after.samples, promptTokens, estimatedTokens: estimatedTokens ?? null,
+        ratio: after.lastRatio, highWater: after.highWater, lowWater: after.lowWater,
+        calibration: feedbackCalibration(after),
+        ...(after.awaitingPostCompaction ? { awaitingPostCompaction: true } : {}),
       });
     }
   }
@@ -3340,6 +3543,11 @@ export class SingleStreamDriver {
     peekBudgetChars: number; peekAnchorEvery: number; keepRecent: number; maxSummaryChars: number;
     segmentMaxChars: number; effectElisionKeepRecent: number; maxParallelToolCalls: number;
     surfacePolicy: string;
+    /** 0.6.0 审查 P2：运行期被 contextRaw/contextFold/派生规则改写的键也必须出现在
+     *  控制面板 effective 面，否则"默认值/生效值"会显示配置值而非真实生效值。 */
+    maxReadChars: number; toolResultChars: number; readFeedbackLimit: number;
+    codeValueInjectLimit: number; nativeResultLimit: number; readFeedbackBudgetPerRequest: number;
+    stallReentries: number;
     /** 0.6.0 正式版：上下文处理开关的生效面（原样档强制折叠/去重关）。 */
     contextFold: boolean; contextRaw: boolean; spanLedger: boolean;
   } {
@@ -3356,6 +3564,13 @@ export class SingleStreamDriver {
       effectElisionKeepRecent: this.#cfg.effectElisionKeepRecent,
       maxParallelToolCalls: this.#cfg.maxParallelToolCalls,
       surfacePolicy: this.#cfg.surfacePolicy,
+      maxReadChars: this.#cfg.maxReadChars,
+      toolResultChars: this.#cfg.toolResultChars,
+      readFeedbackLimit: this.#cfg.readFeedbackLimit,
+      codeValueInjectLimit: this.#cfg.codeValueInjectLimit,
+      nativeResultLimit: this.#cfg.nativeResultLimit,
+      readFeedbackBudgetPerRequest: this.#cfg.readFeedbackBudgetPerRequest,
+      stallReentries: this.#cfg.stallReentries,
       contextFold: this.#cfg.contextFold,
       contextRaw: this.#cfg.contextRaw,
       spanLedger: this.#cfg.spanLedger,
@@ -3414,12 +3629,17 @@ export class SingleStreamDriver {
   /** 控制栏运行状态（§3.3 底部状态行数据源；ControlStatsFace）。 */  runtimeStatus(): {
     channel: ChannelId; tier: TierId; codeSource: 'preset' | 'bridge' | 'none' | undefined;
     channelFallback: string | undefined; requestedChannel: ChannelId;
+    /** wire 推理/思考诊断面（面板/CLI status 可见）。 */
+    reasoning: { strategy: 'provider-required' | 'drop-stale'; thinkingMode: string; reasoningEffort?: string };
     requests: number; rebases: number; redundantPeeks: { hits: number; total: number };
     summaries: number; executor: string; surface: string;
     effective: {
       maxSteps: number; maxInputTokens: number; compactAggressiveness: CompactAggressiveness;
       peekBudgetChars: number; peekAnchorEvery: number; keepRecent: number; maxSummaryChars: number;
       segmentMaxChars: number; effectElisionKeepRecent: number; surfacePolicy: string;
+      maxReadChars: number; toolResultChars: number; readFeedbackLimit: number;
+      codeValueInjectLimit: number; nativeResultLimit: number; readFeedbackBudgetPerRequest: number;
+      stallReentries: number;
       contextFold: boolean; contextRaw: boolean; spanLedger: boolean;
     };
     /** 0.5.2：用户定义的上限原样投影（未定义的键不出现） */
@@ -3436,6 +3656,28 @@ export class SingleStreamDriver {
       lastFallback: string | undefined;
       systemHash: string | null;
       estimatedInputTokens: number | null;
+    };
+    /** 0.6.0：压缩水位现状（feedback 模式的水位是学习值——面板必须能查阅/核对）。 */
+    compaction: {
+      mode: 'feedback' | 'fixed';
+      /** 当前生效高水位（feedback = 学习值/安全网；fixed = 配置值）。 */
+      highWater: number;
+      lowWater: number;
+      /** 模型侧反馈样本数（usage 实测次数）。 */
+      samples: number;
+      /** 最近一次实测占用率。 */
+      lastRatio: number | null;
+      /** 历史最高实测占用率。 */
+      maxRatio: number | null;
+      /** 模型侧报告溢出次数。 */
+      overflows: number;
+      /** 溢出待压缩（下一装配立即压）。 */
+      overflowPending: boolean;
+      /** 学习到的高/低水位（null = 尚无反馈）。 */
+      learnedHighWater: number | null;
+      learnedLowWater: number | null;
+      /** 本次判定依据（上次装配）。 */
+      basedOn: 'overflow' | 'feedback' | 'estimate' | null;
     };
   } {
     const peek = this.#obs.peekMetrics();
@@ -3482,6 +3724,25 @@ export class SingleStreamDriver {
         remaining: Math.max(0, MAX_PREFIX_AUTO_CONTINUES - this.#prefixAutoContinues),
         enabled: this.#cfg.autoContinueOnPrefixFail === true,
       },
+      compaction: (() => {
+        const mode = this.#cfg.compaction.mode ?? 'fixed';
+        const effective = mode === 'feedback'
+          ? feedbackEffectiveWatermarks(this.#compactionFeedback, this.#cfg.compaction)
+          : { highWater: this.#cfg.compaction.highWater, lowWater: this.#cfg.compaction.lowWater };
+        return {
+          mode,
+          highWater: effective.highWater,
+          lowWater: effective.lowWater,
+          samples: this.#compactionFeedback.samples,
+          lastRatio: this.#compactionFeedback.lastRatio,
+          maxRatio: this.#compactionFeedback.maxRatio,
+          overflows: this.#compactionFeedback.overflows,
+          overflowPending: this.#compactionFeedback.overflowPending,
+          learnedHighWater: this.#compactionFeedback.highWater,
+          learnedLowWater: this.#compactionFeedback.lowWater,
+          basedOn: this.#lastCompactionBasis,
+        };
+      })(),
     };
   }
 
@@ -3759,11 +4020,18 @@ export class SingleStreamDriver {
     if (this.#branchRefusals.length > 0) this.#branchRefusals = [];
     if (this.#toolIndexRevealed.size > 0) this.#toolIndexRevealed.clear();
     this.#runPredicateCache.clear();
+    // 0.6.0 审查 P2：进入新任务纪元——文件绑定保留（PE-3 跨任务仍判 stale），但内容状态块
+    // 只重放本任务登记的文件，旧任务 path 不再进入新任务。
+    this.#obs.beginTaskEpoch();
     // 0.5.4 调整批次：压缩区间状态是**任务级**面——迟滞武装位与"无进展停"随任务边界重置
     // （新任务应当重新获得一次压缩机会，旧任务的停滞判定不得跨任务生效）。
     this.#compactionArmed = true;
     this.#compactionNoProgressStreak = 0;
     this.#compactionNoProgressLogged = false;
+    // 0.6.0 审查 P2：溢出/等待压缩后样本是"上一任务最后一请求"的悬置状态——跨任务复用会把
+    // 新任务首样本误学成低水位，或凭空触发一次 rebase。学习水位与样本数保留。
+    this.#compactionFeedback.overflowPending = false;
+    this.#compactionFeedback.awaitingPostCompaction = false;
     // P8-r3（S3-4）：任务边界释放已完成命令的正文——`#commands` 跨任务保留（重复 id 语义靠
     // 状态 + 指纹），但 tf-write 的全文 / tf-code 的程序体不再需要（长会话里这是最大的常驻
     // 内存项）。只清已落定命令：pending/dispatched 可能仍在飞，正文还要用。
@@ -4014,6 +4282,7 @@ export class SingleStreamDriver {
         const noteProtocol = this.#noteSectionAutoProtocol();
         if (noteProtocol !== undefined) {
           this.#renderer.rebase({ reason: 'L1 笔记 auto：首次压缩边界后启用 notes 段', protocol: noteProtocol });
+          markPlannedRebase(this.#sessionId);
         }
         this.#ledgerWrite('plugin:tf-agent/cache', {
           cause: 'compaction', boundary: 'segment-drop', turn,
@@ -4286,6 +4555,8 @@ export class SingleStreamDriver {
         : { promised: this.#renderer.stableMessages(), stableLen };
       const stableHash = this.#renderer.stableHash();
       this.#stableHashes.push(stableHash);
+      // 会话级诊断面：只留最近 256 个（长会话不无界增长；完整事实在 request 台账里）。
+      if (this.#stableHashes.length > 256) this.#stableHashes.splice(0, this.#stableHashes.length - 256);
       const fullHash = renderHash(messages);
       // v0.4.3（P0-7①）：request 记录携带尺子——prefixTokensEst（本地估算，交叉校验用）、
       // resetSeq/resetCause（重置纪元）、feedbackBytes（反馈字节分类快照，取后清零）。
@@ -4295,7 +4566,11 @@ export class SingleStreamDriver {
         provider: this.#cfg.provider, model: this.#cfg.model,
         level, stableHash, renderHash: fullHash,
         injectionBlocks: 0,
-        prefixTokensEst: estimatePromptTokens(messages),
+        // 与压缩触发的估算同口径（含 tools schema）：feedback 校准系数两边必须同基。
+        prefixTokensEst: estimatePromptTokens(
+          messages,
+          this.#cfg.nativeTools ? JSON.stringify(this.#currentSurface?.schemas ?? []).length : 0,
+        ),
         resetSeq: this.#resetSeq,
         ...(this.#resetCause === undefined ? {} : { resetCause: this.#resetCause }),
         feedbackBytes: { ...this.#feedbackBytes },
@@ -4313,12 +4588,20 @@ export class SingleStreamDriver {
         requestRecord.cacheRead = u.cacheReadTokens;
         requestRecord.cacheWrite = u.cacheWriteTokens;
         requestRecord.output = u.outputTokens;
+        // 0.6.0 审查 P2：累计必须在 usage 回填时加（#record 时该字段还没到，早加只会加 0）。
+        this.#cacheProviderInputSum += requestRecord.providerInputTokens;
       }
+      // 0.6.0：吸收模型侧反馈（usage 实测占用率 + 溢出信号）——feedback 模式的水位来源。
+      this.#observeCompactionFeedback(streamOutcome, requestRecord.prefixTokensEst, turn);
       // 0.5.0（D7）：观测预算——只告警不改行为（严格口径，cacheRead 不按 1:1 计入）。
       this.#observeBudgetOnce(turn);
 
-      // 不可重试的流错误（凭据/配置层）：fail-fast 终止回合，不进重入循环
-      if (streamOutcome.finish.kind === 'error' && NON_RETRYABLE_STREAM_CODES.has(finishCode(streamOutcome.finish))) {
+      // 不可重试的流错误（凭据/配置层）：fail-fast 终止回合，不进重入循环。
+      // 0.6.0 例外：供应商把"上下文溢出"放在 INVALID_REQUEST 等不可重试码里时，
+      // 必须先走反馈压缩（下轮装配），不能在压缩前终止回合（否则硬信号被丢弃）。
+      if (streamOutcome.finish.kind === 'error'
+        && NON_RETRYABLE_STREAM_CODES.has(finishCode(streamOutcome.finish))
+        && !isContextOverflowFinish(streamOutcome.finish)) {
         // v0.3.0：step/end 之前必须等在途工具落定——流中途已派发的 tool/call 若在
         // step/end 之后才写 tool/result，v4 校验会判"tool/call 不在打开的 step 内"→ corrupt。
         await this.#drain(step);
@@ -4532,10 +4815,13 @@ export class SingleStreamDriver {
       //   ④ 这条 final 之后又发过命令 —— 模型写完 final 又继续干活，旧答案已过期，
       //      必须在本流末尾重新声明（0.3.1 同一会话：第 4 步的 final 被第 7 步复用为答案）
       // 拒绝只注入一次（同 cmdId+kind）：二次不放行、也不重复烧注入，交给 nudge 护栏收束。
-      const candidate = this.#finalCandidates.length > 0 ? this.#finalCandidates[this.#finalCandidates.length - 1] : undefined;
-      // 回合归属：上一回合的 final（或 resume 回放 turn=0）不得充当本回合答案
-      // v0.5.1：let —— ④ 面判定后可能把"本流根本没重发"的过期候选直接作废（见 #retireStaleFinal）。
-      let lastFinal = candidate !== undefined && candidate.turn === turn ? candidate : undefined;
+      // 回合归属：上一回合的 final（或 resume 回放 turn=0）不得充当本回合答案。
+      // 0.6.0 审查 P2：取“本回合最后一条**有效**候选”，而不是数组尾——模型可能在本回合
+      // 末尾重放一条旧的占位 final（如 f1 summary="占位"），它不应覆盖此前已产出的有效答案；
+      // 反过来，旧 id 携带新有效 summary 时（重复声明会移到数组尾）仍按最后声明生效。
+      const currentCandidates = this.#finalCandidates.filter((c) => c.turn === turn);
+      let lastFinal = [...currentCandidates].reverse().find((c) => checkFinalSummary(c.summary) === null)
+        ?? currentCandidates[currentCandidates.length - 1];
       let prematureFinal: string | undefined;
       /** 拒绝事由的**稳定分类键**（用于"同一毛病只提示一次"的判定，与文案措辞无关）：
        *  ①② 面用事由原文（依赖集合/验收 id/构建错误都体现在文本里，变了就是新信息），
@@ -5511,14 +5797,27 @@ export class SingleStreamDriver {
         this.#lastFinalOrder = order;
         this.#streamHasFinal = true;
         if ((this.#cmdFingerprints.get(cmd.id) ?? commandFingerprint(prev.cmd)) === fp) {
+          // 0.6.0 审查 P1：同 id 同 summary 的 final 在新任务里重发时，候选的 turn 必须刷新——
+          // 否则 lastFinal.turn !== turn，流末判定看不到本回合答案，missing-final 每轮注入
+          // 形成无限请求（S3-7 第二任务复用 id=f9 的确定性形态）。
+          const at = this.#finalCandidates.findIndex((c) => c.cmdId === cmd.id);
+          if (at >= 0) {
+            const [cand] = this.#finalCandidates.splice(at, 1);
+            cand!.turn = turn;
+            cand!.step = step;
+            // 移到数组尾：流末按“最后声明”取答案，旧任务留下的候选不能挡在新答案前面。
+            this.#finalCandidates.push(cand!);
+          }
           this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: 'duplicate-idempotent: 返回原回执' });
         } else {
           const summary = cmd.attrs['summary'] ?? '';
-          const cand = this.#finalCandidates.find((c) => c.cmdId === cmd.id);
-          if (cand !== undefined) {
-            cand.summary = summary;
-            cand.turn = turn;
-            cand.step = step;
+          const at = this.#finalCandidates.findIndex((c) => c.cmdId === cmd.id);
+          if (at >= 0) {
+            const [cand] = this.#finalCandidates.splice(at, 1);
+            cand!.summary = summary;
+            cand!.turn = turn;
+            cand!.step = step;
+            this.#finalCandidates.push(cand!);
           }
           this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: summary });
           this.#record({ seq: ++DRIVER_SEQ, kind: 'final', summary });
@@ -5905,6 +6204,7 @@ export class SingleStreamDriver {
     try {
       // rebase 是唯一被允许的改写口：重置稳定段基线，下一次 render 不会再次撞同一条断言。
       this.#renderer.rebase({ reason: `前缀失败自动续跑（第 ${this.#prefixAutoContinues}/${MAX_PREFIX_AUTO_CONTINUES} 次）` });
+      markPlannedRebase(this.#sessionId);
     } catch (error) {
       // 换基失败 = 续跑不可能发生：必须留痕（否则"为什么没续跑"在台账里查不到）。
       const detail = error instanceof Error ? error.message : String(error);
@@ -6228,6 +6528,7 @@ export class SingleStreamDriver {
       enablePlan: this.#cfg.enablePlan,
       finalCheck: this.#cfg.finalCheck,
       noteLog: { enabled: this.#cfg.noteLog.enabled, section: this.#noteSectionOn() },
+      contentIdentity: { enabled: this.#cfg.contentIdentity.enabled },
     };
   }
 
@@ -6847,7 +7148,8 @@ export class SingleStreamDriver {
 
   /** P8-r3（S2-3）：工作区磁盘摘要（登记观测路径的 mtime+size；≤64 条 stat）。 */
   #barrierWorkspaceDigest(): string {
-    if (!this.#cfg.contentIdentity.enabled) return '';
+    // 不依赖 contentIdentity 开关：这是 run 谓词缓存的"磁盘事实时钟"，
+    // 关掉哈希预测不能连带关掉不变量 5 的安全网（文件被外部改过必须作废旧通过）。
     const parts: string[] = [];
     try {
       for (const entry of this.#obs.contentIdentityEntries(64)) {
@@ -7524,12 +7826,22 @@ export class SingleStreamDriver {
 
     // ---- 0.6.0 正式版（security 缺口）：默认密钥文件拒读（对齐 [TF]/security.py:193-199）。
     // fail-closed 但给出明确出路（装配 allowSensitivePaths 或改用脱敏副本），不是死路。----
-    if (cmd.name === 'tf-read' && this.#configRef.allowSensitivePaths !== true && isSecretPath(cmd.attrs['path'] ?? '')) {
-      rec.status = 'failed';
-      rec.detail = secretReadRefusalDetail(cmd.attrs['path'] ?? '');
-      this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
-      this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', kind: 'secret-path', detail: rec.detail.slice(0, 200) });
-      return;
+    // 读族（tf-read / tf-grep / tf-glob）同一闸：grep/glob 同样会把匹配行/路径灌进上下文；
+    // `include` 也按 basename 过密钥模式（`include="*.key"` / `path=".env"` 都拒绝）。
+    if (this.#configRef.allowSensitivePaths !== true
+      && (cmd.name === 'tf-read' || cmd.name === 'tf-grep' || cmd.name === 'tf-glob')) {
+      const pathAttr = cmd.attrs['path'] ?? '';
+      const includeAttr = cmd.attrs['include'] ?? '';
+      const secretHit = isSecretPath(pathAttr)
+        ? pathAttr
+        : (includeAttr !== '' && isSecretPath(includeAttr) ? includeAttr : null);
+      if (secretHit !== null) {
+        rec.status = 'failed';
+        rec.detail = secretReadRefusalDetail(secretHit);
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', kind: 'secret-path', detail: rec.detail.slice(0, 200) });
+        return;
+      }
     }
 
     // ---- 0.5.4-P8 批次二（H2-⑥）：内容寻址 expect_sha（tf-read / tf-peek）。执行前算内容
@@ -7562,7 +7874,7 @@ export class SingleStreamDriver {
           // 观测（tf-read = 磁盘正文；tf-peek = 声明的句柄本身）。此前文案恒说"用 tf-peek"，
           // 但模型手里没有任何句柄可指（指引与事实不一致）。
           const receiptHandle = this.#receiptObservationHandle(cmd, expectSha);
-          rec.output = renderReceiptUnchangedLine(expectSha, receiptHandle);
+          rec.output = renderReceiptUnchangedLine(expectSha, receiptHandle, cmd.name === 'tf-peek' ? 'handle' : 'disk');
           rec.detail = 'unchanged-sha: 内容与 expect_sha 一致（零正文回执）';
           // P8-r1（S2-候选）：早退路径同样要标验收——否则 `<tf-read accepts="a1" expect_sha="…"/>`
           // 永远验不中，最终交付门把"已核对"误报成 premature-final。
@@ -7706,6 +8018,17 @@ export class SingleStreamDriver {
         rec.detail = `${stored.length} chars（receipt 引用取回）`;
         this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: rec.detail });
         this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'ok', receipt: Number(receiptRef[1]) });
+        return;
+      }
+      // 0.6.0 审查 P2：from_line/to_line 非数字时 Number() → NaN，行段取回会静默返回空串
+      // （看似成功的空结果）。显式校验并结构化失败，与 offset 的失败口径一致。
+      const fromRaw = cmd.attrs['from_line'];
+      const toRaw = cmd.attrs['to_line'];
+      if ((fromRaw !== undefined && !/^\d+$/.test(fromRaw)) || (toRaw !== undefined && !/^\d+$/.test(toRaw))) {
+        rec.status = 'failed';
+        rec.detail = `invalid-line-range: from_line=${fromRaw ?? '-'} to_line=${toRaw ?? '-'}（tf-peek 行号须为非负整数）`;
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
         return;
       }
       // 0.5.0（§5.2）：handle 支持 request:N 别名（长上下文压缩段的取回地址）
@@ -9340,8 +9663,17 @@ export class SingleStreamDriver {
     for (const { rec } of deferred) {
       if (rec.status !== 'dispatched') continue; // 已被其它路径终结
       const handle = rec.cmd.attrs['handle'] ?? '';
-      const from = Number(rec.cmd.attrs['from_line'] ?? '1');
-      const to = rec.cmd.attrs['to_line'] === undefined ? Number.MAX_SAFE_INTEGER : Number(rec.cmd.attrs['to_line']);
+      const fromRaw = rec.cmd.attrs['from_line'];
+      const toRaw = rec.cmd.attrs['to_line'];
+      if ((fromRaw !== undefined && !/^\d+$/.test(fromRaw)) || (toRaw !== undefined && !/^\d+$/.test(toRaw))) {
+        rec.status = 'failed';
+        rec.detail = `invalid-line-range: from_line=${fromRaw ?? '-'} to_line=${toRaw ?? '-'}（tf-peek 行号须为非负整数）`;
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: rec.cmd.id, name: rec.cmd.name, status: 'failed', detail: rec.detail });
+        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: rec.cmd.id, name: rec.cmd.name, status: 'failed', detail: rec.detail });
+        continue;
+      }
+      const from = Number(fromRaw ?? '1');
+      const to = toRaw === undefined ? Number.MAX_SAFE_INTEGER : Number(toRaw);
       const content = this.#obs.peek(handle, from, to);
       if (content === null) {
         rec.status = 'failed';
@@ -10236,6 +10568,13 @@ export class SingleStreamDriver {
     // 等裸串直接落进记录。这里对全部字符串字段统一过 redactSecrets（幂等：已 [REDACTED]
     // 的值不再二次命中），新增记录点自动继承。
     this.#records.push(redactRecord(record));
+    // 0.6.0 审查 P2：request 记录进缓存聚合累计（跨 records 滚动窗口不丢失）。
+    if (record.kind === 'request') {
+      this.#cacheRequests += 1;
+      // usage 在流末回填；这里只有已带值时才累计，回填路径再补一次（不重复）。
+      if (typeof record.providerInputTokens === 'number') this.#cacheProviderInputSum += record.providerInputTokens;
+      this.#cacheResetCount = Math.max(this.#cacheResetCount, record.resetSeq ?? 0);
+    }
     // P8-r3（S3-4）：records 滚动上限（超限丢最旧；台账仍是全量事实面）。
     if (this.#records.length > RECORDS_MAX) {
       this.#records.splice(0, this.#records.length - RECORDS_MAX);
@@ -11728,10 +12067,11 @@ export interface LoopEntryConfig {
   maxInputTokens?: number;
   /** 压缩强度（档位默认；可显式覆盖） */
   compactAggressiveness?: CompactAggressiveness;
-  /** 0.5.4 调整批次：压缩区间（用户可配，两层暴露：本项与 StreamDriverConfig.compaction）。
-   *  输入估算 ≥ highWater × maxInputTokens 才压缩；压缩目标 = ≤ lowWater × maxInputTokens。
-   *  默认 { highWater: 0.75, lowWater: 0.25 }；须 0 < low < high ≤ 1，非法回默认 + 告警。 */
-  compaction?: { highWater?: number; lowWater?: number };
+  /** 0.5.4 调整批次 / 0.6.0：压缩水位（两层暴露：本项与 StreamDriverConfig.compaction）。
+   *  默认 `mode: 'feedback'`——静态高水位不压缩，高/低水位由模型侧反馈决定。
+   *  显式写 highWater/lowWater 且未写 mode → `fixed`（旧语义逐字节兼容）。
+   *  须 0 < low < high ≤ 1，非法回默认 + 告警。 */
+  compaction?: { mode?: 'feedback' | 'fixed'; highWater?: number; lowWater?: number };
   /** 压缩保留最近条数（档位默认） */
   keepRecent?: number;
   /** 摘要总长上限（字符，档位默认） */
@@ -11818,8 +12158,9 @@ export interface LoopEntryConfig {
      *  清理）。低于阈值 → 本批清理整批推迟到下一压缩边界（台账 reason=deferred-below-threshold）。 */
     minClearChars?: number;
   };
-  /** 0.5.4-P8 批次二（H2-⑥）：内容寻址会话状态面（默认开；false = 属性忽略/无状态块/tf-verify
-   *  命令级失败——逐字节现状）。 */
+  /** 0.5.4-P8 批次二（H2-⑥）：内容寻址会话状态面（**0.6.0 起默认关**；显式
+   *  `enabled:true` 才启用 expect_sha / tf-verify / 压缩边界内容状态块）。
+   *  默认关的原因见 docs/cost-benefit-hash-prediction.md。 */
   contentIdentity?: { enabled?: boolean };
   /** 0.5.4-P8 批次二（H2-⑦）：工具定义按需展开（默认关；实验特性 opt-in）。 */
   toolIndexing?: { enabled?: boolean; maxChars?: number; maxDefs?: number };
@@ -12657,7 +12998,7 @@ export default function apply(ctx: {
             : {
                 onChangeReceipt: (entry: ChangeEntry) => {
                   try {
-                    const dir = join(stateRoot, 'changes', sessionId ?? 'default');
+                    const dir = join(stateRoot, 'changes', safeFileName(sessionId ?? 'default'));
                     mkdirSync(dir, { recursive: true });
                     const file = join(dir, `${entry.id}.json`);
                     const tmp = `${file}.${process.pid}.tmp`;
@@ -12677,7 +13018,7 @@ export default function apply(ctx: {
       // 0.6.0 正式版：resume/新建时加载已持久化回执（workspace 身份 + 快照哈希校验在驱动器内）。
       if (config.changeReceipts !== false) {
         try {
-          const dir = join(stateRoot, 'changes', sessionId ?? 'default');
+          const dir = join(stateRoot, 'changes', safeFileName(sessionId ?? 'default'));
           const entries: ChangeEntry[] = [];
           if (existsSync(dir)) {
             for (const name of readdirSync(dir)) {
@@ -12809,7 +13150,7 @@ export default function apply(ctx: {
           ?? { maxSteps: getTier(control.tier).values.maxSteps, maxInputTokens: getTier(control.tier).values.maxInputTokens }),
       },
       // 0.6.0（§0 A1/A2/A3）：行为开关与其来源——控制页与 CLI 同源，来源必须可诊断。
-      contextFold: control.contextFold !== false,
+      contextFold: control.contextRaw !== true && control.contextFold !== false,
       contextFoldSource: control.contextFoldSource,
       finalCheck: control.finalCheck !== false,
       finalCheckSource: control.finalCheckSource,
@@ -12830,10 +13171,43 @@ export default function apply(ctx: {
       })()),
       // 0.5.0：运行时状态（本任务 N / 换基 / 重复取回 / 摘要段；控制栏底部状态行同源）
       runtime: currentDriverRef.driver?.runtimeStatus() ?? null,
-      // 0.5.3：用户自定义上限（控制页"③ 上限"区块的数据源；0/缺省 = 不限制）
-      limits: control.limits ?? {},
+      // 0.5.3：控制页表单只编辑**用户落盘层**（不回显 env/config 合并值——
+      // 否则 Apply 会把一次性 env / 装配 config 物化进 control.json）。
+      limits: persisted.limits ?? {},
       limitsSource: control.limitsSource,
-      limitCatalog: publicLimitCatalog(control.limits),
+      // 0.6.0（面板显式化）：目录带 default（未设时实际默认）与 effective（运行时生效值）。
+      // 生效值必须来自驱动器的 effectiveParams（含 config.maxSteps/peekAnchorEvery 0→200 等
+      // 运行期兜底），不能直接拿 limitsSnapshot（那只是合并层，漏掉兜底与装配显式值）。
+      limitCatalog: (() => {
+        const driver = currentDriverRef.driver;
+        const base = driver?.limitsSnapshot() ?? mergeLimits(THINKFLOW_ALIGNED_LIMITS, live.limits);
+        const p = driver?.effectiveParams();
+        const effective = p === undefined
+          ? base
+          : {
+              ...base,
+              maxSteps: p.maxSteps,
+              maxInputTokens: p.maxInputTokens,
+              peekBudgetChars: p.peekBudgetChars,
+              peekAnchorEvery: p.peekAnchorEvery,
+              keepRecent: p.keepRecent,
+              maxSummaryChars: p.maxSummaryChars,
+              segmentMaxChars: p.segmentMaxChars,
+              effectElisionKeepRecent: p.effectElisionKeepRecent,
+              maxParallelToolCalls: p.maxParallelToolCalls,
+              maxReadChars: p.maxReadChars,
+              toolResultChars: p.toolResultChars,
+              readFeedbackLimit: p.readFeedbackLimit,
+              codeValueInjectLimit: p.codeValueInjectLimit,
+              nativeResultLimit: p.nativeResultLimit,
+              readFeedbackBudgetPerRequest: p.readFeedbackBudgetPerRequest,
+              stallReentries: p.stallReentries,
+            };
+        return publicLimitCatalog(persisted.limits ?? {}, {
+          defaults: THINKFLOW_ALIGNED_LIMITS,
+          effective,
+        });
+      })(),
       // v0.4.2：运行时缓存口径（控制页"缓存命中"行；当前会话无活动驱动器时为 null，
       // 客户端隐藏该行——离线/mock 适配器没有缓存数据，不渲染成 0%）。
       cache: currentDriverRef.driver?.cacheStats() ?? null,
@@ -12850,10 +13224,14 @@ export default function apply(ctx: {
       channel: control.channel,
       tier: control.tier,
       lang: control.lang,
-      ...(control.limits === undefined ? {} : { limits: control.limits }),
+      // 只写落盘用户层（control.limits 含 env/config 合并值，写回会把它物化进文件）。
+      ...(() => {
+        const fileLimits = readPersistedControl(config.stateDir).limits ?? {};
+        return Object.keys(fileLimits).length === 0 ? {} : { limits: fileLimits };
+      })(),
       // 0.6.0：两个开关也必须随每次写盘带上——`writePersistedControl` 对缺字段按默认
       // （true）落盘，漏带 = 关掉开关后改一次通道就被重置回开（审查实测：磁盘被写回 true）。
-      contextFold: control.contextFold !== false,
+      contextFold: control.contextRaw !== true && control.contextFold !== false,
       finalCheck: control.finalCheck !== false,
       // 0.6.0 正式版：原样档同样不得在单字段写入时丢失。
       contextRaw: control.contextRaw === true,
@@ -12913,9 +13291,11 @@ export default function apply(ctx: {
     const sanitized = sanitizeLimitPatch(patch, 'control-panel:limits');
     const driverResult = currentDriverRef.driver?.setLimits(sanitized.values, { replace: options.replace === true })
       ?? { ok: true, accepted: sanitized.values, ignored: [] as string[] };
-    const base = options.replace === true ? {} : (control.limits ?? {});
+    // 只合并**落盘用户层**：control.limits 是 env/config 合并后的视图，拿它做基底会把
+    // 一次性环境变量/装配 config 物化进 control.json（审查实测），并让 --replace 丢 env。
+    const fileLimits = readPersistedControl(config.stateDir).limits ?? {};
+    const base = options.replace === true ? {} : fileLimits;
     const merged = mergeLimits(base, sanitized.values);
-    control.limits = merged;
     let persisted = true;
     try {
       writePersistedControl({
@@ -12923,12 +13303,26 @@ export default function apply(ctx: {
         tier: control.tier,
         lang: control.lang,
         limits: merged,
-        contextFold: control.contextFold !== false,
+        contextFold: control.contextRaw !== true && control.contextFold !== false,
         finalCheck: control.finalCheck !== false,
         contextRaw: control.contextRaw === true,
       }, config.stateDir);
+      // 0.6.0 审查 P2：control.limits 是 env/config/file 的合并视图（新会话 resolve 输入）。
+      // 只写文件层后必须重新解析，否则 env/config 层在本进程的新会话里被“清掉”（重启才恢复）。
+      const refreshed = resolveControlState({
+        channel: control.channel,
+        tier: control.tier,
+        lang: control.lang,
+        ...(config.limits === undefined ? {} : { limits: config.limits }),
+        ...(config.contextFold === undefined ? {} : { contextFold: config.contextFold }),
+        ...(config.finalCheck === undefined ? {} : { finalCheck: config.finalCheck }),
+        ...(config.contextRaw === undefined ? {} : { contextRaw: config.contextRaw }),
+      }, config.stateDir);
+      control.limits = refreshed.limits;
+      control.limitsSource = refreshed.limitsSource;
     } catch (error) {
       persisted = false;
+      control.limits = mergeLimits(control.limits, sanitized.values); // 内存视图仍生效
       warning(`控制栏上限已在本进程生效，但落盘失败（重启后会回到旧值）：${control.file}`, error);
     }
     const ignored = [...sanitized.warnings, ...driverResult.ignored];
@@ -12997,6 +13391,10 @@ export default function apply(ctx: {
       else if (key === 'finalCheck') { control.finalCheck = value; control.finalCheckSource = 'runtime'; }
       else { control.contextRaw = value; control.contextRawSource = 'runtime'; }
     }
+    // 0.6.0 审查 P2：原样档与折叠互斥（驱动器内 contextFold = !contextRaw && ...）。
+    // 只写 raw=true 而不关 fold，会让 status 同时显示两者为开，并把矛盾值落盘。
+    if (control.contextRaw === true) { control.contextFold = false; control.contextFoldSource = 'runtime'; }
+    else if (control.contextFold === true) { control.contextRaw = false; control.contextRawSource = 'runtime'; }
     try {
       persistControlState();
       for (const { key } of entries) {

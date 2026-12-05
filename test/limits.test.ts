@@ -60,6 +60,24 @@ test('L1. 档位不再预设任何行为上限：生效值全为 0（不限制�
   assert.equal('maxSteps' in THINKFLOW_ALIGNED_LIMITS, false, '轮数上限不得出现在默认层');
 });
 
+test('L1b. 0.6.0 面板显式化：catalog 带 default/effective/note（非对齐层默认也如实给出）', () => {
+  const catalog = publicLimitCatalog({}, {
+    defaults: THINKFLOW_ALIGNED_LIMITS,
+    effective: { keepRecent: 50 },
+  });
+  const peekAnchor = catalog.find((c) => c.key === 'peekAnchorEvery')!;
+  assert.equal(peekAnchor.default, 200, 'peekAnchorEvery 未设时实际默认 200（不是 0）');
+  assert.equal(peekAnchor.effective, 200);
+  const parallel = catalog.find((c) => c.key === 'maxParallelToolCalls')!;
+  assert.equal(parallel.default, 3, 'maxParallelToolCalls 未设时实际默认 3（调度常量）');
+  const keep = catalog.find((c) => c.key === 'keepRecent')!;
+  assert.equal(keep.default, 30);
+  assert.equal(keep.effective, 50, '生效值优先于默认值');
+  const bindings = catalog.find((c) => c.key === 'maxParallelBindings')!;
+  assert.ok(bindings.note && bindings.note.zh.includes('跟随宿主'), '宿主跟随类键给出可读注记');
+  assert.equal(catalog.length, LIMIT_KEYS.length, '30 键全部出现在目录里');
+});
+
 test('L2. 未定义 = 不限制（limitOf 返回 0）；显式 0 也是 0', () => {
   assert.equal(limitOf({}, 'maxSteps'), 0);
   assert.equal(limitOf(undefined, 'maxSteps'), 0);

@@ -7,303 +7,382 @@
 
 [简体中文](./README.md) · English
 
-**A single-stream heart for the DeepSeek Harness.** It replaces turn-based tool calling with a
-single-stream protocol: the model writes every command in one request, commands dispatch as soon
-as they close, independent commands run in parallel; tool results return handles by default and
-details are fetched on demand by line range; context stays append-only until an explicit planned
-rebase, and compaction, segment drops and channel switches reset the cache with an audit record.
+**A single-stream heart for DeepSeek Harness.** The plugin changes when the model sees what and
+when it is interrupted: one request can carry every command, commands are dispatched as soon as
+they close, independent commands run in parallel, tool results return handles by default, and the
+context is append-only until a planned rebase — compaction, segment switches and channel switches
+explicitly reset the cache and are ledgered.
 
 | Item | Value |
 | --- | --- |
-| Current version | `0.5.2` (protocol spec v1.5.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
+| Version | `0.6.0` (protocol spec v1.6.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
-| Host | DeepSeek Harness ≥ `0.2.2-rc.1` (type anchor; runtime tested on rc.3) |
+| Host | DeepSeek Harness ≥ `0.2.2-rc.1` (type anchor / runtime tested on rc.3) |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
-| Tests | 637 cases / 636 passed / 0 failed / 1 intentional skip (zero API) |
-| Build | `dist/` — 49 files (committed; patches reference `../dist/` directly) |
+| Tests | 1,026 cases / 1,025 passed / 0 failed / 1 intentional skip (zero API) |
+| Build | `dist/` 50 files (committed; patches reference `../dist/`) |
 | License | Apache-2.0 (third-party notices in [NOTICE](./NOTICE)) |
+
+## Three changes in 0.6.0
+
+1. **Compaction watermarks are no longer fixed; model-side feedback decides them.**
+   The static `highWater` no longer triggers compaction ("high watermark does not compact").
+   The driver learns the high watermark from every response's `usage` (actual prompt tokens),
+   learns the low watermark from the first request after a compaction, and compacts immediately
+   when the provider explicitly reports a context overflow (backing the high watermark off below
+   the overflow point). Without `usage` feedback, only a 95% safety net compacts.
+   **Prerequisite: `maxInputTokens > 0`** — it is the denominator of the fill ratio; when unset
+   (the default) the driver performs no budget compaction and watermarks are observation-only.
+   Explicit `highWater`/`lowWater` without `mode` keeps the legacy `fixed` semantics — zero migration.
+2. **Built-in hash prediction is off by default.** The recurring cost of `contentIdentity`
+   (`expect_sha` / `tf-verify` / content-state blocks at compaction boundaries) exceeds its
+   benefit in common usage; see [docs/cost-benefit-hash-prediction.md](./docs/cost-benefit-hash-prediction.md).
+   Enable it explicitly for long sessions that repeatedly confirm the same files are unchanged.
+   The span-ledger dedup (hash-based, no extra injection) is unaffected and stays on.
+3. **The control panel makes defaults explicit.** All 30 limits keys show
+   "user value · default · effective" in the desktop page and `dsh-stream-agent limits`;
+   the input placeholder is the default value. The runtime section also shows the compaction
+   watermarks (mode / high / low / samples / overflows / pending).
+
+The full feature table and the audit of which features are token/tool-call negative-gain in
+common usage: [docs/features-and-cost-audit-0.6.0.md](./docs/features-and-cost-audit-0.6.0.md).
 
 ---
 
 ## Quick start
 
-**Production form: install into a dedicated profile** (only `stream` / `stream-headless` are
-allowed; installing into `web` / `desktop` is rejected up front, and bypassing that fails with a
-named `E_DOUBLE_LOOP` — never silent coexistence):
+**Recommended: install into the dedicated profile** (the plugin only allows `stream` /
+`stream-headless`; installing into `web` / `desktop` is rejected by the preflight, and bypassing
+it fails with a named `E_DOUBLE_LOOP` — no silent coexistence):
 
 ```bash
-cp -r profiles/stream ~/.dsh/profiles/stream                  # 1) copy the template (use link: for local dev)
-node scripts/install-check.mjs --profile ~/.dsh/profiles/stream --dry-run   # 2) read-only pre-check
-dsh --profile stream                                          # 3) startup proof: stderr shows TAKEOVER-ACTIVE … profile=stream
-dsh plugin remove @hugesb/dsh-stream-agent --profile stream   # uninstall: the bundle layer disappears, host loop restored atomically
+# 1) copy the template into the host profiles directory
+cp -r profiles/stream ~/.dsh/profiles/stream
+# 2) template `link:` deps point at the pre-copy location — rewrite to absolute `file:` and install
+cd ~/.dsh/profiles/stream
+npm pkg set "dependencies.@hugesb/dsh-stream-agent=file:<absolute repo path>"
+npm pkg set "dependencies.@hugesb/dsh-stream-agent-preset-stream=file:<absolute repo path>/preset/stream"
+npm install
+# 3) back in the repo, run the read-only preflight
+cd <absolute repo path>
+node scripts/install-check.mjs --profile ~/.dsh/profiles/stream --dry-run
+# 4) self-proof: stderr shows TAKEOVER-ACTIVE … profile=stream
+dsh --profile stream
+# 5) uninstall: the bundle layer disappears, host loop restored atomically
+dsh plugin remove @hugesb/dsh-stream-agent --profile stream
 ```
 
-For the headless entry use the `profiles/stream-headless` template (no preset bundle). Optional
-install/uninstall regression drill: `node scripts/install-cycle.mjs --dsh dsh --profile stream --rounds 10`.
+> npm install: `dsh plugin add @hugesb/dsh-stream-agent --profile stream` (the target profile must
+> already exist). `@hugesb/dsh-stream-agent-preset-stream` is still a private in-repo subpackage
+> and is not published separately — wire it with the `file:` path above for the `stream` template;
+> the headless variant does not use the preset.
 
-**Zero-install trial** (`--patch` is a temporary overlay; no profile changes, gone when the
-command ends; exercises "takeover + protocol + single-stream execution" without the four sidecars):
+Use `profiles/stream-headless` for the headless entry (no preset bundle). Optional install cycle:
+`node scripts/install-cycle.mjs --dsh dsh --profile stream --rounds 10`.
+
+**Zero-install trial** (`--patch` overlays temporarily; no profile changes, gone when the command
+ends; verifies takeover + protocol + single-stream execution only):
 
 ```bash
 export DEEPSEEK_API_KEY=sk-...            # the only required credential
 cd <package root>
-dsh --profile headless --patch ./patches/takeover.yml headless "Create hello.txt here with one line hello, then read it back"
-dsh-stream-agent bar                      # to tune caps first: press u to edit limits
+dsh --profile headless --patch ./patches/takeover.yml headless "create hello.txt here, write hello, read it back"
+dsh-stream-agent bar                      # tune limits first: press u to edit
 ```
 
-**Evaluation harness** (four arms: L0 native / L1 PTC only / L2 this plugin·A / L3 this plugin·B;
-missing credentials → `exit 3` with no conclusions written):
+**Benchmarks** (four arms = L0 native / L1 PTC-only / L2 this plugin·A / L3 this plugin·B;
+missing credentials → `exit 3`, no verdict):
 
 ```bash
-node eval/tools/four-arm-real.mjs --plan                    # print the commands only, zero requests
-DEEPSEEK_API_KEY=... node eval/tools/four-arm-real.mjs --stamp 2026-11-24
+node eval/tools/four-arm-real.mjs --plan                    # dry-run: print commands, zero requests
+DEEPSEEK_API_KEY=... node eval/tools/four-arm-real.mjs --stamp 2026-12-05
 ```
 
 ---
 
 ## How it works
 
-The plugin describes itself with two **orthogonal axes**: the **execution channel** decides how
-commands run; the **context tier** only provides reference numbers.
+Two orthogonal axes: the **execution channel** decides how commands run; the **context tier**
+only supplies reference numbers.
 
-| | Standard channel `standard` (A) | PTC-compat `code` (B) |
+| | Standard channel `standard` (A) | PTC-compat channel `code` (B) |
 | --- | --- | --- |
-| Model-side entry | `tf-*` commands (one XML tag each) | a single `run_code` program (or restricted `tf-code`) |
-| Who executes | the plugin driver: parse → dispatch → map to host tools | `preset` source: host PTC owns everything; `bridge` source: plugin narrow bridge |
-| Protocol injection | 8 base sections (full measured at 3,673 chars) | `preset` 0 chars (full deference); `bridge` 222 + 117 chars |
-| Acceptance gate | yes (`tf-plan` + `accepts` receipts + premature-final interception) | none (stream ends normally with no open reason → done) |
-| Fits | everyday read/write/edit tasks that need verifiable completion | multi-step data crunching, batch jobs, compute in code |
+| Model entry | `tf-*` commands (XML tags) | a single `run_code` program (or restricted `tf-code`) |
+| Executor | plugin driver: parse → dispatch → map host tools | `preset` source: host PTC; `bridge` source: plugin narrow bridge |
+| Protocol | 8 base sections (full = 4,632 chars measured) | `preset` 0 chars; `bridge` 222 + 117 chars |
+| Acceptance gate | yes (`tf-plan` + `accepts` receipts + premature-final interception) | none (normal stream termination = done) |
+| Best for | daily read/write/edit/search, verifiable tasks | multi-step data processing, batch jobs, writing programs |
 
-**B-mode source resolution is explicit-first**: `codeChannelSource: 'preset' | 'bridge'` pins it;
-`'auto'` probes the host PTC preset tool surface first, then `ctx.ptcRuntime`. The probe is
-**lazy and live** — driver construction and channel switching re-probe the host services on the
-spot, so a PTC preset mounted later (per window/session) can still enter. With neither source
-available B **refuses to enter and falls back to A** (no silent degradation). The `bridge` source
-supports `sandbox_permissions` **single-shot escalation** (paired with `justification`, approved
-via the host, covers only that one execution).
+**B-mode source detection is explicit**: `codeChannelSource: 'preset' | 'bridge'` pins it;
+`'auto'` probes the host PTC preset surface first, then `ctx.ptcRuntime`. Detection is lazy and
+live (re-evaluated on session creation/channel switch); if neither source exists the plugin
+**refuses to enter B and falls back to A** (no silent downgrade). The `bridge` source supports
+one-shot `sandbox_permissions` escalation (paired with `justification`, host-approved per run).
 
-**Context governance** (shared by both channels — the main increment over plain host PTC):
-handle-based observation (large results return a handle + summary; `tf-peek` fetches on demand),
-span-ledger dedup, line-anchor indexes, deterministic compaction, effect elision, planned rebases,
-and a byte-level prefix assertion. Since 0.5.2, budget-triggered compaction drops **only the oldest
-blocks needed to return to the low-water mark**, instead of discarding every compactable block,
-which reduces cold-request frequency and repeated cacheWrite. A non-monotonic prefix is **accepted
-pre-send as a cache reset point**: the same request goes out as-is (0 extra requests / 0 injected
-text), the baseline advances with it, and later requests are monotonic again (cache hits resume);
-only an explicit `prefixPolicy: 'fail'` keeps refuse-to-send + same-turn auto-continue (≤2 times).
+**Context governance** (shared by both channels): observation handles (large results return a
+handle + summary; `tf-peek` retrieves details), span-ledger dedup, line-anchor index,
+deterministic compaction, effect elision, planned rebase, byte-exact prefix assertions.
 
-**Wire transport surface** (thinkflow request-assembly semantics; the defaults are the thinkflow
-factory preset and are editable at any time):
+**Compaction watermarks (0.6.0)**:
 
-| Setting | limits key | Default (thinkflow preset) | Behavior |
+| Mode | Trigger | High watermark | Low watermark |
 | --- | --- | --- | --- |
-| Output budget | `maxTokens` | `0` | `>0` → request carries `max_tokens`; `0` = delegate to the provider, field omitted |
-| Thinking budget | `thinkingBudget` | `0` | `>0` → request carries `thinking.budget_tokens` (≥1024 to enable) |
-| Thinking mode | `thinkingMode` (assembly) | `disabled` | `enabled` or a provider-specific type → request carries `thinking`; when `enabled` and no effort is given explicitly, `high` is used |
-| Stream usage | `streamUsage` | `0` | `1` → request carries `stream_options: {include_usage: true}` |
-| Setup retries | `maxRetries` / `retryBackoffMs` | `2` / `1000` | connection-setup failures retry within budget (setup only — mid-stream errors never retry, re-sending a half stream would double-bill) |
+| `feedback` (default) | model-side feedback: `usage` actual fill ≥ learned high, or provider reports context overflow | observed fill + 10 points (cap 95%); backs off below the overflow point | actual fill of the first request after compaction |
+| `fixed` (explicit keys) | estimated input ≥ `highWater × maxInputTokens` | user value | user value |
 
-With native tools declared in the surface → the request carries `tools` + `tool_choice: 'auto'`;
-without → neither field is sent. Transport settings are assembled per request from the effective
-limits right before sending; the desktop panel / `limits --set` / assembly config take effect on
-the very next request.
+Without `usage` feedback (e.g. `streamUsage=0`), feedback mode compacts only at the 95% safety
+net to avoid a hard overflow. All watermark decisions require `maxInputTokens > 0` (the fill
+ratio denominator); when unset, no budget compaction happens. Compaction still drops only the
+minimum old blocks needed to reach
+the low watermark, folds them into a deterministic summary, turns originals into handles, and
+records a planned rebase. If the projected result would not shrink (summary + rebase cost ≥
+dropped blocks), compaction is skipped and `compaction-no-progress` is ledgered.
 
-**Reasoning strategy** (`reasoningStrategy`, assembly config; visible via `status --json`):
+**Wire transport** (thinkflow-aligned defaults, always editable):
 
-- `provider-required` (default): assistant messages carry `source` verbatim, including the host
-  provider-session continuation state.
-- `drop-stale`: keep the `source` shell but **strip `replayState`** — reasoning/replay state is
-  never sent back; requests are plain text and stateless per request (thinkflow-equivalent:
-  caching rides on prefix monotonicity, not provider session continuation).
+| Setting | limits key | Default | Behaviour |
+| --- | --- | --- | --- |
+| Output budget | `maxTokens` | `0` | `>0` sends `max_tokens`; `0` delegates to the provider |
+| Thinking budget | `thinkingBudget` | `0` | `>0` sends `thinking.budget_tokens` (effective ≥1024) |
+| Thinking mode | `thinkingMode` (assembly) | `disabled` | `enabled`/provider type sends `thinking`; effort defaults to `high` |
+| Stream usage | `streamUsage` | `0` | `1` sends `stream_options: {include_usage: true}`; also the feedback source |
+| Setup retries | `maxRetries` / `retryBackoffMs` | `2` / `1000` | retries connection setup only (not mid-stream failures) |
 
-**Reasoning-channel boundary**: `reasoning-delta` is display-only and never participates in
-`tf-*` parsing or execution. If `<tf-` appears there, the plugin records one recoverable
-`protocol-error:reasoning-channel` fault and injects one correction into the next request; the
-command is not executed, and external monitors must not treat that single fault as a plugin crash.
+Native tools declared in the surface → the request carries `tools` + `tool_choice: 'auto'`;
+otherwise neither is sent. Transport values are assembled per request from the effective limits,
+so panel / `limits --set` / assembly config changes apply on the next request.
 
-**Security**: secret protection denies reading `.env` / `*.pem` / `*.key` and 15 basename patterns
-(structured `[secret]` failure) and redacts model-visible output before registration
-(key-like assignments → `[REDACTED]`); mutating commands fsync an intent before writing; a
-hard kill at any of three points has defined semantics; on resume an "intent without receipt"
-blocks the turn, closed manually via `intents --ack`.
+**Reasoning replay** (`reasoningStrategy`): `provider-required` (default) keeps the assistant
+source as the host provided it; `drop-stale` keeps the source shell but strips `replayState`
+(no reasoning/replay state is ever sent back; stateless per request).
+
+**Thinking-channel boundary**: `reasoning-delta` is display-only and never parsed/executed. If
+`<tf-` appears in reasoning, the plugin records a recoverable
+`protocol-error:reasoning-channel` and injects one correction into the next request.
+
+**Security**: default secret protection refuses 15 classes of sensitive files (`.env` / `*.pem` /
+`*.key` …) with structured `[secret]` failures; model-visible output is redacted before it is
+recorded. Mutating commands write an intent (fsync) before touching the workspace; resume with
+"intent but no receipt" marks the turn `blocked` until `intents --ack`. Since 0.5.4, `tf-code`
+shell bindings are fail-closed (`codeLoop.allowShell: true` required); write bindings likewise
+require `codeLoop.allowWrite: true`.
 
 ---
 
 ## Configuration
 
-**The default numeric face is the thinkflow-aligned layer** (mapped from the thinkflow factory
-preset): `keepRecent=30` / `maxSummaryChars=16000` / `maxReadChars=200000` / `maxReentries=8`,
-plus the five transport keys (table above). **The round cap (maxSteps) is never preset** — the
-plugin never decides for you how many rounds are enough; unset = no cap (`0` = explicitly
-unlimited), and user-defined keys override the default layer per key.
+**Default numeric face = thinkflow-aligned layer**: `keepRecent=30` / `maxSummaryChars=16000` /
+`maxReadChars=200000` / `maxReentries=8` plus the five transport keys above. **No round cap is
+ever preset** (`maxSteps` unset = unlimited; `0` = explicitly unlimited); explicit user keys
+override the default layer item by item.
 
-### Three behavior switches
+### Three behaviour switches
 
-`contextFold` (context folding, default on) / `finalCheck` (final acceptance, default on; greyed
-out on the PTC-compat channel) / `contextRaw` (no processing at all, default off; when on it forces
-compaction/folding/dedup/truncation off — budget-type limits still apply). Entries: terminal
-`f` / `v` / `x`, `dsh-stream-agent fold|final|raw on|off|toggle`, assembly config, desktop page.
+`contextFold` (default on) / `finalCheck` (default on; inert in the PTC-compat channel) /
+`contextRaw` (default off; when on, compaction/elision/dedup/truncation are all off, budget
+limits still apply). Entry points: terminal keys `f` / `v` / `x`,
+`dsh-stream-agent fold|final|raw on|off|toggle`, assembly config, desktop page.
+
+**Delivery file gate**: `requireDeliveryFileMutation: true` (default `false`) counts read-only
+progress separately; only a successful `tf-write` / `tf-edit` / `tf-append` / `tf-revert` or a
+write-family `tf-call` satisfies delivery.
+
+### Experimental switches (default off, opt-in)
+
+| Switch | Purpose | 0.6.0 default |
+| --- | --- | --- |
+| `contentIdentity` | `expect_sha` / `tf-verify` / content-state blocks (hash prediction) | **off** (cost audit) |
+| `speculativePrefetch` | prefetch import targets after batch reads | off |
+| `resultLifecycle` | cool down old result blocks to cleared placeholders | off |
+| `toolIndexing` | expand only used schemas for large tool surfaces | off |
+| `branchPrewrite` | `tf-on` branch prewrite (form B) | off |
+| `codeLoop` | restricted in-program tool loop for `tf-code` | off |
+| `propheticFinal` | run-predicate verification (`run(...)`) | off |
+| `verifyScript` | run a workspace verification script before delivery | off |
+| `mergeBatchFeedback` | merge same-family successful batch blocks | off |
+| `noteLog` | incidental notes / durable note blocks | `auto` (after first compaction) |
 
 ### User limits (30 keys)
 
 ```bash
-dsh-stream-agent limits                                   # list all 30 keys and current values
+dsh-stream-agent limits                                   # all 30 keys + default + effective
 dsh-stream-agent limits --set maxTokens=8192,maxRetries=3
-dsh-stream-agent limits --replace codeMaxWallMs=120000    # whole-set replace
+dsh-stream-agent limits --replace codeMaxWallMs=120000    # replace the whole set
 dsh-stream-agent limits --reset
-STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...   # one-off trial, nothing written
+STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...   # one-shot, not persisted
 ```
 
-Grouped digest (full table in [docs/limits.md](docs/limits.md)):
+Groups (full table in [docs/limits.md](docs/limits.md)):
 
-| Group | Keys (unset behavior) |
+| Group | Keys (unset behaviour) |
 | --- | --- |
-| Budget | `maxSteps` / `maxInputTokens` (compacts when hit) / `observeBudgetTokens` (observe only) |
-| Retrieval | `peekBudgetChars` / `peekAnchorEvery` (unset 200) / `maxReadChars` / `readFeedbackLimit` / `readFeedbackBudgetPerRequest` / `codeValueInjectLimit` / `nativeResultLimit` / `toolResultChars` (default 8192) |
-| Compaction | `keepRecent` / `maxSummaryChars` / `segmentMaxChars` (unset: no segmenting) / `effectElisionKeepRecent` |
-| Rebase/re-entry | `maxRebasesPerTurn` / `maxRebasesPerSession` (`0` = forbid rebasing) / `maxReentries` / `stallReentries` / `closeOutRequests` |
-| Execution | `maxParallelToolCalls` (unset 3, a scheduling constant — not a task cap) / `maxParallelBindings` |
-| Transport | `maxTokens` / `thinkingBudget` / `streamUsage` (0=off 1=on) / `maxRetries` / `retryBackoffMs` |
+| Budget | `maxSteps` / `maxInputTokens` (compaction trigger) / `observeBudgetTokens` (observe only) |
+| Retrieval | `peekBudgetChars` / `peekAnchorEvery` (default 200) / `maxReadChars` / `readFeedbackLimit` / `readFeedbackBudgetPerRequest` / `codeValueInjectLimit` / `nativeResultLimit` / `toolResultChars` (default 8192) |
+| Compaction | `keepRecent` / `maxSummaryChars` / `segmentMaxChars` (unset = no segment drop) / `effectElisionKeepRecent` |
+| Rebase/re-entry | `maxRebasesPerTurn` / `maxRebasesPerSession` (`0` = forbidden) / `maxReentries` / `stallReentries` / `closeOutRequests` |
+| Execution | `maxParallelToolCalls` (default 3, scheduling constant) / `maxParallelBindings` |
+| Transport | `maxTokens` / `thinkingBudget` / `streamUsage` (0=off, 1=on) / `maxRetries` / `retryBackoffMs` |
 | Code | `codeMaxSubcalls` / `codeMaxOutputBytes` / `codeMaxWallMs` |
 
-Three-level precedence (low → high): `control.json` < `STREAM_AGENT_LIMITS` < assembly
-`config.limits`; then `limitsByChannel` / `limitsByTier` and runtime `setLimits()`.
-**Changing limits never wipes the channel; changing the channel never wipes limits.**
+Three sources (low → high): `control.json` < `STREAM_AGENT_LIMITS` < assembly `config.limits`;
+then `limitsByChannel` / `limitsByTier` and runtime `setLimits()`.
+**Changing limits does not wipe the channel; changing the channel does not wipe limits.**
 
-"No caps" cannot loop forever — convergence rests on an **information-based criterion**: once the
-same rejection reason has been shown and no new ok command appears, it is not repeated and the
-step closes as `blocked`; each wall-hit reason closes out once; new productive work resets the
-criterion. "Unlimited" hands the count to you; the plugin keeps "it never says the same sentence
-twice" — that is dedup, not a cap.
+"No cap" does not mean infinite looping: convergence uses information-surface criteria (the same
+rejection reason with zero new productive commands stops re-injection; each wall reason is closed
+out once). "Unlimited" gives you the count; the plugin keeps "never say the same sentence twice".
 
 ---
 
-## Command reference: 17 commands
+## Commands: 19 commands
 
-Syntax authority: `src/kernel/parser.ts` (`COMMAND_NAMES`); closed-loop semantics in
+The syntax authority is `src/kernel/parser.ts` (`COMMAND_NAMES`); semantics in
 [docs/protocol.md](docs/protocol.md).
 
-| Command | Purpose | Result disposition |
+| Command | Purpose | Result |
 | --- | --- | --- |
-| `tf-write` | write a file (body = raw text) | success → ledger only; failure injects `[tf-stream:error]` |
-| `tf-read` | read a file (`offset`/`limit`) | full injection on first/changed read; self-written paths also inject in full by default |
-| `tf-edit` | exact replacement (`OLD`/`NEW` three-part block) | success → ledger; mismatch is a structured error, never fuzzy matching |
-| `tf-append` | append only (optional `anchor`) | success → ledger |
-| `tf-grep` | content search, matching lines with numbers | full injection on first/changed; handle beyond caps |
-| `tf-glob` | filename search, paths only | same as above |
-| `tf-bash` | run a command (Windows → `pwsh`) | success → ledger; use `tf-peek` to see output |
-| `tf-peek` | fetch by handle (line range / symbol / `offset` / `query`) | on demand; misses return top-3 candidates |
-| `tf-plan` | declare/revise plan & acceptance items (`- [id] text`) | state lives driver-side; requests inject deltas only |
-| `tf-final` | wrap up (`summary` must contain the answer verbatim) | premature while acceptance items are unverified; stream-end prose delivers in the same turn |
-| `tf-code` | programmatic tool calling (off by default in A; B's main entry) | value injected in full within caps; skeleton + handle beyond |
-| `tf-ask` | blocking question (`q` required) | answer injected in full |
-| `tf-skill` | load a skill (`name` = skill id) | skill instructions injected in full |
-| `tf-call` | generic call channel: `name` = host tool, body = JSON args | per host-tool family (reads inject, writes receipt) |
-| `tf-changes` | change-receipt directory (optional `path` filter) | injected in full (id/status/revertability/expected hash) |
-| `tf-diff` | snapshot diff for one receipt (`change` = receipt id) | injected in full |
-| `tf-revert` | guarded rollback (`change` + `expected` double check) | restores before-content; undo receipt registered; conflicts fail structurally |
+| `tf-write` | write a file (body = raw content) | success ledger only; failure injects `[tf-stream:error]` |
+| `tf-read` | read a file (`offset`/`limit`; projections `select`/`head`/`count`) | full injection first/on change; projected shape only when attributes are present |
+| `tf-edit` | exact replacement (`OLD`/`NEW`) | success ledger only; mismatch is a structured error, never fuzzy |
+| `tf-append` | append only (optional `anchor`) | success ledger only |
+| `tf-grep` | content search, matching lines only (with line numbers) | full first/on change; oversized → handle |
+| `tf-glob` | filename search, paths only | same |
+| `tf-bash` | run a command (Windows → `pwsh`) | success ledger only; use `tf-peek` for output |
+| `tf-peek` | retrieve by handle (lines / symbol / `offset` / `query`; projections) | on demand; top-3 candidates on miss |
+| `tf-plan` | declare/revise plan and acceptance items (`- [id] text`) | state lives in the driver; requests carry diffs only |
+| `tf-final` | close out (`summary` carries the answer) | premature when acceptance items are open; stream-tail prose can deliver in the same turn |
+| `tf-code` | programmatic tool calls (off by default in A; main entry in B) | values up to caps; oversized → skeleton + handle |
+| `tf-ask` | blocking question (`q` required) | full answer injected |
+| `tf-skill` | load a skill (`name` = skill name) | skill text injected |
+| `tf-call` | generic host tool call (`name` + JSON body) | read-family injects, write-family receipts |
+| `tf-changes` | change receipt catalog (optional `path` filter) | full result (id/status/revertible/expected hash) |
+| `tf-diff` | snapshot diff for a receipt (`change` = id) | full result |
+| `tf-revert` | guarded rollback (`change` + `expected`) | restores before-content; undo receipt; structured conflict |
+| `tf-batch` | declarative batch (`{"ops":[...],"head":N}`; N reads → 1 call) | per-op projections in one observation block; oversized → pointer |
+| `tf-verify` | content-addressed check (`path` sha256-16 vs `sha`; requires `contentIdentity.enabled: true`) | one match/mismatch line, no body |
 
-Common attributes: `id` (auto-numbered by default), `depends_on` (cycles fail with a named error),
-`accepts` (acceptance linkage). Two protocol disciplines: **don't re-read what you just wrote**,
-**don't search with `tf-bash`**. Successful `tf-write` / `tf-edit` / `tf-append` automatically
-register a revertible change receipt (snapshots persisted outside model input).
+Common attributes: `id`, `depends_on` (cycles fail by name), `accepts`.
+Two protocol rules: **do not read files you just wrote**, **do not use `tf-bash` for search**.
+Successful `tf-write` / `tf-edit` / `tf-append` automatically register revertible change receipts.
 
-**Protocol injection cost** (measured source-text chars, not token estimates): `protocolLevel:
-'full'` (default) 3,673 → `lean` 3,161 → `minimal` 2,283 → `minimal` with the plan section off
-1,998. Optional enhanced sections (v11/v12/v14/v15) are not assembled by default. Preview:
-
-```bash
-dsh-stream-agent protocol --stats-only                 # per-section chars + total
-dsh-stream-agent protocol --level minimal --no-plan    # preview a slimmer build
-```
+**Protocol injection cost** (measured source chars): `full` 4,632 → `lean` 3,508 →
+`minimal` 1,748 → `minimal` without the plan section 1,463. Preview with
+`dsh-stream-agent protocol --stats-only`.
 
 ---
 
-## Control surfaces
+## Control plane
 
-Three entries operate on the same `<stateDir>/control.json` (atomic writes; a corrupt file warns
-and falls back — never blocks loading):
+Three entry points share one `<stateDir>/control.json` (atomic writes; a corrupt file warns and
+falls back to defaults, never blocks loading):
 
-- **Terminal bar**: `dsh-stream-agent bar` — `1-5` channel/tier, `c`/`t` quick switch, `u` edit
-  limits, `f`/`v`/`x` switches, `l` language, `?` guide, `r` reset, `q` quit.
-- **CLI subcommands**: `channel` / `tier` / `fold` / `final` / `raw` / `lang` / `limits` /
-  `intents` / `protocol` / `status --json` / `help`.
-- **Desktop page**: sidebar "Control bar" — takeover state, channel & source, effective params,
-  channel/tier cards, the 30-key editor (blank = unset, includes the transport group), switch
-  section (acceptance greyed out on the PTC-compat channel), read-only host preset roster, zh/en
-  toggle. Writes go through the runtime back to the loop; concurrent windows get 409 with a
-  refresh notice; assembly-locked controls are greyed; read-only when not taken over.
-
-**Delivery-file gate**: assembly config accepts `requireDeliveryFileMutation: true` (default
-`false`). When enabled, read/new-information progress and actual file mutations are counted
-separately; delivery requires at least one successful `tf-write` / `tf-edit` / `tf-append` /
-`tf-revert` or write-family `tf-call`. Read-only finals and read-only prose do not complete the task.
+- **Terminal bar**: `dsh-stream-agent bar` — `1-5` channel/tier, `c`/`t` quick switch,
+  `u` edit limits, `f`/`v`/`x` switches, `l` language, `?` guide, `r` reset, `q` quit.
+- **CLI**: `channel` / `tier` / `fold` / `final` / `raw` / `lang` / `limits` / `intents` /
+  `protocol` / `status --json` / `help`.
+- **Desktop control page**: takeover status, channel/source, effective params, channel/tier cards,
+  **a 30-key editor showing user/default/effective values (placeholder = default, transport group
+  included)**, switches (PTC-compat acceptance gate greyed out), **compaction watermarks
+  (mode/high/low/samples/overflows/pending)**, read-only host preset roster, zh/en toggle.
+  Writes go through the runtime back to the loop; concurrent windows get a 409 conflict prompt;
+  assembly-locked controls are disabled; degraded to read-only when not taken over.
 
 **Explicit assembly config always beats panel choices.**
 
 ---
 
-## Quality gates
+## Quality gate
 
 ```bash
-npm test          # 637 cases / 636 passed / 1 intentional skip (zero API; node --test native TS type stripping)
-npm run build     # dist/ — 49 files + full smoke import
-npm run check     # 7 assembly & doc consistency checks (entry set / inject / load order /
-                  #   README command table / ≤17 command cap / preset ↔ matrix / NOTICE)
-npm run gate -- --offline   # three offline release gates (G1–G3); on-host items honestly marked pending
-npm run release:dry         # release rehearsal
+npm test          # zero API; node --test with native TS stripping
+npm run build     # dist/ 50 files + full smoke imports
+npm run check     # 7 assembly/doc consistency checks
+npm run gate -- --offline   # offline release gate (G1–G3)
+npm run release:dry         # release dry-run
 ```
 
-The build is **pure type stripping** (no type checking) — undeclared variables only explode at
-runtime; after editing `src/` always re-run `npm run build` (`dist/` is committed and referenced
-by patches; CI checks src ↔ dist sync).
+The build is **pure type stripping** (no type-check): undeclared variables only fail at runtime.
+Re-run `npm run build` after editing `src/` (`dist/` is committed and referenced by patches; CI
+asserts src ↔ dist sync).
 
-```
-src/kernel/   zero-dep, no IO: parser / render / obs / gate / state / limits / control-bar /
-              protocol / compaction / assembly / changes / change-store / security / delivery ...
-src/entry/    Cordis shells: loop (driver) / ptc-bridge / intent-log / json-persistence /
-              control-state / control-session / control-bar-cli / obs-broker / context-render /
-              tool-surface / ra0-probe ...
-ui/           desktop control page subpackage (standalone dsh.client)   dist/  build output (committed)
-profiles/ preset/ patches/ eval/ docs/ scripts/ test/
-```
+**Release flow**: `node scripts/release.mjs` is the single publisher — build → tests → version
+(syncs `src/version.ts`) → commit/tag/push → `npm publish --access public` (prereleases use the
+`alpha` dist-tag). Pushing a `v*` tag triggers `.github/workflows/release.yml`, which re-runs the
+offline checks and creates the GitHub Release (it does **not** publish to npm again, avoiding
+double publishes). Dry-run: `npm run release:dry`. Real-machine gates G5/G6 must still be
+backfilled in `eval/GATE-<version>.md` before publishing.
 
 ---
 
-## Known boundaries (verified item by item)
-
-Only issues that can be pointed at in code.
+## Known boundaries
 
 | Area | Fact |
 | --- | --- |
-| Evidence | The four-arm benchmark / R3 two-arm / on-host scenes are not backfilled here; this README states no "saves X%" figures |
-| Execution | In B `preset` mode the plugin executes no code at all; B has no acceptance gate; the escalation how-to lives only in optional section v14 (not injected by default); the sandbox covers file effects only, Windows tier `partial` |
-| Transport | max_tokens / stream_options / thinking travel through the host `llm.stream` passthrough — the host writes them into the HTTP body when recognized and ignores them otherwise; the plugin owns request assembly and values, not the raw HTTP connection |
-| Semantics | `tf-plan` acceptance items live in memory only (re-declare after resume); protocol level is frozen at construction (changes need a new session); no `tf-python` and no diff stats (use `tf-bash python3` / `git diff --stat`) |
-| Copy | Two stable-prefix protocol texts disagree with actual behavior (self-read receipt vs full re-injection; `tf-final` required vs same-turn delivery) — changing them would overturn prefix assertions and golden files, a protocol version bump, so they remain listed |
+| Evidence | Four-arm benchmark / R3 dual-arm / real-machine five scenarios are not backfilled here; no "saves X%" claims |
+| Execution | In B `preset` source the plugin does not execute code; B has no acceptance gate; one-shot escalation appears only in optional v14 (off by default); sandbox covers file effects only, Windows tier is `partial` |
+| Transport | `max_tokens` / `stream_options` / `thinking` pass through host `llm.stream`; the plugin assembles the request, it does not talk HTTP |
+| Watermarks | feedback mode depends on model-side `usage`; if the adapter does not report usage and `streamUsage=0`, only the 95% safety net applies. Set `streamUsage=1` for full feedback; `maxInputTokens > 0` is also required (unset = no budget compaction) |
+| Semantics | `tf-plan` acceptance items are in-memory (declare again after resume); protocol level is frozen at construction (new session to change); no `tf-python` / diff stats (use `tf-bash python3` / `git diff --stat`) |
+| Wording | Two stable prefix sentences differ from actual behaviour (self-read receipt vs full re-injection; `tf-final` required vs same-turn delivery) — changing them breaks prefix assertions and golden samples, so it is deferred to a protocol version bump |
 | Display | Live frames carry reasoning only; prose appears once the step is persisted |
 
-Convergence, recovery and long-session semantics: [docs/limitations.md](docs/limitations.md).
+See [docs/limitations.md](docs/limitations.md) for convergence, recovery and long-session notes.
 
 ---
 
-## Docs index
+## Docs
 
-| Doc | Contents |
+| Doc | Content |
 | --- | --- |
-| [PROTOCOL-v1.md](PROTOCOL-v1.md) | protocol spec (commands / attributes / enhanced sections, incl. `sandbox_permissions`) |
-| [docs/protocol.md](docs/protocol.md) | syntax & closed-loop semantics |
-| [docs/limits.md](docs/limits.md) | all 29 keys, precedence, structural convergence, switches |
-| [docs/channel-matrix.md](docs/channel-matrix.md) | channel × tier capability matrix |
-| [docs/porting-matrix.md](docs/porting-matrix.md) | thinkflow 47-module disposition + PTC contract alignment |
-| [docs/architecture.md](docs/architecture.md) | layering & assembly (kernel zero-IO / sidecar order) |
-| [docs/limitations.md](docs/limitations.md) | known-limitations long list |
-| [docs/adr-001-segment-boundary.md](docs/adr-001-segment-boundary.md) / [adr-002-change-commands.md](docs/adr-002-change-commands.md) | segment boundary / change commands ADRs |
-| [eval/METRICS.md](eval/METRICS.md) · [eval/RESULTS.md](eval/RESULTS.md) | measurement method & measured figures |
-| [profiles/stream/README.md](profiles/stream/README.md) | dedicated profile install / uninstall / fallback |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | contribution discipline |
+| [PROTOCOL-v1.md](PROTOCOL-v1.md) | protocol spec |
+| [docs/protocol.md](docs/protocol.md) | syntax and closed-loop semantics |
+| [docs/limits.md](docs/limits.md) | 30-key table, sources, compaction watermarks, convergence |
+| [docs/features-and-cost-audit-0.6.0.md](docs/features-and-cost-audit-0.6.0.md) | **feature table + token/tool-call negative-gain audit** |
+| [docs/cost-benefit-hash-prediction.md](docs/cost-benefit-hash-prediction.md) | **why hash prediction is off by default** |
+| [docs/channel-matrix.md](docs/channel-matrix.md) | channel × tier matrix |
+| [docs/porting-matrix.md](docs/porting-matrix.md) | thinkflow porting matrix |
+| [docs/architecture.md](docs/architecture.md) | layering and assembly |
+| [docs/limitations.md](docs/limitations.md) | long list of limitations |
+| [profiles/stream/README.md](profiles/stream/README.md) | install / uninstall / rollback |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | contribution rules |
 
 ## License
 
-Apache-2.0. Third-party notices and derivation statements in [NOTICE](./NOTICE)
-(thinkflow derivation / PTC dependency, column-based).
+Apache-2.0. Third-party attribution and derivation notices are in [NOTICE](./NOTICE).
+
+## Participation boundaries per mode
+
+**Standard channel (A, `standard`)**: assembles every request (protocol, tool surface, block
+order, byte-exact prefix assertion); parses/dispatches commands and maps host tools; context
+governance (dedup, index, compaction, effect elision, peek, planned rebase); acceptance
+(`tf-plan` + `accepts` + premature-final interception); wire transport fields; reasoning replay
+policy; fallback delivery and ledgers; per-request metrics plus model-feedback watermarks.
+
+**PTC-compat channel (B, preset source)**: the model entry is the host `run_code`; the plugin
+yields execution and keeps assembly (0 protocol chars, sandbox fully host-owned, no acceptance
+gate). It still drives the single stream and message assembly, context governance, wire fields,
+reasoning policy, fallback delivery/ledgers, and per-request metrics. The plugin never parses,
+executes or touches the code itself.
+
+**PTC-compat channel (bridge source)**: narrow bridge for hosts exposing only `ctx.ptcRuntime`;
+protocol 222 + 117 chars; executes restricted `tf-code` under `codeMaxSubcalls` /
+`codeMaxOutputBytes` / `codeMaxWallMs`; supports one-shot `sandbox_permissions` escalation.
+
+**Control plane (shared, not conversation content)**: terminal bar / CLI / desktop page only
+read and write control state — channel, tier (reference only), language, 30 limits keys, three
+behaviour switches, compaction watermarks (read-only display) — persisted through `control.json`
+and merged with assembly config / env / file. The plugin never injects control-plane text into
+the conversation.
+
+## Acknowledgements
+
+Derived from [xuxiang/thinkflow](https://github.com/xuxiang/thinkflow) (MIT, Copyright (c) 2026
+沐雪清泽): the `tf-*` command family, parser, compaction/retrieval strategies and the single-stream
+"monotonic prefix + dispatch on closure" skeleton are ported from thinkflow (Python → TypeScript
+semantic rewrite; module-by-module list in [docs/porting-matrix.md](docs/porting-matrix.md)).
+
+The thinkflow factory preset is the direct source of this plugin's default numeric and wire
+transport faces (`keepRecent=30`, `maxSummaryChars=16000`, `maxReadChars=200000`,
+`maxReentries=8`, plus `max_tokens` / `thinking.budget_tokens` /
+`stream_options.include_usage` / setup retries). Dual channels, the control plane, model-feedback
+watermarks and the context-governance extensions are this plugin's own work.

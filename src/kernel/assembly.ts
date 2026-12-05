@@ -10,8 +10,11 @@
  *  - `budget.estimatedInputTokens` 与 `overBy` 一起给出，发送前可 fail-closed。
  *
  * 内容寻址去重（RA-2）只作用于**历史投影**：超过 payloadMinChars 的载荷，第二次及以后
- * 只发 `[tf-payload ref=sha256:… chars=…]` 一行引用——原文仍在句柄目录里可取回，
+ * 只发 `[tf-payload ref=sha256:… chars=…]` 一行引用——同一载荷本轮前文已完整出现过，
  * 因此这不是"摘要改写"，是"同 sha 只保留一份"。
+ *
+ * 0.6.0 审查 P3：引用行不再声称"可用 tf-peek 按句柄取回"——sha256 ref 不是 obs 句柄，
+ * 该指引不可执行（模型会拿着不存在的句柄去 peek）。
  *
  * 内核层纪律：零框架依赖、零 IO（哈希用 node:crypto，与 render.ts 一致）。
  */
@@ -135,9 +138,13 @@ export function sha256(text: string): string {
 }
 
 /** 内容寻址引用行（RA-2）：模型看到的是"同一载荷已在上面出现过"，不是摘要。 */
-export function payloadRefLine(hash: string, chars: number, blockId?: string): string {
-  return `[tf-payload ref=sha256:${hash.slice(0, 16)} chars=${chars}${blockId === undefined ? '' : ` id=${blockId}`}]`
-    + ' 同一载荷已在本请求前文出现，正文不重复发送；需要原文时用 tf-peek 按句柄取回。';
+export function payloadRefLine(hash: string, chars: number, blockId?: string, sourceId?: string): string {
+  const head = `[tf-payload ref=sha256:${hash.slice(0, 16)} chars=${chars}${blockId === undefined ? '' : ` id=${blockId}`}${sourceId === undefined ? '' : ` source=${sourceId}`}]`;
+  // 0.6.0 审查 P3：只有首个块真的带 id（可作句柄）时才给出 tf-peek 指引；
+  // 没有 id 时如实说"前文已出现"，不编造取回通道。
+  return sourceId === undefined || sourceId === ''
+    ? `${head} 同一载荷已在本请求前文完整出现，正文不重复发送。`
+    : `${head} 同一载荷已在本请求前文完整出现，正文不重复发送；需要原文时用 tf-peek handle="${sourceId}" 按行段取回。`;
 }
 
 /** 工具声明面排序 + 截断（确定性：按名字典序；截断后仍可复算）。 */
@@ -174,7 +181,7 @@ export function projectAssembly(input: AssemblyInput): AssemblyPlan {
 
   // ---- 历史投影 + 内容寻址去重（RA-2）----
   const minChars = input.payloadMinChars ?? DEFAULT_PAYLOAD_MIN_CHARS;
-  const seen = new Map<string, number>(); // sha → chars
+  const seen = new Map<string, { chars: number; id?: string }>(); // sha → 首个块（chars + 可作句柄的 id）
   const messages: AssemblyMessage[] = [{ role: 'system', content: systemText }];
   for (const block of [...input.history, ...(input.tail ?? [])]) {
     const chars = block.content.length;
@@ -182,15 +189,18 @@ export function projectAssembly(input: AssemblyInput): AssemblyPlan {
       const hash = sha256(block.content);
       const first = seen.get(hash);
       if (first !== undefined) {
+        // 0.6.0 审查 P3：block.id 是通用块标识，不是 obs 句柄——只有形如 obs:/request:/receipt:
+        // 的 id 才可作为 tf-peek 指引，其余保留"前文已出现"的诚实文案。
+        const sourceHandle = first.id !== undefined && /^(?:obs|request|receipt):/.test(first.id) ? first.id : undefined;
         messages.push({
           role: block.role,
-          content: payloadRefLine(hash, first, block.id),
+          content: payloadRefLine(hash, first.chars, block.id, sourceHandle),
           ref: `sha256:${hash}`,
           ...(block.source === undefined ? {} : { source: block.source }),
         });
         continue;
       }
-      seen.set(hash, chars);
+      seen.set(hash, block.id === undefined ? { chars } : { chars, id: block.id });
     }
     messages.push({
       role: block.role,

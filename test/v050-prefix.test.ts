@@ -276,7 +276,8 @@ describe('0.5.0 前缀：driver E2E', () => {
       files: { 'f-a.txt': bigFile, 'f-b.txt': bigFile, 'f-c.txt': bigFile },
       // 0.5.2：token 估算按 CJK 加权（汉字 ≈0.9 token/字符），前缀估算从 ~560 涨到 ~2015——
       // 6_000 会低于"3×前缀"下限保护，按新口径抬到 8_000（仍能触顶触发压缩判定）。
-      config: { maxInputTokens: 8_000, maxRebasesPerTurn: 0, keepRecent: 1, surfaceCompaction: true, observeBudgetTokens: 0 },
+      // 0.6.0：本用例考换基限流（需要确定触发压缩），显式 fixed 水位；feedback 水位随反馈漂移。
+      config: { maxInputTokens: 8_000, maxRebasesPerTurn: 0, keepRecent: 1, compaction: { mode: 'fixed', highWater: 0.7, lowWater: 0.25 }, surfaceCompaction: true, observeBudgetTokens: 0 },
     });
     try {
       const reason = await h.driver.runTurn();

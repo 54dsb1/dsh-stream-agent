@@ -253,12 +253,28 @@ export function parseLimitAssignments(args                   )                  
   return { patch, errors };
 }
 
-/** 数值展示：0 = 不限制（用户视角：这项没设）。 */
+/** 数值展示：`0` 的语义按键解释（传输组 0 = 关闭/委托，不是"不限制"）。 */
+const ZERO_LABELS                                    = {
+  maxTokens: '委托 provider',
+  thinkingBudget: '关闭',
+  streamUsage: '关闭',
+  maxRetries: '不重试',
+  retryBackoffMs: '0ms',
+  maxInputTokens: '不压缩',
+  maxRebasesPerTurn: '禁止换基',
+  maxRebasesPerSession: '禁止换基',
+  // 0.6.0 审查 P2：这两个键运行期 `pick(...) || default`，0 不是“不限制”而是回默认。
+  maxParallelToolCalls: '默认 3',
+  peekAnchorEvery: '默认 200',
+};
+
 export function formatLimitValue(key          , value                    )         {
   const spec = limitSpecOf(key);
   const unit = spec?.unit ?? 'count';
-  if (value === undefined) return unit === 'ms' ? '—' : '—';
-  if (value === 0) return '不限制';
+  if (value === undefined) return '—';
+  if (value === 0) return ZERO_LABELS[key] ?? '不限制';
+  // 负数只出现在展示默认（maxRebases* = -1）；sanitize 不接受用户输入负数。
+  if (value < 0) return '不限制';
   if (unit === 'ms') return value >= 60_000 ? `${Math.round(value / 1000)}s` : `${value}ms`;
   if (unit === 'bytes') return value >= 1024 * 1024 ? `${Math.round(value / (1024 * 1024))}MiB` : `${Math.round(value / 1024)}KiB`;
   if (unit === 'tokens') return value >= 1000 ? `${Math.round(value / 1000)}k` : String(value);
@@ -280,8 +296,64 @@ export function formatLimitsLine(values                         , lang          
   return parts.join(' · ');
 }
 
-/** 结构化投影（CLI --json / 控制页 / 台账）。 */
-export function publicLimitCatalog(values                         ) {
+/**
+ * 面板/CLI 展示用的"未设时实际生效值"（只用于展示，不参与 resolve）。
+ * thinkflow 对齐层之外的插件内置数值默认：`peekAnchorEvery` 未设 = 200、
+ * `maxParallelToolCalls` 未设 = 3（调度常量）。0/undefined 一律表示"不限制"。
+ */
+const LIMIT_DISPLAY_DEFAULTS                                    = {
+  peekAnchorEvery: 200,
+  maxParallelToolCalls: 3,
+  // 运行期默认 -1 = 不限制（与 drivers 的 cfg.maxRebases* 初值一致；0 是"禁止换基"）。
+  maxRebasesPerTurn: -1,
+  maxRebasesPerSession: -1,
+  // 未设 = 不限制（运行时 0）。
+  stallReentries: 0,
+};
+
+/**
+ * 无数字默认、但语义不是"0 = 不限制"的键，给一条可读注记。
+ * （面板必须能解释"留空时到底跟随谁/是几"，不能显示 0 就算完。）
+ */
+const LIMIT_NOTES                                                        = {
+  maxParallelBindings: {
+    zh: '未设 = 跟随宿主 maxParallelSubCalls（宿主默认 10）',
+    en: 'unset = host maxParallelSubCalls (host default 10)',
+  },
+  codeMaxSubcalls: { zh: '未设 = 交给宿主 maxPendingCalls（默认 128）', en: 'unset = host maxPendingCalls (default 128)' },
+  codeMaxOutputBytes: { zh: '未设 = 交给宿主（默认 64 MiB）', en: 'unset = host (default 64 MiB)' },
+  codeMaxWallMs: { zh: '未设 = 跟随宿主 runtime.timeout.maxMs（宿主上限 600000）', en: 'unset = host runtime.timeout.maxMs (cap 600000)' },
+  closeOutRequests: { zh: '未设 = 按撞墙事由去重（不是 0 次）', en: 'unset = dedup by wall reason (not zero)' },
+  stallReentries: { zh: '未设 = 不限制（有产出即清零）', en: 'unset = unlimited (any productive step resets)' },
+  maxRebasesPerTurn: { zh: '未设 = 不限制；0 = 本回合禁止换基', en: 'unset = unlimited; 0 = no rebase this turn' },
+  maxRebasesPerSession: { zh: '未设 = 不限制；0 = 本会话禁止换基', en: 'unset = unlimited; 0 = no rebase this session' },
+  maxSteps: { zh: '未设/0 = 不限制', en: 'unset/0 = unlimited' },
+  maxInputTokens: { zh: '未设/0 = 不压缩（仅观测）', en: 'unset/0 = no compaction (observe only)' },
+};
+
+export function defaultLimitValue(key          )                     {
+  return THINKFLOW_ALIGNED_LIMITS[key] ?? LIMIT_DISPLAY_DEFAULTS[key];
+}
+
+export function limitNote(key          , lang              = 'zh')                {
+  return LIMIT_NOTES[key]?.[lang] ?? null;
+}
+
+/**
+ * 结构化投影（CLI --json / 控制页 / 台账）。
+ *
+ * 0.6.0（面板显式化）：除用户值外同时给出 `default`（未设时实际生效值）、
+ * `effective`（三层合并后的生效值）与 `note`（无数字默认的语义说明）。
+ * 控制面板据此把"留空 = 默认值"变成**显式可见的默认值**（输入框 placeholder +
+ * 默认值/生效值行），用户不用去翻文档才知道留空等于多少。
+ * `value` 仍是用户层原样（undefined = 未定义，0 = 显式不限制）——写回语义不变。
+ */
+export function publicLimitCatalog(
+  values                         ,
+  options                                                      ,
+) {
+  const defaults = options?.defaults ?? THINKFLOW_ALIGNED_LIMITS;
+  const effective = options?.effective;
   return LIMIT_SPECS.map((spec) => ({
     key: spec.key,
     unit: spec.unit,
@@ -290,6 +362,12 @@ export function publicLimitCatalog(values                         ) {
     /** undefined = 用户未定义（不限制）；0 = 用户显式选择不限制 */
     value: values?.[spec.key],
     configured: values?.[spec.key] !== undefined,
+    /** 未设时实际生效值：对齐层 > 插件展示默认 > 0。 */
+    default: defaults[spec.key] ?? LIMIT_DISPLAY_DEFAULTS[spec.key],
+    /** 三层合并后的生效值（含默认层；undefined 与 0 都表示不限制）。 */
+    effective: effective?.[spec.key] ?? defaults[spec.key] ?? LIMIT_DISPLAY_DEFAULTS[spec.key],
+    /** 无数字默认/需要解释的键给一条注记（无则 null）。 */
+    note: LIMIT_NOTES[spec.key] ?? null,
   }));
 }
 

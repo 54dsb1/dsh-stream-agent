@@ -214,7 +214,7 @@ export function writePersistedControl(state: ControlState, stateDir?: string): s
     tier: state.tier,
     lang: state.lang,
     ...(state.limits === undefined || Object.keys(state.limits).length === 0 ? {} : { limits: state.limits }),
-    contextFold: state.contextFold !== false,
+    contextFold: state.contextRaw !== true && state.contextFold !== false,
     finalCheck: state.finalCheck !== false,
     contextRaw: state.contextRaw === true,
     ...(legacy === undefined ? {} : { mode: legacy }),

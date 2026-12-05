@@ -186,14 +186,21 @@ export default function apply(ctx: HostCtxLike, config: ActionGateConfig = {}): 
   if (typeof (ctx.get?.('tools') as { guard?: unknown } | undefined)?.guard !== 'function') {
     throw new Error('[action-gate] ctx.tools.guard 不可用：无法接入工具管线（需要 dsh-tools 服务在位）');
   }
-  (ctx.get('tools') as { guard(g: typeof guard): () => void }).guard(guard);
+  const unguard = (ctx.get('tools') as { guard(g: typeof guard): () => void }).guard(guard);
   if (config.announce === true) console.error(`[action-gate] mounted: guard registered (actions: ${Object.keys(actions).join(',')}; mode=${mode})`);
 
   return asPluginEffect({
     registry,
     gate,
     faults,
-    dispose: () => {},
+    dispose: () => {
+      // 卸载/重载时注销守卫：否则旧守卫与它的 staging/凭据闸会继续拦截（重复拦截 + 陈旧状态）。
+      try {
+        if (typeof unguard === 'function') unguard();
+      } catch (error) {
+        warn('守卫注销异常（不影响卸载继续）', error);
+      }
+    },
   });
 }
 

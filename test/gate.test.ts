@@ -267,6 +267,22 @@ test('speculate：非 spec 级 action 抛 NotSpecActionError；空写入结构�
 // commit：凭据三种失效路径全部结构化返回
 // ---------------------------------------------------------------------------
 
+test('commit：畸形凭据（缺 taskId/specHash）→ 结构化 binding_mismatch，不抛异常', () => {
+  const { gate, sink } = makeGate();
+  sink.setWorkspace('src/app.ts', 'v1');
+  const cred = expectAllow(
+    gate.speculate(specReq([{ path: 'src/app.ts', content: 'v2' }])),
+  ).credential;
+  // 模型参数只带 id：不能因 detail 拼接 undefined.slice 抛 TypeError（否则守卫 fail-open 放行）。
+  const result = gate.commit({
+    action: 'tf-write-commit',
+    taskId: 'task-1',
+    credential: { id: cred.id } as unknown as typeof cred,
+  });
+  assert.equal(result.verdict, 'deny');
+  assert.equal((result as { rejection: { reason: string } }).rejection.reason, 'binding_mismatch');
+});
+
 test('commit：有效凭据放行一次；同一凭据二次使用 → already_used（结构化）', () => {
   const { gate, sink } = makeGate();
   sink.setWorkspace('src/app.ts', 'v1');

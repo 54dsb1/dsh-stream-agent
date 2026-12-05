@@ -213,7 +213,8 @@ export function lifecycleColdRewrites(
     }
     const prev = marks.get(fields.handle);
     const age = prev === undefined ? 1 : seq - prev + 1;
-    marks.set(fields.handle, seq);
+    // 只记**首次**存活序号：每次边界都覆盖会让龄期恒为 2，coldAfterCompactions>2 永不触发。
+    if (prev === undefined) marks.set(fields.handle, seq);
     if (age >= Math.max(1, coldAfterCompactions)) {
       // H2-⑧：占位行协议化——path/sha 由调用方按句柄解析（obs 绑定 + 内容指纹），
       // 模型可用 tf-verify 校验后再决定是否重读（H2-⑥ 联动）；解析失败时字段缺省。

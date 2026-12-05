@@ -5,6 +5,11 @@
 `keepRecent=30` / `maxSummaryChars=16000` / `maxReadChars=200000` / `maxReentries=8`，加传输五键）；
 用户显式定义的键逐项覆盖默认层，未定义的键跟随默认层，显式写 `0` = 该项不限制。
 
+**0.6.0 面板显式化**：`dsh-stream-agent limits`、桌面控制页与 `status --json` 的
+`limitCatalog` 现在逐键同时给出「用户值 · 默认值 · 生效值」，不再需要靠文档推断
+"留空等于多少"。控制页输入框的 placeholder 就是默认值，行尾还有一行
+`默认 X · 生效 Y`。
+
 这条纪律的来由：轮数默认值是插件替用户决定"干到哪算够"。在长任务上，它必然表现为
 "任务干到一半被硬杀"。
 
@@ -18,8 +23,9 @@
 | `0` | 你**显式选择**不限制（与未定义等效，但会出现在状态面里，表示"我确认过"） |
 | `> 0` | 硬上限 |
 
-例外（唯一一处）：换基计数 `maxRebasesPerTurn` / `maxRebasesPerSession` 用 **`-1` = 不限制**，
-因为 `0` 在这里是**有意义的取值**——"本回合/本会话禁止换基"。
+例外（唯一一处）：换基计数 `maxRebasesPerTurn` / `maxRebasesPerSession` 的 `0` 是**有意义的取值**
+——"本回合/本会话禁止换基"；**未设 = 不限制**（运行时内部初值 -1，但 CLI/面板不接受 -1 输入）。
+要允许换基就留空；要禁止才写 `0`。
 
 ---
 
@@ -47,8 +53,8 @@
 | `maxSummaryChars` | 字符 | 压缩摘要总长上限（`0` = 不设上限） |
 | `segmentMaxChars` | 字符 | 追加区段边界阈值（超出在新回合边界整块丢弃） |
 | `effectElisionKeepRecent` | 条 | 已验收效果的折叠门槛（`0` = 不折叠） |
-| `maxRebasesPerTurn` | 次 | 每回合换基上限（`-1` = 不限制，`0` = 禁止） |
-| `maxRebasesPerSession` | 次 | 每会话换基上限（`-1` = 不限制，`0` = 禁止） |
+| `maxRebasesPerTurn` | 次 | 每回合换基上限（未设 = 不限制，`0` = 禁止） |
+| `maxRebasesPerSession` | 次 | 每会话换基上限（未设 = 不限制，`0` = 禁止） |
 | `maxReentries` | 次 | 重入上限 |
 | `stallReentries` | 次 | **零产出护栏**：连续"本步无产出"的重入上限（见 §5） |
 | `closeOutRequests` | 次 | 收束期允许的请求数 |
@@ -61,6 +67,35 @@
 别名归一：`maxRequests→maxSteps`、`budgetTokens→observeBudgetTokens`、
 `maxRebases→maxRebasesPerSession`、`peekBudget→peekBudgetChars`、
 `maxSubcalls→codeMaxSubcalls`、`maxOutputBytes→codeMaxOutputBytes`、`maxWallMs→codeMaxWallMs`。
+
+### 2.0 压缩水位（不是 limits 键，是装配 config）
+
+压缩的触发/停止水位不在 30 键里，而是 `config.compaction`（两层暴露：
+`StreamDriverConfig.compaction` 与 `LoopConfig.compaction`）：
+
+```ts
+compaction?: {
+  mode?: 'feedback' | 'fixed';  // 默认 feedback（不写高/低水位键时）
+  highWater?: number;           // fixed = 触发阈值；feedback = 无反馈时的安全网参考
+  lowWater?: number;            // fixed = 压缩目标；feedback = 初始目标
+};
+```
+
+- **`feedback`（0.6.0 默认）**：静态高水位**不触发压缩**。插件从模型侧反馈学习水位：
+  - 成功响应的 `usage`（input + cacheRead + cacheWrite）→ 实际占用率；高水位 =
+    观测到的占用率 + 10 个百分点（上限 95%）；
+  - 压缩后首个请求的占用率 → 低水位（压缩效果的真实反馈）；
+  - 供应商明确报"上下文溢出" → 立即压缩，并把高水位回退到溢出点之下；
+  - 还没有任何 `usage` 反馈（例如 `streamUsage=0`）→ 只有估算到 95% 安全网才压。
+  - 以上全部水位判定都要求 `maxInputTokens > 0`（占用率分母）；未设置时不做预算压缩，
+    水位只用于观测（默认配置即此形态）。
+- **`fixed`（显式写 `highWater`/`lowWater` 且未写 `mode` 时自动落入）**：0.5.4 语义，
+  输入估算 ≥ `highWater × maxInputTokens` 触发，压到 ≤ `lowWater × maxInputTokens`。
+  旧配置零迁移。
+- 两值须 `0 < low < high ≤ 1`；非法回对应模式默认 + 告警。
+
+状态面可查阅：`dsh-stream-agent status --json` 的 `runtime.compaction`
+（`mode / highWater / lowWater / samples / lastRatio / overflows / learned*`）。
 
 ### 2.1 传输组（wire）与思考形态
 
@@ -164,6 +199,7 @@ STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...
 | 位置 | 数据来源 | `0` 的显示 |
 |------|----------|-----------|
 | "生效参数"七项 | `runtimeStatus().effective`（运行时按 cfg 如实报账；含 thinkflow 默认层） | 「不限」 |
+| 压缩水位（0.6.0） | `runtimeStatus().compaction`（mode / highWater / lowWater / samples / lastRatio / overflows / learned*） | 「—」（无反馈时 high=0.95 安全网） |
 | 档位卡数值行 | thinkflow 对齐默认层说明（轮数不设上限） | 「不限」 |
 | 降级只读视图 | 生效投影 = thinkflow 对齐层 + 用户 `limits`（loop 未接管时无 cfg 可读） | 「不限」 |
 

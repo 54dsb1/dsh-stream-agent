@@ -23,6 +23,7 @@ import { assertPrefixStable, PrefixBrokenError, renderHash, ContextRenderer } fr
 import { makeWarn, EntryLedger, wireMessageText } from './adapter-kit.js';
                                                           
 import { asPluginEffect } from './cordis-compat.js';
+import { consumePlannedRebase } from './rebase-registry.js';
 
 /** 镜像 dsh-llm GenerateOptions（读子集；types.d.ts:538-580） */
                        
@@ -93,6 +94,12 @@ export default function apply(ctx             , config                      = {}
     }
     if (state === undefined) {
       sessions.set(sessionId, { first, last: [...messages], requests: 1 });
+    } else if (consumePlannedRebase(sessionId)) {
+      // 0.6.0：驱动器刚完成计划性换基（压缩 / 段边界 / 通道切换 / 前缀恢复）——
+      // 首条变化是合法的，重置基线；真实外部漂移仍走下面的 fail-closed。
+      state.first = first;
+      state.last = [...messages];
+      state.requests += 1;
     } else {
       // O6 fail-closed：稳定前缀逐字节断言（内核校验器原样使用，不静默修复）
       assertPrefixStable([state.first], [first]);

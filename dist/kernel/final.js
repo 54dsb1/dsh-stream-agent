@@ -54,7 +54,13 @@ export function checkFinalSummary(summary                    )                  
         : `summary 只有标点或空白（${JSON.stringify(raw)}）：tf-final 必须携带最终答案原文`,
     };
   }
-  if (PLACEHOLDER_SUMMARY_RE.test(norm)) {
+  if (PLACEHOLDER_SUMMARY_RE.test(norm)
+    // 0.6.0 审查 P2：尖括号占位只认“内部是占位词”的形态（<填写答案>/<placeholder>/<>），
+    // 不能把合法答案 `<div>` / `<T>` / `<nil>` 一刀切判死。
+    || (/^<[^<>]*>$/.test(norm)
+      && /placeholder|todo|tbd|tba|占位|填写|答案|待补|待填|待定|待完善|\.{2,}|…|^\s*$/i.test(norm.slice(1, -1)))) {
+    // 0.6.0 审查 P3：模型常写 summary="<在这里填写最终答案>"（尖括号占位）——整串尖括号
+    // 包裹且内部不是已交付内容，按占位处理，不让占位 final 收敛回合。
     return {
       kind: 'placeholder',
       detail: `summary 是占位内容（${JSON.stringify(raw)}）：占位 final 不能作为交付答案，必须写出最终答案原文（数字/行内容/路径/结论）；任务没做完就不要输出 tf-final`,

@@ -119,16 +119,25 @@ export default function apply(ctx             , config                    = {}) 
       if (unit === undefined) return snap; // 内存降级：无处可写，快照照常返回
       let seq = 0;
       for (const entry of snap.handles) await unit.putRecord('handles', String(++seq), entry);
+      // 0.6.0 审查 P2：KvUnit 无删除面——写一个计数哨兵，load 只取前 n 条。
+      // 否则 store 变小时旧的 n+1… 键仍留在表里，resume 会把已淘汰句柄"复活"。
+      await unit.putRecord('handles', '__count__', { n: snap.handles.length });
       ledger.push('persist-catalog', { handles: snap.handles.length });
       return snap;
     },
     async load()                                {
       if (unit === undefined) return null;
       const all = await unit.loadAll();
+      const table = all.tables['handles'] ?? {};
+      const countRaw = (table['__count__']                               )?.n;
+      const ordered = Object.entries(table)
+        .filter(([key]) => /^\d+$/.test(key)) // 哨兵与非序号键不参与句柄目录
+        .sort((a, b) => Number(a[0]) - Number(b[0])) // 表键为序号；磁盘序是字典序，须数值排序
+        .map(([, value]) => value                       );
       return {
-        handles: Object.entries(all.tables['handles'] ?? [])
-          .sort((a, b) => Number(a[0]) - Number(b[0])) // 表键为序号；磁盘序是字典序，须数值排序
-          .map(([, value]) => value                       ),
+        handles: typeof countRaw === 'number' && Number.isInteger(countRaw) && countRaw >= 0
+          ? ordered.slice(0, countRaw)
+          : ordered,
       };
     },
     async resume(snap                )                        {

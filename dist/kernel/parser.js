@@ -1722,17 +1722,25 @@ export function splitEditBody(body        )                       {
   return splitEditBodyByMarkers(body) ?? splitEditBodyByTags(body);
 }
 
+/** 标记行比较时忽略行尾 \r（CRLF 输入）；正文内容原样保留目标文件的 EOL。 */
+function lineWithoutCr(line        )         {
+  return line.endsWith('\r') ? line.slice(0, -1) : line;
+}
+
 /** 三行标记形态（0.3.0 起的原生写法）。 */
 export function splitEditBodyByMarkers(body        )                       {
   const lines = body.split('\n');
-  const idxOld = lines.indexOf(TF_EDIT_MARKERS.old);
-  const idxSplit = lines.indexOf(TF_EDIT_MARKERS.split);
-  const idxEnd = lines.indexOf(TF_EDIT_MARKERS.end);
+  const find = (marker        , from = 0)         => lines.findIndex((line, index) => index >= from && lineWithoutCr(line) === marker);
+  const idxOld = find(TF_EDIT_MARKERS.old);
+  const idxSplit = find(TF_EDIT_MARKERS.split, idxOld + 1);
+  const idxEnd = find(TF_EDIT_MARKERS.end, idxSplit + 1);
   if (idxOld === -1 || idxSplit === -1 || idxEnd === -1) return null;
   if (!(idxOld < idxSplit && idxSplit < idxEnd)) return null;
-  if (lines.indexOf(TF_EDIT_MARKERS.old, idxOld + 1) !== -1) return null;
-  if (lines.indexOf(TF_EDIT_MARKERS.split, idxSplit + 1) !== -1) return null;
-  if (lines.indexOf(TF_EDIT_MARKERS.end, idxEnd + 1) !== -1) return null;
+  if (find(TF_EDIT_MARKERS.old, idxOld + 1) !== -1) return null;
+  if (find(TF_EDIT_MARKERS.split, idxSplit + 1) !== -1) return null;
+  if (find(TF_EDIT_MARKERS.end, idxEnd + 1) !== -1) return null;
+  // 0.6.0 审查 P2：只对标记行做 CRLF 容忍，不整段归一——否则 CRLF 仓库里的 old 字面量
+  // 变成 LF，宿主 edit 永远匹配不到；new 也会把 CRLF 文件写成混合行尾。
   const old = lines.slice(idxOld + 1, idxSplit).join('\n');
   const $new = lines.slice(idxSplit + 1, idxEnd).join('\n');
   return { old, new: $new };

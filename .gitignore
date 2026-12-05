@@ -31,3 +31,7 @@ Thumbs.db
 
 # 测试/调试临时产物（v051 等用例会在仓库根建 .tmp-test/；不留入库）
 .tmp-*
+
+# 本地演示/工具产物（不参与发布提交）
+.trae-html-share-packages/
+/video/

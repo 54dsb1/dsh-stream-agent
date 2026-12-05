@@ -1,0 +1,58 @@
+name: release
+
+# 发布流程（0.6.0）：推 `v*` 标签即触发。
+# - 先验证标签与 package.json 版本一致（不一致直接失败，避免 npm/GitHub 版本错位）；
+# - 离线门禁（测试 / 构建 / 装配一致性 / gate --offline）全绿才发布；
+# - GitHub Release：使用内置 GITHUB_TOKEN（contents: write）；
+# - **不在此处 npm publish**：npm 发布由 scripts/release.mjs 负责（本地登录/凭据 + prerelease
+#   dist-tag），若 CI 同时发布会在 tag push 时双发（一方 E403）。两者选一，默认走本地脚本。
+# 真机项（G4 tag 由本流水线成立；G5/G6 真机数据）仍需发布前人工回填 eval/GATE-<version>.md。
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: 版本一致性（tag == package.json）
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          PKG="$(node -p "require('./package.json').version")"
+          echo "tag=$TAG package=$PKG"
+          test "$TAG" = "$PKG"
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: dist 与 src 同步
+        run: git diff --exit-code -- dist
+
+      - name: 装配一致性
+        run: npm run check
+
+      - name: 发布门禁（离线项）
+        run: npm run gate -- --offline
+
+      - name: GitHub Release
+        run: |
+          # 幂等：release.mjs 不再调用 Releases API；tag 重推/重跑时 view 命中即跳过。
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --generate-notes --title "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}

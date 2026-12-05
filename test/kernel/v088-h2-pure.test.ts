@@ -130,12 +130,13 @@ describe('H2-⑤ aggregate 聚合输出与投影次序', () => {
 // ---------------------------------------------------------------- H2-⑥ 内容寻址
 
 describe('H2-⑥ 内容寻址纯函数', () => {
-  it('C1. 配置归一：默认开；false/true 直接生效；非法形态回默认并告警', () => {
+  it('C1. 配置归一：0.6.0 默认关（成本审计）；false/true 直接生效；非法形态回默认并告警', () => {
     assert.deepEqual(normalizeContentIdentityOptions(undefined).options, CONTENT_IDENTITY_DEFAULTS);
+    assert.equal(CONTENT_IDENTITY_DEFAULTS.enabled, false, '0.6.0：哈希预测默认关（见 docs/cost-benefit-hash-prediction.md）');
     assert.equal(normalizeContentIdentityOptions(false).options.enabled, false);
     assert.equal(normalizeContentIdentityOptions(true).options.enabled, true);
     const bad = normalizeContentIdentityOptions({ enabled: 'yes' });
-    assert.equal(bad.options.enabled, true);
+    assert.equal(bad.options.enabled, false);
     assert.ok(bad.warnings.length > 0);
   });
 

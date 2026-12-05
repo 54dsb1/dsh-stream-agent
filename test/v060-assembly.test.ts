@@ -194,9 +194,9 @@ test('RA-2a. 内容寻址去重：同一 >2,000 字符载荷在单请求内同 s
     ...kernelInput,
     history: [
       { role: 'user', content: 'task' },
-      { role: 'user', content: payload, id: 'obs1' },
+      { role: 'user', content: payload, id: 'obs:read:1@v1' },
       { role: 'assistant', content: 'ack' },
-      { role: 'user', content: payload, id: 'obs2' },
+      { role: 'user', content: payload, id: 'obs:read:2@v1' },
     ],
     tail: [],
   };

@@ -1,15 +1,17 @@
-// scripts/check-consistency.mjs —— R2 装配与文档一致性检查（4 项，可一条命令复跑）
+// scripts/check-consistency.mjs —— R2 装配与文档一致性检查（7 项，可一条命令复跑）
 //
 // 用法：npm run check（= node scripts/check-consistency.mjs）
 //
-// 四项检查（任一失败退出码 1，不允许"人工确认后放行"）：
+// 七项检查（任一失败退出码 1，不允许"人工确认后放行"）：
 //   1. entry 集：cordis.patch.yml 与 preset.yml 的 entry id 集合一致；agent-loop 停用行
 //      只在主 bundle patch（C4）；mock-provider / eval-probe 不进装配（红线）。
 //   2. inject：两份清单同名 entry 的 inject 数组一致；可选服务（ptcRuntime 等）不得进
 //      inject（v0.2.1 教训：可选服务进 inject 会挂起 entry）。
 //   3. 装载顺序：两份清单的行序一致（sidecar → control-bar → ui → loop）。
-//   4. README 数字：README.md / README.en.md 的测试用例数与 npm test 实际数一致、
-//      dist 文件数与 build 产物一致、命令表含全部 tf-* 命令（含 0.3.0 新命令）。
+//   4. README 数字：中英文测试口径一致、dist 文件数与 build 产物一致、命令表含全部 tf-* 命令。
+//   5. 协议命令表：19 条 tf-* 全覆盖/无多余。
+//   6. preset 声明 ↔ 能力矩阵一致。
+//   7. NOTICE 依赖分栏与实际依赖一致。
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -136,18 +138,31 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
   const distCount = distEntries.length;
 
   const readmes = ['README.md', 'README.en.md'].map((f) => join(pkgRoot, f)).filter((p) => existsSync(p));
+  const testNumbers = [];
   for (const readmePath of readmes) {
+    const name = readmePath.split(/[\\/]/).pop();
     const text = readFileSync(readmePath, 'utf8');
     // 命令表：0.3.0 全部 tf-* 命令都要在 README 出现
     for (const cmd of ['tf-write', 'tf-read', 'tf-edit', 'tf-append', 'tf-grep', 'tf-glob', 'tf-bash', 'tf-peek', 'tf-final', 'tf-code', 'tf-plan', 'tf-call', 'tf-ask', 'tf-skill']) {
-      if (!text.includes(cmd)) failures.push(`检查4 ${readmePath.split(/[\\/]/).pop()} 缺命令 ${cmd}`);
+      if (!text.includes(cmd)) failures.push(`检查4 ${name} 缺命令 ${cmd}`);
     }
+    // dist 文件数必须与实际构建产物一致（0.6.0 新增 rebase-registry 时曾写成 49）。
+    const distMatch = /`dist\/`\s*(\d+)\s*(?:个文件|files)/.exec(text);
+    if (distMatch === null) failures.push(`检查4 ${name} 缺 dist 文件数（格式：\`dist/\` N 个文件 / N files）`);
+    else if (Number(distMatch[1]) !== distCount) failures.push(`检查4 ${name} 写 dist ${distMatch[1]} 个文件，实际 ${distCount}`);
+    // 测试口径：两份 README 的总数/通过数必须一致（实际通过数由 npm test 在 CI 另跑）。
+    const testMatch = /([\d,]+)\s*(?:用例|cases)\s*\/\s*([\d,]+)\s*(?:通过|passed)/.exec(text);
+    if (testMatch === null) failures.push(`检查4 ${name} 缺测试用例数（格式：N 用例 / M 通过）`);
+    else testNumbers.push(`${testMatch[1]}/${testMatch[2]}`);
     // 0.5.0 装配断言（取代 0.4.x 的 enableCode: false K1 断言——通道语义由 channel +
     // 三来源判定接管；工具面策略默认 reserved-only（D2 修复）必须在装配里如实声明）：
     const patchText = readFileSync(join(pkgRoot, 'cordis.patch.yml'), 'utf8');
     if (!patchText.includes('surfacePolicy: reserved-only')) failures.push('检查4 cordis.patch.yml 缺 surfacePolicy: reserved-only（0.5.0 工具面装配断言）');
   }
-  notes.push(`检查4 README 命令表/工具面装配断言：通过（dist ${distCount} 个文件，README 数字由 npm test 实测回填）`);
+  if (testNumbers.length === 2 && testNumbers[0] !== testNumbers[1]) {
+    failures.push(`检查4 中英文 README 测试数不一致：${testNumbers.join(' vs ')}`);
+  }
+  notes.push(`检查4 README 命令表/工具面/dist 数字断言：通过（dist ${distCount} 个文件，测试数 ${testNumbers.join(' / ')}）`);
 }
 
 // ---- 检查 7（0.5.0 R10 对策）：NOTICE 与依赖清单一致 ----

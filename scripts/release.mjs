@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 一键发布：构建 → 测试 → 版本 → GitHub（commit/tag/Release）→ npm。
+ * 一键发布：构建 → 测试 → 门禁 → 版本 → npm → GitHub（commit/tag；Release 由 workflow 创建）。
  *
  *   node scripts/release.mjs                  # 版本已手动改过就沿用，否则 patch+1
  *   node scripts/release.mjs --minor          # 需要新特性时
@@ -94,7 +94,15 @@ function bump(v, kind) {
   if (kind === 'minor') return { ...n, minor: n.minor + 1, patch: 0 };
   return { ...n, patch: n.patch + 1 };
 }
-const cmp = (a, b) => a.major - b.major || a.minor - b.minor || a.patch - b.patch;
+const cmp = (a, b) => {
+  const core = a.major - b.major || a.minor - b.minor || a.patch - b.patch;
+  if (core !== 0) return core;
+  // 同 core：正式版 > 预发布版；两个预发布按字典序比较（足够本仓 v*-beta.N 的用法）。
+  if (a.pre === b.pre) return 0;
+  if (a.pre === '') return 1;
+  if (b.pre === '') return -1;
+  return a.pre < b.pre ? -1 : 1;
+};
 
 /* ════════════════════════════════════════════════════════ */
 console.log(`${C.b}dsh-stream-agent${C.x} · 一键发布${DRY ? `  ${C.y}(dry-run)${C.x}` : ''}`);
@@ -124,17 +132,32 @@ const npmUser = (() => {
     return '';
   }
 })();
-if (!has('no-npm')) {
+if (!has('no-npm') && !DRY) {
   if (!npmUser) die('npm 未登录', '先在终端执行：npm login --auth-type=web');
   ok(`npm 已登录：${npmUser}`);
   const scope = pkg.name.startsWith('@') ? pkg.name.split('/')[0].slice(1) : '';
   if (scope && scope !== npmUser) {
-    die(
-      `包名 scope 是 @${scope}，但当前 npm 账号是 ${npmUser}`,
-      'scoped 包只能发到自己的用户名或自己所属的组织下，请改 package.json 的 name',
-    );
+    // scoped 包也可由组织成员发布（账号名 ≠ scope）。whoami 不能作为唯一判据——
+    // 用 npm org ls 确认成员关系；确认不了仍按“可能不可发布”中止（fail-closed 提示明确）。
+    let inOrg = false;
+    try {
+      const orgs = JSON.parse(npmRun(['org', 'ls', `@${scope}`, '--json']));
+      inOrg = Object.prototype.hasOwnProperty.call(orgs, npmUser);
+    } catch {
+      inOrg = false;
+    }
+    if (!inOrg) {
+      die(
+        `包名 scope 是 @${scope}，当前 npm 账号 ${npmUser} 既不是同名账号也未确认属于该组织`,
+        `确认账号有 @${scope} 发布权限（npm org ls @${scope}），或改 package.json 的 name`,
+      );
+    }
+    info(`账号 ${npmUser} 是 @${scope} 组织成员 ✓`);
+  } else if (scope === npmUser) {
+    info(`scope @${scope} 与账号一致 ✓`);
   }
-  if (scope === npmUser) info(`scope @${scope} 与账号一致 ✓`);
+} else if (DRY && !has('no-npm')) {
+  info('dry-run：跳过 npm 登录/scope 校验');
 }
 
 /* ── 1. 计算目标版本 ──────────────────────────────────── */
@@ -148,6 +171,15 @@ try {
 }
 const lastVer = lastTag ? parseVer(lastTag.replace(/^v/, '')) : parseVer('0.0.0');
 const curVer = parseVer(pkg.version);
+/** npm 上是否已存在该精确版本（no-npm/网络失败 → false：宁可重试同版本也不静默跳版）。 */
+const npmHasVersion = (v) => {
+  if (has('no-npm')) return false;
+  try {
+    return npmRun(['view', `${pkg.name}@${v}`, 'version']).trim() === v;
+  } catch {
+    return false;
+  }
+};
 const explicit = opt('set');
 const kind = has('major') ? 'major' : has('minor') ? 'minor' : 'patch';
 
@@ -158,6 +190,11 @@ if (explicit) {
 } else if (has('keep')) {
   target = pkg.version;
   ok(`沿用 package.json 版本 ${target}（--keep）`);
+} else if (lastTag && cmp(curVer, lastVer) === 0 && !npmHasVersion(pkg.version)) {
+  // tag 已建但 npm 发布失败后的重跑：版本与最近 tag 相同且 npm 上没有 → 沿用重试，
+  // 不能默认 patch+1（否则 0.6.0 永远没发、直接跳到 0.6.1）。
+  target = pkg.version;
+  warn(`版本 ${target} 与最近 tag 相同且 npm 上不存在——按“上次发布未完成”沿用重试`);
 } else if (lastTag && cmp(curVer, lastVer) > 0) {
   target = pkg.version;
   ok(`沿用 package.json 已 bump 的版本 ${target}（上一 tag ${lastTag}）`);
@@ -211,6 +248,24 @@ if (!has('skip-tests')) {
   warn('已跳过构建与测试（--skip-tests）');
 }
 
+// 发布门禁：一致性检查必跑；非 dry-run 必须过非离线 gate（G4/G5/G6 真机项未回填时
+// 会失败——这是发布闸的本意，不允许脚本绕过）。
+step('3b', '发布门禁');
+try {
+  npmRun(['run', 'check'], { inherit: true });
+} catch (e) {
+  die('一致性检查未通过，已中止发布', e.stdout || e.message);
+}
+if (DRY) {
+  warn('dry-run：跳过硬门禁（npm run gate）；正式发布会强制执行 G1–G6');
+} else {
+  try {
+    npmRun(['run', 'gate'], { inherit: true });
+  } catch (e) {
+    die('发布门禁未通过（G4/G5/G6 需真机/eval 回填，见 eval/GATE-<version>.md）', e.stdout || e.message);
+  }
+}
+
 /* ── 4. 写入版本号 ────────────────────────────────────── */
 step(4, `写入版本 ${target}`);
 if (pkg.version !== target) {
@@ -220,6 +275,14 @@ if (pkg.version !== target) {
     pkg.version = target;
     writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
     ok(`package.json → ${target}`);
+    // 版本常量必须同步（activation 测试断言两者相等；dist/version.js 也要重建，
+    // 否则发布出的 CLI/--json 仍报旧版本）。
+    const versionTs = path.join(ROOT, 'src', 'version.ts');
+    const versionSrc = readFileSync(versionTs, 'utf8');
+    writeFileSync(versionTs, versionSrc.replace(/export const VERSION = '[^']+';/, `export const VERSION = '${target}';`));
+    ok(`src/version.ts → ${target}`);
+    npmRun(['run', 'build'], { inherit: true });
+    ok('dist 已按新版本重建');
   }
 } else {
   ok('package.json 已是目标版本');
@@ -259,8 +322,57 @@ if (dirty) {
   ok('工作区干净，无需提交');
 }
 
-/* ── 6. 打标签 ────────────────────────────────────────── */
-step(6, `标签 ${tagName}`);
+/* ── 6. npm 发布 ──────────────────────────────────────── */
+if (!has('no-npm')) {
+  step(6, `发布 npm ${pkg.name}@${target}`);
+  const exists = (() => {
+    try {
+      return npmRun(['view', `${pkg.name}@${target}`, 'version']).trim() === target;
+    } catch {
+      return false;
+    }
+  })();
+  if (exists) {
+    // 重跑/部分成功后 npm 已有同版本：不中止（tag/Release 可能还没完成），
+    // 继续走后续标签与推送；版本不可复用由下次递增保证。
+    warn(`${pkg.name}@${target} 已存在于 npm，跳过 publish（继续核对 tag/Release）`);
+  } else {
+    const distTag = targetVer.pre ? 'alpha' : 'latest';
+    const pubArgs = ['publish', '--access', 'public', '--tag', distTag];
+    if (DRY) {
+      warn(`dry-run：本节将执行 npm ${pubArgs.join(' ')}`);
+      try {
+        npmRun(['pack', '--dry-run'], { inherit: true });
+      } catch {
+        /* 演练失败不算错 */
+      }
+    } else {
+      try {
+        npmRun(pubArgs, { inherit: true });
+      } catch (e) {
+        const out = String(e.stdout || '') + String(e.stderr || '');
+        if (/E403|403/.test(out) && /two-factor|2fa/i.test(out)) {
+          die(
+            'npm 拒绝了发布：账号要求 2FA，网页登录的会话 token 不能直接发布',
+            [
+              '两个办法（推荐第一个，配一次以后就不用管）：',
+              '  1. 建 Granular Access Token 并勾选 “Bypass two-factor authentication”',
+              '     https://www.npmjs.com/settings/<你的用户名>/tokens → Generate New Token',
+              '     权限 Read and write、scopes 选 @' + (pkg.name.split('/')[0].slice(1) || '') + '，然后写入：',
+              '     npm config set //registry.npmjs.org/:_authToken=npm_xxx',
+              '  2. 临时用验证码：npm publish --otp=123456',
+            ].join('\n'),
+          );
+        }
+        die('npm publish 失败', e.stdout || e.message);
+      }
+      ok(`已发布 ${pkg.name}@${target}（dist-tag: ${distTag}）`);
+    }
+  }
+}
+
+/* ── 7. 打标签 ────────────────────────────────────────── */
+step(7, `标签 ${tagName}`);
 if (existsTag(tagName)) {
   ok('标签已存在，跳过');
 } else if (DRY) {
@@ -270,19 +382,9 @@ if (existsTag(tagName)) {
   ok(`已创建注解标签 ${tagName}`);
 }
 
-/* ── 7. 推 GitHub ─────────────────────────────────────── */
-const ghToken = (() => {
-  if (has('no-github')) return '';
-  try {
-    const out = sh('git', ['credential', 'fill'], { input: 'protocol=https\nhost=github.com\n\n' });
-    return (/^password=(.+)$/m.exec(out) || [])[1] || '';
-  } catch {
-    return '';
-  }
-})();
-
+/* ── 8. 推 GitHub ─────────────────────────────────────── */
 if (!has('no-github')) {
-  step(7, '推送 GitHub');
+  step(8, '推送 GitHub');
   if (DRY) {
     warn('dry-run：跳过 git push');
   } else {
@@ -299,83 +401,9 @@ if (!has('no-github')) {
     }
     if (!pushed) die('git push 失败（网络/代理问题）', '确认代理可用后重试；本地提交与标签都已就绪');
     ok('main 与标签已推送');
-
-    /* Release */
-    if (!ghToken) {
-      warn('没拿到 GitHub 凭据，跳过 Release 创建（标签已推，可手动补）');
-    } else {
-      try {
-        const body = renderReleaseBody(target, changelog);
-        const res = await fetch(`https://api.github.com/repos/${repoSlug()}/releases`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${ghToken}`,
-            Accept: 'application/vnd.github+json',
-            'Content-Type': 'application/json',
-            'User-Agent': 'dsh-stream-agent-release',
-          },
-          body: JSON.stringify({
-            tag_name: tagName,
-            name: `${tagName} —— ${pkg.name.split('/').pop()}`,
-            body,
-            draft: false,
-            prerelease: Boolean(targetVer.pre),
-          }),
-        });
-        const j = await res.json();
-        if (j.html_url) ok(`Release：${j.html_url}`);
-        else if (String(j.message || '').includes('already_exists')) warn('Release 已存在，跳过');
-        else warn(`Release 创建失败：${String(j.message || JSON.stringify(j)).slice(0, 160)}`);
-      } catch (e) {
-        warn(`Release 创建异常：${e.message}`);
-      }
-    }
-  }
-}
-
-/* ── 8. npm 发布 ──────────────────────────────────────── */
-if (!has('no-npm')) {
-  step(8, `发布 npm ${pkg.name}@${target}`);
-  const exists = (() => {
-    try {
-      return npmRun(['view', `${pkg.name}@${target}`, 'version']).trim() === target;
-    } catch {
-      return false;
-    }
-  })();
-  if (exists) {
-    die(`${pkg.name}@${target} 已存在于 npm`, '版本号必须递增：改 CHANGELOG 后加 --minor 或 --set x.y.z');
-  }
-  const distTag = targetVer.pre ? 'alpha' : 'latest';
-  const pubArgs = ['publish', '--access', 'public', '--tag', distTag];
-  if (DRY) {
-    warn(`dry-run：本节将执行 npm ${pubArgs.join(' ')}`);
-    try {
-      npmRun(['pack', '--dry-run'], { inherit: true });
-    } catch {
-      /* 演练失败不算错 */
-    }
-  } else {
-    try {
-      npmRun(pubArgs, { inherit: true });
-    } catch (e) {
-      const out = String(e.stdout || '') + String(e.stderr || '');
-      if (/E403|403/.test(out) && /two-factor|2fa/i.test(out)) {
-        die(
-          'npm 拒绝了发布：账号要求 2FA，网页登录的会话 token 不能直接发布',
-          [
-            '两个办法（推荐第一个，配一次以后就不用管）：',
-            '  1. 建 Granular Access Token 并勾选 “Bypass two-factor authentication”',
-            '     https://www.npmjs.com/settings/<你的用户名>/tokens → Generate New Token',
-            '     权限 Read and write、scopes 选 @' + (pkg.name.split('/')[0].slice(1) || '') + '，然后写入：',
-            '     npm config set //registry.npmjs.org/:_authToken=npm_xxx',
-            '  2. 临时用验证码：npm publish --otp=123456',
-          ].join('\n'),
-        );
-      }
-      die('npm publish 失败', e.stdout || e.message);
-    }
-    ok(`已发布 ${pkg.name}@${target}（dist-tag: ${distTag}）`);
+    // GitHub Release 只由 .github/workflows/release.yml 创建（tag push 触发）——
+    // 脚本不再调用 Releases API，避免双创建/“有 Release 无 npm 包”的错位。
+    info('Release 由 release.yml 在 tag push 后创建（gh release create 幂等）');
   }
 }
 
@@ -385,7 +413,7 @@ if (DRY) {
   process.exit(0);
 }
 console.log(`\n${C.g}${C.b}发布完成${C.x}  ${pkg.name}@${target}`);
-console.log(`  安装：dsh plugin --profile headless add ${pkg.name}`);
+console.log(`  安装：dsh plugin add ${pkg.name} --profile stream`);
 console.log(`  npm ：https://www.npmjs.com/package/${pkg.name}`);
 console.log(`  仓库：https://github.com/${repoSlug()}/releases/tag/${tagName}`);
 
@@ -394,22 +422,4 @@ function repoSlug() {
   const url = gitOut(['remote', 'get-url', 'origin']);
   const m = /github\.com[:/]([^/]+)\/([^/.]+?)(?:\.git)?$/.exec(url);
   return m ? `${m[1]}/${m[2]}` : 'unknown/unknown';
-}
-
-function renderReleaseBody(version, md) {
-  const start = md.indexOf(`## [${version}]`);
-  if (start >= 0) {
-    const rest = md.slice(start);
-    const end = rest.indexOf('\n## [', 1);
-    const section = (end > 0 ? rest.slice(0, end) : rest).replace(/^## \[[^\]]+\][^\n]*\n+/, '');
-    return `${section.trim()}\n\n---\n\n安装：\`dsh plugin --profile headless add ${pkg.name}\``;
-  }
-  // 没有 CHANGELOG 条目时退回提交列表
-  let log = '';
-  try {
-    log = gitOut(['log', '--pretty=format:- %s', `${lastTag || ''}..HEAD`]);
-  } catch {
-    log = '';
-  }
-  return `${log || '- 见提交历史'}\n\n---\n\n安装：\`dsh plugin --profile headless add ${pkg.name}\``;
 }

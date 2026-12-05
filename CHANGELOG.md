@@ -10,6 +10,42 @@
 > `0.6.0-beta` 各轮）。**正式发布把这条线的全部内容统一编号为 `0.5.0`**（本条目）；内部
 > 编号的条目保留在下方作为过程记录，不再单独发版。stable 线上一次发布是 `0.4.0`。
 
+## [0.6.0] - 2026-12-05
+
+> 本条目是 `wip/0.5.3-hardening` 支线的发布收口。三条主线：**压缩水位改由模型侧反馈决定**、
+> **内置哈希预测默认关闭（成本审计）**、**控制面板把默认值与生效值显式化**；并完成多代理
+> 全量 bug 审查与修复、README/协议文档 0.6.0 重写、npm/GitHub 发布准备。
+
+### Changed
+
+- **压缩水位不再固定（feedback 模式，默认）**：`compaction.mode` 新增 `'feedback' | 'fixed'`。
+  不写 `highWater`/`lowWater` 时为 `feedback`：静态高水位**不触发压缩**；高水位由每次响应的
+  `usage`（input + cacheRead + cacheWrite）学习（实测占用 + 10 个点，上限 95%），低水位由
+  压缩后首个请求的实际占用率学习；供应商明确报告上下文溢出时立即压缩并把高水位回退到
+  溢出点之下。无 `usage` 反馈时只有 95% 安全网才压。**所有水位判定都要求
+  `maxInputTokens > 0`（占用率分母）；未设置时不做预算压缩，只观测。**显式写水位键且未写
+  `mode` 时自动 `fixed`（旧配置零迁移）。迟滞按"预计占用率"（估算 × 校准系数）判定；
+  压缩后首个 usage 未回来前不使用陈旧的 `lastRatio` 再触发。
+- **`contentIdentity` 默认关闭**：成本审计结论是经常性支出（每个压缩边界重放的内容状态块）
+  大于常见使用方式下的收益；`expect_sha` / `tf-verify` / 状态块需显式
+  `contentIdentity: { enabled: true }`。span 账本去重（无额外注入）仍默认开。
+  审计与复算公式见 `docs/cost-benefit-hash-prediction.md`。
+- **控制面板默认值显式化**：`publicLimitCatalog` 增加 `default` / `effective`；桌面控制页
+  30 键逐项显示「用户值 · 默认值 · 生效值」（placeholder = 默认值），并新增压缩水位运行状态
+  （模式/高低/反馈样本/溢出/待压缩）；`dsh-stream-agent limits` 补全传输组并逐键显示默认/生效。
+- README（中/英）与 `PROTOCOL-v1.md` 重写到 0.6.0；新增
+  `docs/features-and-cost-audit-0.6.0.md`（功能全表 + 负增益清单）与
+  `docs/cost-benefit-hash-prediction.md`（哈希预测成本审计）。
+
+### Fixed
+
+- `normalizeContentIdentityOptions(true)` 在默认值改为 false 后未把 `enabled` 置 true
+  （旧实现靠"默认 true"碰巧正确）；纯函数测试已覆盖。
+- 反馈模式压缩后的陈旧实测值可能触发连续 rebase（压缩后首个 usage 未回来时改用估算安全网）。
+- 反馈模式学习高水位的比较口径错误（用实测值比较"实测 + 余量"永不触发）；改为
+  "预计占用（估算 × 校准）≥ 学习高水位"。
+- 多代理审查修复：见 `docs/review-0.6.0-rounds.md`。
+
 ## [Unreleased] - 2026-12-02（研发支线 wip/0.5.3-hardening）
 
 > 对照 `dsh-flash-presets@0.3.4`（npm 包 `lib/*.js` 6907 行 + `cordis.patch.yml`）逐项核对后，
