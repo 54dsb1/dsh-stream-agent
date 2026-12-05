@@ -17,7 +17,7 @@
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（类型锚点 / 运行时实测 rc.3） |
 | 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |
-| 测试 | 1,026 用例 / 1,025 通过 / 0 失败 / 1 预置跳过（零 API） |
+| 测试 | 1,027 用例 / 1,026 通过 / 0 失败 / 1 预置跳过（零 API） |
 | 构建 | `dist/` 50 个文件（提交入库，patch 直接引用 `../dist/`） |
 | 许可 | Apache-2.0（第三方归属见 [NOTICE](./NOTICE)） |
 

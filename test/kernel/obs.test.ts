@@ -333,3 +333,25 @@ test('BlobSink：内容经注入的 sink 落盘，内核自身无 IO 副作用',
   const r = ledger.observe(obs({ key: 'a.ts', content: 'blob-content' }));
   assert.equal(sink.get(r.handle!), 'blob-content');
 });
+
+// ---------------------------------------------------------------------------
+// 0.6.1：句柄版本漂移（用户台账：tf-peek obs:glob:gl2@v1 → unknown-handle）
+// ---------------------------------------------------------------------------
+
+test('同一 callId 的过期版本号回退到最新句柄（版本漂移不再 unknown-handle）', () => {
+  const ledger = new ObservationLedger();
+  // 两个 glob 共用 key 'tf-glob'（loop 的 observationKey 对 glob 落到工具名），
+  // 版本号因此跨调用递增：gl1@v1、gl2@v2。模型从 gl1 类推 gl2@v1 时必须仍可取回。
+  const first = ledger.observe({ tool: 'glob', ok: true, key: 'tf-glob', content: 'a.rs\nb.rs', callId: 'gl1' });
+  const second = ledger.observe({ tool: 'glob', ok: true, key: 'tf-glob', content: 'c.rs\nd.rs', callId: 'gl2' });
+  assert.equal(first.handle, 'obs:glob:gl1@v1');
+  assert.equal(second.handle, 'obs:glob:gl2@v2');
+
+  assert.equal(ledger.peek('obs:glob:gl2@v1', 1, 10), 'c.rs\nd.rs');
+  assert.equal(ledger.peekWithLedger('obs:glob:gl2@v1', 1, 10, 1)?.text, 'c.rs\nd.rs');
+  assert.equal(ledger.recallText('obs:glob:gl2@v1', { limit: 100 })?.text, 'c.rs\nd.rs');
+  assert.equal(ledger.contentOf('obs:glob:gl2@v1'), 'c.rs\nd.rs');
+  // 未知 callId 仍按 unknown-handle 上报（不把任何旧内容当兜底）
+  assert.equal(ledger.peek('obs:glob:gl9@v1', 1, 10), null);
+  assert.equal(ledger.contentOf('obs:glob:gl9@v1'), null);
+});

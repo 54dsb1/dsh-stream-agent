@@ -445,6 +445,14 @@ export class ObservationLedger {
   private readonly lastHashByKey = new Map<string, string>();
   private readonly versionByKey = new Map<string, number>();
   private readonly handleByKey = new Map<string, string>();
+  /**
+   * 0.6.1（issue：`tf-peek obs:glob:gl2@v1` → unknown-handle，而实际登记的是 @v2）：
+   * handle = `obs:<family>:<callId>@v<version>`，其中 callId 是工具调用的唯一 id。
+   * version 记的是**同一 key** 的第几次产出（key 可能是 path/tool 名，跨调用共享），
+   * 所以模型从上一个调用 `gl1@v1` 类推 `gl2@v1` 会取不回来。callId 唯一 ⇒ 任一
+   * 版本后缀都指向同一次调用，按前缀回退到最新版本是安全且符合意图的。
+   */
+  private readonly latestByCallPrefix = new Map<string, string>();
   private readonly dirByKey = new Map<string, DirEntryInternal>();
   private readonly lowRecords: LowRecord[] = [];
   private readonly ledger: ObservationRecord[] = [];
@@ -506,6 +514,7 @@ export class ObservationLedger {
    */
   recordDelivered(handle: string, fromLine: number, toLine: number, requestSeq: number): void {
     if (!this.spanLedgerEnabled) return;
+    handle = this.resolveHandle(handle);
     const content = this.contentByHandle.get(handle);
     if (content === undefined) return;
     const lines = content.split('\n');
@@ -542,7 +551,7 @@ export class ObservationLedger {
 
   /** 查询某句柄的已投递区间（账本只读视图；测试/审计用）。 */
   deliveredSpanList(handle: string): readonly DeliveredSpan[] {
-    return this.deliveredSpans.get(handle) ?? [];
+    return this.deliveredSpans.get(this.resolveHandle(handle)) ?? [];
   }
 
   /**
@@ -553,6 +562,7 @@ export class ObservationLedger {
    *  - 未知句柄 → null（调用方上报，内核不静默吞）。
    */
   peekWithLedger(handle: string, fromLine: number, toLine: number, requestSeq: number, options?: { countRequest?: boolean }): PeekSpanResult | null {
+    handle = this.resolveHandle(handle);
     const content = this.contentByHandle.get(handle);
     if (content === undefined) return null;
     this.peekedTotal++;
@@ -646,6 +656,7 @@ export class ObservationLedger {
    * （countRequest 由调用方决定——模型主动 tf-peek symbol 计入度量）。
    */
   peekBySymbol(handle: string, symbol: string, requestSeq: number, options?: { window?: number; countRequest?: boolean }): { from: number; to: number; text: string; line: number } | null {
+    handle = this.resolveHandle(handle);
     const content = this.contentByHandle.get(handle);
     if (content === undefined) return null;
     this.peekedTotal++;
@@ -741,6 +752,7 @@ export class ObservationLedger {
     this.contentByHandle.set(handle, input.content);
     this.sink.put(handle, input.content);
     this.hashByHandle.set(handle, hash);
+    this.latestByCallPrefix.set(`obs:${family}:${callId}`, handle);
     this.versionByKey.set(input.key, version);
     this.lastHashByKey.set(input.key, hash);
     this.handleByKey.set(input.key, handle);
@@ -794,7 +806,21 @@ export class ObservationLedger {
    * 未知句柄返回 null（调用方决定降级，不静默吞）。
    */
   contentOf(handle: string): string | null {
-    return this.contentByHandle.get(handle) ?? null;
+    return this.contentByHandle.get(this.resolveHandle(handle)) ?? null;
+  }
+
+  /**
+   * 0.6.1：句柄版本别名解析。精确命中优先；未命中且形如
+   * `obs:<family>:<callId>@v<n>` 时，回退到同一 callId 已登记的**最新**版本。
+   * 只用 callId 做键——它是工具调用的唯一 id，不同版本后缀必属同一次调用的
+   * 同一次产出；未知 callId 仍返回原句柄，由调用方照常上报 unknown-handle。
+   */
+  private resolveHandle(handle: string): string {
+    if (this.contentByHandle.has(handle)) return handle;
+    const m = /^(obs:[^@]+)@v\d+$/.exec(handle);
+    if (!m) return handle;
+    const latest = this.latestByCallPrefix.get(m[1]!);
+    return latest !== undefined && this.contentByHandle.has(latest) ? latest : handle;
   }
 
   /**
@@ -802,6 +828,7 @@ export class ObservationLedger {
    * 未知句柄返回 null（调用方决定如何上报，内核不静默吞）。
    */
   peek(handle: string, fromLine: number, toLine: number): string | null {
+    handle = this.resolveHandle(handle);
     const content = this.contentByHandle.get(handle);
     if (content === undefined) return null;
     this.peekedTotal++;
@@ -823,6 +850,7 @@ export class ObservationLedger {
     handle: string,
     opts: { offset?: number; limit?: number; query?: string },
   ): { text: string; start: number; end: number; continuation: string | null } | null {
+    handle = this.resolveHandle(handle);
     const content = this.contentByHandle.get(handle);
     if (content === undefined) return null;
     // 审查修正：limit<=0 明确返回空（预算耗尽时不得回退到 8000 绕过 peekBudgetChars）。
@@ -890,7 +918,7 @@ export class ObservationLedger {
 
   /** PE-1：query 未命中时的候选行段（纯计算，不调模型；永不返回空）。 */
   queryCandidates(handle: string, query: string, opts: { limit?: number; maxChars?: number } = {}): QueryCandidate[] {
-    const content = this.contentByHandle.get(handle);
+    const content = this.contentByHandle.get(this.resolveHandle(handle));
     if (content === undefined) return [];
     return queryCandidates(content, query, opts);
   }
@@ -915,7 +943,7 @@ export class ObservationLedger {
 
   /** PE-3：读取句柄的文件绑定（无绑定 = 该句柄不是文件读取产物，peek 不做 stat 校验）。 */
   fileBindingOf(handle: string): FileBinding | undefined {
-    return this.fileBindings.get(handle);
+    return this.fileBindings.get(this.resolveHandle(handle));
   }
 
   /** 0.6.0 审查 P2：进入新任务——内容状态块只看本任务登记（PE-3 的跨任务 stale 校验不受影响）。 */
@@ -1027,6 +1055,7 @@ export class ObservationLedger {
     this.lastHashByKey.clear();
     this.versionByKey.clear();
     this.handleByKey.clear();
+    this.latestByCallPrefix.clear();
     this.dirByKey.clear();
     this.lowRecords.length = 0;
     this.ledger.length = 0;

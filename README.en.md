@@ -19,7 +19,7 @@ explicitly reset the cache and are ledgered.
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | Host | DeepSeek Harness ≥ `0.2.2-rc.1` (type anchor / runtime tested on rc.3) |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
-| Tests | 1,026 cases / 1,025 passed / 0 failed / 1 intentional skip (zero API) |
+| Tests | 1,027 cases / 1,026 passed / 0 failed / 1 intentional skip (zero API) |
 | Build | `dist/` 50 files (committed; patches reference `../dist/`) |
 | License | Apache-2.0 (third-party notices in [NOTICE](./NOTICE)) |
 
