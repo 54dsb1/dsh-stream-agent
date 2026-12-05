@@ -571,7 +571,14 @@ describe('P8 H1-③：run 类运行谓词收束期代跑', () => {
       assert.equal(h.prompts.length, 2, '请求数 2（plan diff 反馈 + final；现状 3+）');
       assert.equal(h.executedBash.length, 1, '收束期代跑恰好一次（经宿主 shell 通道）');
       // S2-12③：标记名带每次随机 nonce（不再是无 nonce 的 `__TF_EXIT=`）。
-      assert.match(h.executedBash[0]!, /^npm test; Write-Output "__TF_EXIT_[0-9a-f]+=\$LASTEXITCODE"$/, '标记带随机 nonce');
+      // 0.6.0 审查：命令形态随宿主 shell 平台变化（Windows PowerShell / POSIX），两者都接受。
+      assert.match(
+        h.executedBash[0]!,
+        process.platform === 'win32'
+          ? /^npm test; Write-Output "__TF_EXIT_[0-9a-f]+=\$LASTEXITCODE"$/
+          : /^npm test; echo "__TF_EXIT_[0-9a-f]+=\$\?"$/,
+        '标记带随机 nonce',
+      );
       // S2-11：mapped.arguments 补 cwd=projectDir（此处由宿主 harness 忽略，但命令形态不变）。
       // 验收证据：机器谓词通过台账
       const verified = ledgerOf(h, 'plugin:tf-agent/plan').find((d) => d['verified'] === 'c1') as Record<string, unknown> | undefined;
