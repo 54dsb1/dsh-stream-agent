@@ -202,7 +202,12 @@ export function writePersistedControl(state              , stateDir         )   
         if (!known.has(key)) extras[key] = value;
       }
     } catch {
-      // 坏文件不阻断写回；下一次写入修复它。
+      // 0.6.1 审计 P2：坏文件不能直接覆盖——先备份，保留用户原始数据（与 JsonFileKv 同口径）。
+      try {
+        renameSync(file, `${file}.corrupt-${Date.now()}`);
+      } catch {
+        /* 备份失败不阻断写回；读路径已告警 */
+      }
     }
   }
   // 回滚兼容（§4.4）：保留旧 mode 字段一个 minor——0.4.x 代码读 control.json 不炸。

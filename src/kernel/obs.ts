@@ -61,6 +61,8 @@ export interface Classification {
 export interface ClassificationContext {
   /** 该 key 上一次观测的内容哈希；无历史为 undefined */
   lastHash?: string;
+  /** 0.6.1：调用方已算好的本次内容哈希（避免 classify 与 observe 各算一遍大文本）。 */
+  contentHash?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -134,7 +136,7 @@ export function classify(input: ObservationInput, ctx?: ClassificationContext): 
     return { info_gain: 'handle', reason: 'successful-write-receipt' };
   }
   if (HIGH_GAIN_FAMILIES.has(family)) {
-    const hash = hashContent(input.content);
+    const hash = ctx?.contentHash ?? hashContent(input.content);
     // 首次（无历史）或内容已变化（新版本）→ high；重复且哈希未变 → none
     if (ctx?.lastHash === undefined) {
       return { info_gain: 'full', reason: `first-observation:${family}` };
@@ -601,6 +603,21 @@ export class ObservationLedger {
     const requestedLines = to - from + 1;
     const missingLines = missing.reduce((n, [a, b]) => n + (b - a + 1), 0);
     const overlapLines = requestedLines - missingLines;
+    // 0.6.1 审计 P3：请求区间可能由多段相邻投递拼满（1-5 + 6-10）。旧实现只认
+    // 单 span 全覆盖，missing 为空却落入"无重叠→正文"整段重发。missing 为空即未变化。
+    if (missing.length === 0 && overlapLines > 0) {
+      this.redundantHits++;
+      const lastReq = spans
+        .filter((s) => s.to >= from && s.from <= to)
+        .reduce((m, s) => Math.max(m, s.req), 0);
+      return {
+        kind: 'unchanged',
+        handle,
+        from,
+        to,
+        line: `[unchanged] ${handle} L${from}-${to}（与 req#${lastReq} 投递内容一致，未变化）`,
+      };
+    }
     if (missing.length > 0 && overlapLines > 0) {
       // 部分重叠：仅返回新增区间并附一行说明（§7.3(2)）
       const text = missing.map(([a, b]) => lines.slice(a - 1, b).join('\n')).join('\n');
@@ -718,7 +735,8 @@ export class ObservationLedger {
     this.producedTotal++;
     this.producedBytes += Buffer.byteLength(input.content, 'utf8');
     const family = classifyTool(input.tool);
-    const cls = classify(input, { lastHash: this.lastHashByKey.get(input.key) });
+    const contentHash = hashContent(input.content);
+    const cls = classify(input, { lastHash: this.lastHashByKey.get(input.key), contentHash });
     const seq = ++this.seqCounter;
 
     if (cls.info_gain === 'dedup') {
@@ -747,7 +765,7 @@ export class ObservationLedger {
     const version = (this.versionByKey.get(input.key) ?? 0) + 1;
     const callId = input.callId ?? `c${seq}`;
     const handle = `obs:${family}:${callId}@v${version}`;
-    const hash = hashContent(input.content);
+    const hash = contentHash;
 
     this.contentByHandle.set(handle, input.content);
     this.sink.put(handle, input.content);
@@ -817,10 +835,13 @@ export class ObservationLedger {
    */
   private resolveHandle(handle: string): string {
     if (this.contentByHandle.has(handle)) return handle;
-    const m = /^(obs:[^@]+)@v\d+$/.exec(handle);
+    const m = /^(obs:[^@]+)@v(\d+)$/.exec(handle);
     if (!m) return handle;
     const latest = this.latestByCallPrefix.get(m[1]!);
-    return latest !== undefined && this.contentByHandle.has(latest) ? latest : handle;
+    if (latest === undefined || !this.contentByHandle.has(latest)) return handle;
+    // 只允许"过期版本 → 已产出的最新版本"；未来版本（@v99）不猜，照常上报 unknown-handle。
+    const latestVersion = Number(/@v(\d+)$/.exec(latest)?.[1] ?? '0');
+    return Number(m[2]) <= latestVersion ? latest : handle;
   }
 
   /**
@@ -1089,14 +1110,16 @@ export class ObservationLedger {
  * 不做内容寻址——那归 state.ts 的 sha256。
  */
 function hashContent(s: string): string {
-  let h = 0xcbf29ce484222325n;
-  const prime = 0x100000001b3n;
-  const mask = 0xffffffffffffffffn;
-  for (let i = 0; i < s.length; i++) {
-    h ^= BigInt(s.charCodeAt(i));
-    h = (h * prime) & mask;
+  // 0.6.1 审计 P2：BigInt 逐 UTF-16 单元乘 FNV 在大结果上同步阻塞（1MB ≈0.57s）。
+  // 改为两条 32 位 FNV-1a（Math.imul，零依赖），拼成 16 hex——去重/变化检测用途足够。
+  let a = 0x811c9dc5;
+  let b = 0x9e3779b9 ^ s.length;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193) >>> 0;
+    b = Math.imul(b ^ (c + 0x9e37), 0x85ebca6b) >>> 0;
   }
-  return h.toString(16).padStart(16, '0');
+  return `${a.toString(16).padStart(8, '0')}${b.toString(16).padStart(8, '0')}`;
 }
 
 // ---------------------------------------------------------------------------

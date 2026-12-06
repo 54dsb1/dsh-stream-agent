@@ -53,10 +53,11 @@ function fallbackStatus() {
   const limits = persisted.limits ?? {};
   const effectiveLimits = mergeLimits(THINKFLOW_ALIGNED_LIMITS, limits);
   // 0.6.0 审查 P2：降级视图也要报告开关来源，否则 UI 无法禁用被 env 锁定的开关。
+  // 0.6.1 审计 P3：只有**可解析**的 env 值才算锁定（垃圾值实际不生效，不能报成 env）。
   const switchEnv = {
-    contextFold: process.env.STREAM_AGENT_CONTEXT_FOLD !== undefined,
-    finalCheck: process.env.STREAM_AGENT_FINAL_CHECK !== undefined,
-    contextRaw: process.env.STREAM_AGENT_CONTEXT_RAW !== undefined,
+    contextFold: parseSwitchValue(process.env.STREAM_AGENT_CONTEXT_FOLD) !== undefined,
+    finalCheck: parseSwitchValue(process.env.STREAM_AGENT_FINAL_CHECK) !== undefined,
+    contextRaw: parseSwitchValue(process.env.STREAM_AGENT_CONTEXT_RAW) !== undefined,
   };
   const switchSource = (locked) => (locked ? 'env' : (persisted.found ? 'file' : 'default'));
   return {
@@ -91,6 +92,10 @@ function fallbackStatus() {
       peekBudgetChars: limitOf(effectiveLimits, 'peekBudgetChars'),
       keepRecent: limitOf(effectiveLimits, 'keepRecent'),
       maxSummaryChars: limitOf(effectiveLimits, 'maxSummaryChars'),
+      // 与 loop 的派生同规则：未设 stallReentries 时跟随 maxReentries；都未设 = 0（不介入）。
+      stallReentries: limits.stallReentries !== undefined
+        ? limitOf(limits, 'stallReentries')
+        : (limits.maxReentries !== undefined ? limitOf(limits, 'maxReentries') : 0),
       surfacePolicy: 'reserved-only',
     },
     limits,
@@ -320,16 +325,26 @@ export async function handleControlRequest(ctx, req, res) {
   }
 
   // 锁定判断放在路由层：运行时服务即使实现有出入，也不会绕过装配配置/环境变量。
+  // 0.6.1 审计 P2：开关必须**按键**判锁。旧实现把三个来源聚合成 switchesLocked，
+  // 任一开关被锁就拒绝全部开关改动（改未被锁的 finalCheck 也 409）。
+  const switchSourceOf = (key) => (key === 'contextFold' ? live.contextFoldSource
+    : key === 'finalCheck' ? live.finalCheckSource : live.contextRawSource);
+  const lockedSwitchKeys = Object.keys(switchPatch).filter((key) => (
+    ['env', 'config'].includes(switchSourceOf(key))
+    || (switchSourceOf(key) === undefined && live.switchesLocked === true)
+  ));
   if ((wantsChannel && live.channelLocked === true) || (wantsTier && live.tierLocked === true)
     || (wantsMode && (live.channelLocked === true || live.tierLocked === true))
     || (wantsLang && live.langLocked === true)
-    || (wantsSwitches && (live.switchesLocked === true
-      || ['env', 'config'].includes(live.contextFoldSource)
-      || ['env', 'config'].includes(live.finalCheckSource)
-      || ['env', 'config'].includes(live.contextRawSource)))) {
+    || lockedSwitchKeys.length > 0) {
     sendJson(res, 409, {
       ok: false,
-      error: { code: 'locked', message: '当前值由装配配置或环境变量锁定' },
+      error: {
+        code: 'locked',
+        message: lockedSwitchKeys.length > 0
+          ? `以下开关由装配配置或环境变量锁定：${lockedSwitchKeys.join(', ')}`
+          : '当前值由装配配置或环境变量锁定',
+      },
       status: live,
     });
     return;

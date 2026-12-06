@@ -53,7 +53,7 @@
         # 未写 limits = 跟随 thinkflow 对齐默认层；想覆盖就在这里写，或用
         # `dsh-stream-agent limits --set ...` 写进 control.json（跨会话生效），
         # 或临时用 STREAM_AGENT_LIMITS 环境变量。
-        # 全表的键名/单位/语义见 docs/limits.md（29 个键）。
+        # 全表的键名/单位/语义见 docs/limits.md（30 个键）。
         #
         #   limits:
         #     maxSteps: 40              # 轮数（单任务请求数；插件永不预设）

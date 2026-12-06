@@ -44,21 +44,36 @@ const FILE_EXTENSION = '.txt';
 /**
  * 句柄 → 文件名。
  *
- * `obs:bash:b1@v1` → `obs-bash-b1-v1.txt`（只保留 `[A-Za-z0-9._-]`，其余字符段替换为
- * 单个 `-`，整体小写；清洗后为空 → `result.txt`；总长上限 80，超出截断基名）。
+ * `obs:bash:b1@v1` → `obs-bash-b1-v1-<8hex>.txt`（只保留 `[A-Za-z0-9._-]`，其余字符段
+ * 替换为单个 `-`，整体小写；清洗后为空 → `result-<8hex>.txt`；总长上限 80，超出截断
+ * 基名；尾部 8 位哈希保证清洗/截断后仍单射）。
  *
  * 为什么不用句柄原文做文件名：句柄含 `:` `@`（win32 非法）与 `/`（路径分隔），
  * 直接落盘会把文件写进子目录或失败。
  */
 export function storeFileName(handle: string): string {
-  const base = String(handle)
+  const raw = String(handle);
+  const base = raw
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '');
-  if (base === '') return `result${FILE_EXTENSION}`;
-  const room = RESULT_STORE_FILE_NAME_MAX - FILE_EXTENSION.length;
-  const stem = base.length > room ? base.slice(0, room) : base;
-  return `${stem}${FILE_EXTENSION}`;
+  // 0.6.1 审计 P2：清洗 + 截断不是单射（`obs:read:A@v1` 与 `obs:read:a@v1`、或前缀
+  // 相同的长 id 会落到同一文件，后写覆盖前写）。尾部固定附原句柄 8 位哈希。
+  const suffix = `-${handleHash8(raw)}`;
+  const stemBase = base === '' ? 'result' : base;
+  const room = RESULT_STORE_FILE_NAME_MAX - FILE_EXTENSION.length - suffix.length;
+  const stem = stemBase.length > room ? stemBase.slice(0, room) : stemBase;
+  return `${stem}${suffix}${FILE_EXTENSION}`;
+}
+
+/** FNV-1a 32 位（零依赖、确定性；仅用于文件名去重，不作安全哈希）。 */
+function handleHash8(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
 }
 
 export interface RenderStoredResultOptions {

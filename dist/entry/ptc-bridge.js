@@ -859,7 +859,18 @@ export function createCodeExecutor(
         return p === null ? null : { path: p, write: true };
       }
       const keys = CODE_LOOP_SECRET_ARG_KEYS[name];
-      if (keys === undefined) return null;
+      if (keys === undefined) {
+        // 0.6.1 审计 P2：绑定面包含冻结工具面里的任意第三方工具（fs_read / multi_edit /
+        // str_replace …），旧实现只认 6 个内置工具名，等于给这些工具开了密钥闸旁路。
+        // 未知工具无法判断读写能力 → 对所有字符串入参做路径形态扫描，命中一律按写拒绝
+        // （保守 fail-closed；装配 allowSensitivePaths=true 时本函数已在顶部直接返回 null）。
+        if (typeof args === 'string') return isSecretOf(args) ? { path: args, write: true } : null;
+        if (args === null || typeof args !== 'object' || Array.isArray(args)) return null;
+        for (const value of Object.values(args                           )) {
+          if (typeof value === 'string' && value !== '' && isSecretOf(value)) return { path: value, write: true };
+        }
+        return null;
+      }
       const write = name === 'write' || name === 'edit' || name === 'append';
       if (typeof args === 'string') return isSecretOf(args) ? { path: args, write } : null;
       if (args === null || typeof args !== 'object' || Array.isArray(args)) return null;

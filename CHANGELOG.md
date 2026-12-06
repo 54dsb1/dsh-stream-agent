@@ -6,9 +6,89 @@
 > 内容统一编号为 `0.4.0`**（本条目）。0.4.3.2 与 0.4.0 的源码等价，唯一差异是版本常量与
 > 本段说明。stable 线上一次发布是 `0.3.3`。
 >
-> **0.5.0 编号说明**：`0.5.0 … 0.6.0` 是 0.5 线研发过程的内部编号（含 `0.5.1-beta`…
-> `0.6.0-beta` 各轮）。**正式发布把这条线的全部内容统一编号为 `0.5.0`**（本条目）；内部
-> 编号的条目保留在下方作为过程记录，不再单独发版。stable 线上一次发布是 `0.4.0`。
+> **0.5 线编号说明**：`0.5.0 … 0.5.4` 与 `0.6.0-beta*` 是研发过程的内部编号，保留在下方
+> 作为过程记录。stable 线实际发布顺序为 `0.4.0` → `0.6.0`（2026-12-05）→ `0.6.1`（本条目）。
+
+## [0.6.1] - 2026-12-06
+
+### Fixed
+
+- **句柄版本漂移**：同一 `callId` 的过期版本后缀（如实际登记 `obs:glob:gl2@v2`，模型
+  按上一次 `@v1` 类推）现在回退到该调用已登记的最新版本，不再 `unknown-handle`；未知
+  callId 仍结构化失败。文件绑定/stale 校验同样走解析后的句柄。
+- **parser**：CRLF 流的围栏闭合行可识别；围栏开启行落在 chunk 末尾也能生效；`<tf-on`
+  跨 chunk 拆分不再把分支体当普通命令执行；tf-on 超限后持续吞到闭合（不再回 ground
+  泄漏后续分支体）；闭合的非正文配对标签正文归还 prose；XML 实体单遍解码（`&amp;#65;`
+  不再二次解码）。
+- **tf-final**：负数值短答案（`-1` / `-42` / `—5`）不再被占位词表误杀。
+- **验收正则**：CRLF 文本的行尾锚点（`ERROR$`）与 LF 同口径命中。
+- **驱动器**：取消改为回合级（不再一次停止后永久只读/假成功）；过期作废清理本回合
+  全部 final 候选（旧答案不再复活）；retire 后同 id 重发 final 会重建候选；延迟 peek
+  保留 symbol/offset/query 模式并计入预算；同流写序覆盖 write/edit/append/revert；
+  宿主缺结果按 `missing-result` 失败（不再空文本成功/误标验收）；预取命中补齐
+  `accepts` 与效果登记；`expect_sha` 命中登记读观察（后续 edit 不再 `read_required`）。
+- **渲染/状态**：短动态值不再因出现在稳定前缀文本中而误抛；大文件 diff 超过 LCS
+  阈值时退化为合法全量 diff，避免 O(n·m) 内存爆炸。
+- **安全**：Windows NTFS 备用数据流（`.env::$DATA`）与尾随点/空格不再绕过密钥拒读；
+  脱敏补 `PRIVATE_KEY` / `passwd` / `Authorization` / URL userinfo；`tf-code` 未知工具
+  按路径形态扫描密钥（不再按 6 个工具名白名单漏第三方文件工具）；action-gate 对
+  `StagingLeakError` 等策略异常改为拒绝（不再 fail-open）。
+- **ReDoS / 资源**：歧义交替风险正则的单行上限 256→16（实测 24 字符 11s 的形态在求值前
+  拒绝）；glob 展开改线性 DP（多个 `**` 不再产生 `.*` 回溯）；观测哈希改双 32 位
+  `Math.imul` FNV 且只算一次；`\b`/lookaround 纳入截断敏感；大文件索引/投影读不再登记为
+  全文读授权。
+- **数据正确性**：结果落盘文件名附句柄哈希（大小写/长前缀不再碰撞）；glob `forEach.path`
+  展开补回宿主相对前缀（不再读错根目录同名文件）；`tf-on` 超限、围栏 CRLF、跨 chunk
+  开启等 parser 形态修复见上；控制文件损坏写回前备份；状态句柄目录写代际哨兵，半写
+  判 resume 不可得；dispose 可等待，消除 persist/load 竞争。
+- **发布流程**：门禁改到 commit+tag 之后执行（G4 可判），`--stamp` 透传 G5；commit/tag/
+  npm 已完成的重跑只补 push，不再递增版本；`--force-tag` 真正移动标签；CI 用
+  `git status --porcelain -- dist` 覆盖新增未跟踪文件；release 自动同步两份 README 的
+  版本行并由 check 断言；four-arm 取证绑定本次 stamp；install-check 校验 preset patch；
+  install-cycle 真正执行前置校验并落现场日志；semver 预发布按段比较。
+- **发布流程（第 2 轮）**：gate 写出的 `eval/GATE-<version>.md` 现在并入发布提交（本次创建的
+  提交用 amend，否则追加独立提交），标签随 HEAD 前移——重跑不再因"tag 不在 HEAD"中止；
+  已有 tag 只允许沿祖先方向追平，跨历史仍要求 `--force-tag`；G6 的"最近改动"排除
+  `src/version.ts`（发布脚本自动改写版本字符串，不应让演练产物判过期）。
+- **驱动器（第 2 轮）**：切换通道时重算 `codeEnabled`（bridge 来源与装配开关取或，且要求
+  执行端口在位）；任务边界清理计划/待发 note/原生块并落台账；取消回合统一结算 pending
+  失败并写回 `#reportedIssues`；`tf-batch` 的 `tf-call` 拒绝写族（不再绕过写序与密钥闸）；
+  批内任一失败只记 `plan-accept-partial`（不再整体标验收）；批量聚合文本受 `toolResultChars`
+  约束；延迟 peek 的 projection 走统一 `projectOutput` 且投影后不再重复登记投递；
+  `tf-verify` 透传 `cwd`；createAgent 失败回滚 detach/dispose；预算下限判定在段丢弃生效时
+  跳过（避免与段边界压缩互相误伤）；请求中止信号合并回合级取消。
+- **测试口径**：新补 `test/v061-audit-regressions.test.ts` / `v061-kernel-regressions.test.ts`
+  / `v061-loop-regressions.test.ts`；全量 1,052 用例 / 1,051 通过 / 1 预置跳过。
+- **驱动器（第 3 轮）**：取消结算 / 跨回合落定的命令不再永久占用"已上报"抑制位——模型
+  同 id 重发失败/拒绝时必须能看到失败面（否则回合 completed 而写从未发生）；纯信息面
+  同 id 重试重新登记后，新的失败也照常注入。取消后晚到的宿主成功结果不得把
+  `failed:cancelled` 改回 `ok`，也不得在旧回合 step 下兜底派发下一回合命令。
+  跨回合的延迟 peek 先尝试用已注册句柄兑现，仍无法解析才按失败落定。
+- **变更守卫**：整文件写入（`tf-write` / `tf-append`）必须基于全文读；只有范围读观察
+  （含预取截断快照）不再授权覆盖未读区域，命中时要求先 `tf-read` 完整文件。
+  预取条目保留 `truncated` 标记，命中只登记实际覆盖的行段。
+- **暂存区**：staged Map 淘汰最旧条目时写 `staging-evict` 台账（不再静默）。
+- **发布推送**：不再使用 `--follow-tags`（它会静默跳过远端已有但指向不同的同名 tag，
+  也会把放弃的旧版本 tag 一并推出去）。改为只推本次 tag：远端缺失则普通推送，远端已有
+  旧值且本次确实移动过 tag（祖先追平/`--force-tag`）则 `--force-with-lease` 更新，
+  否则报出两端 SHA 后中止；保证 release.yml 能收到 tag push。
+- **parser**：tf-on 丢弃态（已按 `tf-on-too-large` 记账）在流终止时不再重复报
+  `unclosed-tf-on`。
+- **110 题归因（P0/P1）**：
+  - **写后不续跑**：`finalCheck: false` 下，本步只有成功写入、流末既无 final 也无交付
+    正文时，注入一次 `[tf-stream:receipt]` 并续跑（每回合一次）。修复"写完辅助脚本
+    就收束、脚本从未执行"的结构性失败；`writeReceiptReentry: false` 可恢复旧行为，
+    `finalCheck: true` 时默认不启用（已有缺 final 提示）。
+  - **Windows shell 方言**：`tf-bash` 在 Windows 上优先路由到宿主工具面的 `bash`
+    （Git Bash，POSIX 语法），没有才回退 `pwsh`；`shellTool` 可强制。显式 `toolMapping`
+    不改写。实际踩到 PowerShell 解析错误时注入一次方言纠正（不占稳定前缀）。
+  - **产物文件基线**：`finalCheck: false` 的系统提示加入"任务给出产物路径/格式时必须先
+    写到要求路径，正文不能替代产物文件"。
+  - **冗余闭合容错**：自闭合命令后多写的 `</tf-xxx>`（本流已解析过同名命令）只记
+    `redundant-closer` 台账，不再触发一次纠错重入（评测中该形态 362 次）。
+  - **DSML 容错**：除全角 `<｜DSML｜invoke>` 外，ASCII 变体（`<dsml_invoke …>` /
+    `<dsml-invoke …>` / `<dsml_function_calls>`）同样按协议噪声解析：invoke 改写回
+    tf-* 命令，包装行丢弃不进 prose。
 
 ## [0.6.0] - 2026-12-05
 
@@ -34,7 +114,7 @@
   30 键逐项显示「用户值 · 默认值 · 生效值」（placeholder = 默认值），并新增压缩水位运行状态
   （模式/高低/反馈样本/溢出/待压缩）；`dsh-stream-agent limits` 补全传输组并逐键显示默认/生效。
 - README（中/英）与 `PROTOCOL-v1.md` 重写到 0.6.0；新增
-  `docs/features-and-cost-audit-0.6.0.md`（功能全表 + 负增益清单）与
+  `docs/features-and-cost-audit.md`（功能全表 + 负增益清单）与
   `docs/cost-benefit-hash-prediction.md`（哈希预测成本审计）。
 
 ### Fixed
@@ -46,7 +126,7 @@
   "预计占用（估算 × 校准）≥ 学习高水位"。
 - 多代理审查修复：见 `docs/review-0.6.0-rounds.md`。
 
-## [Unreleased] - 2026-12-02（研发支线 wip/0.5.3-hardening）
+## [wip/0.5.3-hardening] - 2026-12-02（研发过程记录，已并入 0.6.0）
 
 > 对照 `dsh-flash-presets@0.3.4`（npm 包 `lib/*.js` 6907 行 + `cordis.patch.yml`）逐项核对后，
 > 按优先级落地的四项。**其余项未动**（P0-1 行为纪律层、P0-4 Windows bash 兼容层、P1-2 preset id

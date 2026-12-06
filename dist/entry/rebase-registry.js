@@ -7,16 +7,23 @@
 //
 // 内核零依赖纪律不适用于本文件（entry 层，进程内单例，无 IO）。
 
-const pending = new Set        ();
+const pending = new Map                ();
+/** 票据有效期：计划性换基后 sidecar 应在下一次请求装配时消费；超时票据必须作废，
+ *  否则一次被取消的回合会把"下一次真实前缀漂移"误判成计划内换基。 */
+const PENDING_TTL_MS = 120_000;
 
 /** 驱动器在每次计划性换基**改完渲染器**后调用（同一请求周期内 sidecar 会消费）。 */
 export function markPlannedRebase(sessionId                    )       {
   if (sessionId === undefined || sessionId === '') return;
-  pending.add(sessionId);
+  pending.set(sessionId, Date.now());
 }
 
-/** sidecar 在断言前调用：返回 true = 本次首条变化是计划内换基（应重置基线而非拒发）。 */
+/** sidecar 在断言前调用：返回 true = 本次首条变化是计划内换基（应重置基线而非拒发）。
+ *  票据一次性且带 TTL——未消费的旧票据不得放行未来的真实漂移。 */
 export function consumePlannedRebase(sessionId                    )          {
   if (sessionId === undefined || sessionId === '') return false;
-  return pending.delete(sessionId);
+  const at = pending.get(sessionId);
+  if (at === undefined) return false;
+  pending.delete(sessionId);
+  return Date.now() - at <= PENDING_TTL_MS;
 }

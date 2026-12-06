@@ -64,6 +64,11 @@ export function isReadonlyShellCommand(command        )          {
     return false;
   }
   if (MUTATING_OPTION_RE.test(text)) return false;
+  // 0.6.1 审计 P3：这些选项会在"只读命令"名下执行外部程序/写缓存：
+  // rg --pre/--pre-glob、sort --compress-program、file -C（写 .mgc）。一律非只读。
+  if (/(^|\s)--pre(?:=|\s|$)/.test(text)) return false;
+  if (head === 'sort' && /--compress-program/.test(text)) return false;
+  if (head === 'file' && /(^|\s)-C(?:\s|$)/.test(text)) return false;
   // `-fprint` / `-fls` / `-fprintf` 与 `tree -o` 都写文件，但不在通用选项表里
   // （通用表里的 `--output` 不覆盖短选项）。
   if (head === 'find' && FIND_MUTATING_RE.test(text)) return false;

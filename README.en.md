@@ -15,25 +15,24 @@ explicitly reset the cache and are ledgered.
 
 | Item | Value |
 | --- | --- |
-| Version | `0.6.0` (protocol spec v1.6.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
+| Version | `0.6.1` (protocol spec v1.6.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | Host | DeepSeek Harness ≥ `0.2.2-rc.1` (type anchor / runtime tested on rc.3) |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
-| Tests | 1,027 cases / 1,026 passed / 0 failed / 1 intentional skip (zero API) |
+| Tests | 1,052 cases / 1,051 passed / 0 failed / 1 intentional skip (zero API) |
 | Build | `dist/` 50 files (committed; patches reference `../dist/`) |
 | License | Apache-2.0 (third-party notices in [NOTICE](./NOTICE)) |
 
-## Three changes in 0.6.0
+## Design highlights
 
-1. **Compaction watermarks are no longer fixed; model-side feedback decides them.**
-   The static `highWater` no longer triggers compaction ("high watermark does not compact").
-   The driver learns the high watermark from every response's `usage` (actual prompt tokens),
-   learns the low watermark from the first request after a compaction, and compacts immediately
-   when the provider explicitly reports a context overflow (backing the high watermark off below
-   the overflow point). Without `usage` feedback, only a 95% safety net compacts.
-   **Prerequisite: `maxInputTokens > 0`** — it is the denominator of the fill ratio; when unset
-   (the default) the driver performs no budget compaction and watermarks are observation-only.
-   Explicit `highWater`/`lowWater` without `mode` keeps the legacy `fixed` semantics — zero migration.
+1. **Model-side feedback decides compaction watermarks.** The static `highWater` does not
+   trigger compaction. The driver learns the high watermark from every response's `usage`
+   (actual prompt tokens), learns the low watermark from the first request after a compaction,
+   and compacts immediately when the provider explicitly reports a context overflow (backing
+   the high watermark off below the overflow point). Without `usage` feedback, only a 95%
+   safety net compacts. **Prerequisite: `maxInputTokens > 0`** — it is the denominator of the
+   fill ratio; when unset (the default) the driver performs no budget compaction and watermarks
+   are observation-only. Explicit `highWater`/`lowWater` without `mode` uses `fixed` semantics.
 2. **Built-in hash prediction is off by default.** The recurring cost of `contentIdentity`
    (`expect_sha` / `tf-verify` / content-state blocks at compaction boundaries) exceeds its
    benefit in common usage; see [docs/cost-benefit-hash-prediction.md](./docs/cost-benefit-hash-prediction.md).
@@ -41,11 +40,11 @@ explicitly reset the cache and are ledgered.
    The span-ledger dedup (hash-based, no extra injection) is unaffected and stays on.
 3. **The control panel makes defaults explicit.** All 30 limits keys show
    "user value · default · effective" in the desktop page and `dsh-stream-agent limits`;
-   the input placeholder is the default value. The runtime section also shows the compaction
+   the input placeholder is the default value. The runtime section shows the compaction
    watermarks (mode / high / low / samples / overflows / pending).
 
 The full feature table and the audit of which features are token/tool-call negative-gain in
-common usage: [docs/features-and-cost-audit-0.6.0.md](./docs/features-and-cost-audit-0.6.0.md).
+common usage: [docs/features-and-cost-audit.md](./docs/features-and-cost-audit.md).
 
 ---
 
@@ -123,7 +122,7 @@ one-shot `sandbox_permissions` escalation (paired with `justification`, host-app
 handle + summary; `tf-peek` retrieves details), span-ledger dedup, line-anchor index,
 deterministic compaction, effect elision, planned rebase, byte-exact prefix assertions.
 
-**Compaction watermarks (0.6.0)**:
+**Compaction watermarks**:
 
 | Mode | Trigger | High watermark | Low watermark |
 | --- | --- | --- | --- |
@@ -163,7 +162,7 @@ source as the host provided it; `drop-stale` keeps the source shell but strips `
 **Security**: default secret protection refuses 15 classes of sensitive files (`.env` / `*.pem` /
 `*.key` …) with structured `[secret]` failures; model-visible output is redacted before it is
 recorded. Mutating commands write an intent (fsync) before touching the workspace; resume with
-"intent but no receipt" marks the turn `blocked` until `intents --ack`. Since 0.5.4, `tf-code`
+"intent but no receipt" marks the turn `blocked` until `intents --ack`. `tf-code`
 shell bindings are fail-closed (`codeLoop.allowShell: true` required); write bindings likewise
 require `codeLoop.allowWrite: true`.
 
@@ -187,9 +186,19 @@ limits still apply). Entry points: terminal keys `f` / `v` / `x`,
 progress separately; only a successful `tf-write` / `tf-edit` / `tf-append` / `tf-revert` or a
 write-family `tf-call` satisfies delivery.
 
+**Write-then-continue and artifact-first**: with `finalCheck: false`, when a stream ends with
+successful writes but neither a final nor delivery prose, the driver injects one
+`[tf-stream:receipt]` and continues once per turn, so "wrote the helper script and stopped"
+does not become a structural failure. `writeReceiptReentry: false` opts out. The system prompt
+for this mode also requires writing to the requested artifact path — prose cannot replace it.
+
+**Windows shell**: `tf-bash` routes to the host's `bash` tool (Git Bash, POSIX syntax) when the
+tool surface exposes it, and falls back to `pwsh` otherwise; `shellTool: 'bash' | 'pwsh'` forces
+either. An explicit `toolMapping` disables this rewrite.
+
 ### Experimental switches (default off, opt-in)
 
-| Switch | Purpose | 0.6.0 default |
+| Switch | Purpose | Default |
 | --- | --- | --- |
 | `contentIdentity` | `expect_sha` / `tf-verify` / content-state blocks (hash prediction) | **off** (cost audit) |
 | `speculativePrefetch` | prefetch import targets after batch reads | off |
@@ -305,12 +314,13 @@ The build is **pure type stripping** (no type-check): undeclared variables only 
 Re-run `npm run build` after editing `src/` (`dist/` is committed and referenced by patches; CI
 asserts src ↔ dist sync).
 
-**Release flow**: `node scripts/release.mjs` is the single publisher — build → tests → version
-(syncs `src/version.ts`) → commit/tag/push → `npm publish --access public` (prereleases use the
-`alpha` dist-tag). Pushing a `v*` tag triggers `.github/workflows/release.yml`, which re-runs the
-offline checks and creates the GitHub Release (it does **not** publish to npm again, avoiding
-double publishes). Dry-run: `npm run release:dry`. Real-machine gates G5/G6 must still be
-backfilled in `eval/GATE-<version>.md` before publishing.
+**Release flow**: `node scripts/release.mjs` is the single publisher — build → tests → consistency
+check → write version (syncs `src/version.ts` and both READMEs) → commit → tag → release gate →
+`npm publish --access public` (prereleases use the `alpha` dist-tag) → push. Pushing a `v*` tag
+triggers `.github/workflows/release.yml`, which re-runs the offline checks and creates the GitHub
+Release (it does **not** publish to npm again, avoiding double publishes). Dry-run:
+`npm run release:dry`. Real-machine gates G5/G6 must still be backfilled in
+`eval/GATE-<version>.md` before publishing; `--stamp <batch>` forwards the evaluation batch to the gate.
 
 ---
 
@@ -337,7 +347,7 @@ See [docs/limitations.md](docs/limitations.md) for convergence, recovery and lon
 | [PROTOCOL-v1.md](PROTOCOL-v1.md) | protocol spec |
 | [docs/protocol.md](docs/protocol.md) | syntax and closed-loop semantics |
 | [docs/limits.md](docs/limits.md) | 30-key table, sources, compaction watermarks, convergence |
-| [docs/features-and-cost-audit-0.6.0.md](docs/features-and-cost-audit-0.6.0.md) | **feature table + token/tool-call negative-gain audit** |
+| [docs/features-and-cost-audit.md](docs/features-and-cost-audit.md) | **feature table + token/tool-call negative-gain audit** |
 | [docs/cost-benefit-hash-prediction.md](docs/cost-benefit-hash-prediction.md) | **why hash prediction is off by default** |
 | [docs/channel-matrix.md](docs/channel-matrix.md) | channel × tier matrix |
 | [docs/porting-matrix.md](docs/porting-matrix.md) | thinkflow porting matrix |

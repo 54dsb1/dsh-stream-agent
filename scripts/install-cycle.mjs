@@ -16,7 +16,7 @@
 // 本脚本只在有真实 dsh 宿主的机器上执行；CI / 无宿主环境用 --plan-only 打印计划。
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,8 +36,8 @@ const rounds = Number(arg('rounds', '10'));
 const planOnly = process.argv.includes('--plan-only');
 const pluginName = '@hugesb/dsh-stream-agent';
 
-function run(cmd, args) {
-  const r = spawnSync(cmd, args, { encoding: 'utf8', shell: process.platform === 'win32' });
+function run(cmd, args, cwd) {
+  const r = spawnSync(cmd, args, { encoding: 'utf8', shell: process.platform === 'win32', cwd });
   return { code: r.status ?? -1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 }
 
@@ -60,17 +60,30 @@ const workdir = mkdtempSync(join(tmpdir(), 'install-cycle-'));
 let failures = 0;
 console.log(`[install-cycle] ${rounds} 轮装卸演练：profile=${profile} plugin=${pluginName}`);
 for (let i = 1; i <= rounds; i++) {
-  const add = run(dsh, ['plugin', 'add', pkgRoot, '--profile', profile]);
+  // R12：每轮安装前真的跑一次 install-check（文件头承诺的"前置校验先跑"此前从未执行）。
+  const check = spawnSync(process.execPath, [join(pkgRoot, 'scripts', 'install-check.mjs'), '--profile', profile, '--dry-run'], {
+    cwd: pkgRoot,
+    encoding: 'utf8',
+  });
+  // 用 cwd + '.' 传插件根，避免 Windows shell 下含空格路径被拆参。
+  const add = run(dsh, ['plugin', 'add', '.', '--profile', profile], pkgRoot);
   const smoke = run(dsh, ['--profile', profile, 'headless', '--once', 'smoke']);
   const remove = run(dsh, ['plugin', 'remove', pluginName, '--profile', profile]);
   const restore = run(dsh, ['--profile', profile, 'headless', '--once', 'smoke']);
-  const ok = add.code === 0
+  // 现场日志真实落盘（此前 workdir 是空目录，"保留现场"名不副实）。
+  writeFileSync(join(workdir, `round-${i}-check.log`), `${check.stdout ?? ''}\n${check.stderr ?? ''}`);
+  writeFileSync(join(workdir, `round-${i}-add.log`), `${add.stdout}\n${add.stderr}`);
+  writeFileSync(join(workdir, `round-${i}-smoke.log`), `${smoke.stdout}\n${smoke.stderr}`);
+  writeFileSync(join(workdir, `round-${i}-remove.log`), `${remove.stdout}\n${remove.stderr}`);
+  writeFileSync(join(workdir, `round-${i}-restore.log`), `${restore.stdout}\n${restore.stderr}`);
+  const ok = check.status === 0
+    && add.code === 0
     && smoke.stdout.includes('TAKEOVER-ACTIVE')
     && remove.code === 0
     && restore.code === 0
     && !restore.stdout.includes('TAKEOVER-ACTIVE')
     && !restore.stdout.includes('stream-agent');
-  console.log(`  round ${i}: add=${add.code} takeover=${smoke.stdout.includes('TAKEOVER-ACTIVE') ? 'yes' : 'no'} remove=${remove.code} restore=${restore.code === 0 && !restore.stdout.includes('stream-agent') ? 'clean' : 'residue'} → ${ok ? 'OK' : 'FAIL'}`);
+  console.log(`  round ${i}: check=${check.status} add=${add.code} takeover=${smoke.stdout.includes('TAKEOVER-ACTIVE') ? 'yes' : 'no'} remove=${remove.code} restore=${restore.code === 0 && !restore.stdout.includes('stream-agent') ? 'clean' : 'residue'} → ${ok ? 'OK' : 'FAIL'}`);
   if (!ok) {
     failures += 1;
     console.error(`  现场保留：${workdir}`);

@@ -133,6 +133,26 @@ export class DynamicInPrefixError extends Error {
   }
 }
 
+/**
+ * O4 判定：动态值是否真的以独立词元出现在稳定前缀里。
+ * 裸 includes 会把短值（`en`、`1`、`a`）在正常英文/中文提示中误判为"泄漏"。
+ * 规则：值与上下文至少 4 字符；出现位置的左右边界不属于同一个"词"（字母/数字/下划线）。
+ */
+function appearsAsDynamicToken(haystack: string, needle: string): boolean {
+  if (needle.length < 4) return false;
+  const word = (c: string): boolean => /[A-Za-z0-9_]/.test(c);
+  let at = haystack.indexOf(needle);
+  while (at !== -1) {
+    const before = at === 0 ? '' : haystack[at - 1]!;
+    const after = haystack[at + needle.length] ?? '';
+    const leftOk = before === '' || !word(before) || !word(needle[0]!);
+    const rightOk = after === '' || !word(after) || !word(needle[needle.length - 1]!);
+    if (leftOk && rightOk) return true;
+    at = haystack.indexOf(needle, at + 1);
+  }
+  return false;
+}
+
 function truncate(text: string, max = 120): string {
   const flat = text.replace(/\s+/g, ' ').trim();
   return flat.length <= max ? flat : `${flat.slice(0, max)}…`;
@@ -395,7 +415,9 @@ export class ContextRenderer {
     for (const [key, value] of Object.entries(dynamics)) {
       // 0.6.0 复查修复（R1）：空串不可能被"写进"前缀造成漂移，但 ''.includes('') === true
       // 会让任何空值动态字段误抛 DynamicInPrefixError、合法装配中断——跳过空值。
-      if (value !== '' && this.#prefix[0].content.includes(value)) {
+      // 0.6.1 审计 P3：不能只做裸子串判断——短值（如 lang:'en'）几乎必然出现在英文
+      // system 提示里，合法调用会被误判。按"词元边界 + 最短长度"判定。
+      if (value !== '' && appearsAsDynamicToken(this.#prefix[0].content, value)) {
         throw new DynamicInPrefixError(key);
       }
     }

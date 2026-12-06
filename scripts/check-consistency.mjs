@@ -19,6 +19,7 @@ import { dirname, join, resolve } from 'node:path';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = resolve(scriptDir, '..');
+const pkg = JSON.parse(readFileSync(join(pkgRoot, 'package.json'), 'utf8'));
 
 const failures = [];
 const notes = [];
@@ -138,13 +139,32 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
   const distCount = distEntries.length;
 
   const readmes = ['README.md', 'README.en.md'].map((f) => join(pkgRoot, f)).filter((p) => existsSync(p));
+  // R10：命令清单从 parser 的 COMMAND_NAMES 生成，不再维护一份会漏新命令的硬编码基线。
+  const parserSource = readFileSync(join(pkgRoot, 'src', 'kernel', 'parser.ts'), 'utf8');
+  const commandBlock = parserSource.match(/const COMMAND_NAMES: readonly TfCommandName\[\] =\s*\[([^\]]*)\]/);
+  const allCommands = commandBlock === null
+    ? []
+    : commandBlock[1].split(',').map((s) => s.trim().replace(/'/g, '')).filter((s) => s.startsWith('tf-'));
+  if (allCommands.length === 0) failures.push('检查4 无法从 parser.ts 读取 COMMAND_NAMES（README 命令表断言失效）');
   const testNumbers = [];
   for (const readmePath of readmes) {
     const name = readmePath.split(/[\\/]/).pop();
     const text = readFileSync(readmePath, 'utf8');
-    // 命令表：0.3.0 全部 tf-* 命令都要在 README 出现
-    for (const cmd of ['tf-write', 'tf-read', 'tf-edit', 'tf-append', 'tf-grep', 'tf-glob', 'tf-bash', 'tf-peek', 'tf-final', 'tf-code', 'tf-plan', 'tf-call', 'tf-ask', 'tf-skill']) {
-      if (!text.includes(cmd)) failures.push(`检查4 ${name} 缺命令 ${cmd}`);
+    // 命令表：parser 里的每条 tf-* 命令都必须出现在 **Markdown 表格行**里
+    //（0.6.1：旧实现用 includes，正文提到命令名也算过，删掉表格行不会报）。
+    const tableCommands = new Set(
+      [...text.matchAll(/^\|\s*`(tf-[a-z0-9-]+)`/gm)].map((m) => m[1]),
+    );
+    for (const cmd of allCommands) {
+      if (!tableCommands.has(cmd)) failures.push(`检查4 ${name} 命令表缺 ${cmd}`);
+    }
+    // R6：README 的"当前版本"必须与 package.json 一致（自动 patch+1 不再留下文档漂移）。
+    const versionMatch = name === 'README.md'
+      ? /\| 当前版本 \| `([^`]+)`/.exec(text)
+      : /\| Version \| `([^`]+)`/.exec(text);
+    if (versionMatch === null) failures.push(`检查4 ${name} 缺当前版本行（格式：当前版本 / Version | \`X.Y.Z\`）`);
+    else if (versionMatch[1].split('（')[0].split(' ')[0] !== pkg.version) {
+      failures.push(`检查4 ${name} 版本 ${versionMatch[1]} 与 package.json ${pkg.version} 不一致`);
     }
     // dist 文件数必须与实际构建产物一致（0.6.0 新增 rebase-registry 时曾写成 49）。
     const distMatch = /`dist\/`\s*(\d+)\s*(?:个文件|files)/.exec(text);
@@ -201,6 +221,15 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
       const countMatch = readme.match(/(\d+)\s*(?:条|个)?(?:命令|指令)/);
       if (countMatch !== null && Number(countMatch[1]) !== commands.length) {
         failures.push(`检查5 README 宣称 ${countMatch[1]} 条命令，parser 实际 ${commands.length} 条`);
+      }
+    }
+    // 0.6.1：英文 README 的 "19 commands" 同样必须与 parser 一致。
+    const readmeEn = join(pkgRoot, 'README.en.md');
+    if (existsSync(readmeEn)) {
+      const text = readFileSync(readmeEn, 'utf8');
+      const countMatch = text.match(/(\d+)\s+commands?/i);
+      if (countMatch !== null && Number(countMatch[1]) !== commands.length) {
+        failures.push(`检查5 README.en 宣称 ${countMatch[1]} 条命令，parser 实际 ${commands.length} 条`);
       }
     }
   }

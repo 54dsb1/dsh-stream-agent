@@ -96,7 +96,7 @@ function sha256Hex(bytes            )         {
 export const name = 'stream-agent-state';
 export const inject = ['storage'];
 
-export default function apply(ctx             , config                    = {})                                                 {
+export default function apply(ctx             , config                    = {})                                                          {
   const warn = makeWarn(ctx, 'state-handle');
   const ledger = new EntryLedger();
   const sink = new DurableBlobSink(warn, (kind, data) => ledger.push(kind, data));
@@ -117,11 +117,16 @@ export default function apply(ctx             , config                    = {}) 
     async persist()                         {
       const snap = snapshotOf(store);
       if (unit === undefined) return snap; // 内存降级：无处可写，快照照常返回
+      // 0.6.1 审计 P2：逐条写 + 计数哨兵在写入中途失败会留下"新前段 + 旧后段"混合代，
+      // 旧计数仍能切出一份自洽但混杂的目录。给每条记录打代际标记，最后写 __gen__；
+      // load 只收与 __gen__ 同代的记录，数量对不上就判不可用（fail-closed，不静默混用）。
+      const gen = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
       let seq = 0;
-      for (const entry of snap.handles) await unit.putRecord('handles', String(++seq), entry);
+      for (const entry of snap.handles) await unit.putRecord('handles', String(++seq), { ...entry, gen });
       // 0.6.0 审查 P2：KvUnit 无删除面——写一个计数哨兵，load 只取前 n 条。
       // 否则 store 变小时旧的 n+1… 键仍留在表里，resume 会把已淘汰句柄"复活"。
-      await unit.putRecord('handles', '__count__', { n: snap.handles.length });
+      await unit.putRecord('handles', '__count__', { n: snap.handles.length, gen });
+      await unit.putRecord('handles', '__gen__', { gen, n: snap.handles.length });
       ledger.push('persist-catalog', { handles: snap.handles.length });
       return snap;
     },
@@ -130,10 +135,22 @@ export default function apply(ctx             , config                    = {}) 
       const all = await unit.loadAll();
       const table = all.tables['handles'] ?? {};
       const countRaw = (table['__count__']                               )?.n;
+      const genRaw = (table['__gen__']                                              );
+      const gen = typeof genRaw?.gen === 'string' ? genRaw.gen : undefined;
       const ordered = Object.entries(table)
         .filter(([key]) => /^\d+$/.test(key)) // 哨兵与非序号键不参与句柄目录
         .sort((a, b) => Number(a[0]) - Number(b[0])) // 表键为序号；磁盘序是字典序，须数值排序
-        .map(([, value]) => value                       );
+        .map(([, value]) => value                                          );
+      if (gen !== undefined) {
+        const sameGen = ordered.filter((e) => e.gen === gen);
+        const expected = typeof genRaw?.n === 'number' ? genRaw.n : sameGen.length;
+        // 写入中途失败：同代条目数少于哨兵 → 目录是混杂/截断的，宁可判不可得。
+        if (sameGen.length !== expected) {
+          ledger.push('resume-unavailable', { reason: 'generation-mismatch', expected, found: sameGen.length });
+          return null;
+        }
+        return { handles: sameGen };
+      }
       return {
         handles: typeof countRaw === 'number' && Number.isInteger(countRaw) && countRaw >= 0
           ? ordered.slice(0, countRaw)
@@ -214,12 +231,12 @@ export default function apply(ctx             , config                    = {}) 
   ctx.provide('state', service);
   if (config.announce === true) console.error('[state-handle] mounted: provide(state)（storage 异步接驳中，降级与否见后续告警）');
 
-  const dispose = ()       => {
-    void (async () => {
-      await service.persist().catch((error) => warn('句柄目录落盘失败（内存事实不丢）', error));
-      await sink.flush().catch(() => {});
-      await unit?.close().catch((error) => warn('storage unit 关闭失败', error));
-    })();
+  const dispose = async ()                => {
+    // 0.6.1：dispose 必须可等待——旧实现 fire-and-forget，调用方 await 后立刻启动新会话
+    // 时，第二次 persist 会与 load 竞争（混合代 → resume 不可得）。宿主可忽略返回值。
+    await service.persist().catch((error) => warn('句柄目录落盘失败（内存事实不丢）', error));
+    await sink.flush().catch(() => {});
+    await unit?.close().catch((error) => warn('storage unit 关闭失败', error));
   };
   ctx.effect?.(() => dispose, 'stateHandle.provide(state)');
   return asPluginEffect({ service, dispose });

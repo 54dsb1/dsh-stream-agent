@@ -93,7 +93,9 @@ export class ControlSession {
   /** 0.6.0：切换上下文折叠开关并落盘（区块 D）。 */
   toggleContextFold()       {
     const next = this.state.contextFold === false;
-    this.state = { ...this.state, contextFold: next };
+    // 0.6.1 审计 P3：raw=on 时折叠在生效面被强制关。用户按 f 要求"打开折叠"，
+    // 必须先关掉 raw，否则落盘仍是 false，提示"已保存 fold=开"就是假陈述。
+    this.state = { ...this.state, contextFold: next, ...(next ? { contextRaw: false } : {}) };
     this.#saveSwitch('fold', next);
   }
 
@@ -107,7 +109,8 @@ export class ControlSession {
   /** 0.6.0 正式版：切换上下文"完全不处理"（区块 D）。开启时折叠在生效面强制关。 */
   toggleContextRaw()       {
     const next = this.state.contextRaw !== true;
-    this.state = { ...this.state, contextRaw: next };
+    // raw 开 → 折叠强制关（与 resolveControlState/驱动器同一口径）。
+    this.state = { ...this.state, contextRaw: next, ...(next ? { contextFold: false } : {}) };
     this.#saveSwitch('raw', next);
   }
 

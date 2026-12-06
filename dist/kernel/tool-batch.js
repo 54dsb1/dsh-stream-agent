@@ -554,6 +554,48 @@ export function globToRegExp(pattern        )         {
   return new RegExp(`^${out}$`);
 }
 
+/**
+ * 0.6.1 审计 P2：线性 glob 匹配（DP + memo）。
+ *
+ * `globToRegExp` 把每个 `**` 译成 `.*`，多个 `**` 会形成连续 `.*` 的锚定回溯：
+ * `'**a'.repeat(13)+'Z'` 对 26 字符输入实测 1.1s，再加几段就是分钟级；而 forEach.glob
+ * 来自模型 JSON，不经过 regex-budget。这里按字符 DP 求值，最坏 O(len(pattern)·len(path))。
+ * 语义与 globToRegExp 一致：`**` 跨任意字符（含 `/`），`**\/` 匹配 0 层或多层目录，
+ * `*` 不跨 `/`，`?` 匹配单个非 `/` 字符。
+ */
+export function globMatch(pattern        , path        )          {
+  const memo = new Map                 ();
+  const pLen = pattern.length;
+  const sLen = path.length;
+  const rec = (i        , j        )          => {
+    if (i === pLen) return j === sLen;
+    const key = i * (sLen + 1) + j;
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+    let out = false;
+    const c = pattern[i] ;
+    if (c === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          // **/：0 层目录，或吃掉任意字符（含 '/'）后继续
+          out = rec(i + 3, j) || (j < sLen && rec(i, j + 1));
+        } else {
+          out = rec(i + 2, j) || (j < sLen && rec(i, j + 1));
+        }
+      } else {
+        out = rec(i + 1, j) || (j < sLen && path[j] !== '/' && rec(i, j + 1));
+      }
+    } else if (c === '?') {
+      out = j < sLen && path[j] !== '/' && rec(i + 1, j + 1);
+    } else {
+      out = j < sLen && path[j] === c && rec(i + 1, j + 1);
+    }
+    memo.set(key, out);
+    return out;
+  };
+  return rec(0, 0);
+}
+
 // ---------------------------------------------------------------------------
 // 配置归一（与 normalizeResultStoreOptions 同纪律：非法值回默认 + 告警，不抛错不静默）
 // ---------------------------------------------------------------------------
