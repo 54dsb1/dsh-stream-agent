@@ -52,6 +52,11 @@ const BIG_BASH = [
   'TAIL_MARK',
 ].join('\n');
 
+/** 0.6.1：文件名尾部固定附句柄哈希（清洗+截断不是单射）。测试从实现取名字，
+ *  避免再次写死成不含哈希、与实现漂移的旧值。 */
+const BASH_STORE_FILE = storeFileName('obs:bash:b1@v1');
+const BASH_STORE_REL = `.dsh-stream/obs/${BASH_STORE_FILE}`;
+
 interface Harness {
   driver: SingleStreamDriver;
   /** 每次请求的**非 system** 消息文本 */
@@ -138,10 +143,12 @@ const faults = (h: Harness, fault: string): Array<Record<string, unknown>> =>
 
 describe('S0. result-store 纯函数契约', () => {
   it('S0.1 storeFileName：只留 [a-z0-9._-]，其余替换 -，空则 result.txt，总长 ≤ 80', () => {
-    assert.equal(storeFileName('obs:bash:b1@v1'), 'obs-bash-b1-v1.txt');
-    assert.equal(storeFileName('obs:read:/a/b@v1'), 'obs-read-a-b-v1.txt');
-    assert.equal(storeFileName(''), 'result.txt');
-    assert.equal(storeFileName('@#$'), 'result.txt');
+    // 基名保持可读，尾部 8 位 FNV-1a 哈希保证清洗/截断后仍单射（不区分大小写的
+    // win32 文件系统上，仅靠小写基名会互相覆盖）。
+    assert.match(storeFileName('obs:bash:b1@v1'), /^obs-bash-b1-v1-[0-9a-f]{8}\.txt$/);
+    assert.match(storeFileName('obs:read:/a/b@v1'), /^obs-read-a-b-v1-[0-9a-f]{8}\.txt$/);
+    assert.match(storeFileName(''), /^result-[0-9a-f]{8}\.txt$/);
+    assert.match(storeFileName('@#$'), /^result-[0-9a-f]{8}\.txt$/);
     const long = storeFileName(`obs:${'x'.repeat(200)}@v1`);
     assert.ok(long.length <= 80, `文件名必须 ≤ 80，实际 ${long.length}`);
     assert.ok(long.endsWith('.txt'));
@@ -150,17 +157,17 @@ describe('S0. result-store 纯函数契约', () => {
   it('S0.2 renderStoredResult：首行是 [tf-stream:observation … store= lines= bytes=]，预览有界', () => {
     const body = 'a'.repeat(10) + '\n' + 'b'.repeat(5000) + '\ntail';
     const block = renderStoredResult({
-      handle: 'obs:bash:b1@v1', key: 'echo big', store: '.dsh-stream/obs/obs-bash-b1-v1.txt',
+      handle: 'obs:bash:b1@v1', key: 'echo big', store: BASH_STORE_REL,
       text: body, previewLines: 40, previewChars: 2000,
     });
     const first = block.split('\n')[0]!;
     assert.ok(first.startsWith('[tf-stream:observation'), first);
     assert.match(first, /handle=obs:bash:b1@v1/);
-    assert.match(first, /store=\.dsh-stream\/obs\/obs-bash-b1-v1\.txt/);
+    assert.ok(first.includes(`store=${BASH_STORE_REL}`));
     assert.match(first, /lines=3/);
     assert.match(first, new RegExp(`bytes=${utf8Bytes(body)}`));
     assert.match(block, /中段省略：全文已落盘，共 3 行/);
-    assert.match(block, /tf-read path="\.dsh-stream\/obs\/obs-bash-b1-v1\.txt"/);
+    assert.ok(block.includes(`tf-read path="${BASH_STORE_REL}"`));
     assert.match(block, /tf-grep pattern="\.\.\." path=/);
     assert.match(block, /tf-peek handle="obs:bash:b1@v1"/);
     // 预览不得整段带出原文中段（预览字符上限生效）
@@ -209,7 +216,7 @@ describe('S1. 39k bash 输出 → store= 块 + 文件完整', () => {
       // 块头：store / lines / bytes 三字段 + 原有 handle/key（首行前缀不变）
       const header = req2.split('\n').find((l) => l.startsWith('[tf-stream:observation handle=obs:bash:b1@v1'));
       assert.ok(header !== undefined, `必须注入观测块：\n${req2.slice(-2000)}`);
-      assert.match(header!, /store=\.dsh-stream\/obs\/obs-bash-b1-v1\.txt/);
+      assert.ok(header!.includes(`store=${BASH_STORE_REL}`));
       assert.match(header!, new RegExp(`lines=${countLines(BIG_BASH)}`));
       assert.match(header!, new RegExp(`bytes=${utf8Bytes(BIG_BASH)}`));
 
@@ -226,10 +233,10 @@ describe('S1. 39k bash 输出 → store= 块 + 文件完整', () => {
       // 不是头尾裁剪形态（那是 S3 的回退面）
       assert.ok(!/中段省略 \d+ 字符/.test(req2), '落盘形态不得出现头尾裁剪标记');
       assert.match(req2, /中段省略：全文已落盘/);
-      assert.match(req2, /tf-read path="\.dsh-stream\/obs\/obs-bash-b1-v1\.txt"/);
+      assert.ok(req2.includes(`tf-read path="${BASH_STORE_REL}"`));
 
       // 文件真实存在且内容完整（头尾标记都在，长度逐字节相等）
-      const stored = join(h.root, '.dsh-stream', 'obs', 'obs-bash-b1-v1.txt');
+      const stored = join(h.root, BASH_STORE_REL);
       assert.ok(existsSync(stored), '落盘文件必须存在');
       const content = readFileSync(stored, 'utf8');
       assert.equal(content, BIG_BASH, '文件内容必须与工具原文逐字节一致（中段一行不丢）');
@@ -400,7 +407,7 @@ describe('S5. 合批开启时落盘条目仍独立', () => {
       assert.ok(!merged.includes('store='), '合并块里不得混入 store= 指针');
 
       // 落盘文件仍完整（大结果确实落盘了）
-      assert.equal(readFileSync(join(h.root, '.dsh-stream', 'obs', 'obs-grep-g1-v1.txt'), 'utf8'), BIG_BASH);
+      assert.equal(readFileSync(join(h.root, '.dsh-stream', 'obs', storeFileName('obs:grep:g1@v1')), 'utf8'), BIG_BASH);
     } finally {
       h.cleanup();
     }

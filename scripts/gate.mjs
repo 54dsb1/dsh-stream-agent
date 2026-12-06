@@ -117,6 +117,8 @@ if (offlineOnly) {
         const data = JSON.parse(readFileSync(join(runsDir, name), 'utf8'));
         const verdict = data.verdict;
         if (typeof data.schema === 'string' && data.schema.startsWith('four-arm-real') && verdict?.h1 && verdict?.h2) {
+          // R7：产物必须绑定本次批次——旧实现接受任意历史 four-arm-*.json，等于用旧数据补新批次。
+          if (stamp !== undefined && data.stamp !== stamp) continue;
           fourArm = { file: name, h1: verdict.h1, h2: verdict.h2 };
         }
       } catch {
@@ -170,12 +172,13 @@ const MANUAL_ITEMS = [
 ];
 
 /** 递归取目录下最新 mtime（毫秒）；用于判定演练产物是否早于最近一次源码/测试改动。 */
-function newestMtime(dir) {
+function newestMtime(dir, skip) {
   let newest = 0;
   if (!existsSync(dir)) return newest;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) newest = Math.max(newest, newestMtime(full));
+    if (skip !== undefined && skip.test(full)) continue;
+    if (entry.isDirectory()) newest = Math.max(newest, newestMtime(full, skip));
     else if (/\.(ts|js|json|yml)$/.test(entry.name)) newest = Math.max(newest, statSync(full).mtimeMs);
   }
   return newest;
@@ -206,7 +209,12 @@ function readRollbackDrill() {
     return { ok: false, file, data, reason: `${file} 未全过：${failing.join('、')}` };
   }
   const generated = Date.parse(data.generatedAt ?? '');
-  const newest = Math.max(newestMtime(join(pkgRoot, 'src')), newestMtime(join(pkgRoot, 'test')));
+  // R2（第 2 轮）：src/version.ts 由 release 在演练之后自动改写（只变版本字符串），
+  // 不属于演练输入；把它算进"最近改动"会让每次 patch 发布的 G6 必然过期。
+  const newest = Math.max(
+    newestMtime(join(pkgRoot, 'src'), /[\\/]version\.ts$/),
+    newestMtime(join(pkgRoot, 'test')),
+  );
   if (!Number.isFinite(generated)) return { ok: false, file, data, reason: `${file} 缺 generatedAt` };
   if (generated < newest) {
     return { ok: false, file, data, reason: `${file} 早于最近一次 src/test 改动（产物过期，重跑演练）` };

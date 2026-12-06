@@ -84,10 +84,18 @@ const presetPatch = join(pluginRoot, 'preset', 'stream', 'cordis.patch.yml');
 if (!existsSync(mainPatch)) {
   fail(2, [...lines, `[install-check] 拒绝：主 bundle patch 缺失：${mainPatch}`]);
 }
+// R11：市场文案承诺校验"主 bundle 与 preset bundle 的 patch 都在位"，但旧实现只查主 patch。
+// stream profile 缺 preset patch 会让安装后工具面半残，必须在写入前拒绝。
+if (profileName === 'stream' && !existsSync(presetPatch)) {
+  fail(2, [...lines, `[install-check] 拒绝：stream profile 依赖的 preset patch 缺失：${presetPatch}`]);
+}
 const pluginPkg = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8'));
 const presetPkg = existsSync(join(pluginRoot, 'preset', 'stream', 'package.json'))
   ? JSON.parse(readFileSync(join(pluginRoot, 'preset', 'stream', 'package.json'), 'utf8'))
   : null;
+if (profileName === 'stream' && presetPkg === null) {
+  fail(2, [...lines, `[install-check] 拒绝：stream profile 依赖的 preset 子包缺失：${join(pluginRoot, 'preset', 'stream', 'package.json')}`]);
+}
 
 lines.push(`[install-check] 主 bundle：${pluginPkg.name}@${pluginPkg.version}（patch：cordis.patch.yml）`);
 if (profileName === 'stream' && presetPkg !== null) {
@@ -101,15 +109,13 @@ if (profileDir !== null) {
   const profilePkgPath = join(profileDir, 'package.json');
   const profilePkg = JSON.parse(readFileSync(profilePkgPath, 'utf8'));
   const deps = profilePkg.dependencies ?? {};
-  const entryCounts = {
-    mainPatchEntries: (readFileSync(mainPatch, 'utf8').match(/- id: stream-agent/g) ?? []).length,
-    loopDisabled: readFileSync(mainPatch, 'utf8').includes('agent-loop'),
-  };
+  const mainPatchText = readFileSync(mainPatch, 'utf8');
+  const loopDisabled = mainPatchText.includes('agent-loop');
   lines.push(`[install-check] profile bundles：${JSON.stringify(profilePkg.dsh?.profile?.bundles ?? [])}`);
   lines.push(`[install-check] 现有 dependencies：${JSON.stringify(deps)}`);
   lines.push(`[install-check] 将应用的 patch：主 bundle（停用 agent-loop + 7 entry，loop 最后）${profileName === 'stream' ? ' + preset-stream（工具面）' : ''} + profile patch（registry default 覆盖）`);
   lines.push(`[install-check] 预计影响 entry：stream-agent-state / obs-broker / action-gate / context-render / control-bar / ui / stream-agent(loop)`);
-  lines.push(`[install-check] patch 健康检查：agent-loop 停用行在主 bundle patch = ${entryCounts.loopDisabled ? '是（卸载原子性保持，C4）' : '否（缺陷）'}`);
+  lines.push(`[install-check] patch 健康检查：agent-loop 停用行在主 bundle patch = ${loopDisabled ? '是（卸载原子性保持，C4）' : '否（缺陷）'}`);
 }
 
 lines.push('[install-check] 结论：允许（专用 profile 校验通过；未写入任何东西——实际安装由 dsh plugin add / profile 组合完成）。');

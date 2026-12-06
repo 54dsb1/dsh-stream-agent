@@ -17,7 +17,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ActionRegistry, ActionGate, SystemClock } from '../kernel/gate.ts';
+import { ActionRegistry, ActionGate, SystemClock, StagingLeakError, UnknownActionError, RegistryNotFrozenError } from '../kernel/gate.ts';
 import type { StagingSink, StagedWriteReceipt, Reversibility, CommitCredential } from '../kernel/gate.ts';
 import { makeWarn, EntryLedger, kernelDiffer, openKvUnit } from './adapter-kit.ts';
 import { asPluginEffect, getService } from './cordis-compat.ts';
@@ -54,6 +54,16 @@ function makeStagingSink(workspaceRoot: string, getUnit: () => KvUnitLike | unde
   const safeKey = (p: string): string => p.replace(/[^a-zA-Z0-9_-]/g, '_') || 'root';
   return {
     writeStaged(path, content) {
+      // 0.6.1 审计 P3：长会话写大文件时 Map 永不清理。暂存区只服务当前 spec/commit，
+      // 给一个上限并按插入序淘汰最旧（diff/凭据以最近写入为准）。
+      if (!staged.has(path) && staged.size >= 256) {
+        const oldest = staged.keys().next().value;
+        if (oldest !== undefined) {
+          staged.delete(oldest);
+          // 淘汰不是静默行为：被淘汰路径的 diff/凭据已不可见，必须在 entry 台账留痕。
+          faults.push('staging-evict', { path: oldest, reason: 'staged-map-cap-256' });
+        }
+      }
       staged.set(path, content);
       const receipt: StagedWriteReceipt = { path, hash: sha(content) };
       void getUnit()
@@ -177,6 +187,12 @@ export default function apply(ctx: HostCtxLike, config: ActionGateConfig = {}): 
       }
       return gateSpecLevel('spec', name, args); // 走到这里 rev 必为 spec（read/fatal/commit 已处理）
     } catch (error) {
+      // 0.6.1 审计 P3：策略性异常（暂存泄漏/未知动作/注册表未冻结）本身就是拒绝结论，
+      // 不能与"守卫基础设施异常"一起 fail-open——否则暂存内容漏进真实工作区也被放行。
+      if (error instanceof StagingLeakError || error instanceof UnknownActionError || error instanceof RegistryNotFrozenError) {
+        faults.push('gate_policy_denied', { action: execution?.name ?? '', error: error.message });
+        return denial('gate-policy-violation', error.message);
+      }
       faults.push('gate_error', { action: execution?.name ?? '', error: error instanceof Error ? error.message : String(error) });
       warn('守卫异常：放行（fail-open）', error);
       return undefined;

@@ -1,6 +1,6 @@
 {
   "name": "@hugesb/dsh-stream-agent",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "license": "Apache-2.0",
   "type": "module",
   "description": "单流协议 DSH 插件：单插件双通道（标准/PTC兼容）× 上下文档位 · 模型反馈驱动压缩水位（feedback/fixed）· 30 键用户上限（默认值面板显式可见，0 = 不限制）· span 账本去重 · 行锚索引取回 · 确定性压缩与效果折叠 · 计划性换基 · PTC 三来源让位 · 变更回执与守卫式回滚（tf-changes/tf-diff/tf-revert）· tf-batch 批量执行 · 默认密钥保护 · 哈希预测（contentIdentity）默认关闭 · 围栏隔离 / 同轮交付 / 验收证据绑定 / 全文回灌",

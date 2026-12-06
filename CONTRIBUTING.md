@@ -13,11 +13,12 @@
 ## 本地开发
 
 ```bash
-npm test          # 637 用例，零 API 调用
+npm test          # 全量零 API 用例（node:test 原生 TS 类型擦除）
 npm run build     # src/*.ts → dist/*.js（Node 原生类型擦除，无第三方依赖）
+npm run check     # 装配/文档一致性 7 项
 ```
 
-**改完 `src/` 必须重新 build 并提交 `dist/`**：patch 直接引用 `dist/`，源码与产物不一致时 CI 会用 `git diff --exit-code -- dist` 拦下。
+**改完 `src/` 必须重新 build 并提交 `dist/`**：patch 直接引用 `dist/`，源码与产物不一致时 CI 会用 `git status --porcelain -- dist` 拦下（含新增未跟踪文件）。
 
 ## 目录约定
 
@@ -48,13 +49,16 @@ npm run build     # src/*.ts → dist/*.js（Node 原生类型擦除，无第三
 
 ## 发布
 
-**Windows 双击 `release.cmd`** 即可，依次完成：构建 → 测试 → 版本 → 提交 → 打标签 → 推 GitHub → 建 Release → 发 npm。
+发布只允许在 `main` 上执行。唯一发布器是 `node scripts/release.mjs`，顺序为：
 
-命令行等价：
+**构建 → 测试 → 一致性检查 → 写版本（package.json / src/version.ts / README 中英）→ 提交 → 打 tag → 发布门禁 → npm publish → 推送 GitHub**。
+
+GitHub Release 由 `.github/workflows/release.yml` 在 tag push 后创建，脚本不重复调用 Releases API，也不重复 npm publish。
 
 ```bash
 npm run release              # 版本已手动 bump 就沿用，否则 patch+1
 npm run release -- --minor   # 或 --major / --set 0.2.0-rc.1
+npm run release -- --stamp 2026-12-05   # 透传评测批次给 G5 门禁
 npm run release:dry          # 只演练：跑构建测试 + 打印将执行的步骤
 ```
 
@@ -66,7 +70,7 @@ npm run release:dry          # 只演练：跑构建测试 + 打印将执行的�
 | npm 未登录 / scope 与账号不符 | `@xxx/` 只能发到自己的用户名或所属组织 |
 | `dist/` 与刚构建的结果不一致 | dist 入库且被 patch 直接引用，旧 dist 会让安装版本静默落后 |
 | 测试未通过 | 先修再发 |
-| npm 上该版本已存在 | 版本号必须递增，重复发布会 403 |
 | 标签已存在且不指向 HEAD | 链接会错位；确需覆盖加 `--force-tag` |
+| 门禁未过（G1–G6） | 真机/eval 数据未回填时不得发布；`--stamp` 必须指向本次批次 |
 
-版本规则：`package.json` 的 version 大于最近 tag 时视为**已手动 bump**，直接沿用；否则按 `--patch/--minor/--major` 递增。tag 名固定为 `v<version>`，预发布版本（带 `-rc.1`）自动发到 npm 的 `alpha` dist-tag，稳定版才占 `latest`。
+幂等恢复：commit + tag + npm 三件事都已完成、只差 push 时，重跑脚本会**只补推**，不会自动再递增版本；npm 上同版本已存在则跳过 publish。版本规则：`package.json` 的 version 大于最近 tag 时视为**已手动 bump**，直接沿用；否则按 `--patch/--minor/--major` 递增。tag 名固定为 `v<version>`，预发布版本（带 `-rc.1`）自动发到 npm 的 `alpha` dist-tag，稳定版才占 `latest`。

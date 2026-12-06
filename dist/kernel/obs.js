@@ -61,6 +61,8 @@ import { redactSecrets } from './security.js';
                                         
                                         
                     
+                                                            
+                       
  
 
 // ---------------------------------------------------------------------------
@@ -134,7 +136,7 @@ export function classify(input                  , ctx                        )  
     return { info_gain: 'handle', reason: 'successful-write-receipt' };
   }
   if (HIGH_GAIN_FAMILIES.has(family)) {
-    const hash = hashContent(input.content);
+    const hash = ctx?.contentHash ?? hashContent(input.content);
     // 首次（无历史）或内容已变化（新版本）→ high；重复且哈希未变 → none
     if (ctx?.lastHash === undefined) {
       return { info_gain: 'full', reason: `first-observation:${family}` };
@@ -445,6 +447,14 @@ export class ObservationLedger {
                    lastHashByKey = new Map                ();
                    versionByKey = new Map                ();
                    handleByKey = new Map                ();
+  /**
+   * 0.6.1（issue：`tf-peek obs:glob:gl2@v1` → unknown-handle，而实际登记的是 @v2）：
+   * handle = `obs:<family>:<callId>@v<version>`，其中 callId 是工具调用的唯一 id。
+   * version 记的是**同一 key** 的第几次产出（key 可能是 path/tool 名，跨调用共享），
+   * 所以模型从上一个调用 `gl1@v1` 类推 `gl2@v1` 会取不回来。callId 唯一 ⇒ 任一
+   * 版本后缀都指向同一次调用，按前缀回退到最新版本是安全且符合意图的。
+   */
+                   latestByCallPrefix = new Map                ();
                    dirByKey = new Map                          ();
                    lowRecords              = [];
                    ledger                      = [];
@@ -506,6 +516,7 @@ export class ObservationLedger {
    */
   recordDelivered(handle        , fromLine        , toLine        , requestSeq        )       {
     if (!this.spanLedgerEnabled) return;
+    handle = this.resolveHandle(handle);
     const content = this.contentByHandle.get(handle);
     if (content === undefined) return;
     const lines = content.split('\n');
@@ -542,7 +553,7 @@ export class ObservationLedger {
 
   /** 查询某句柄的已投递区间（账本只读视图；测试/审计用）。 */
   deliveredSpanList(handle        )                           {
-    return this.deliveredSpans.get(handle) ?? [];
+    return this.deliveredSpans.get(this.resolveHandle(handle)) ?? [];
   }
 
   /**
@@ -553,6 +564,7 @@ export class ObservationLedger {
    *  - 未知句柄 → null（调用方上报，内核不静默吞）。
    */
   peekWithLedger(handle        , fromLine        , toLine        , requestSeq        , options                             )                        {
+    handle = this.resolveHandle(handle);
     const content = this.contentByHandle.get(handle);
     if (content === undefined) return null;
     this.peekedTotal++;
@@ -591,6 +603,21 @@ export class ObservationLedger {
     const requestedLines = to - from + 1;
     const missingLines = missing.reduce((n, [a, b]) => n + (b - a + 1), 0);
     const overlapLines = requestedLines - missingLines;
+    // 0.6.1 审计 P3：请求区间可能由多段相邻投递拼满（1-5 + 6-10）。旧实现只认
+    // 单 span 全覆盖，missing 为空却落入"无重叠→正文"整段重发。missing 为空即未变化。
+    if (missing.length === 0 && overlapLines > 0) {
+      this.redundantHits++;
+      const lastReq = spans
+        .filter((s) => s.to >= from && s.from <= to)
+        .reduce((m, s) => Math.max(m, s.req), 0);
+      return {
+        kind: 'unchanged',
+        handle,
+        from,
+        to,
+        line: `[unchanged] ${handle} L${from}-${to}（与 req#${lastReq} 投递内容一致，未变化）`,
+      };
+    }
     if (missing.length > 0 && overlapLines > 0) {
       // 部分重叠：仅返回新增区间并附一行说明（§7.3(2)）
       const text = missing.map(([a, b]) => lines.slice(a - 1, b).join('\n')).join('\n');
@@ -646,6 +673,7 @@ export class ObservationLedger {
    * （countRequest 由调用方决定——模型主动 tf-peek symbol 计入度量）。
    */
   peekBySymbol(handle        , symbol        , requestSeq        , options                                              )                                                                  {
+    handle = this.resolveHandle(handle);
     const content = this.contentByHandle.get(handle);
     if (content === undefined) return null;
     this.peekedTotal++;
@@ -707,7 +735,8 @@ export class ObservationLedger {
     this.producedTotal++;
     this.producedBytes += Buffer.byteLength(input.content, 'utf8');
     const family = classifyTool(input.tool);
-    const cls = classify(input, { lastHash: this.lastHashByKey.get(input.key) });
+    const contentHash = hashContent(input.content);
+    const cls = classify(input, { lastHash: this.lastHashByKey.get(input.key), contentHash });
     const seq = ++this.seqCounter;
 
     if (cls.info_gain === 'dedup') {
@@ -736,11 +765,12 @@ export class ObservationLedger {
     const version = (this.versionByKey.get(input.key) ?? 0) + 1;
     const callId = input.callId ?? `c${seq}`;
     const handle = `obs:${family}:${callId}@v${version}`;
-    const hash = hashContent(input.content);
+    const hash = contentHash;
 
     this.contentByHandle.set(handle, input.content);
     this.sink.put(handle, input.content);
     this.hashByHandle.set(handle, hash);
+    this.latestByCallPrefix.set(`obs:${family}:${callId}`, handle);
     this.versionByKey.set(input.key, version);
     this.lastHashByKey.set(input.key, hash);
     this.handleByKey.set(input.key, handle);
@@ -794,7 +824,24 @@ export class ObservationLedger {
    * 未知句柄返回 null（调用方决定降级，不静默吞）。
    */
   contentOf(handle        )                {
-    return this.contentByHandle.get(handle) ?? null;
+    return this.contentByHandle.get(this.resolveHandle(handle)) ?? null;
+  }
+
+  /**
+   * 0.6.1：句柄版本别名解析。精确命中优先；未命中且形如
+   * `obs:<family>:<callId>@v<n>` 时，回退到同一 callId 已登记的**最新**版本。
+   * 只用 callId 做键——它是工具调用的唯一 id，不同版本后缀必属同一次调用的
+   * 同一次产出；未知 callId 仍返回原句柄，由调用方照常上报 unknown-handle。
+   */
+          resolveHandle(handle        )         {
+    if (this.contentByHandle.has(handle)) return handle;
+    const m = /^(obs:[^@]+)@v(\d+)$/.exec(handle);
+    if (!m) return handle;
+    const latest = this.latestByCallPrefix.get(m[1] );
+    if (latest === undefined || !this.contentByHandle.has(latest)) return handle;
+    // 只允许"过期版本 → 已产出的最新版本"；未来版本（@v99）不猜，照常上报 unknown-handle。
+    const latestVersion = Number(/@v(\d+)$/.exec(latest)?.[1] ?? '0');
+    return Number(m[2]) <= latestVersion ? latest : handle;
   }
 
   /**
@@ -802,6 +849,7 @@ export class ObservationLedger {
    * 未知句柄返回 null（调用方决定如何上报，内核不静默吞）。
    */
   peek(handle        , fromLine        , toLine        )                {
+    handle = this.resolveHandle(handle);
     const content = this.contentByHandle.get(handle);
     if (content === undefined) return null;
     this.peekedTotal++;
@@ -823,6 +871,7 @@ export class ObservationLedger {
     handle        ,
     opts                                                     ,
   )                                                                                   {
+    handle = this.resolveHandle(handle);
     const content = this.contentByHandle.get(handle);
     if (content === undefined) return null;
     // 审查修正：limit<=0 明确返回空（预算耗尽时不得回退到 8000 绕过 peekBudgetChars）。
@@ -890,7 +939,7 @@ export class ObservationLedger {
 
   /** PE-1：query 未命中时的候选行段（纯计算，不调模型；永不返回空）。 */
   queryCandidates(handle        , query        , opts                                        = {})                   {
-    const content = this.contentByHandle.get(handle);
+    const content = this.contentByHandle.get(this.resolveHandle(handle));
     if (content === undefined) return [];
     return queryCandidates(content, query, opts);
   }
@@ -915,7 +964,7 @@ export class ObservationLedger {
 
   /** PE-3：读取句柄的文件绑定（无绑定 = 该句柄不是文件读取产物，peek 不做 stat 校验）。 */
   fileBindingOf(handle        )                          {
-    return this.fileBindings.get(handle);
+    return this.fileBindings.get(this.resolveHandle(handle));
   }
 
   /** 0.6.0 审查 P2：进入新任务——内容状态块只看本任务登记（PE-3 的跨任务 stale 校验不受影响）。 */
@@ -1027,6 +1076,7 @@ export class ObservationLedger {
     this.lastHashByKey.clear();
     this.versionByKey.clear();
     this.handleByKey.clear();
+    this.latestByCallPrefix.clear();
     this.dirByKey.clear();
     this.lowRecords.length = 0;
     this.ledger.length = 0;
@@ -1060,14 +1110,16 @@ export class ObservationLedger {
  * 不做内容寻址——那归 state.ts 的 sha256。
  */
 function hashContent(s        )         {
-  let h = 0xcbf29ce484222325n;
-  const prime = 0x100000001b3n;
-  const mask = 0xffffffffffffffffn;
-  for (let i = 0; i < s.length; i++) {
-    h ^= BigInt(s.charCodeAt(i));
-    h = (h * prime) & mask;
+  // 0.6.1 审计 P2：BigInt 逐 UTF-16 单元乘 FNV 在大结果上同步阻塞（1MB ≈0.57s）。
+  // 改为两条 32 位 FNV-1a（Math.imul，零依赖），拼成 16 hex——去重/变化检测用途足够。
+  let a = 0x811c9dc5;
+  let b = 0x9e3779b9 ^ s.length;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193) >>> 0;
+    b = Math.imul(b ^ (c + 0x9e37), 0x85ebca6b) >>> 0;
   }
-  return h.toString(16).padStart(16, '0');
+  return `${a.toString(16).padStart(8, '0')}${b.toString(16).padStart(8, '0')}`;
 }
 
 // ---------------------------------------------------------------------------

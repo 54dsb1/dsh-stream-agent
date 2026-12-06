@@ -621,7 +621,7 @@ describe('S3-10 expect_sha 回执带真实 tf-peek 句柄', () => {
 // ---------------------------------------------------------------------------
 
 describe('S3-12 tf-on 缓冲上限', () => {
-  it('S3-12. 超 8KB 未闭合 → malformed 并释放缓冲（后续正文照常解析）', () => {
+  it('S3-12. 超 8KB 未闭合 → malformed，丢弃态持续吞到闭合，闭合后正文恢复', () => {
     const parser = new TfStreamParser({ branchPrewrite: true });
     const events = [
       ...parser.feed('<tf-on expect="ok">'),
@@ -629,9 +629,12 @@ describe('S3-12 tf-on 缓冲上限', () => {
     ];
     const malformed = events.filter((e) => e.type === 'malformed');
     assert.ok(malformed.some((e) => e.type === 'malformed' && e.reason === 'tf-on-too-large'), '记 tf-on-too-large');
-    // 缓冲已释放：后续正文回到 ground 模式（不会仍当 on 缓冲）
-    const after = [...parser.feed('\n普通正文\n'), ...parser.end()];
-    assert.ok(after.some((e) => e.type === 'text' && e.text.includes('普通正文')), '超限后正常回到正文解析');
+    // 0.6.1 审计：超限后不得回 ground——分支体后半段会被当普通命令执行。
+    // 正确语义是丢弃态持续吞到 `</tf-on>`，闭合之后才恢复正文解析。
+    const leaked = [...parser.feed('\n分支体后半段\n')];
+    assert.ok(!leaked.some((e) => e.type === 'text' && e.text.includes('分支体后半段')), '丢弃态不得泄漏分支体');
+    const after = [...parser.feed('</tf-on>\n普通正文\n'), ...parser.end()];
+    assert.ok(after.some((e) => e.type === 'text' && e.text.includes('普通正文')), '闭合后正常回到正文解析');
   });
 });
 

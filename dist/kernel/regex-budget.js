@@ -37,9 +37,10 @@ export const REGEX_BUDGET = Object.freeze({
   /** `{n}` / `{n,m}` 的 n 上限（≥ 该值视为拒绝：一次重复上千次足以放大回溯）。 */
   maxRepeatCount: 1_000,
   /** P8-r2：风险源（量化组内含 alternation，如 `(a|a)+`）的单行输入上限。
-   *  此类源的歧义交替使回溯按输入长度指数增长（实测 `(a|a)+$` 对 24 字符 ≈33.8s），
-   *  2000 字符输入等于必然卡死——压到 256 字符，超限结构化拒绝（不静默不匹配）。 */
-  maxRiskyLineLength: 256,
+   *  0.6.1 审计 P1：旧值 256 与实测严重不符——`(a|a)+b` 对 24 字符已耗时 11s，
+   *  28 字符超 20s。输入在进入正则**之前**按此上限拒绝，压到 16 字符（2^16 量级，
+   *  毫秒级）；风险源本身几乎无正常用途，短输入仍可用。 */
+  maxRiskyLineLength: 16,
 });
 
                                     
@@ -152,7 +153,10 @@ export function judgeRegexMultiline(source        )                {
  * 保守包含已转义的 `\$`（字面量美元符也按敏感处理，只增加跳过面、不制造命中）。
  */
 export function isLineEndSensitiveSource(source        )          {
-  return /[$]|\\[zZ](?![\w])/.test(source);
+  // 0.6.1 审计 P2：截断点的 NUL 哨兵会**制造**词边界/前瞻起点（`abc\b` 对
+  // 1997×x + abcd 被截成 ...abc\0 后误命中）。\b/\B/lookaround 与 $ 同类：
+  // 超长行必须整行跳过，不能拿截断结果求值。
+  return /[$]|\\[zZ](?![\w])|\\[bB]|\(\?<?[=!]/.test(source);
 }
 
 /**
@@ -268,8 +272,10 @@ export function testTextBudgeted(
   const compiled = compileBudgetedRegex(source, flags, budget, limits);
   if (!compiled.ok) return compiled;
   // 行切分与 result-store.countLines 同口径：末尾换行不算空行。
-  const body = text.endsWith('\n') ? text.slice(0, -1) : text;
-  const lines = body === '' ? [] : body.split('\n');
+  // 0.6.1 审计 P2：CRLF 文本按 '\n' 切会留下行尾 '\r'，`ERROR$` 等行尾锚点永远不命中
+  // （机器验收在 Windows 上恒失败）。切分与去尾都按 CRLF 处理。
+  const body = text.endsWith('\r\n') ? text.slice(0, -2) : text.endsWith('\n') ? text.slice(0, -1) : text;
+  const lines = body === '' ? [] : body.split(/\r?\n/);
   for (const line of lines) {
     if (compiled.test(line)) return { ok: true, hit: true };
   }

@@ -33,5 +33,6 @@ jobs:
 
       # 关键不变量：dist/ 是提交进仓库的发布产物，patch 直接引用 ./dist/entry/*.js。
       # 源码改动后忘记重建 dist 会让安装到的版本静默落后于源码，这里直接拦下。
+      # 必须用 status（含未跟踪文件）：git diff 看不见新增但未 git add 的 dist 文件。
       - name: dist 与 src 同步
-        run: git diff --exit-code -- dist
+        run: test -z "$(git status --porcelain -- dist)"

@@ -45,8 +45,16 @@ const SECRET_REGEXPS = DEFAULT_SECRET_PATTERNS.map(globToRegExp);
 /** 路径 basename 是否命中默认密钥模式（大小写不敏感，与 fnmatch 在 Windows 的行为一致）。 */
 export function isSecretPath(path: string): boolean {
   const normalized = path.replace(/\\/g, '/');
-  const base = normalized.slice(normalized.lastIndexOf('/') + 1);
+  let base = normalized.slice(normalized.lastIndexOf('/') + 1);
   if (base === '') return false;
+  // 0.6.1 审计 P2（Windows）：NTFS 备用数据流（`.env::$DATA`）与尾随点/空格会绕过
+  // basename 精确匹配，而 readFileSync 仍能读到默认流。匹配前先归一。
+  if (process.platform === 'win32') {
+    const colon = base.indexOf(':');
+    if (colon >= 0) base = base.slice(0, colon);
+    base = base.replace(/[. ]+$/, '');
+    if (base === '') return false;
+  }
   return SECRET_REGEXPS.some((re) => re.test(base));
 }
 
@@ -86,15 +94,20 @@ export function secretReadRefusalDetail(path: string): string {
  * 键名/引号形状保留，值 → [REDACTED]。
  */
 const SENSITIVE_ASSIGNMENT_RE =
-  /(["']?(?:api[_-]?key|token|secret|password|access[_-]?token|refresh[_-]?token|bearer[_-]?token)[A-Za-z0-9_]*["']?\s*[:=]\s*)(?:(["'])([^"']+)\2|([^"'\s,}]+))/gi;
+  /(["']?(?:api[_-]?key|token|secret|password|passwd|private[_-]?key|access[_-]?token|refresh[_-]?token|bearer[_-]?token)[A-Za-z0-9_]*["']?\s*[:=]\s*)(?:(["'])([^"']+)\2|([^"'\s,}]+))/gi;
 
 /** 模型可见文本脱敏（观测登记前调用；幂等：[REDACTED] 不再二次命中值形态）。 */
 export function redactSecrets(text: string): string {
   if (text === '') return text;
-  return text.replace(SENSITIVE_ASSIGNMENT_RE, (_match, prefix: string, quote: string | undefined, quoted: string | undefined, bare: string | undefined) => {
-    if (quote !== undefined && quoted !== undefined) return `${prefix}${quote}[REDACTED]${quote}`;
-    return `${prefix}[REDACTED]`;
-  });
+  return text
+    // 0.6.1 审计 P3：URL userinfo（postgres://user:pw@host）与 Authorization 头
+    // 没有 "key=value" 形态，通用赋值正则覆盖不到。
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@')
+    .replace(/\b(authorization\s*[:=]\s*)(?:Bearer|Basic|Token)?\s*[^\s,;]+/gi, '$1[REDACTED]')
+    .replace(SENSITIVE_ASSIGNMENT_RE, (_match, prefix: string, quote: string | undefined, quoted: string | undefined) => {
+      if (quote !== undefined && quoted !== undefined) return `${prefix}${quote}[REDACTED]${quote}`;
+      return `${prefix}[REDACTED]`;
+    });
 }
 
 /** 文本是否含可脱敏内容（快照可用性判定用，对齐 [TF]/changes.py:153 sensitive_content）。 */

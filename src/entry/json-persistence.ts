@@ -63,11 +63,30 @@ function loadJsonKv(file: string, warn: Warn): JsonKvFile {
   }
 }
 
-/** 原子写：tmp + rename，避免半截 JSON。 */
+/** 原子写：tmp + rename，避免半截 JSON。tmp 名带 pid+随机，避免两个实例互踩同一临时文件。 */
 function flushJsonKv(file: string, data: JsonKvFile): void {
-  const tmp = `${file}.tmp`;
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   writeFileSync(tmp, JSON.stringify(data), 'utf8');
   renameSync(tmp, file);
+}
+
+/**
+ * 写前合并磁盘上其它实例新增的键（本实例未持有该键时采纳磁盘值）。
+ * 不做删除合并：KvUnit 本身没有删除语义。文件坏/读失败时跳过合并（不阻断本次写）。
+ */
+function mergeNewKeysFromDisk(file: string, cache: JsonKvFile): void {
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<JsonKvFile>;
+    const disk = (raw.tables ?? {}) as Record<string, Record<string, unknown>>;
+    for (const [tableName, entries] of Object.entries(disk)) {
+      const local = cache.tables[tableName] ?? (cache.tables[tableName] = {});
+      for (const [key, value] of Object.entries(entries)) {
+        if (!(key in local)) local[key] = value;
+      }
+    }
+  } catch {
+    // 并发写窗口里可能读到半截；下一次写会再合并。
+  }
 }
 
 /**
@@ -105,6 +124,9 @@ export class JsonFileKvUnit implements KvUnitLike {
       if (this.#closed) throw new Error('kv unit closed');
       const t = this.#cache.tables[table] ?? (this.#cache.tables[table] = {});
       t[key] = value;
+      // 0.6.1 审计 P2：多窗口/重载重叠时，各自持有整文件缓存，后写者会抹掉对方新增
+      // 的 blob/句柄。写前合并磁盘上本实例没有的键（同键仍 last-wins）。
+      mergeNewKeysFromDisk(this.#file, this.#cache);
       flushJsonKv(this.#file, this.#cache);
     });
     this.#queue = op.catch(() => {}); // 队列不因单次失败卡死；错误由 await 侧上抛

@@ -125,15 +125,40 @@ function runInteractive(initial: ControlState): void {
     process.exit(0);
   };
 
-  function onData(chunk: string): void {
-    for (const key of splitKeys(chunk)) {
+  // 0.6.1 审计 P3：CSI 序列可能被 stdin 拆包（`\x1b` / `[` / `A` 分三次到达）。
+  // 旧实现把孤立的 ESC 当 quit、把 `[`/`A` 插进编辑缓冲。这里扣留不完整序列，
+  // 30ms 内没有后续字节才按真实 ESC 处理。
+  let keyCarry = '';
+  let carryTimer: ReturnType<typeof setTimeout> | null = null;
+  function dispatchKeys(text: string): boolean {
+    for (const key of splitKeys(text)) {
       const result = session.handle(key);
       if (result.quit) {
         cleanup();
-        return;
+        return false;
       }
       if (result.changed) draw();
     }
+    return true;
+  }
+  function onData(chunk: string): void {
+    let text = keyCarry + chunk;
+    keyCarry = '';
+    const tail = /\x1b\[?$/.exec(text);
+    if (tail !== null) {
+      keyCarry = tail[0];
+      text = text.slice(0, text.length - keyCarry.length);
+    }
+    if (carryTimer !== null) clearTimeout(carryTimer);
+    if (keyCarry !== '') {
+      carryTimer = setTimeout(() => {
+        carryTimer = null;
+        const pending = keyCarry;
+        keyCarry = '';
+        if (pending !== '') dispatchKeys(pending);
+      }, 30);
+    }
+    dispatchKeys(text);
   }
 
   process.on('SIGINT', cleanup);
@@ -507,11 +532,23 @@ function main(argv: readonly string[]): number {
         return 0;
       }
       if (ackTarget !== undefined) {
-        const file = intentFileOf(stateRoot, ackTarget);
-        if (!sessions.includes(ackTarget)) {
+        // 0.6.1 审计 P3：列表显示的是安全化文件名，用户拿原始 sessionId --ack 会失败。
+        // 先在文件名命中；未命中则按记录里的原始 sessionId 反查（含 ':'/'/' 的 id 必走这条）。
+        let matchedSession = sessions.includes(ackTarget) ? ackTarget : undefined;
+        if (matchedSession === undefined) {
+          for (const session of sessions) {
+            const { records } = loadIntentRecords(intentFileOf(stateRoot, session));
+            if (records.some((r) => r.sessionId === ackTarget)) {
+              matchedSession = session;
+              break;
+            }
+          }
+        }
+        if (matchedSession === undefined) {
           print([zh ? `未知会话：${ackTarget}` : `Unknown session: ${ackTarget}`]);
           return 2;
         }
+        const file = intentFileOf(stateRoot, matchedSession);
         const { records } = loadIntentRecords(file);
         const open = pendingIntents(records).filter((p) => p.state === 'pending');
         if (open.length === 0) {
@@ -555,7 +592,7 @@ function main(argv: readonly string[]): number {
       const setIndex = tail.indexOf('--set') >= 0 ? tail.indexOf('--set') : tail.indexOf('--replace');
       const replace = tail.includes('--replace');
       if (tail.includes('--reset')) {
-        const { file, limits } = updatePersistedLimits({}, { replace: true });
+        const { file, limits } = updatePersistedLimits({}, { replace: true }, (message) => console.error(message));
         if (json) {
           const effective = mergeLimits(THINKFLOW_ALIGNED_LIMITS, limits);
           process.stdout.write(`${JSON.stringify({ limits, effective, file }, null, 2)}\n`);
@@ -582,7 +619,7 @@ function main(argv: readonly string[]): number {
           print([zh ? '未提供任何上限（例：--set maxSteps=40,maxInputTokens=48000）' : 'No limits given (e.g. --set maxSteps=40,maxInputTokens=48000)']);
           return 2;
         }
-        const { file, limits } = updatePersistedLimits(parsed.patch, { replace });
+        const { file, limits } = updatePersistedLimits(parsed.patch, { replace }, (message) => console.error(message));
         const effective = mergeLimits(THINKFLOW_ALIGNED_LIMITS, limits);
         if (limits['stallReentries'] === undefined && limits['maxReentries'] !== undefined) effective.stallReentries = limits['maxReentries'];
         if (json) {
@@ -595,7 +632,7 @@ function main(argv: readonly string[]): number {
         }
         return 0;
       }
-      const { limits } = readPersistedControl();
+        const { limits } = readPersistedControl(undefined, (message) => console.error(message));
       const effective = mergeLimits(THINKFLOW_ALIGNED_LIMITS, limits);
       if (limits['stallReentries'] === undefined && limits['maxReentries'] !== undefined) effective.stallReentries = limits['maxReentries'];
       if (json) {

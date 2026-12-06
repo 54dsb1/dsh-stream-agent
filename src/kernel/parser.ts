@@ -98,6 +98,7 @@ const COMMON_ATTRS: readonly string[] = ['id', 'depends_on', 'accepts'];
 
 /** S3-12：tf-on 兄弟段缓冲上限（8KB；分支体最多 4 条命令，正常远小于此）。 */
 const TF_ON_BUF_MAX = 8 * 1024;
+const TF_ON_CLOSE = '</tf-on>';
 
 const COMMAND_SCHEMAS: Readonly<Record<TfCommandName, CommandSchema>> = {
   'tf-write': { required: ['path'], optional: [], hasBody: true },
@@ -237,6 +238,8 @@ export class TfStreamParser {
   private onBuf = '';
   /** tf-on 段打开时最近一条闭合命令（仅 tf-bash / tf-code 可附着；否则 null = 孤儿段）。 */
   private onAfterId: string | null = null;
+  /** 超限后进入丢弃态：持续吞到 `</tf-on>` 为止，绝不回 ground（防止分支体泄漏为普通命令）。 */
+  private onDiscarding = false;
   /** 最近一条闭合命令的 id / 名（tf-on 附着判据）。 */
   private lastCommandId: string | null = null;
   private lastCommandName: TfCommandName | null = null;
@@ -308,9 +311,13 @@ export class TfStreamParser {
     } else if (this.mode === 'on') {
       // 0.5.4-P8（H2-⑩）：tf-on 兄弟段未闭合即流终止——按 malformed 记账丢弃（与 DSML
       // 同纪律，不作为 prose 泄漏；分支体永远不写半截）。
-      events.push({ type: 'malformed', raw: this.onBuf + this.buf, reason: 'unclosed-tf-on' });
+      // 0.6.1 审计 P3：丢弃态已按 tf-on-too-large 记过一次，流终止不再重复报第二条。
+      if (!this.onDiscarding) {
+        events.push({ type: 'malformed', raw: this.onBuf + this.buf, reason: 'unclosed-tf-on' });
+      }
       this.onBuf = '';
       this.onAfterId = null;
+      this.onDiscarding = false;
       this.buf = '';
       this.mode = 'ground';
     } else if (this.mode === 'body') {
@@ -489,6 +496,11 @@ export class TfStreamParser {
     // P8-r1（S2-4）：branchPrewrite 关闭时**不产出分支**（stepOn 只记一条
     // malformed/tf-on-disabled）——整段仍然吞掉，不把分支体漏成普通命令
     //（关掉开关 ≠ 把"条件写"变成"无条件写"）。
+    // 0.6.1 审计 P1：`<tf-on` 不是 COMMAND_NAMES 成员，probeTag 对 `<tf-o`/`<tf-on`
+    // 会判 tf-unknown（块尾 lookahead 也失败）→ 分支体在 ground 被当普通命令执行，
+    // "条件写"变成"无条件写"。任何 `<tf-on` 的严格前缀一律等下一 chunk。
+    const atLt = this.buf.slice(lt);
+    if (atLt.length <= 6 && '<tf-on'.startsWith(atLt)) return false;
     if (/^<tf-on(?=[\s/>])/.test(this.buf.slice(lt))) {
       if (lt > 0) this.pushText(events, this.buf.slice(0, lt));
       this.onBuf = this.buf.slice(lt);
@@ -549,7 +561,15 @@ export class TfStreamParser {
     }
     for (;;) {
       const nl = this.buf.indexOf('\n', lineStart);
-      if (nl === -1 || nl >= hardEnd) return null;   // hardEnd 之后才换行的行不在扫描范围
+      if (nl === -1 || nl > hardEnd) {
+        // 末尾不完整行（chunk 边界）：仍可能是围栏开启行（如 chunk 以 "```" 结束，
+        // 下一 chunk 才给换行与正文）。此前只扫完整行，开启行被当正文发出、围栏从未
+        // 开启，其后的示例命令被真实执行（0.6.1 审计 P1）。行首位置可信，直接判定。
+        const tail = this.buf.slice(lineStart, hardEnd);
+        if (tail === '') return null;
+        const verdict = matchFenceOpen(tail);
+        return verdict !== null && verdict !== 'need-more' ? lineStart : null;
+      }
       const line = this.buf.slice(lineStart, nl);
       const verdict = matchFenceOpen(line);
       if (verdict !== null && verdict !== 'need-more') return lineStart;
@@ -751,7 +771,10 @@ export class TfStreamParser {
         return true;
       }
       // v0.3.2 起不再丢弃命令——0.3.1 会整条判 malformed，模型侧表现为"命令没执行"。
+      // 0.6.1 审计 P3：正文是模型 prose（不是命令输入），必须与"遇到下一个 tf 标签"
+      // 的边界分支同口径归还，否则用户侧 assistant 正文变少、下一步 digest 也丢内容。
       events.push({ type: 'malformed', raw, reason: 'unexpected-body' });
+      if (body.trim() !== '') events.push({ type: 'text', text: body });
       this.emitCommand(events, name, attrs, deps, undefined, raw);
       return true;
     }
@@ -808,26 +831,38 @@ export class TfStreamParser {
   private stepOn(events: ParserEvent[]): boolean {
     this.onBuf += this.buf;
     this.buf = '';
+    const close = this.onBuf.indexOf(TF_ON_CLOSE);
     // S3-12（P8-r1）：onBuf 无上限——模型一直不发 `</tf-on>` 时缓冲随流无限增长（内存面
-    // 失控）。上限 8KB（分支体上限 4 条命令，远小于此）；超限按 malformed 记账并**释放缓冲**，
-    // 不把半截分支当正文泄漏，也不无限等待闭合。
-    if (this.onBuf.length > TF_ON_BUF_MAX) {
-      events.push({ type: 'malformed', raw: this.onBuf.slice(0, 200), reason: 'tf-on-too-large' });
-      this.onBuf = '';
-      this.onAfterId = null;
-      this.mode = 'ground';
+    // 失控）。上限 8KB；但超限后**不能回 ground**（0.6.1 审计 P2：分支体后半段会被当普通
+    // 命令执行），必须进入丢弃态持续吞到闭合标签。找不到闭合时只保留可能是闭合前缀的尾巴。
+    if (close === -1) {
+      if (this.onBuf.length <= TF_ON_BUF_MAX) return false;
+      if (!this.onDiscarding) {
+        events.push({ type: 'malformed', raw: this.onBuf.slice(0, 200), reason: 'tf-on-too-large' });
+        this.onDiscarding = true;
+      }
+      this.onBuf = this.onBuf.slice(-(TF_ON_CLOSE.length - 1));
       return true;
     }
-    const close = this.onBuf.indexOf('</tf-on>');
-    if (close === -1) return false;
-    const end = close + '</tf-on>'.length;
+    const end = close + TF_ON_CLOSE.length;
     const block = this.onBuf.slice(0, end);
     const rest = this.onBuf.slice(end);
     this.onBuf = '';
+    const discarding = this.onDiscarding;
+    this.onDiscarding = false;
     const afterId = this.onAfterId;
     this.onAfterId = null;
     this.mode = 'ground';
     this.buf = rest;
+    if (discarding) {
+      // 超限后的闭合：整段已按 tf-on-too-large 记账，不再产出分支。
+      return true;
+    }
+    if (block.length > TF_ON_BUF_MAX) {
+      // 闭合落在同一 chunk 里也不能绕过上限：分支体过大同样整段丢弃（不让它执行）。
+      events.push({ type: 'malformed', raw: block.slice(0, 200), reason: 'tf-on-too-large' });
+      return true;
+    }
     // P8-r1（S2-4）：分支预写关闭 → 不产出 'on' 事件（分支不附着、不执行），整段按
     // malformed 记账丢弃（reason 供驱动器落 tf-on-ignored 台账 + 告警）。绝不作为 prose 泄漏。
     if (!this.branchPrewrite) {
@@ -955,7 +990,9 @@ function findFenceClose(buf: string, fence: FenceState): { end: number } | null 
 }
 
 function isFenceCloseLine(line: string, fence: FenceState): boolean {
-  const m = /^( {0,3})([`~]+)[ \t]*$/.exec(line);
+  // 行尾可有 \r：CRLF 流的行切片（以 \n 为界）会留下 \r；不容忍会让围栏永不闭合，
+  // 其后所有 tf-* 被当正文吞掉（0.6.1 审计 P1）。
+  const m = /^( {0,3})([`~]+)[ \t]*\r?$/.exec(line);
   if (m === null) return false;
   // 0.6.0 复查修复（P2，CommonMark 闭合规则）：闭合行的标记串必须**全部**由开启字符构成——
   // 此前 [`~]+ 允许混合串（` ```~~~ ` 整行被一次吃掉判闭合），围栏提前关闭、其后本应
@@ -972,7 +1009,7 @@ function fenceTailKeep(buf: string, fence: FenceState): number {
   const nl = buf.lastIndexOf('\n');
   const tail = nl === -1 ? buf : buf.slice(nl + 1);
   if (tail === '') return 0;
-  const m = /^ {0,3}([`~]*)[ \t]*$/.exec(tail);
+  const m = /^ {0,3}([`~]*)[ \t]*\r?$/.exec(tail);
   if (m === null) return 0;
   const markers = m[1]!;
   if (markers !== '' && markers[0] !== fence.ch) return 0;
@@ -1052,8 +1089,10 @@ function findBodyClose(name: string, buf: string): { index: number; end: number 
 // ---------------------------------------------------------------------------
 
 /** DSML 前缀："<" 后跟全角竖线（U+FF5C）串 + "DSML" + 全角竖线串。观察到的真机形态：
- *  `<｜｜DSML｜｜ calls>`、`<｜｜DSML｜｜ invoke name="tf-plan" id="p1">`。 */
-const DSML_TAG_RE = /^<\/?｜+DSML｜*/;
+ *  `<｜｜DSML｜｜ calls>`、`<｜｜DSML｜｜ invoke name="tf-plan" id="p1">`。
+ *  0.6.1：同时接受 ASCII 变体 `<dsml_invoke ...>` / `<dsml-invoke ...>` /
+ *  `<dsml_function_calls>`（模型有时把全角前缀写成普通标签名）。 */
+const DSML_TAG_RE = /^<\/?(?:｜+DSML｜*|dsml[_-][a-zA-Z0-9_-]*)/i;
 
 /** 判定一段头部原文是否是 DSML 噪声标签（probeTag 'dsml' 的闭合侧复核）。 */
 function isDsmlTag(raw: string): boolean {
@@ -1078,7 +1117,7 @@ function parseDsmlHeader(raw: string, selfClosing: boolean): { synthetic: string
   let inner = raw.slice(1);
   if (selfClosing && inner.endsWith('/>')) inner = inner.slice(0, -2);
   else if (inner.endsWith('>')) inner = inner.slice(0, -1);
-  const rest = inner.replace(/^\/?｜+DSML｜*/, '');
+  const rest = inner.replace(/^\/?(?:｜+DSML｜*|dsml[_-])/i, '');
   const invoke = rest.match(/^\s*invoke\s+name="(tf-[a-z]+)"([\s\S]*)$/);
   if (invoke === null) return null;
   const [, name, attrsPart] = invoke as unknown as [string, string, string];
@@ -1110,7 +1149,7 @@ function parseDsmlTag(raw: string, selfClosing: boolean): DsmlTag | null {
   if (closing) inner = inner.slice(1);
   if (inner.endsWith('/>')) inner = inner.slice(0, -2);
   else if (inner.endsWith('>')) inner = inner.slice(0, -1);
-  const m = inner.match(/^｜+DSML｜*\s*([a-zA-Z][a-zA-Z0-9_-]*)([\s\S]*)$/);
+  const m = inner.match(/^(?:｜+DSML｜*|dsml[_-])\s*([a-zA-Z][a-zA-Z0-9_-]*)([\s\S]*)$/i);
   if (m === null) return null;
   const name = m[1]!;
   // v0.4.2：mangled name 值抢救——模型把全部属性塞进了 name 值且忘了闭引号
@@ -1135,15 +1174,20 @@ function parseDsmlTag(raw: string, selfClosing: boolean): DsmlTag | null {
  *  PowerShell，命令解析报错，白白烧一步）。只解码有界实体集 + 数字引用；`&` 本身
  *  不在实体里的原样保留（不猜）。单遍替换：&amp;quot; 还原为 &quot; 不二次展开。 */
 function decodeXmlEntities(value: string): string {
-  return value
-    .replace(/&(lt|gt|quot|apos|amp);/g, (_, name: string) => (
-      name === 'lt' ? '<' : name === 'gt' ? '>' : name === 'quot' ? '"' : name === 'apos' ? '\'' : '&'
-    ))
-    // 0.6.0 复查修复（P4）：数字实体码点越界（&#x110000; 等）此前直接 String.fromCodePoint
-    // 抛 RangeError——feed() 无兜底，整条流解析中断。解析器纪律是"绝不因畸形输入抛异常"：
-    // 越界/代理区间的引用原样保留（实体不还原，无害不崩溃）。
-    .replace(/&#x([0-9a-fA-F]+);/g, (whole: string, hex: string) => safeCodePoint(whole, parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (whole: string, dec: string) => safeCodePoint(whole, parseInt(dec, 10)));
+  // 0.6.1 审计 P3：必须**单遍**扫描。旧实现先整体替换命名实体、再对结果跑数字引用，
+  // `&amp;#65;`（字面 `&#65;`）会被二次解码成 `A`。单个正则一次吃掉实体即可。
+  return value.replace(/&(lt|gt|quot|apos|amp);|&#x([0-9a-fA-F]+);|&#(\d+);/g,
+    (whole: string, name: string | undefined, hex: string | undefined, dec: string | undefined) => {
+      if (hex !== undefined) return safeCodePoint(whole, parseInt(hex, 16));
+      if (dec !== undefined) return safeCodePoint(whole, parseInt(dec, 10));
+      switch (name) {
+        case 'lt': return '<';
+        case 'gt': return '>';
+        case 'quot': return '"';
+        case 'apos': return '\'';
+        default: return '&';
+      }
+    });
 }
 
 function safeCodePoint(raw: string, code: number): string {
@@ -1303,11 +1347,11 @@ function findDsmlInvokeEnd(buf: string, name: TfCommandName | null): { end: numb
   // 自身以 `/>` 结束时它就是块尾。end 约定 = 切片**含端点**（+1 跨过 `>` 本身，
   // 与 invokeClose/tagClose 分支的"一次过闭合标签"约定一致）。
   const selfEnd = scanHeaderClose(buf);
-  if (selfEnd !== null && selfEnd.selfClosing && /^\s*<\s*｜+DSML｜*\s*invoke\b/.test(buf)) {
+  if (selfEnd !== null && selfEnd.selfClosing && /^\s*<\s*(?:｜+DSML｜*|dsml[_-])\s*invoke\b/i.test(buf)) {
     return { end: selfEnd.end + 1 };
   }
   let end = -1;
-  const invokeClose = /<\/\s*｜+DSML｜*\s*invoke\s*>/g;
+  const invokeClose = /<\/\s*(?:｜+DSML｜*|dsml[_-])\s*invoke\s*>/gi;
   const m = invokeClose.exec(buf);
   if (m !== null) end = m.index + m[0].length;
   if (name !== null) {
@@ -1348,7 +1392,7 @@ function tokenizeDsmlBlock(block: string): DsmlToken[] {
     }
     if (lt > i) out.push({ kind: 'text', text: block.slice(i, lt) });
     const after = block.slice(lt);
-    if (!/^<\/?｜/.test(after)) {
+    if (!/^<\/?(?:｜|dsml[_-])/i.test(after)) {
       out.push({ kind: 'text', text: '<' });
       i = lt + 1;
       continue;
@@ -1636,6 +1680,13 @@ function probeTag(s: string): TagProbe {
   // DSML 噪声（v0.3.1）："<" 后直接跟全角竖线（U+FF5C）——协议没有任何合法形式以
   // "<｜"（或 "</｜"）开头，无需等待更多数据即可判定（不再作为 prose 透传）。
   if (s[1] === '｜' || (s[1] === '/' && s[2] === '｜')) return 'dsml';
+  // 0.6.1：ASCII DSML 变体（`<dsml_invoke ...>` / `<dsml-function_calls>`）同样按噪声处理，
+  // 不让包装标签作为 prose 泄漏；解析器内部会把 invoke 改写回 tf-*。
+  if (/^<\/?dsml[_-]/i.test(s)) {
+    // 需要等到 '>' 才能判断这一行是否完整（后续可能是参数式 invoke）。
+    const close = scanHeaderClose(s);
+    return close === null ? (s.length > 400 ? 'dsml' : 'need-more') : 'dsml';
+  }
   // 孤立闭合标签（v0.3.1 截断修复）：'</tf-xxx>' 只在 body 模式由 stepBody 消费；
   // 出现在 ground = 没有配对打开。判 'close-tag' 后调用方记账丢弃（绝不落进 prose）。
   // 必须放在已知命令名扫描之前：'</tf-' 永远不匹配 '<tf-' 候选，留到最后会被误判 prose。

@@ -130,6 +130,15 @@ export class RevisionGuard {
           };
         }
       }
+    } else if (observed.ranges.length > 0) {
+      // 0.6.1 审计 P2：整文件覆盖/追加（exactEdit=false）不得凭范围读授权。
+      // 旧实现只查"有观察 + revision 相同"，行段读（含预取截断快照）就能 tf-write
+      // 整个文件，模型没看过的尾部会被静默覆盖。
+      return {
+        verdict: 'deny',
+        reason: 'read_required',
+        detail: `read_required: ${path} 只有范围读观察；整文件写入前必须 tf-read 完整文件`,
+      };
     }
     return { verdict: 'allow' };
   }
@@ -153,6 +162,12 @@ export class RevisionGuard {
       if (edit !== undefined && r.start >= edit.end) return { start: r.start + delta, end: r.end + delta };
       return { start: r.start, end: r.end + delta };
     }).filter((r) => r.start < r.end);
+    // 0.6.1 审计 P2：空 ranges 在 guard 语义里等于"全文读过"；范围经编辑全部塌缩时
+    // 必须失效观察（下一次编辑重新读），不能把范围授权升级成全文授权。
+    if (shifted.length === 0) {
+      this.reads.delete(key);
+      return;
+    }
     this.reads.set(key, { revision: newRevision, ranges: shifted });
   }
 

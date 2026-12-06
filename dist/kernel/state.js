@@ -376,10 +376,20 @@ function arraysEqual(a          , b          )          {
                                                                   
                                                                    
 
-/** 经典 LCS 逐行 diff（O(n·m)，内核数据量下足够），输出带行号的 op 序列。 */
+/** 经典 LCS 逐行 diff（O(n·m)）。0.6.1 审计 P2：矩阵无上限，几千行文件就会占数十 MB、
+ *  万行级可 OOM（action-gate 在每次 spec 上对整文件求 diff）。超过阈值时退化为
+ *  "全删 + 全插"的合法 unified diff——不再最小化，但输出规模 O(n+m)、内存不再平方增长。 */
+const MAX_LCS_CELLS = 1_000_000;
+
 function diffOps(a          , b          )           {
   const n = a.length;
   const m = b.length;
+  const ops           = [];
+  if ((n + 1) * (m + 1) > MAX_LCS_CELLS) {
+    for (let i = 0; i < n; i += 1) ops.push({ type: 'delete', aLine: i + 1, bLine: 1, text: a[i]  });
+    for (let j = 0; j < m; j += 1) ops.push({ type: 'insert', aLine: n + 1, bLine: j + 1, text: b[j]  });
+    return ops;
+  }
   // lcs[i][j] = a[i..] 与 b[j..] 的 LCS 长度
   const lcs             = Array.from({ length: n + 1 }, () => new Array        (m + 1).fill(0));
   for (let i = n - 1; i >= 0; i -= 1) {
@@ -388,7 +398,6 @@ function diffOps(a          , b          )           {
     }
   }
 
-  const ops           = [];
   let i = 0;
   let j = 0;
   while (i < n && j < m) {

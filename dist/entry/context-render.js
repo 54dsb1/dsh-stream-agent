@@ -92,9 +92,12 @@ export default function apply(ctx             , config                      = {}
       }
       shrunk = messages.length < state.last.length;
     }
+    // 0.6.1 审计 P2：票据必须在**任何**分支前消费。旧实现只在 state 已存在时消费，
+    // 首请求/被取消回合留下的票据会一直挂着，之后一次真实前缀漂移被误判为计划内换基。
+    const plannedRebase = consumePlannedRebase(sessionId);
     if (state === undefined) {
       sessions.set(sessionId, { first, last: [...messages], requests: 1 });
-    } else if (consumePlannedRebase(sessionId)) {
+    } else if (plannedRebase) {
       // 0.6.0：驱动器刚完成计划性换基（压缩 / 段边界 / 通道切换 / 前缀恢复）——
       // 首条变化是合法的，重置基线；真实外部漂移仍走下面的 fail-closed。
       state.first = first;

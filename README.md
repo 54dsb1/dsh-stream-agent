@@ -13,34 +13,33 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `0.6.0`（协议规范 v1.6.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
+| 当前版本 | `0.6.1`（协议规范 v1.6.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（类型锚点 / 运行时实测 rc.3） |
 | 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |
-| 测试 | 1,026 用例 / 1,025 通过 / 0 失败 / 1 预置跳过（零 API） |
+| 测试 | 1,052 用例 / 1,051 通过 / 0 失败 / 1 预置跳过（零 API） |
 | 构建 | `dist/` 50 个文件（提交入库，patch 直接引用 `../dist/`） |
 | 许可 | Apache-2.0（第三方归属见 [NOTICE](./NOTICE)） |
 
-## 0.6.0 的三个变化
+## 设计要点
 
-1. **压缩水位不再固定，改由模型侧反馈决定。** 静态 `highWater` 不再触发压缩
-   （"高水位不压缩"）：插件从每次响应的 `usage`（实际 prompt token）学习高水位，
-   从"压缩后首个请求的实际占用率"学习低水位；供应商明确报告上下文溢出时立即压缩，
-   并把高水位回退到溢出点之下。没有 `usage` 反馈时只有 95% 安全网才压。
-   **前提：必须设置 `maxInputTokens > 0`**——它是占用率的分母；未设置（默认）时插件不做
-   预算压缩，水位与反馈只用于观测。显式写 `highWater`/`lowWater` 且不写 `mode` 时自动落回
-   旧的 `fixed` 语义，旧配置零迁移。
+1. **压缩水位由模型侧反馈决定。** 静态 `highWater` 不触发压缩（"高水位不压缩"）：
+   插件从每次响应的 `usage`（实际 prompt token）学习高水位，从"压缩后首个请求的实际
+   占用率"学习低水位；供应商明确报告上下文溢出时立即压缩，并把高水位回退到溢出点之下。
+   没有 `usage` 反馈时只有 95% 安全网才压。**前提：必须设置 `maxInputTokens > 0`**——
+   它是占用率的分母；未设置（默认）时插件不做预算压缩，水位与反馈只用于观测。显式写
+   `highWater`/`lowWater` 且不写 `mode` 时使用 `fixed` 语义。
 2. **内置哈希预测默认关闭。** `contentIdentity`（`expect_sha` / `tf-verify` / 压缩边界
    内容状态块）的经常性支出大于常见使用方式下的收益——完整审计见
    [docs/cost-benefit-hash-prediction.md](./docs/cost-benefit-hash-prediction.md)。
-   需要"长会话反复确认同一批文件未变"时再显式 `contentIdentity: { enabled: true }`。
-   span 账本去重（无额外注入的哈希去重）不受影响，仍默认开。
-3. **控制面板把默认值显式化。** 30 个 limits 键在桌面控制页与
+   需要"长会话反复确认同一批文件未变"时显式 `contentIdentity: { enabled: true }`。
+   span 账本去重（无额外注入的哈希去重）不受影响，默认开。
+3. **控制面板显式呈现默认值。** 30 个 limits 键在桌面控制页与
    `dsh-stream-agent limits` 中逐键显示「用户值 · 默认值 · 生效值」；输入框 placeholder
-   就是默认值。控制页运行状态新增压缩水位（模式 / 高 / 低 / 反馈样本 / 溢出 / 待压缩）。
+   就是默认值。控制页运行状态包含压缩水位（模式 / 高 / 低 / 反馈样本 / 溢出 / 待压缩）。
 
 功能全表与"哪些功能在理论与常见用法下是 token/工具调用负增益"的审计见
-[docs/features-and-cost-audit-0.6.0.md](./docs/features-and-cost-audit-0.6.0.md)。
+[docs/features-and-cost-audit.md](./docs/features-and-cost-audit.md)。
 
 ---
 
@@ -113,7 +112,7 @@ A**（不静默降级）。`bridge` 来源支持 `sandbox_permissions` **单次�
 **上下文治理**（两条通道共用）：观测句柄化（大结果只回句柄 + 摘要，`tf-peek` 按需取回）、
 span 账本去重、行锚索引、确定性压缩、效果折叠、计划性换基、前缀逐字节断言。
 
-**压缩水位（0.6.0）**：
+**压缩水位**：
 
 | 模式 | 触发 | 高水位 | 低水位 |
 | --- | --- | --- | --- |
@@ -152,7 +151,7 @@ span 账本去重、行锚索引、确定性压缩、效果折叠、计划性换
 **安全**：默认密钥保护拒读 `.env` / `*.pem` / `*.key` 等 15 类敏感文件（结构化失败 `[secret]`），
 模型可见输出在登记前脱敏（密钥类赋值 → `[REDACTED]`）；变更类命令写前落意图（fsync），
 强杀三时点语义明确，resume 发现"有意图无回执" → 回合 `blocked`，人工 `intents --ack` 闭合。
-**行为变更（0.5.4 起）**：`tf-code` 的 shell 绑定（`tools.pwsh` / `tools.bash` 等）默认 **fail-closed**
+**行为约束**：`tf-code` 的 shell 绑定（`tools.pwsh` / `tools.bash` 等）默认 **fail-closed**
 （命令串无法按文件路径预检密钥，等于密钥闸旁路；结构化失败 `code-loop-shell-disabled`）——
 需要在装配 config 显式设置 `codeLoop.allowShell: true` 才放行（放行后命令串仍按词元过密钥路径检测
 且拒绝 `-EncodedCommand`）；写族绑定同样默认禁入，需 `codeLoop.allowWrite: true`。
@@ -176,9 +175,17 @@ span 账本去重、行锚索引、确定性压缩、效果折叠、计划性换
 只读/新信息进展与实际文件修改分开计数；只有至少一次成功的 `tf-write` / `tf-edit` /
 `tf-append` / `tf-revert` 或写入族 `tf-call` 才能满足交付门槛，只读 final 与只读 prose 都不会被当作完成。
 
+**写后续跑与产物优先**：`finalCheck: false` 时，若一轮流只有成功写入、既无 final 也无交付正文，
+驱动器注入一次 `[tf-stream:receipt]` 并续跑，避免"写完辅助脚本就收工、脚本从未执行"；每回合一次，
+`writeReceiptReentry: false` 可关闭。同一开关下的系统提示要求：任务给出产物路径/格式时，必须先把
+文件写到要求路径，正文不能替代产物文件。
+
+**Windows shell**：`tf-bash` 优先路由到宿主工具面的 `bash`（Git Bash、POSIX 语法），没有才回退
+`pwsh`；`shellTool: 'bash' | 'pwsh'` 可强制。显式 `toolMapping` 时不做任何改写。
+
 ### 实验开关（默认关，按需开启）
 
-| 开关 | 作用 | 0.6.0 默认 |
+| 开关 | 作用 | 默认 |
 | --- | --- | --- |
 | `contentIdentity` | `expect_sha` / `tf-verify` / 压缩边界内容状态块（哈希预测） | **关**（成本审计不划算，见专项文档） |
 | `speculativePrefetch` | 批次读后按 import 目标投机预取 | 关 |
@@ -296,11 +303,13 @@ npm run release:dry         # 发布演练
 构建是**纯类型擦除**（不做类型检查）——未声明变量只会在运行时炸；改完 `src/` 必须重跑
 `npm run build`（`dist/` 入库且被 patch 直接引用，CI 校验 src ↔ dist 同步）。
 
-**发布流程**：`node scripts/release.mjs` 是唯一发布器——构建 → 测试 → 版本（同步
-`src/version.ts`）→ commit/tag/push → `npm publish --access public`（prerelease 自动用
-`alpha` dist-tag）。推 `v*` 标签会触发 `.github/workflows/release.yml` 做同一套离线校验并
-创建 GitHub Release（不重复 npm publish，避免双发）。演练：`npm run release:dry`。
-真机项 G5/G6 仍须按 `eval/GATE-<version>.md` 人工回填，未回填前按项目纪律不得发布。
+**发布流程**：`node scripts/release.mjs` 是唯一发布器——构建 → 测试 → 一致性检查 →
+写版本（同步 `src/version.ts` 与两份 README）→ commit → tag → 发布门禁 → `npm publish
+--access public`（prerelease 自动用 `alpha` dist-tag）→ push。推 `v*` 标签会触发
+`.github/workflows/release.yml` 做同一套离线校验并创建 GitHub Release（不重复 npm
+publish，避免双发）。演练：`npm run release:dry`。真机项 G5/G6 仍须按
+`eval/GATE-<version>.md` 人工回填，未回填前按项目纪律不得发布；`--stamp <批次>` 把
+本次评测批次显式传给门禁。
 
 ```
 src/kernel/   零依赖、无 IO：parser / render / obs / gate / state / limits / control-bar /
@@ -340,7 +349,7 @@ profiles/ preset/ patches/ eval/ docs/ scripts/ test/
 | [PROTOCOL-v1.md](PROTOCOL-v1.md) | 协议规范（命令 / 属性 / 增强段，含 `sandbox_permissions`） |
 | [docs/protocol.md](docs/protocol.md) | 协议语法与闭环语义 |
 | [docs/limits.md](docs/limits.md) | 30 键全表、三级来源、压缩水位、结构性收敛、开关 |
-| [docs/features-and-cost-audit-0.6.0.md](docs/features-and-cost-audit-0.6.0.md) | **功能全表 + token/工具调用负增益审计（0.6.0）** |
+| [docs/features-and-cost-audit.md](docs/features-and-cost-audit.md) | **功能全表 + token/工具调用负增益审计** |
 | [docs/cost-benefit-hash-prediction.md](docs/cost-benefit-hash-prediction.md) | **内置哈希预测成本审计（为什么默认关）** |
 | [docs/channel-matrix.md](docs/channel-matrix.md) | 通道 × 档位能力矩阵 |
 | [docs/porting-matrix.md](docs/porting-matrix.md) | thinkflow 47 模块处置 + PTC 契约对齐 |
