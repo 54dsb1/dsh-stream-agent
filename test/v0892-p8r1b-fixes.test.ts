@@ -204,7 +204,7 @@ const ledgerOf = (h: Harness, type: string): Array<Record<string, unknown>> =>
   h.ledger.filter((r) => r.type === type).map((r) => r.data as Record<string, unknown>);
 const allPrompts = (h: Harness): string => h.prompts.join('\n');
 const COMPACT: Partial<StreamDriverConfig> = {
-  maxInputTokens: 7_200,
+  maxInputTokens: 7_500,
   // 0.6.0：内容寻址默认关（成本审计），本文件考状态块，显式开启。
   contentIdentity: { enabled: true },
   // 0.5.4 调整批次：显式沿用旧水位（0.7/0.56）——既有断言以旧触发阈值为前提。

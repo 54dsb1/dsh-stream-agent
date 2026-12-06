@@ -1,7 +1,7 @@
 // entry/control-state.ts —— 控制栏状态的落盘与解析（0.5.2：channel + tier + lang + limits）
 //
-// state 只有一个文件：<stateDir>/control.json（默认 ~/.dsh-stream-agent/control.json，
-// STREAM_AGENT_STATE_DIR 可改）。内容刻意极小，便于用户手改与排障：
+// state 只有一个文件：<stateDir>/control.json（默认 $DSH_HOME/stream-agent/control.json；
+// 无 DSH_HOME 时 ~/.dsh-stream-agent/control.json；STREAM_AGENT_STATE_DIR 可改）。内容刻意极小，便于用户手改与排障：
 //   { "schema": 4, "channel": "standard", "tier": "standard", "lang": "zh",
 //     "limits": { "maxSteps": 40, "maxInputTokens": 48000 },
 //     "contextFold": true, "finalCheck": true,

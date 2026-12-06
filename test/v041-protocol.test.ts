@@ -84,9 +84,12 @@ test('C8. 字符数回归护栏：full/lean/minimal 实测值钉死（改文本�
   // 0.5.4（P7c）：flow 段 tf-batch 要点纯追加单命令投影属性（full 4108 / lean 3163 字符）。
   // 0.5.4-P8 批次二（H2-⑤）：flow 段纯追加 where/aggregate 要点（full 4443 / lean 3376）。
   // 0.5.4 调整批次：flow 段再纯追加三条要点（≤3 裸命令 / 分支体 ≤500 / expect_sha ≥2KB）→ full 4632 / lean 3508。
-  assert.equal(composeProtocolText().length, 4632);
-  assert.equal(composeProtocolText({ level: 'lean' }).length, 3508);
-  assert.equal(composeProtocolText({ level: 'minimal' }).length, 1748);
+  // 0.6.2（第四轮）：回验纪律改为与默认 selfReadFeedback="full" 一致（旧文案谎称"自写文件
+  // 只回执"，真机模型照抄后凭记忆整文件重写）→ full 4655 / lean 3514。
+  // 0.6.2（第五轮）：finalSummary 改为正面说明（问答类/文件类）+ 去掉禁词列表 → full 4718 / lean 3577。
+  assert.equal(composeProtocolText().length, 4718);
+  assert.equal(composeProtocolText({ level: 'lean' }).length, 3577);
+  assert.equal(composeProtocolText({ level: 'minimal' }).length, 1765);
   assert.ok(!composeProtocolText().includes('PowerShell'), '协议不得硬编码 Windows/PowerShell 平台提示');
   assert.ok(!composeProtocolText({ level: 'lean' }).includes('PowerShell'), 'lean 档同样不得硬编码平台提示');
   // 关键语义锚点在三个档位里都必须存活
@@ -107,9 +110,9 @@ test('C9. asProtocolLevel：未知值归一 full（fail-open）；lean/minimal �
 
 test('C10. protocolPreview：逐段统计与来源如实标注（同文段标 full）', () => {
   const preview = protocolPreview({ level: 'minimal' });
-  assert.equal(preview.chars, 1748);
-  assert.equal(preview.fullChars, 4632);
-  assert.equal(preview.savedChars, 2884);
+  assert.equal(preview.chars, 1765);
+  assert.equal(preview.fullChars, 4718);
+  assert.equal(preview.savedChars, 2953);
   assert.equal(preview.sections.length, PROTOCOL_SECTION_IDS.length);
   const plan = preview.sections.find((s) => s.id === 'plan');
   assert.equal(plan!.source, 'full', 'minimal 的 plan 与 full 同文 → 如实标 full');
@@ -307,14 +310,14 @@ test('E1. parseSectionFlags：布尔/开关词解析 + 非法值具名报错', (
 test('E2. protocolCommand：stats 与 --json；--stats-only 不含组装全文', () => {
   const zh = protocolCommand(['--level', 'minimal', '--stats-only'], 'zh');
   assert.equal(zh.code, 0);
-  // 0.5.0：minimal 基座 1748（含 peek 段）+ call 段 535（含连接符）
-  assert.ok(zh.lines.some((l) => l.includes('合计 2283 字符')), 'minimal 基座 1748 + call 段 535（含连接符）');
-  // 0.6.0：contentIdentity 默认关，协议不再含 expect_sha 句——full 基准 5093，minimal 省 2810 / 55.2%。
-  assert.ok(zh.lines.some((l) => l.includes('省 2810 / 55.2%')), '对 full 缺省装配基准（5093，含 call 段）的节省实测');
+  // 0.5.0：minimal 基座 1765（含 peek 段）+ call 段 535（含连接符）
+  assert.ok(zh.lines.some((l) => l.includes('合计 2300 字符')), 'minimal 基座 1765 + call 段 535（含连接符）');
+  // 0.6.2（第五轮）：finalSummary 文案更新后 full 基准 5179，minimal 省 2879 / 55.6%。
+  assert.ok(zh.lines.some((l) => l.includes('省 2879 / 55.6%')), '对 full 缺省装配基准（5179，含 call 段）的节省实测');
   assert.ok(!zh.lines.some((l) => l.includes('—— 组装全文 ——')), 'stats-only 不出全文');
 
   const noPlan = protocolCommand(['--level', 'minimal', '--no-plan', '--stats-only'], 'zh');
-  assert.ok(noPlan.lines.some((l) => l.includes('合计 1998 字符')), '再联动 enablePlan=false（去 plan 段）实测');
+  assert.ok(noPlan.lines.some((l) => l.includes('合计 2015 字符')), '再联动 enablePlan=false（去 plan 段）实测');
 
   const json = protocolCommand(['--level', 'lean', '--stats-only', '--json'], 'zh');
   const payload = JSON.parse(json.lines[0]!) as { level: string; sections: unknown[]; totalChars: number; savedChars: number };
@@ -326,7 +329,7 @@ test('E2. protocolCommand：stats 与 --json；--stats-only 不含组装全文',
   // 0.5.4-P8 批次二（H2-⑨）：新增 notes 段（默认不进档位），13 → 14。
   assert.equal(payload.sections.length, 14);
   // 0.5.4-P8 批次二（H2-⑤）/ 0.5.4 调整批次：lean flow 段纯追加要点（3163 → 3376 → 3508）。
-  assert.equal(payload.totalChars, 3457 + 535, 'lean 基座（0.6.0 去 expect_sha 句后 3457）+ call 段（含连接符）');
+  assert.equal(payload.totalChars, 3526 + 535, 'lean 基座（0.6.2 第五轮 finalSummary 文案更新后 3526）+ call 段（含连接符）');
 });
 
 test('E3. protocolCommand：错误档位/错误段开关 → code=2', () => {

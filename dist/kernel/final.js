@@ -61,9 +61,12 @@ export function checkFinalSummary(summary                    )                  
       && /placeholder|todo|tbd|tba|占位|填写|答案|待补|待填|待定|待完善|\.{2,}|…|^\s*$/i.test(norm.slice(1, -1)))) {
     // 0.6.0 审查 P3：模型常写 summary="<在这里填写最终答案>"（尖括号占位）——整串尖括号
     // 包裹且内部不是已交付内容，按占位处理，不让占位 final 收敛回合。
+    // 0.6.2（第五轮）：detail 直接进 [tf-stream:error] 给模型看——**不回显**原 summary，
+    // 也不复述占位词表。真机里模型第一次写 "placeholder"，收到含"占位"的拒绝文案后
+    // 改成 "占位" 再发一次：拒绝文案本身成了这个词的最后一个上下文来源。
     return {
       kind: 'placeholder',
-      detail: `summary 是占位内容（${JSON.stringify(raw)}）：占位 final 不能作为交付答案，必须写出最终答案原文（数字/行内容/路径/结论）；任务没做完就不要输出 tf-final`,
+      detail: 'summary 没有包含最终答案：交付必须写出答案原文（数字/行内容/产物路径/结论）；任务没做完就不要输出 tf-final，继续执行剩余命令或取回必需结果',
     };
   }
   return null;

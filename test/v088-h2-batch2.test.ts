@@ -220,7 +220,7 @@ describe('H2-⑥(c) 压缩边界内容状态块 + H2-⑨ 笔记折叠', () => {
     say('<tf-final id="f9" summary="done"/>'),
   ];
   const COMPACT: Partial<StreamDriverConfig> = {
-    maxInputTokens: 7_200,
+    maxInputTokens: 8_000,
     // 0.5.4 调整批次：显式沿用旧水位（0.7/0.56）——本组断言的是压缩边界重放口径，不是默认区间。
     compaction: { highWater: 0.7, lowWater: 0.56 },
     compactAggressiveness: 'balanced',
@@ -340,7 +340,7 @@ describe('H2-⑧ clear_at_least 摊销', () => {
     say('<tf-final id="f9" summary="done"/>'),
   ];
   const COMPACT: Partial<StreamDriverConfig> = {
-    maxInputTokens: 7_200,
+    maxInputTokens: 7_500,
     // 0.5.4 调整批次：显式沿用旧水位（0.7/0.56）——本组断言的是压缩边界重放口径，不是默认区间。
     compaction: { highWater: 0.7, lowWater: 0.56 },
     compactAggressiveness: 'balanced',

@@ -23,8 +23,9 @@
 // （不因记账毁掉任务本身，但绝不无声）。
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { writeFileSync, existsSync, readdirSync, readFileSync, statSync, renameSync, mkdirSync, openSync, readSync, closeSync } from 'node:fs';
+import { writeFileSync, existsSync, readdirSync, readFileSync, statSync, renameSync, mkdirSync, openSync, readSync, closeSync, appendFileSync, rmSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, dirname } from 'node:path';
+import { tmpdir } from 'node:os';
 import { TfStreamParser, splitEditBody } from '../kernel/parser.ts';
 import type { TfCommand, ParserEvent } from '../kernel/parser.ts';
 import { ContextRenderer, assertRequestPrefix, PrefixBrokenError, renderHash, contextRebasedLine } from '../kernel/render.ts';
@@ -105,6 +106,11 @@ import {
   normalizeResultLifecycleOptions,
 } from '../kernel/result-lifecycle.ts';
 import type { ResultLifecycleOptions } from '../kernel/result-lifecycle.ts';
+// 0.6.2（第二轮归因）：结构化任务状态块 + 工具结果投影/自适应保留。
+import { renderTaskState } from '../kernel/task-state.ts';
+import type { TaskStateChange, TaskStateFailure, TaskStateFile } from '../kernel/task-state.ts';
+import { DEFAULT_RESULT_PROJECTION_POLICY, projectToolResult } from '../kernel/projection.ts';
+import type { ResultProjectionPolicy } from '../kernel/projection.ts';
 // 0.5.4-P8 批次二（H2-⑥）：内容寻址会话状态面——expect_sha / tf-verify / 压缩边界内容状态块。
 import {
   CONTENT_STATE_MAX_LINES,
@@ -356,21 +362,19 @@ export const DEFAULT_TOOL_MAPPING: ToolMapping = {
         // F1：只追加，不修改既有内容。
         // - anchor 属性给定时：映射宿主 edit，在唯一锚点字面量之后插入（锚点行末补一个换行；
         //   换行规则确定：new_string = anchor + '\n' + body）。
-        // - 无 anchor：EOF 追加映射宿主 apply_patch 的 `*** End of File` 锚（宿主原生支持，
-        //   不自建文件 IO）；正文逐行加 '+' 前缀成补丁。
+        // - 无 anchor / anchor="eof"：驱动程序内部用 fs.appendFileSync 追加（0.6.2 修复：
+        //   v0.6.1 映射宿主 apply_patch，但真实宿主不提供该工具，a1/a2 全部 unknown tool）。
+        //   返回 null 表示"由驱动器内部处理"（与 tf-peek/tf-final 同一约定）。
         const body = cmd.body ?? '';
         if (body === '') return null;
         const anchor = cmd.attrs['anchor'];
-        if (anchor !== undefined && anchor !== '') {
+        if (anchor !== undefined && anchor !== '' && !/^eof$/i.test(anchor)) {
           return {
             name: 'edit',
             arguments: { file_path: cmd.attrs['path'] ?? '', old_string: anchor, new_string: `${anchor}\n${body}` },
           };
         }
-        const lines = body.split('\n');
-        if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop(); // 末尾换行不产生空补丁行
-        const patch = ['*** Begin Patch', `*** Update File: ${cmd.attrs['path'] ?? ''}`, '*** End of File', ...lines.map((l) => `+${l}`), '*** End Patch'].join('\n');
-        return { name: 'apply_patch', arguments: { input: patch } };
+        return null;
       }
       case 'tf-grep': {
         // F2：搜索只回匹配行（宿主 grep 自带行号与按文件分组），不回全文；
@@ -388,11 +392,23 @@ export const DEFAULT_TOOL_MAPPING: ToolMapping = {
       case 'tf-bash':
         // shell 工具名由宿主平台决定（Windows = tool-pwsh，POSIX = tool-bash），取单一来源
         // HOST_SHELL_TOOL；两个工具的入参同形：command + description 双必填。
+        // 0.6.2：workdir/timeout/sandbox_permissions+justification 按属性透传（宿主不支持
+        // 该参数时由调用方按 surface 能力省略）。
         return {
           name: HOST_SHELL_TOOL,
           arguments: {
             command: cmd.attrs['cmd'] ?? '',
             description: `tf-bash: ${(cmd.attrs['cmd'] ?? '').slice(0, 80)}`,
+            ...(cmd.attrs['workdir'] === undefined ? {} : { workdir: cmd.attrs['workdir'] }),
+            ...(cmd.attrs['timeout'] !== undefined && /^\d+$/.test(cmd.attrs['timeout'])
+              ? { timeoutMs: Number(cmd.attrs['timeout']) }
+              : {}),
+            ...(cmd.attrs['sandbox_permissions'] === undefined
+              ? {}
+              : {
+                  sandbox_permissions: cmd.attrs['sandbox_permissions'],
+                  justification: cmd.attrs['justification'] ?? '用户显式要求放宽该命令的沙箱限制',
+                }),
           },
         };
       case 'tf-skill': {
@@ -709,10 +725,36 @@ export interface StreamDriverConfig {
   contextFold?: boolean;
   /** 0.6.0：流末验收闸（tf-final / accepts / premature-final / 收束 nudge；默认 true）。 */
   finalCheck?: boolean;
+  /** 0.6.2（第二轮归因）：结构化任务状态块（约束/待验收/文件版本/变更回执/失败证据）。
+   *  `auto`（默认）= `finalCheck: false` 时开启（评测臂）；true/false 显式覆盖。
+   *  开启后每个重入请求的易变尾携带 `[tf-stream:task-state]`，详细历史仍按句柄取回。 */
+  taskState?: 'auto' | boolean;
+  /** 0.6.2（第二轮归因）：工具结果确定性投影 + 自适应保留。
+   *  `auto`（默认）= `finalCheck: false` 时开启；false 关闭；true 开启；
+   *  对象形式逐项覆盖（thresholdChars / maxLines / expectedReuse / requestCostChars）。 */
+  resultProjection?: 'auto' | boolean | {
+    enabled?: boolean;
+    thresholdChars?: number;
+    maxLines?: number;
+    expectedReuse?: number;
+    requestCostChars?: number;
+  };
   /** 0.6.1（110 题归因 P0）：Windows 上 tf-bash 的宿主 shell 选择。
-   *  `auto`（默认）= 宿主工具面有 `bash` 就路由到 bash（Git Bash、POSIX 语法），
-   *  否则回退 `pwsh`；`bash`/`pwsh` 强制指定；自定义 `toolMapping` 时不改写。 */
-  shellTool?: 'auto' | 'bash' | 'pwsh';
+   *  0.6.2（ISSUE-1）：`auto`（默认）= 只有工具面里的 `bash` 定义**明确是 POSIX 实现**
+   *  时才路由到 bash（Git Bash 等），否则一律 `pwsh`（与宿主实际执行器一致——v0.6.1
+   *  探针证明名为 `bash` 的宿主工具仍由 pwsh 执行）；`bash`/`pwsh` 强制指定；自定义
+   *  `toolMapping` 时不改写。`finalCheck:false` 时方言事实写进稳定前缀，其余情况
+   *  由每回合首次方言错误触发的定向纠错兜底。 */
+  shellTool?: 'auto' | 'bash' | 'pwsh' | 'cmd';
+  /** 0.6.2：tf-bash 的沙箱逃生门。`off`（或环境变量 `DSH_SANDBOX=off`）= 在宿主支持
+   *  `sandbox_permissions` 时每次 tf-bash 都显式请求 `danger-full-access`（需用户批准）。
+   *  默认 `inherit`：先按宿主策略执行；沙箱 ACL/runner 失败时自动提权重试一次。
+   *  仅影响 tf-bash（tf-code 仍用自身的 sandbox/sandbox_permissions 属性）。 */
+  shellSandbox?: 'inherit' | 'off';
+  /** 0.6.2：任务首请求的工具/通道提示（文件原语、字符级续读、shell 方言、tf-code 可用性）。
+   *  默认 `auto` = `finalCheck:false` 时开启（评测臂；host 模式的紧预算压缩测试不注入）。
+   *  显式 true 可让 host 模式也注入。 */
+  toolsHint?: 'auto' | boolean;
   /** 0.6.1（110 题归因 P0）：流末只有成功写入、没有交付正文时的续跑回执。
    *  默认跟随 finalCheck：`finalCheck: false` 时启用（此时没有"缺 final"提示，写后
    *  直接收束会让"写了脚本却没运行"成为结构性失败）；显式 true/false 可覆盖。 */
@@ -894,8 +936,16 @@ export interface TurnEventWriter {
    *  tool-call 块，再让宿主工具管线落 tool/call。宿主的 v4 格式校验要求
    *  `assistant/message(content: tool-call) → tool/call → tool/result` 三段齐全；
    *  只有 tool/call 的日志在读取时抛 `tool/call <id> has no advertised tool lifecycle`
-   *  → 整个会话被判 corrupt → 桌面端"历史加载失败"。 */
-  advertiseToolCalls?(turn: number, step: number, calls: readonly ToolCallAdvertisement[]): void;
+   *  → 整个会话被判 corrupt → 桌面端"历史加载失败"。
+   *
+   *  0.6.2（第四轮）：广告消息同时承载**本工具调用之前**已流出的思考与正文（`extra`），
+   *  并返回落盘结算。驱动器据此把实时 attempt 以 committed 收束（而不是 abandoned 后
+   *  丢弃后续思考）——桌面端思考链按发生顺序完整可见。无会话/写入失败返回 undefined
+   *  （驱动器按 abandoned 收束）。 */
+  advertiseToolCalls?(turn: number, step: number, calls: readonly ToolCallAdvertisement[], extra?: {
+    reasoning?: string;
+    text?: string;
+  }): { eventType: 'assistant/message' | 'assistant/attempt'; seq?: number } | undefined;
   /** v0.3.0：广告已落、派发却没产出 tool/call + tool/result 时补一条闭合事件，
    *  否则 step/end 会留下未解调用（同样 corrupt）。未开始的调用写宿主唯一接受的
    *  TOOL_NOT_STARTED 修复形状；已开始但无结果的写普通错误结果。已有 result 不重复写。 */
@@ -1011,17 +1061,68 @@ export type BudgetLevel = 'normal' | 'high-only' | 'final-only';
  */
 const NON_RETRYABLE_STREAM_CODES: ReadonlySet<string> = new Set([
   'AUTH', 'MISSING_CREDENTIAL', 'NO_ADAPTER', 'INVALID_REQUEST', 'INVALID_PREPARED_CALL', 'NOT_FOUND', 'FORBIDDEN',
+  // 0.6.2：模型/供应商不支持请求里的能力（如未声明 reasoningEfforts 的模型收到
+  // reasoning_effort）——同一请求重试必然重演，不能进重入循环空转。
+  'UNSUPPORTED_REASONING_EFFORT',
 ]);
+
+/** 0.6.2：`UNSUPPORTED_*` / `*_UNSUPPORTED` 同属能力/配置不匹配（供应商会按具体
+ *  参数给出不同拼法，如 UNSUPPORTED_REASONING_EFFORT / reasoning_effort_unsupported）。 */
+function isNonRetryableStreamCode(code: string): boolean {
+  return NON_RETRYABLE_STREAM_CODES.has(code) || /(?:^|[_-])UNSUPPORTED(?:[_-]|$)/i.test(code);
+}
+
+/**
+ * 0.6.2：连续流错误上限。任何持续性 provider 错误（凭据/能力/网关）若每次都以
+ * `finish.kind==='error'` 返回，重入循环会零 token、零退避地空转（实测 60s 内 4,955 次）。
+ * 连续 3 次即终止回合并上报，不依赖用户是否配置了 maxReentries/maxSteps。
+ */
+const MAX_CONSECUTIVE_STREAM_ERRORS = 3;
+
+/** 0.6.2：驱动器内部操作的伪工具名（不广告、不派发；仅用于走同一条观测/记账路径）。 */
+const LOCAL_TOOL_NAME = '__stream_agent_local';
+
+/** 0.6.2：宿主常见文件 API 名 → 本插件原语（unknown-tool 时给可执行出路）。 */
+const TOOL_NAME_ALIASES: Readonly<Record<string, string>> = {
+  delete_file: 'tf-rm path="..."',
+  remove_file: 'tf-rm path="..."',
+  rename_file: 'tf-mv from="..." to="..."',
+  move_file: 'tf-mv from="..." to="..."',
+  create_directory: 'tf-mkdir path="..."',
+  make_dir: 'tf-mkdir path="..."',
+  mkdir: 'tf-mkdir path="..."',
+  stat_file: 'tf-stat path="..."',
+  file_stat: 'tf-stat path="..."',
+};
+
+/** 0.6.2：沙箱初始化（ACL/workspace grant）失败——命令根本没跑，不是命令本身的失败。 */
+const SANDBOX_BOOTSTRAP_FAILURE_RE = /sandbox runner itself failed|workspace grant failed|grantWrite|SetNamedSecurityInfoW|windows-acl/i;
+
+/** 0.6.2：错误详情上限（诊断信息不再截到 217 字符；仍给上下文一个硬顶）。 */
+const MAX_ERROR_DETAIL_CHARS = 4000;
 
 // ---------------------------------------------------------------------------
 // 默认协议文本（稳定前缀组成部分；逐字节确定性，禁止任何动态字段 —— O4）
 // ---------------------------------------------------------------------------
 
-export const DEFAULT_SYSTEM_PROMPT = '你是运行在 DeepSeek Harness 里的单流协议 agent。在一次回复流中完成任务：先简短思考，然后连续输出全部 tf-* 命令，最后输出 tf-final。';
+export const DEFAULT_SYSTEM_PROMPT = '你是运行在 DeepSeek Harness 里的单流协议 agent。在一次回复流中完成任务：先简短思考，然后连续输出全部 tf-* 命令，最后输出 tf-final（summary 写最终答案原文；答案还没拿到就先继续工作）。';
 
 /** 0.6.0（§0 A2）：`finalCheck=false` 的 system 变体——静态提示也不能再要求 tf-final，
  *  否则"开关关掉了"只是运行期不检查，模型侧仍被要求交一条它不该交的收尾。 */
 export const DEFAULT_SYSTEM_PROMPT_NO_FINAL = '你是运行在 DeepSeek Harness 里的单流协议 agent。在一次回复流中完成任务：先简短思考，然后连续输出全部 tf-* 命令；本轮已关闭流末验收，不需要 tf-final——工作完成后直接在流末尾写出最终答案正文。任务给出产物路径/格式时，必须先把文件写到要求路径，正文不能替代产物文件。';
+
+/**
+ * 0.6.2（110 题归因 P0，ISSUE-1）：宿主 shell 方言是**环境事实**，必须写进模型可见的稳定
+ * 前缀，否则模型按训练分布写 POSIX，在 Windows PowerShell 上 8.6% 的工具结果是解析错误。
+ * 只描述方言与等价写法，不鼓励改用原生工具；与协议语法不冲突（tf-bash 仍是唯一入口）。
+ */
+export const SHELL_DIALECT_PWSH_NOTE = '宿主 shell 是 PowerShell 5.1：命令用 `;` 分隔，Python 用 `python`；**不支持 `&&` 和 `&`**（ParserError）；管道传对象而非文本；复杂 Python 不要用 `python -c` 嵌套引号（先 tf-write 成 .py 再 `python xxx.py`）；需要 cmd 语法时用 `cmd /d /s /c "..."`。不要用 `python3`/`ls -la`/`dir /b`/`2>/dev/null`。';
+
+/** WSL/Git Bash 等真 POSIX 环境的提示（仅 Windows 上显式 `shellTool: bash` 时追加）。 */
+export const SHELL_DIALECT_POSIX_NOTE = '宿主 shell 事实（来自运行环境）：tf-bash 由 POSIX shell（bash）执行。可用 `&&` / `||` / `ls -la` / `python3`；Windows 路径请按 bash 规则引用（必要时用正斜杠或单引号）。';
+
+/** 0.6.2：显式 `shellTool: "cmd"` 的方言提示（Windows 原生 cmd.exe /c 包装）。 */
+export const SHELL_DIALECT_CMD_NOTE = '宿主 shell 事实：tf-bash 由 cmd.exe /c 执行。可用 `&` / `&&` / `|` / `>` 重定向 / `%VAR%`；不要用 PowerShell 的 `;` 连接命令或 `$env:NAME`，需要 PowerShell 时显式调用 `powershell -NoProfile -Command "..."`。';
 
 export const DEFAULT_PROTOCOL_TEXT = composeProtocolText();
 
@@ -1031,10 +1132,12 @@ export const DEFAULT_PROTOCOL_TEXT = composeProtocolText();
  * 段级拆分/档位/增删见 kernel/protocol.ts 头注；protocolText 显式替换仍压过本默认。
  */
 
-export const DEFAULT_INVARIANTS = '不变量：历史消息只增不改（任何"压缩/摘要历史"的请求都会被拒绝）；写文件成功不会有结果回灌（只记台账），失败一定会以 [tf-stream:error] 注入下一请求；tf-read 自己刚写过的文件只会得到回执（[tf-stream:receipt]，行数+指纹），不会回灌全文；不要用原生 tool_call 写文件。回合必须以 <tf-final .../> 收尾：所有命令输出完毕后立即输出 tf-final，不带 tf-final 的回合视为未完成——即使全部工作已做完。';
+export const DEFAULT_INVARIANTS = '不变量：历史消息只增不改（任何"压缩/摘要历史"的请求都会被拒绝）；写文件成功不会有结果回灌（只记台账），失败一定会以 [tf-stream:error] 注入下一请求；tf-read 自己刚写过的文件与其它文件一样回灌全文（仅装配 selfReadFeedback: \'receipt\' 时才只回执，原文可用 tf-peek 取回）；不要用原生 tool_call 写文件。任务给出产物路径/格式时，必须先把文件写到要求路径——正文不能替代产物文件。回合必须以 <tf-final .../> 收尾：所有命令输出完毕后，拿到最终答案就立即输出 tf-final（summary 写答案本身，不是完成状态），不带 tf-final 的回合视为未完成——即使全部工作已做完；答案还没拿到就先继续工作。';
 
-/** 0.6.0（§0 A2）：`finalCheck=false` 的不变量变体（去掉"必须 tf-final"的要求）。 */
-export const DEFAULT_INVARIANTS_NO_FINAL = '不变量：历史消息只增不改（任何"压缩/摘要历史"的请求都会被拒绝）；写文件成功不会有结果回灌（只记台账），失败一定会以 [tf-stream:error] 注入下一请求；tf-read 自己刚写过的文件只会得到回执（[tf-stream:receipt]，行数+指纹），不会回灌全文；不要用原生 tool_call 写文件。本轮已关闭流末验收：不要求 tf-final，直接把最终答案与未完成项写在流末尾即可。';
+/** 0.6.0（§0 A2）：`finalCheck=false` 的不变量变体（去掉"必须 tf-final"的要求）。
+ *  0.6.2（ISSUE-3）：「产物文件优先」保留——`finalCheck:false` 关掉的是流末验收，不是
+ *  交付纪律；16 道交付缺失题正是把答案写进正文、从未落盘产物文件。 */
+export const DEFAULT_INVARIANTS_NO_FINAL = '不变量：历史消息只增不改（任何"压缩/摘要历史"的请求都会被拒绝）；写文件成功不会有结果回灌（只记台账），失败一定会以 [tf-stream:error] 注入下一请求；tf-read 自己刚写过的文件与其它文件一样回灌全文（仅装配 selfReadFeedback: \'receipt\' 时才只回执，原文可用 tf-peek 取回）；不要用原生 tool_call 写文件。任务给出产物路径/格式时，必须先把文件写到要求路径——正文不能替代产物文件。本轮已关闭流末验收：不要求 tf-final，直接把最终答案与未完成项写在流末尾即可。';
 
 /**
  * tf-code 通道的协议段（PTC 桥接）：仅在 executeCode 端口在位时追加到协议文本之后
@@ -1307,6 +1410,21 @@ const REASONING_CHANNEL_NUDGE = [
 function capText(text: string, limit: number): string {  return text.length <= limit ? text : `${text.slice(0, limit)}…（截断 ${text.length - limit} 字符）`;
 }
 
+/** 0.6.2：select_key 的点路径投影（a.b.0.c）；未命中返回 undefined（不抛错）。 */
+function selectJsonPath(root: unknown, path: string): unknown {
+  let cur: unknown = root;
+  for (const seg of path.split('.')) {
+    if (cur === null || typeof cur !== 'object') return undefined;
+    if (Array.isArray(cur) && /^\d+$/.test(seg)) {
+      cur = cur[Number(seg)];
+      continue;
+    }
+    if (!(seg in (cur as Record<string, unknown>))) return undefined;
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  return cur;
+}
+
 /**
  * 尾部保留截断（0.5.3）：构建/测试日志的**失败断言在末尾**，头截断只会把前言灌给模型，
  * 于是模型反复重跑同一条命令。limit <= 0 = 不截断。
@@ -1432,8 +1550,27 @@ function composeChannelTexts(
     + (cfg.codeEnabled && config.codeLoop?.enabled === true ? `\n\n${DEFAULT_CODE_LOOP_PROTOCOL_SECTION}` : '')
     + (cfg.callCommand ? `\n\n${config.callProtocolText ?? DEFAULT_CALL_PROTOCOL_SECTION}` : '')
     + (config.protocolAppend ? `\n\n${config.protocolAppend}` : '');
+  // 0.6.2（ISSUE-1）：shell 方言提示只进 **no-final 模式的稳定前缀**。理由：
+  //   · 110 题归因的失败样本全部是 `finalCheck:false`（没有 tf-final 收束、写完就停）；
+  //   · finalCheck=true 时模型有收束纪律，方言错误由 per-turn 纠错兜底（#noteShellDialectError），
+  //     不必让所有请求固定多付这段 token（还会抬高紧预算任务的压缩/下限基线）。
+  const shellHintOn = cfg.finalCheck === false && process.platform === 'win32' && config.shellTool !== 'custom';
+  const shellDialect = config.shellTool === 'bash'
+    ? 'posix'
+    : config.shellTool === 'pwsh'
+      ? 'pwsh'
+      : config.shellTool === 'cmd'
+        ? 'cmd'
+        : (process.platform === 'win32' ? 'pwsh' : 'posix');
+  const dialectNote = shellHintOn
+    ? (shellDialect === 'posix'
+        ? `\n\n${SHELL_DIALECT_POSIX_NOTE}`
+        : shellDialect === 'cmd'
+          ? `\n\n${SHELL_DIALECT_CMD_NOTE}`
+          : `\n\n${SHELL_DIALECT_PWSH_NOTE}`)
+    : '';
   return {
-    system: systemStandard ?? DEFAULT_SYSTEM_PROMPT,
+    system: (systemStandard ?? DEFAULT_SYSTEM_PROMPT) + dialectNote,
     protocol: protocolText,
     toolSchemas: toolSchemas ?? '（本回合未启用原生工具；一切文件与命令操作走 tf-* 协议）',
     invariants,
@@ -1745,7 +1882,15 @@ export class SingleStreamDriver {
   /** 0.6.1（110 题归因 P0）：write-only 流末的续跑回执（默认 = !finalCheck）。 */
   writeReceiptReentry: boolean;
   /** 0.6.1（110 题归因 P0）：Windows 上 tf-bash 的宿主 shell 选择（custom = 不改写）。 */
-  shellTool: 'auto' | 'bash' | 'pwsh' | 'custom';
+  shellTool: 'auto' | 'bash' | 'pwsh' | 'cmd' | 'custom';
+  /** 0.6.2：tf-bash 沙箱策略（inherit = 跟随宿主；off = 预请求 danger-full-access）。 */
+  shellSandbox: 'inherit' | 'off';
+  /** 0.6.2：任务首请求的工具/通道提示（默认跟随 no-final 臂）。 */
+  toolsHint: boolean;
+  /** 0.6.2（第二轮归因）：结构化任务状态块（每请求携带必须保留的事实）。 */
+  taskState: boolean;
+  /** 0.6.2（第二轮归因）：工具结果投影 + 自适应保留策略。 */
+  resultProjection: ResultProjectionPolicy;
   /** 0.5.1（1.1）：true = 0.4.x 旧收束（流末无 tf-final 必 nudge）；false = 流末正文即交付。 */
   requireFinal: boolean;
   /** v0.5.1：true = 交付门槛要求本回合至少成功改一次文件（见 #mutationOkCount）。 */
@@ -1800,6 +1945,9 @@ export class SingleStreamDriver {
   #rebasesTurn = 0;
   /** 本回合取回字符累计（peekBudgetChars 预算；回合开始清零）。 */
   #peekBudgetUsed = 0;
+  /** 0.6.2：同区间重复 peek 的内容指纹（handle|窗口 → hash + 首次请求）。
+   *  不依赖 spanLedger 配置：同一任务内同一窗口内容未变时直接回 [unchanged] 一行。 */
+  #peekWindowSeen = new Map<string, { hash: string; request: number }>();
   /** 本任务请求数（控制栏"本任务 N"；pushUserTask 清零）。 */
   #taskRequestCount = 0;
   /** 本任务换基次数（控制栏"换基"；pushUserTask 清零）。 */
@@ -1875,6 +2023,10 @@ export class SingleStreamDriver {
   #receiptSeq = 0;
   /** 本任务内 tf-write 已成功写过的路径（规范化分隔符；修复限制 1 的自写回验判定） */
   readonly #writtenPaths = new Set<string>();
+  /** 0.6.2（第四轮）：本任务写过的路径 → 写命令的观测句柄。
+   *  写类成功时观测正文登记为**落盘后的文件内容**（而不是宿主回包 "Wrote N bytes"），
+   *  因此该句柄可被 tf-peek 取回原文；task-state 也用它给模型一个压缩后的恢复入口。 */
+  readonly #writeHandleByPath = new Map<string, string>();
   /** F5 计划与验收：计划状态放驱动器（宿主侧）；请求只注差分。
    *  items 为当前 revision 的验收项全集；announced 保存上次注入时各验收项的状态，
    *  差分 = 两次状态之差（新增 / 变已验证 / 移除）。 */
@@ -1889,9 +2041,35 @@ export class SingleStreamDriver {
   #turnController: AbortController | null = null;
   #requestCount = 0;
   #reentryCount = 0;
+  /** 0.6.2：连续流错误计数（回合级；成功流清零）。连续 3 次终止回合并上报。 */
+  #streamErrorStreak = 0;
   #finalNudges = 0;
   /** 0.6.1：write-only 流末的续跑回执次数（每回合上限 1；false 配置时恒 0）。 */
   #writeReceiptNudges = 0;
+  /** 0.6.2：模型显式让出回合（tf-yield / tf-final status="partial"）——回合结束但任务未完成，
+   *  不得记 completed。每任务重置。 */
+  #yieldSeen = false;
+  #yieldSummary = '';
+  /** 0.6.2（ISSUE-3）：最近一次用户任务原文（只用于「任务是否点名产物文件」的通用判定）。 */
+  #taskText = '';
+  /** 0.6.2（第二轮 R2-6）：交付文件提醒已注入次数（每任务最多 2 次）。 */
+  #deliveryFileNudges = 0;
+  /** 0.6.2：文件原语/执行通道提示只在每个任务的首请求注入一次。 */
+  #toolsHintTask = -1;
+  /** 0.6.2（第二轮 R2-1）：任务点名的产物路径（含输出意图的文件名 token，任务级）。 */
+  #taskOutputPaths: string[] = [];
+  /** 0.6.2（第二轮 R2-1）：任务起点时刻（产物存在性按 mtime 判「本任务写的」）。 */
+  #taskStartMs = 0;
+  /** 0.6.2（第二轮 R2-3）：reasoning-only 收束守卫（每回合一次）。 */
+  #reasoningOnlyNudges = 0;
+  /** 0.6.2（第二轮 R2-5）：同一回合内 stray-close-tag 的计数（超过阈值后停止记 fault）。 */
+  #strayCloseCounts = new Map<string, number>();
+  /** 0.6.2（第二轮，Change 1）：任务级约束原文（任务起点抽取）。 */
+  #taskConstraints: string[] = [];
+  /** 0.6.2（第二轮，Change 1）：任务级变更回执（写/编辑/追加/回滚成功时登记）。 */
+  #taskChanges: TaskStateChange[] = [];
+  /** 0.6.2（第二轮，Change 1）：任务级命令 id（失败证据与文件版本的事实来源）。 */
+  readonly #taskCommandIds = new Set<string>();
   /** v0.4.2：上次 nudge 时的 ok 命令数（进度感知护栏的基准点；null = 本回合尚未 nudge）。 */
   #nudgeMark: number | null = null;
   // ---- v0.4.0（自 0.3.3 回流的收束改造）：停滞预算 / 请求硬上限 / 收束期 ----
@@ -2107,7 +2285,7 @@ export class SingleStreamDriver {
     step: number;
     prose: string;
     cmdIds: readonly string[];
-    natives: ReadonlyArray<{ id: string; name: string }>;
+    natives: ReadonlyArray<{ id: string; name: string; arguments?: string }>;
   } | null = null;
   /** 已随请求发出、尚未转正进追加区的易变尾（含 step 归属，跨回合不转正）。 */
   #deliveredTail: { turn: number; step: number; blocks: RenderMessage[] } | null = null;
@@ -2148,9 +2326,15 @@ export class SingleStreamDriver {
   #strayCloseNudge: string | null = null;
   #strayCloseGuided = false;
   /** 0.6.1（110 题归因 P0 回退面）：PowerShell 方言解析错误的一次性纠正注入。
-   *  只有实际踩到方言错误才注入（不占稳定前缀），每个会话一次。 */
+   *  只有实际踩到方言错误才注入（不占稳定前缀）。0.6.2（ISSUE-1）：每**回合**一次——
+   *  长任务里模型会反复退回 POSIX，只在会话首错纠正等于后半程放任。 */
   #shellDialectNudge: string | null = null;
   #shellDialectGuided = false;
+  /** 0.6.2：tf-bash 沙箱 ACL/runner 失败后已尝试过一次提权（每任务一次，避免反复弹批准）。 */
+  #shellSandboxEscalated = false;
+  /** 0.6.2（ISSUE-1）：实际观测到的执行器方言（来自工具输出特征；null = 未观测）。
+   *  路由名不可信（宿主可能把 `bash` 工具实现成 PowerShell），以输出为准。 */
+  #shellDialectActual: 'pwsh' | 'cmd' | 'posix' | null = null;
   /** 0.5.1（2.1）：思考通道（reasoning-delta）命中 `<tf-` 的一次性纠正注入。
    *  思考通道不进协议解析（0 执行），但也不能静默丢弃——记
    *  `protocol-error:reasoning-channel` 并注入一次纠正（每回合最多一次）。 */
@@ -2161,7 +2345,7 @@ export class SingleStreamDriver {
   #truncationRetries = 0;
   /** 本步命令 id 与原生调用（摘要用；流开始时重置） */
   #stepCommandIds: string[] = [];
-  #stepNatives: Array<{ id: string; name: string }> = [];
+  #stepNatives: Array<{ id: string; name: string; arguments?: string }> = [];
   /** v0.3.1：当前流内的 prose 累积（parser 的 text 事件拼接；落盘 assistant/message 的正文）。
    *  0.3.0 落盘的是整段原文（含 tf-* 标记与 DSML 噪声）——桌面端过程区把协议标记渲染成乱码，
   *  本版起落盘纯 prose：命令事实在台账（plugin:tf-agent/*），会话日志只留用户可读内容。 */
@@ -2177,6 +2361,28 @@ export class SingleStreamDriver {
   #frameAttemptId: string | undefined = undefined;
   /** 实时帧熔断：发射抛错（无监听器异常/宿主总线异常）后本会话不再发（fail-open）。 */
   #frameBroken = false;
+  /**
+   * 0.6.2（第四轮）：流内实时帧的分段游标。
+   *
+   * 旧行为：工具在流中派发前把 attempt 以 abandoned 收束，之后**不再开新 attempt**——
+   * 流中工具调用之后的思考 delta 全部被丢弃（`#frameReasoningDelta` 见不到 attemptId
+   * 直接 return），而流末落盘的 assistant/message 又带着**整段**思考再出现一次。桌面端
+   * 于是看到"思考链截断/重复/前后错序"。
+   *
+   * 新行为：派发前把"本段已流出的思考 + 正文"随工具广告一起落成一条 assistant/message
+   * （committed 结算），并把游标推进；后续思考在下一个 delta 到来时惰性开新 attempt。
+   * 流末消息只带**未落盘**的尾部，思考链按发生顺序完整且不重复。
+   */
+  #liveReasoningParts: string[] = [];
+  /** 已随 assistant/message 落盘的思考字符数（对 `parts.join('
+')` 的偏移）。
+   *  用字符偏移而不是段下标：同一 reasoning index 的后续 delta 会**续写最后一段**，
+   *  段下标不变但内容已增长——用下标会把这部分新思考误判为"已落盘"而丢掉。 */
+  #liveReasoningCommittedChars = 0;
+  #liveProseCommitted = 0;
+  #liveStreamOpen = false;
+  #liveTurn = 0;
+  #liveStep = 0;
 
   // ---------------------------------------------------------- v0.3.1 实时帧（agent/assistant-stream）
 
@@ -2204,9 +2410,15 @@ export class SingleStreamDriver {
     this.#frameEmit({ type: 'start', attemptId: this.#frameAttemptId, revision: ++this.#frameRevision, turn, step });
   }
 
-  /** 思考 delta 帧（正文不逐帧透传：流文本是协议标记，实时显示会闪现乱码）。 */
+  /** 思考 delta 帧（正文不逐帧透传：流文本是协议标记，实时显示会闪现乱码）。
+   *  0.6.2（第四轮）：流中工具派发会先收束当前 attempt；后续思考 delta 到达时**惰性
+   *  开新 attempt**（`start` 只在无活跃 attempt 时被客户端接受），思考链不再被截断。 */
   #frameReasoningDelta(index: number, text: string): void {
-    if (this.#frameAttemptId === undefined) return;
+    if (this.#frameAttemptId === undefined) {
+      if (!this.#liveStreamOpen || this.#frameBroken) return;
+      this.#frameStartAttempt(this.#liveTurn, this.#liveStep);
+      if (this.#frameAttemptId === undefined) return;
+    }
     this.#frameEmit({
       type: 'chunk',
       attemptId: this.#frameAttemptId,
@@ -2237,9 +2449,63 @@ export class SingleStreamDriver {
    * assistant/message（广告消息）暂存进 pending，而 end 帧只消费一条结算——不先收束，
    * 广告条目会永久滞留 pending，下一步的 start 帧触发 events.restart()（整窗重建）。
    * 先收束：广告与后续 tool/call、落盘消息全部直接 publish，零 restart。
+   *
+   * 0.6.2（第四轮）：带内容的分支改走 `#liveSegment` + committed 收束（见下）；本方法
+   * 只保留"确实没有可提交内容"的回退语义。
    */
   #frameEndAbandonedIfOpen(): void {
     this.#frameEndAttempt(undefined);
+  }
+
+  /** 0.6.2（第四轮）：思考通道全文（按块 index 分段、跨段以换行拼接）。
+   *  分段只是显示/落盘形态；游标用字符偏移（见 #liveReasoningCommittedChars）。 */
+  #liveReasoningText(): string {
+    return this.#liveReasoningParts.join('\n');
+  }
+
+  /** 0.6.2（第四轮）：当前实时 attempt 自上次落盘以来的思考/正文（不推进游标）。 */
+  #liveSegment(): { reasoning?: string; text?: string } {
+    if (this.#frameAttemptId === undefined) return {};
+    const reasoning = this.#liveReasoningText().slice(this.#liveReasoningCommittedChars).trim();
+    const text = normalizeProse(this.#streamProse.slice(this.#liveProseCommitted));
+    return {
+      ...(reasoning === '' ? {} : { reasoning }),
+      ...(text === '' ? {} : { text }),
+    };
+  }
+
+  /** 0.6.2（第四轮）：确认本段已随 assistant/message 落盘——游标推进，流末消息不再重复。
+   *  只在本段**确有内容**时推进：无 emitHostEvent 的离线/headless 路径没有实时 attempt，
+   *  `#liveSegment()` 返回空对象；此时推进游标会把整段思考从流末消息里抹掉（C1b 回归）。 */
+  #commitLiveSegment(live: { reasoning?: string; text?: string }): void {
+    if (live.reasoning === undefined && live.text === undefined) return;
+    this.#liveReasoningCommittedChars = this.#liveReasoningText().length;
+    this.#liveProseCommitted = this.#streamProse.length;
+  }
+
+  /**
+   * 0.6.2（第四轮）：流中内部操作（无宿主工具调用）前的 attempt 收束。
+   * 有已流出内容 → 落一条 reasoning/text 的 assistant/message 并 committed 收束；
+   * 否则 abandoned（不产生空消息）。写入失败时游标不推进——内容仍由流末消息承载，不丢。
+   */
+  #settleLiveWithoutTool(turn: number, step: number): void {
+    if (this.#frameAttemptId === undefined) return;
+    const live = this.#liveSegment();
+    if (live.reasoning === undefined && live.text === undefined) {
+      this.#frameEndAttempt(undefined);
+      return;
+    }
+    let settlement: { eventType: 'assistant/message' | 'assistant/attempt'; seq?: number } | undefined;
+    try {
+      settlement = this.#ports.events?.assistantMessage(turn, step, live.text ?? '', {
+        finish: { kind: 'stop' },
+        ...(live.reasoning === undefined ? {} : { reasoning: live.reasoning }),
+      });
+    } catch (error) {
+      this.#warn('流中内部操作前的 assistant 消息写入失败（fail-open，内容留给流末消息）', error);
+    }
+    if (settlement !== undefined && settlement.seq !== undefined) this.#commitLiveSegment(live);
+    this.#frameEndAttempt(settlement);
   }
 
   constructor(ports: DriverPorts, config: StreamDriverConfig, renderer?: ContextRenderer, obs?: ObservationLedger) {
@@ -2559,6 +2825,12 @@ export class SingleStreamDriver {
       shellTool: config.toolMapping !== undefined
         ? 'custom'
         : (config.shellTool ?? 'auto'),
+      shellSandbox: process.env.DSH_SANDBOX === 'off' || config.shellSandbox === 'off' ? 'off' : 'inherit',
+      toolsHint: config.toolsHint === true || (config.toolsHint !== false && config.finalCheck === false),
+      // 0.6.2（第二轮归因）：两项结构面默认跟随 no-final 臂（评测配置）；
+      // 显式 true/false 可覆盖（host 模式的既有逐字节测试不受影响）。
+      taskState: config.taskState === true || (config.taskState !== false && config.finalCheck === false),
+      resultProjection: normalizeResultProjection(config.resultProjection, config.finalCheck === false),
       requireFinal: config.requireFinal ?? false,
       requireDeliveryFileMutation: config.requireDeliveryFileMutation === true,
       // 0.5.2：段边界阈值不预设（0 = 不限制）；参考 160000（旧默认）。
@@ -4032,6 +4304,7 @@ export class SingleStreamDriver {
     // 0.5.3r3：自写路径是**任务级**事实（回执文案明写"你本任务的 tf-write"）。
     // 不清会让下一个任务读上文产物时只拿回执、没有正文，且被误判为"无产出"。
     this.#writtenPaths.clear();
+    this.#writeHandleByPath.clear();
     // S2-2：写记录面随任务边界清空（口径与 #writtenPaths 一致：任务级）。
     this.#prefetchWritten.clear();
     // S3-2（R2）：预取/批次状态同样是**任务级**面——跨任务不清会让 #batchFingerprints /
@@ -4144,6 +4417,21 @@ export class SingleStreamDriver {
     this.#effects.length = 0;
     this.#effectCounter = 0;
     this.#peekBudgetUsed = 0;
+    // 0.6.2（ISSUE-3 / 第二轮）：记录任务原文、点名产物路径与硬约束。
+    // 任务文本只用于通用启发式（是否点名产物文件、约束抽取），不参与答案判定，也不进稳定前缀。
+    this.#taskText = parsed.text;
+    this.#deliveryFileNudges = 0;
+    this.#yieldSeen = false;
+    this.#yieldSummary = '';
+    this.#taskOutputPaths = extractOutputPaths(parsed.text);
+    this.#taskStartMs = Date.now();
+    this.#taskConstraints = extractTaskConstraints(parsed.text);
+    this.#taskChanges = [];
+    this.#taskCommandIds.clear();
+    this.#peekWindowSeen.clear();
+    // 0.6.2（第二轮）：stray-close 洪水计数是任务级（同一任务反复闭合只记前 8 条；
+    // 新任务重新计，避免旧任务的循环把新任务的真实故障也压掉）。
+    this.#strayCloseCounts.clear();
     const peekMetricsBase = this.#obs.peekMetrics();
     this.#peekMetricsBase = { hits: peekMetricsBase.redundantHits, total: peekMetricsBase.peekRequests };
     this.#segmentKeepFrom = this.#renderer.appendBlockCount;
@@ -4266,6 +4554,13 @@ export class SingleStreamDriver {
     this.#settleDeferredPeeks('deferred-peek-dropped: 上一回合未取回，本回合重新发起');
     this.#rebasesTurn = 0;
     this.#peekBudgetUsed = 0;
+    // 0.6.2（ISSUE-1）：方言纠错按**回合**重置——长任务里模型会反复退回 POSIX，
+    // 每回合首次方言错误都值得纠正一次（每回合至多一次，不会无限注入）。
+    this.#shellDialectGuided = false;
+    this.#shellSandboxEscalated = false;
+    // 0.6.2（第二轮）：reasoning-only 守卫按回合重置；stray-close 计数是**任务级**
+    //（同一任务反复闭合只记前 8 条，跨回合不重新放洪水）。
+    this.#reasoningOnlyNudges = 0;
     // ---- 0.5.0（§4.5.3 / R11）：任务预算下限保护——低于 3×前缀估算时拒绝启动，
     // 返回"至少需要 N"的明确提示，避免必然失败的任务烧掉整个前缀（零请求）。----
     // 0.6.1 审计 P2：本回合若马上要执行段边界丢块，当前估算包含即将被丢掉的历史——
@@ -4468,6 +4763,7 @@ export class SingleStreamDriver {
     // 防震荡护栏按回合重置（maxReentries / final nudge / final-only 档都是回合级护栏）——
     // 不重置的话，多任务长会话会在第 N 个回合被历史累计计数误杀（F7 长会话测试实抓）。
     this.#reentryCount = 0;
+    this.#streamErrorStreak = 0;
     this.#finalNudges = 0;
     this.#writeReceiptNudges = 0;
     this.#nudgeMark = null;
@@ -4557,6 +4853,12 @@ export class SingleStreamDriver {
       this.#lastSurfaceDegraded = degradedLevel;
 
       // ---- REQUEST：装配 + O6 preflight（render() 内置断言，违反即抛 → fail-closed）----
+      // 0.6.2：任务首请求注入工具/通道提示——进**追加区历史**（不是易变尾），
+      // 这样下一请求的稳定前缀逐字节包含它（fix-limits S1 的单调断言）。
+      if (step === 1) {
+        const firstHint = this.#toolsHint();
+        if (firstHint !== null) this.#renderer.appendHistory({ role: 'user', content: firstHint });
+      }
       let messages: RenderMessage[];
       try {
         messages = this.#renderer.render();
@@ -4703,6 +5005,8 @@ export class SingleStreamDriver {
       // ---- STREAMING：逐 delta 消费；命令闭合即派发，不结束流 ----
       // 0.6.1（110 题归因 P0）：记录本步开始前的写计数，流末据此判断"本步只有写入"。
       const mutationsBeforeStep = this.#mutationOkCount();
+      // 0.6.2（第二轮 R2-3）：本步命令数（reasoning-only 收束守卫的判据）。
+      const commandsBeforeStep = this.#turnCommandIds.size;
       const streamOutcome = await this.#consumeStream(turn, step, messages, level);
       // v0.4.3（P0-7①）：本请求的实际计量回填（usage chunk 在流末才到；同一对象引用，外部
       // 复算口径 = Σ request 记录的 providerInputTokens，权威值非估算——E9）。
@@ -4720,11 +5024,24 @@ export class SingleStreamDriver {
       // 0.5.0（D7）：观测预算——只告警不改行为（严格口径，cacheRead 不按 1:1 计入）。
       this.#observeBudgetOnce(turn);
 
+      // 0.6.2：连续流错误计数——成功流立刻清零。持续性 provider 错误（模型不支持
+      // reasoning_effort、网关 5xx、凭据失效等）若每次都回 error finish，下面按连续
+      // 3 次终止回合；不依赖用户配置的 maxReentries/maxSteps（旧实现在两者都未设时
+      // 会零 token、零退避地空转，实测 60s 内 4,955 次）。
+      if (streamOutcome.finish.kind === 'error') this.#streamErrorStreak += 1;
+      else this.#streamErrorStreak = 0;
+      const streamErrorCode = finishCode(streamOutcome.finish);
+      const streamErrorPersistent = streamOutcome.finish.kind === 'error'
+        && this.#streamErrorStreak >= MAX_CONSECUTIVE_STREAM_ERRORS;
+
       // 不可重试的流错误（凭据/配置层）：fail-fast 终止回合，不进重入循环。
       // 0.6.0 例外：供应商把"上下文溢出"放在 INVALID_REQUEST 等不可重试码里时，
       // 必须先走反馈压缩（下轮装配），不能在压缩前终止回合（否则硬信号被丢弃）。
+      // 0.6.2：`UNSUPPORTED_*`（如 UNSUPPORTED_REASONING_EFFORT）同属同一请求重试必然
+      // 重演的配置错误。连续 3 次任意流错误的终止放在收束判定之后——已有结构护栏
+      //（stall/maxSteps/final-only）优先给出它们自己的 blocked 结论。
       if (streamOutcome.finish.kind === 'error'
-        && NON_RETRYABLE_STREAM_CODES.has(finishCode(streamOutcome.finish))
+        && isNonRetryableStreamCode(streamErrorCode)
         && !isContextOverflowFinish(streamOutcome.finish)) {
         // v0.3.0：step/end 之前必须等在途工具落定——流中途已派发的 tool/call 若在
         // step/end 之后才写 tool/result，v4 校验会判"tool/call 不在打开的 step 内"→ corrupt。
@@ -4734,9 +5051,16 @@ export class SingleStreamDriver {
         } catch (error) {
           this.#warn('step/end 事件写入失败', error);
         }
-        reason = { kind: 'error', error: { message: finishMessage(streamOutcome.finish), code: finishCode(streamOutcome.finish) } };
-        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'stream-fatal', detail: finishDetail(streamOutcome.finish) });
-        this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'stream-fatal', code: finishCode(streamOutcome.finish), detail: finishDetail(streamOutcome.finish), turn });
+        const fault = streamErrorPersistent ? 'stream-error-exhausted' : 'stream-fatal';
+        const message = streamErrorPersistent
+          ? `连续 ${this.#streamErrorStreak} 次流错误（最后一次 ${streamErrorCode}: ${finishMessage(streamOutcome.finish)}）；已终止回合并上报`
+          : finishMessage(streamOutcome.finish);
+        reason = { kind: 'error', error: { message, code: streamErrorCode } };
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault, detail: finishDetail(streamOutcome.finish) });
+        this.#ledgerWrite('plugin:tf-agent/fault', {
+          fault, code: streamErrorCode, detail: finishDetail(streamOutcome.finish),
+          streak: this.#streamErrorStreak, turn,
+        });
         break;
       }
 
@@ -5068,6 +5392,8 @@ export class SingleStreamDriver {
       }
 
       const finalSeen = lastFinal !== undefined && prematureFinal === undefined && rejectedFinal === undefined;
+      // 0.6.2：tf-yield / tf-final status="partial" = 回合让出，不是任务收敛。
+      const yielded = this.#yieldSeen;
       // 0.5.0：标准通道才有 tf-final 收束概念；代码通道（§3.2：验收闸 否）流正常终止
       // 且无重入事由即收束，交付物 = 最后一条 assistant 消息。
       const expectsFinal = this.#cfg.channel === 'standard' && this.#cfg.finalCheck;
@@ -5077,16 +5403,21 @@ export class SingleStreamDriver {
       // 旧实现没有任何重入事由 → 回合在"写完"处结束，模型永远没机会运行辅助脚本
       //（23/110 题即此形态）。注入一条极短回执并续跑一次；每回合上限 1 次，
       // 模型若仍只写不交，下一流末按原逻辑收束（不无限烧请求）。
+      // 0.6.2（ISSUE-2）：「写后未交付」是**独立**重入事由——不再要求本步没有其它纠错块。
+      // v0.6.1 探针里写 run_steps.ps1 的同一步带了 stray-close-tag 纠错块，旧条件
+      // `injections.blocks.length === 0` 让回执整条失效，回合照旧在写完处结束。
+      // 纠错块与回执可以并存（回执只多一条），互不替代。
+      // 0.6.2（第二轮 R2-2）：「写后未交付」不再以「流末正文为空」为前提。模型写完文件
+      // 顺口说一句「我改用脚本文件处理」是最自然的形态（41-47），旧条件让回执失效。
+      // 正文是不是最终答案由交付判定负责；这里只判「本回合还没有交付」+「本步有写入」。
       const writeOnlyThisStep = this.#cfg.writeReceiptReentry
         && !finalSeen
         && this.#writeReceiptNudges < 1
         && level !== 'final-only'
-        && issues.length === 0
-        && injections.blocks.length === 0
+        && this.#askPending === null
         && prematureFinal === undefined
         && pendingSteerCount === 0
-        && promotedBlock === null
-        && normalizeProse(this.#streamProse) === ''
+        && !this.#deliverableSatisfied()
         && streamOutcome.finish.kind !== 'error'
         && streamOutcome.finish.kind !== 'aborted'
         && this.#mutationOkCount() > mutationsBeforeStep;
@@ -5096,13 +5427,66 @@ export class SingleStreamDriver {
         injections.blocks.push({
           role: 'user' as const,
           content: `[tf-stream:receipt] 本步写入已落盘${files > 0 ? `（本任务已写 ${files} 个文件）` : ''}，但回合尚未交付。`
-            + '若任务要求脚本/构建/自测，请现在执行并根据结果修正；确认完成后再在流末给出最终答案。',
+            + '你刚写的文件尚未被执行/验证。若任务要求运行、构建或自测（尤其是你刚写的辅助脚本），'
+            + '请现在执行并根据结果修正；确认完成后再在流末给出最终答案。',
         });
         this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'write-receipt-reentry', detail: `files=${files}` });
         this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'write-receipt-reentry', files, turn });
       }
-      const needsReentry = issues.length > 0 || injections.blocks.length > 0 || prematureFinal !== undefined
+      // 0.6.2（第二轮 R2-1）：提醒的判据从「本回合是否写过任何文件」改成
+      // 「任务点名的产物路径是否落地」——写了 helper 但没写 output.xlsx 才是真实失败形态。
+      // 0.6.2（第二轮 R2-6）：提醒**不再要求**本步有 final/prose——只要本回合写过东西
+      //（tf-write/edit/append 落定）且点名产物未落地就再续一次，每任务最多 2 次。
+      // `finalSeen` 也在触发面内：合法 final 但产物缺失时不收束，先提醒补文件（2 次后放行）。
+      const otherReentry = issues.length > 0 || injections.blocks.length > 0 || prematureFinal !== undefined
         || pendingSteerCount > 0 || (promotedBlock !== null && !finalSeen);
+      const deliveryFileReminder = this.#deliveryFileNudges < 2
+        && this.#askPending === null
+        && level !== 'final-only'
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted'
+        && !this.#deliverableSatisfied()
+        && (this.#mutationOkCount() > 0 || finalSeen || normalizeProse(this.#streamProse) !== '')
+        && this.#taskMentionsDeliverableFile();
+      if (deliveryFileReminder) {
+        this.#deliveryFileNudges += 1;
+        const named = this.#taskOutputPaths.slice(0, 4).join(', ');
+        injections.blocks.push({
+          role: 'user',
+          content: `[tf-stream:delivery-check] 任务点名了产物文件（${named}），但本回合还没有写到这些路径。`
+            + '请现在用 tf-write/tf-bash 写到要求的路径，再给出最终答案——正文不能替代文件。'
+            + '若本任务确实只要求正文回答（例如纯问答），忽略本条，直接给出最终答案。',
+        });
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'delivery-file-reminder', detail: `未落地: ${named}（第 ${this.#deliveryFileNudges} 次）` });
+        this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'delivery-file-reminder', paths: this.#taskOutputPaths.slice(0, 8), attempt: this.#deliveryFileNudges, turn });
+      }
+      // 0.6.2（第二轮 R2-3）：reasoning-only 收束守卫。模型在「想完」处结束流（0 命令、
+      // 0 正文、无交付）时，旧实现直接 completed（v0.6.0 44 道失败里 25 道是此形态）。
+      // 本回合已有产出或任务点名产物 → 注入一次 continue nudge，让模型把计划变成命令。
+      const stepCommandCount = this.#turnCommandIds.size - commandsBeforeStep;
+      const reasoningOnly = !otherReentry && !deliveryFileReminder
+        && !finalSeen
+        && this.#reasoningOnlyNudges < 1
+        && this.#askPending === null
+        && level !== 'final-only'
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted'
+        && stepCommandCount === 0
+        && normalizeProse(this.#streamProse) === ''
+        && streamOutcome.reasoningChars > 0
+        && (this.#productiveOkCount() > 0 || this.#taskMentionsDeliverableFile());
+      if (reasoningOnly) {
+        this.#reasoningOnlyNudges += 1;
+        injections.blocks.push({
+          role: 'user' as const,
+          content: '[tf-stream:continue] 上一流在规划处结束：没有发出命令，也没有交付正文。'
+            + '请继续任务——把计划落成下一步 tf-* 命令（或修正/运行已有脚本），'
+            + '全部完成后在流末给出最终答案；若任务确实已完成，直接写出最终答案。',
+        });
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'reasoning-only-continue', detail: `reasoning=${streamOutcome.reasoningChars} chars` });
+        this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'reasoning-only-continue', reasoningChars: streamOutcome.reasoningChars, turn });
+      }
+      const needsReentry = otherReentry || deliveryFileReminder || reasoningOnly;
 
       // ---- 0.5.1（1.1）：提问即收束 + 流末正文即交付 ----
       // ① 等待用户：tf-ask 的结果是宿主 timed ask 的 pending 形态（用户还没回答）——
@@ -5148,7 +5532,7 @@ export class SingleStreamDriver {
         && [...this.#plan.items.values()].some((item) => item.status !== 'verified');
       const deliveryProse = normalizeProse(this.#streamProse);
       const proseDelivery = expectsFinal && this.#cfg.requireFinal !== true
-        && !finalSeen && !needsReentry && !awaitingUser && !acceptanceOpen
+        && !finalSeen && !yielded && !needsReentry && !awaitingUser && !acceptanceOpen
         && rejectedFinal === undefined && prematureFinal === undefined && this.#buildFailure === undefined
         && this.#verifyFailure === undefined
         && this.#productiveOkCount() > 0 && deliveryProse !== ''
@@ -5168,7 +5552,7 @@ export class SingleStreamDriver {
         break;
       }
 
-      if (!expectsFinal && !needsReentry && streamOutcome.finish.kind !== 'error' && streamOutcome.finish.kind !== 'aborted') {
+      if (!expectsFinal && !needsReentry && !yielded && streamOutcome.finish.kind !== 'error' && streamOutcome.finish.kind !== 'aborted') {
         // 代码通道收束：无 tf-final、无验收闸——流正常终止且无事由即完成（§3.2 能力矩阵）
         reason = { kind: 'completed' };
         const prose = normalizeProse(this.#streamProse);
@@ -5187,6 +5571,25 @@ export class SingleStreamDriver {
         break;
       }
 
+      // 0.6.2：显式让出回合——结束当前回合，但以 blocked 上报"任务未完成"（不是 completed）。
+      // 有其它重入事由（失败/观测/提问）时先让它们照常重入；下一流若给真 final 则收敛。
+      if (yielded && !finalSeen && !needsReentry && !awaitingUser
+        && streamOutcome.finish.kind !== 'error' && streamOutcome.finish.kind !== 'aborted') {
+        const summary = capText(this.#yieldSummary.trim(), 300);
+        reason = {
+          kind: 'blocked',
+          detail: `yielded: ${summary === '' ? '模型显式让出回合（tf-yield）' : summary}（任务未完成；下一回合继续）`,
+        };
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'turn-yielded', detail: summary });
+        this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'turn-yielded', detail: summary, turn });
+        try {
+          this.#ports.events?.stepEnd(turn, step);
+        } catch (error) {
+          this.#warn('step/end 事件写入失败', error);
+        }
+        break;
+      }
+
       if (prematureFinal !== undefined && lastFinal !== undefined) {
         // v0.3.2：计划门槛拒绝时附上计划快照——模型看不到计划内容就无法验收
         //（真机里计划只在创建那一步的易变尾出现过一次，随后彻底消失）。
@@ -5195,7 +5598,10 @@ export class SingleStreamDriver {
           role: 'user' as const,
           content: `[tf-stream:error id=${lastFinal.cmdId} cmd=tf-final] ${prematureFinal}\n`
             + (planBlock !== '' ? `当前计划：\n${planBlock}\n` : '')
-            + '建议：先取回所需结果（tf-peek）或补齐未完成命令，然后在流末尾用新 id 重发 tf-final；summary 必须包含最终答案原文（数字/行内容/路径/结论），不得占位。',
+            // 0.6.2（第五轮）：不再写"用新 id 重发 tf-final…不得占位"。真机里模型收到
+            // 这句话时手里没有答案，只把禁令里的词抄了一遍当 summary；下一轮同因重复即
+            // 撞 final-reject-exhausted。现在把"没有答案就先干活"放在"重发"之前。
+            + '下一步：先补齐未完成命令或取回必需结果（tf-peek）。已经拿到最终答案就在流末尾用新 id 输出一次 tf-final，summary 直接写答案原文（数字/行内容/产物路径/结论）；拿不到答案就先继续工作，别急着收尾。',
         });
         this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'premature-final', detail: prematureFinal });
         this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'premature-final', detail: prematureFinal, turn });
@@ -5272,7 +5678,7 @@ export class SingleStreamDriver {
         ending = true;
         reason = {
           kind: 'blocked',
-          detail: `final 被拒且同一事由反复出现、此后零新增产出（${capText(rejectedFinal ?? '', 200)}）：不把未验证/过期答案当交付`,
+          detail: `final 被拒且同一事由反复出现、此后零新增产出（${capText(rejectedFinal ?? '', 200)}）：不把无效/未验证/过期答案当交付`,
         };
       } else if (atWall) {
         wallDetail = finalOnlyGate
@@ -5317,10 +5723,35 @@ export class SingleStreamDriver {
           reason = {
             kind: 'blocked',
             detail: rejectedFinal !== undefined
-              ? `final 被拒且未重发（${rejectedFinal}）：不把占位/过期答案当交付${deliverable ? `；${wallDetail}` : ''}`
+              ? `final 被拒且未重发（${rejectedFinal}）：不把无效/过期答案当交付${deliverable ? `；${wallDetail}` : ''}`
               : `${wallDetail} → 回合收束`,
           };
         }
+      }
+
+      // 0.6.2：连续流错误终止。走到这里说明本步没有触发任何结构护栏（stall/maxSteps/
+      // final-only/final-reject）；若触发了，上面的 ending/closeOut 已给出各自的结论
+      //（保留既有的 blocked 语义）。否则再重入只会得到同一个 provider 错误——终止并
+      // 上报最后一次 code/message，不依赖用户是否配置了 maxReentries/maxSteps。
+      if (!ending && streamErrorPersistent) {
+        reason = {
+          kind: 'error',
+          error: {
+            message: `连续 ${this.#streamErrorStreak} 次流错误（最后一次 ${streamErrorCode}: ${finishMessage(streamOutcome.finish)}）；已终止回合并上报`,
+            code: streamErrorCode,
+          },
+        };
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'stream-error-exhausted', detail: finishDetail(streamOutcome.finish) });
+        this.#ledgerWrite('plugin:tf-agent/fault', {
+          fault: 'stream-error-exhausted', code: streamErrorCode, detail: finishDetail(streamOutcome.finish),
+          streak: this.#streamErrorStreak, turn,
+        });
+        try {
+          this.#ports.events?.stepEnd(turn, step);
+        } catch (error) {
+          this.#warn('step/end 事件写入失败', error);
+        }
+        break;
       }
 
       if (ending) {
@@ -5386,6 +5817,12 @@ export class SingleStreamDriver {
       // 上面所有收敛/阻断分支都已 break，不会白记账、也不会白读内容。
       const replays = this.#materializeReplays();
       if (replays.length > 0) tail = [...tail, ...replays];
+      // 0.6.2（第二轮，Change 1）：结构化任务状态（约束/待验收/文件版本/变更/失败）——
+      // 每次重入请求都带，详细历史留在结果库按句柄取回。final-only 档不注入（预算枯竭）。
+      if (level !== 'final-only') {
+        const stateBlock = this.#taskStateBlock();
+        if (stateBlock !== null) tail = [...tail, { role: 'user' as const, content: stateBlock }];
+      }
       if (closeOut) {
         // 收束期：保留失败/拒绝事实块（模型要知道哪里错了），收束指令压在最末
         tail = [...tail, { role: 'user' as const, content: this.#closeOutNudge(this.#closeOutRequests, wallDetail) }];
@@ -5409,7 +5846,7 @@ export class SingleStreamDriver {
           tail = [...tail, {
             role: 'user' as const,
             content: rejectedFinal !== undefined
-              ? `[tf-stream:nudge] 上一条 tf-final 被拒（${rejectedFinal}）。请继续任务并在流末尾用新 id 重发 tf-final，summary 写最终答案原文；任务确实没做完就如实写明未完成项。`
+              ? `[tf-stream:nudge] 上一条 tf-final 未被采纳（${rejectedFinal}）。先继续任务；拿到最终答案后用新 id 输出一次 tf-final，summary 写答案原文；任务没做完就继续做，或如实写明未完成项。`
               : this.#cfg.requireDeliveryFileMutation
                 ? '[tf-stream:nudge] 输出已终止但未收到 tf-final，且交付文件尚未修改。请先用 tf-write/tf-edit/tf-append 写入要求的文件，再输出 tf-final；若任务未完成，继续剩余命令。'
                 : '[tf-stream:nudge] 输出已终止但未收到 tf-final。若任务已完成请输出 tf-final；否则继续输出剩余 tf-* 命令。',
@@ -5502,6 +5939,8 @@ export class SingleStreamDriver {
     finish: FinishReasonLike;
     /** v0.4.3（P0-7①）：本请求的 usage 累计（多条 usage chunk 相加）；适配器未上报 → null。 */
     usage: null | { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
+    /** 0.6.2（第二轮 R2-3）：本流 reasoning 通道字符数（reasoning-only 收束守卫用）。 */
+    reasoningChars: number;
   }> {
     // 新流：隐式写序的流内序号清零（跨流依赖仍由 depends_on 显式声明）
     this.#streamSeqCounter = 0;
@@ -5512,6 +5951,13 @@ export class SingleStreamDriver {
     this.#stepCommandIds = [];
     this.#stepNatives = [];
     this.#truncation = null;
+    // 0.6.2（第四轮）：实时帧分段游标（思考链完整/不重复的关键，见字段注释）。
+    this.#liveReasoningParts = [];
+    this.#liveReasoningCommittedChars = 0;
+    this.#liveProseCommitted = 0;
+    this.#liveStreamOpen = true;
+    this.#liveTurn = turn;
+    this.#liveStep = step;
     // P8-r1（S2-4）：tf-on 分支段是否参与解析由装配开关决定——关闭时 parser 不解析/不剥离
     //（tf-code 程序体保留字面量；tf-bash 配对正文回到 0.3.2 的 unexpected-body 语义）。
     const parser = new TfStreamParser({ branchPrewrite: this.#cfg.branchPrewrite.enabled });
@@ -5520,8 +5966,8 @@ export class SingleStreamDriver {
     let textBuf = '';
     this.#streamProse = '';
     let reasoningChars = 0;
-    // v0.3.1：思考过程捕获（按块 index 分段，落盘时按到达序拼接为单个 reasoning 块）
-    const reasoningParts: string[] = [];
+    // v0.3.1：思考过程捕获（按块 index 分段）——0.6.2（第四轮）改为字段持有：
+    // 流中工具派发时要把"本段思考"随广告落成 assistant/message，见 #liveSegment。
     let reasoningLastIndex: number | null = null;
     const natives = new Map<string, NativeCallAccumulator>();
     let finish: FinishReasonLike | null = null;
@@ -5559,6 +6005,7 @@ export class SingleStreamDriver {
     try {
       if (this.#cfg.provider === '' || this.#cfg.model === '') {
         // 无模型路由（桌面端未选择模型且无默认）：失败注入引导，不静默烧流
+        this.#liveStreamOpen = false;
         return {
           finish: {
             kind: 'error' as const,
@@ -5674,10 +6121,10 @@ export class SingleStreamDriver {
             }
             // v0.3.1：思考过程捕获 + 实时帧（桌面端思考过程 live 显示的数据源）
             if (reasoningLastIndex !== chunk.index) {
-              reasoningParts.push(chunk.text);
+              this.#liveReasoningParts.push(chunk.text);
               reasoningLastIndex = chunk.index;
             } else {
-              reasoningParts[reasoningParts.length - 1] += chunk.text;
+              this.#liveReasoningParts[this.#liveReasoningParts.length - 1] += chunk.text;
             }
             this.#frameReasoningDelta(chunk.index, chunk.text);
             break;
@@ -5768,7 +6215,7 @@ export class SingleStreamDriver {
     }
     // 本步摘要：下一步请求装配前落追加区（#commitStepDigest）
     this.#stepNatives = (finish.kind === 'stop' || finish.kind === 'tool-calls')
-      ? [...natives.values()].map((c) => ({ id: c.id, name: c.name ?? 'unknown' }))
+      ? [...natives.values()].map((c) => ({ id: c.id, name: c.name ?? 'unknown', arguments: c.arguments }))
       : [];
     this.#lastStepDigest = {
       turn,
@@ -5788,12 +6235,16 @@ export class SingleStreamDriver {
     const nativeAds: ToolCallAdvertisement[] = nativeCallsWillRun
       ? [...natives.values()].map((c) => ({ id: c.id, name: c.name ?? 'unknown', arguments: c.arguments || '{}' }))
       : [];
-    const reasoningText = reasoningParts.join('\n');
+    // 0.6.2（第四轮）：流中工具派发已把"本段思考/正文"随广告落盘（游标已推进）——
+    // 流末消息只写尚未落盘的尾部，思考链不再整段重复出现（桌面端重复/错序的根因）。
+    this.#liveStreamOpen = false;
+    const reasoningText = this.#liveReasoningText().slice(this.#liveReasoningCommittedChars).trim();
+    const proseTail = normalizeProse(this.#streamProse.slice(this.#liveProseCommitted));
     let settlement: { eventType: string; seq?: number } | undefined;
     try {
       // v0.3.2：落盘正文归一化（去纯空白消息 / 压缩连续空行）——0.3.1 常见 "\n\n\n\n"
       // 空气泡，桌面端过程区看起来就是"被截断的空白"。
-      settlement = this.#ports.events?.assistantMessage(turn, step, normalizeProse(this.#streamProse), {
+      settlement = this.#ports.events?.assistantMessage(turn, step, proseTail, {
         finish,
         usage: usageSeen,
         toolCalls: nativeAds,
@@ -5819,7 +6270,7 @@ export class SingleStreamDriver {
       }
     }
 
-    return { finish, usage: requestUsage };
+    return { finish, usage: requestUsage, reasoningChars };
   }
 
   // ------------------------------------------------------------------ parser 事件处理
@@ -5838,7 +6289,29 @@ export class SingleStreamDriver {
       case 'malformed':
         // fail-soft：记 ledger，流继续（分派 06 硬性要求 + 05 号故障剧本口径）
         this.#record({ seq: ++DRIVER_SEQ, kind: 'malformed', raw: event.raw, reason: event.reason });
-        this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'malformed-command', reason: event.reason, raw: event.raw.slice(0, 200) });
+        // 0.6.2（110 题归因 P1，ISSUE-4）：DSML/原生特殊 token 的**纯包装行**
+        //（`<｜｜DSML｜｜ calls>` / `</｜｜DSML｜｜ invoke>` / `</｜｜DSML｜｜ parameter>`）不是
+        // 内容丢失——里面的命令已经按 invoke/parameter 语义解析过。旧实现把它们和
+        // "真的没解析出命令"的残片一起算 `malformed-command` fault（v0.6.0 共 406 次），
+        // 污染「faults/请求」指标。这里降级为 debug note；真正丢失内容的残片仍记 fault，
+        // 且带原文片段（ISSUE-4 要求可定位变体）。
+        {
+          const wrapperName = dsmlWrapperTagName(event.raw);
+          const benignWrapper = event.reason === 'dsml-wrapper'
+            && wrapperName !== null && BENIGN_DSML_WRAPPERS.has(wrapperName);
+          if (benignWrapper) {
+            this.#ledgerWrite('plugin:tf-agent/note', {
+              note: 'dsml-wrapper-ignored', level: 'debug', reason: event.reason,
+              wrapper: wrapperName, raw: event.raw.slice(0, 120),
+            });
+          } else {
+            this.#ledgerWrite('plugin:tf-agent/fault', {
+              fault: 'malformed-command', reason: event.reason,
+              raw: event.raw.slice(0, 200),
+              detail: `${event.reason}: ${capText(event.raw, 120)}`,
+            });
+          }
+        }
         // P8-r1（S2-4）：branchPrewrite 关闭时 parser 不产出分支段（整段吞掉）——如实记
         // tf-on-ignored 台账 + 告警（不静默，也不把分支体漏成普通命令执行）。
         if (event.reason === 'tf-on-disabled') {
@@ -5849,6 +6322,25 @@ export class SingleStreamDriver {
         // （malformedCloserNudge；本回合首个非 final-only 请求携带）。此前 fail-soft 只记
         // 台账、无纠错信号——真机 2026-11-20：`</tf-*>` 同一会话两度落进正文，模型全程
         // 不知道这是错形态（桌面端正文里出现裸的 `</tf-*>`，会话无产出收场）。
+        // 0.6.2（第二轮 R2-5）：同一回合同名 stray-close 超过阈值后停止逐条记 fault
+        //（pov 单题 296 次把 faults/请求 指标冲爆）；聚合为一条 debug note，事实仍在
+        // snapshot 的 malformed 记录里。阈值内的行为完全不变。
+        if (event.reason.startsWith('stray-close-tag')) {
+          const seen = (this.#strayCloseCounts.get(event.reason) ?? 0) + 1;
+          this.#strayCloseCounts.set(event.reason, seen);
+          if (seen > STRAY_CLOSE_LEDGER_CAP) {
+            if (seen === STRAY_CLOSE_LEDGER_CAP + 1) {
+              this.#record({
+                seq: ++DRIVER_SEQ, kind: 'fault', fault: 'stray-close-flood',
+                detail: `${event.reason} 超过 ${STRAY_CLOSE_LEDGER_CAP} 次/回合：后续只进 malformed 事实，不再逐条记 fault`,
+              });
+              this.#ledgerWrite('plugin:tf-agent/note', {
+                note: 'stray-close-flood', level: 'debug', reason: event.reason, cap: STRAY_CLOSE_LEDGER_CAP,
+              });
+            }
+            break;
+          }
+        }
         if (event.reason.startsWith('stray-close-tag') && !this.#strayCloseGuided) {
           // 0.6.1（110 题归因 P1）：自闭合命令后多写一个 `</tf-xxx>` 是同名命令的冗余闭合，
           // 信息未丢、命令已执行——再注入一次纠错只会白烧一个请求（评测里 362 次）。
@@ -5941,6 +6433,8 @@ export class SingleStreamDriver {
     // v0.4.3（P0-6⑤）：本回合命令集（兜底交付的"台账事实"清单来源；含失败命令，
     // "是否真有产出"另看 status——与 0.3.3 同语义）。
     this.#turnCommandIds.add(cmd.id);
+    // 0.6.2（第二轮，Change 1）：任务级命令集（失败证据 / 文件版本的事实来源）。
+    this.#taskCommandIds.add(cmd.id);
     // v0.3.2：本步摘要（含重复 id 的命令——模型确实发过它们，历史要如实）
     this.#stepCommandIds.push(cmd.id);
     if (cmd.name !== 'tf-final') this.#lastNonFinalOrder = order;
@@ -6095,6 +6589,17 @@ export class SingleStreamDriver {
     }
     this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'pending' });
     if (cmd.name === 'tf-final') {
+      // 0.6.2：status="partial" = 回合让出（任务未完成），不是收敛——不得记 finalSeen。
+      if (cmd.attrs['status'] === 'partial') {
+        record.status = 'ok';
+        record.detail = cmd.attrs['summary'] ?? '';
+        this.#yieldSeen = true;
+        this.#yieldSummary = record.detail;
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: `yielded(partial): ${record.detail}` });
+        this.#ledgerWrite('plugin:tf-agent/final', { summary: record.detail, turn, step, cmdId: cmd.id, status: 'partial', yielded: true });
+        this.#dispatchReady(turn, step);
+        return;
+      }
       // 终结命令：不派发工具，标记完成（推进依赖图）；台账同时落 command + final 两条。
       // 过早性在流末收束判定（#turnLoop）：依赖未满足/有命令未完成 → 注入 premature-final
       // 引导用新 id 重发（2026-11-15 真连 R3/R4 教训：占位 final 会永久占用 finalSeen）。
@@ -6106,6 +6611,15 @@ export class SingleStreamDriver {
       this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: record.detail });
       this.#record({ seq: ++DRIVER_SEQ, kind: 'final', summary: record.detail });
       this.#ledgerWrite('plugin:tf-agent/final', { summary: record.detail, turn, step, cmdId: cmd.id });
+    } else if (cmd.name === 'tf-yield') {
+      // 0.6.2：回合让出——只结束当前回合，不把任务记成完成（编排器可继续下一回合）。
+      record.status = 'ok';
+      record.detail = cmd.attrs['summary'] ?? cmd.attrs['reason'] ?? 'yielded';
+      this.#yieldSeen = true;
+      this.#yieldSummary = record.detail;
+      this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', detail: record.detail });
+      this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'turn-yielded', detail: capText(record.detail, 300) });
+      this.#ledgerWrite('plugin:tf-agent/final', { summary: record.detail, turn, step, cmdId: cmd.id, yielded: true });
     }
     this.#dispatchReady(turn, step);
   }
@@ -6215,11 +6729,6 @@ export class SingleStreamDriver {
     this.#lastStepDigest = null;
     if (digest === null) return;
     const prose = normalizeProse(digest.prose);
-    if (prose !== '') {
-      // v0.4.2：assistant 历史块必须带 source（宿主 forAdapter 无防护读
-      // source.replayState；缺失 = 请求崩溃。provider/model 取驱动器实时路由）。
-      this.#renderer.appendHistory({ role: 'assistant', content: capText(prose, STEP_PROSE_COMMIT_LIMIT), source: this.modelSource() });
-    }
     const lines: string[] = [];
     for (const id of digest.cmdIds) {
       const rec = this.#commands.get(id);
@@ -6238,13 +6747,37 @@ export class SingleStreamDriver {
       );
     }
     for (const native of digest.natives) {
-      lines.push(`- native ${native.name} (callId=${native.id}) → 已执行，结果见随后注入块`);
+      const args = native.arguments !== undefined && native.arguments.trim() !== ''
+        ? ` ${capText(native.arguments.trim(), 240)}`
+        : '';
+      lines.push(`- native ${native.name}${args} (callId=${native.id}) → 已执行，结果见随后注入块`);
+    }
+
+    // 0.6.2（第四轮）：**每步必须落一个 assistant 块**。
+    //
+    // 旧实现只在 prose 非空时落 assistant——工具密集步（模型把计划放在思考通道、正文
+    // 为空）在追加区里没有任何 assistant 消息，下一请求看到的是"用户任务 + 一串 user
+    // 角色的工具回执"，模型据此从头重新理解任务（真机同一回合两连请求复现"从头开始
+    // 思考"）。
+    //
+    // 只落**事实**（正文 / 命令与参数 / 结果状态），不回放 reasoning 原文——本插件的
+    // 既定契约为"思考原文不进请求"（v077-reasoning-continuity：回放状态由 source 承载，
+    // 正文才是模型可见的轨迹）。思考仍完整落会话日志（assistant/message 的 reasoning
+    // 块），桌面端与回放可见。
+    if (prose !== '') {
+      // v0.4.2：assistant 历史块必须带 source（宿主 forAdapter 无防护读
+      // source.replayState；缺失 = 请求崩溃。provider/model 取驱动器实时路由）。
+      this.#renderer.appendHistory({ role: 'assistant', content: capText(prose, STEP_PROSE_COMMIT_LIMIT), source: this.modelSource() });
     }
     if (lines.length === 0) return;
-    this.#renderer.appendHistory({
-      role: 'user',
-      content: `[tf-stream:step step=${digest.step} 上一步动作与结果]\n${lines.join('\n')}`,
-    });
+    // 无正文的工具专步：动作摘要不再以 user 角色出现（那会让整个回合没有任何 assistant
+    // 轮次，模型面对"用户任务 + 一串用户角色的工具回执"会从头重新理解任务）。改挂
+    // assistant 角色——它本来就是模型自己的动作记录；块数不变（原 user 块原位改角色），
+    // 压缩/降冷等按块布局计数的路径不受影响。
+    const digestBlock = `[tf-stream:step step=${digest.step} 上一步动作与结果]\n${lines.join('\n')}`;
+    this.#renderer.appendHistory(prose !== ''
+      ? { role: 'user', content: digestBlock }
+      : { role: 'assistant', content: digestBlock, source: this.modelSource() });
   }
 
   /** v0.3.2：把已随请求发出的易变尾转正为追加区历史（下一请求仍可见，不再一次性蒸发）。
@@ -6500,6 +7033,341 @@ export class SingleStreamDriver {
    */
   #changePath(raw: string): string {
     return resolve(this.#fileRoot, raw);
+  }
+
+  /** 0.6.2（第四轮）：写类命令落盘后的文件正文（供观测句柄/tf-peek 取回）。
+   *  与内容状态块同口径的闸：缺失/非普通文件/超 1MB/含 NUL（二进制）→ null
+   *  （调用方保留工具原回包，绝不编造内容）。 */
+  #writtenFileText(raw: string): string | null {
+    if (raw === '') return null;
+    try {
+      const abs = this.#changePath(raw);
+      const info = statSync(abs);
+      if (!info.isFile() || info.size > CONTENT_STATE_MAX_FILE_BYTES) return null;
+      const buf = readFileSync(abs);
+      if (buf.includes(0)) return null;
+      return buf.toString('utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  // --------------------------- 0.6.2：驱动器内部文件操作（append / 字符级读 / 原语）
+
+  /** tf-append / tf-edit(mode=append|anchor=eof) 是否走 EOF 追加（有字面 anchor 的仍走宿主 edit）。 */
+  #isAppendCommand(cmd: TfCommand): boolean {
+    if (cmd.name === 'tf-append') {
+      const anchor = cmd.attrs['anchor'];
+      return anchor === undefined || anchor === '' || /^eof$/i.test(anchor);
+    }
+    if (cmd.name === 'tf-edit') {
+      return cmd.attrs['mode'] === 'append' || /^eof$/i.test(cmd.attrs['anchor'] ?? '');
+    }
+    return false;
+  }
+
+  /**
+   * 0.6.2（P0）：tf-append 的 fs 直达实现。v0.6.1 映射宿主 apply_patch，但真实宿主没有
+   * 该工具（a1/a2 全部 unknown tool）。这里直接 appendFileSync；失败由调用方回退 read→write
+   * （宿主 write 工具，路径/沙箱语义与 tf-write 完全一致）。
+   */
+  #localAppend(cmd: TfCommand): { ok: true; detail: string } | { ok: false; detail: string } {
+    const raw = cmd.attrs['path'] ?? '';
+    const body = cmd.body ?? '';
+    if (raw === '') return { ok: false, detail: 'append-missing-path: tf-append/tf-edit(mode=append) 需要 path 属性' };
+    if (body === '') return { ok: false, detail: 'append-empty-body: 追加正文为空（body 必须是要追加的内容）' };
+    if (this.#configRef.allowSensitivePaths !== true && isSecretPath(raw)) {
+      return { ok: false, detail: secretReadRefusalDetail(raw) };
+    }
+    try {
+      const abs = this.#changePath(raw);
+      let prefix = '';
+      if (existsSync(abs)) {
+        const info = statSync(abs);
+        if (!info.isFile()) return { ok: false, detail: `append-not-file: ${raw} 不是普通文件` };
+        if (info.size > MAX_GUARDED_FILE_BYTES) {
+          return { ok: false, detail: `append-too-large: ${raw} 超过 ${MAX_GUARDED_FILE_BYTES} 字节；请用 tf-bash 追加或分段处理` };
+        }
+        // 上一行没有换行时补一个换行，避免 CSV/日志行粘连（正文自身以换行开头则不补）。
+        if (info.size > 0 && !body.startsWith('\n')) {
+          let last = 0;
+          const fd = openSync(abs, 'r');
+          try {
+            const buf = Buffer.alloc(1);
+            readSync(fd, buf, 0, 1, info.size - 1);
+            last = buf[0] ?? 0;
+          } finally {
+            closeSync(fd);
+          }
+          if (last !== 0x0a) prefix = '\n';
+        }
+      }
+      // 单次写入 prefix+body：避免"先补换行、正文写入失败"留下半截状态。
+      appendFileSync(abs, prefix + body, 'utf8');
+      const after = statSync(abs);
+      return { ok: true, detail: `appended ${body.length} chars（${raw}，文件 ${after.size} 字节）` };
+    } catch (error) {
+      return { ok: false, detail: `append-fs-failed: ${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+
+  /** 追加失败的回退：读取现有内容 + 宿主 write 整体写回（父目录由宿主 write 创建）。 */
+  #appendViaWrite(cmd: TfCommand): { name: string; arguments: Record<string, unknown> } | { error: string } {
+    const raw = cmd.attrs['path'] ?? '';
+    const body = cmd.body ?? '';
+    if (raw === '' || body === '') return { error: 'append-fallback-invalid: path/body 为空' };
+    if (this.#configRef.allowSensitivePaths !== true && isSecretPath(raw)) {
+      return { error: secretReadRefusalDetail(raw) };
+    }
+    try {
+      const abs = this.#changePath(raw);
+      let existing = '';
+      if (existsSync(abs)) {
+        const info = statSync(abs);
+        if (!info.isFile()) return { error: `append-not-file: ${raw} 不是普通文件` };
+        if (info.size > MAX_GUARDED_FILE_BYTES) {
+          return { error: `append-too-large: ${raw} 超过 ${MAX_GUARDED_FILE_BYTES} 字节，无法回退 read→write` };
+        }
+        const buf = readFileSync(abs);
+        if (buf.includes(0)) return { error: `append-binary: ${raw} 含 NUL 字节；请用 tf-bash 处理二进制` };
+        existing = buf.toString('utf8');
+      }
+      const sep = existing !== '' && !existing.endsWith('\n') && !body.startsWith('\n') ? '\n' : '';
+      return { name: 'write', arguments: { file_path: raw, content: `${existing}${sep}${body}` } };
+    } catch (error) {
+      return { error: `append-read-failed: ${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+
+  /** 宿主 read 的单行截断提示：给出精确的字符偏移续读命令（offset_chars 不是行号）。 */
+  #readTruncationHint(raw: string): string {
+    const escaped = raw.replace(/"/g, '&quot;');
+    const generic = `[tf-stream:note] 上面的读取被宿主按行截断（line truncated）。`
+      + `字符级续读：<tf-read path="${escaped}" offset_chars="0" limit_chars="4000"/>`
+      + `（offset_chars 是字符位置，不是行号；也可用 tf-read select_key="字段" 直接取 JSON 字段）。`;
+    if (raw === '') return generic;
+    try {
+      const text = readFileSync(this.#changePath(raw), 'utf8');
+      const long: Array<{ line: number; offset: number; chars: number }> = [];
+      let offset = 0;
+      const lines = text.split('\n');
+      for (let i = 0; i < lines.length; i += 1) {
+        if (lines[i].length > 2000) long.push({ line: i + 1, offset, chars: lines[i].length });
+        offset += lines[i].length + 1;
+      }
+      if (long.length === 0) return generic;
+      const commands = long.slice(0, 3)
+        .map((l) => `<tf-read path="${escaped}" offset_chars="${l.offset}" limit_chars="2000"/>`)
+        .join(' ');
+      const linesText = long.slice(0, 3).map((l) => `L${l.line}(${l.chars} 字符)`).join('、');
+      return `[tf-stream:note] ${long.length} 行超过宿主单行上限：${linesText}${long.length > 3 ? ' 等' : ''}。`
+        + `字符级续读：${commands}（offset_chars 是字符位置，不是行号；也可用 tf-read select_key="字段" 直接取 JSON 字段）。`;
+    } catch {
+      return generic;
+    }
+  }
+
+  /** tf-read 的字符级窗口 / JSON 字段投影（CJK 单行 2600 字符不再被宿主按行截到 2000）。 */
+  #isLocalReadCommand(cmd: TfCommand): boolean {
+    return cmd.name === 'tf-read'
+      && (cmd.attrs['offset_chars'] !== undefined
+        || cmd.attrs['limit_chars'] !== undefined
+        || cmd.attrs['select_key'] !== undefined);
+  }
+
+  #localRead(cmd: TfCommand): { content: string; isError?: boolean } {
+    const raw = cmd.attrs['path'] ?? '';
+    if (raw === '') return { content: 'read-missing-path: tf-read 需要 path 属性', isError: true };
+    if (this.#configRef.allowSensitivePaths !== true && isSecretPath(raw)) {
+      return { content: secretReadRefusalDetail(raw), isError: true };
+    }
+    try {
+      const abs = this.#changePath(raw);
+      const info = statSync(abs);
+      if (!info.isFile()) return { content: `read-not-file: ${raw} 不是普通文件`, isError: true };
+      if (info.size > MAX_GUARDED_FILE_BYTES) {
+        return { content: `read-too-large: ${raw} 超过 ${MAX_GUARDED_FILE_BYTES} 字节；先用 tf-grep 定位或 tf-peek 按句柄取回`, isError: true };
+      }
+      const buf = readFileSync(abs);
+      if (buf.includes(0)) return { content: `read-binary: ${raw} 含 NUL 字节；文本命令不读二进制`, isError: true };
+      let text = buf.toString('utf8');
+      const key = cmd.attrs['select_key'];
+      if (key !== undefined && key !== '') {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text);
+        } catch (error) {
+          return { content: `select-key-not-json: ${raw} 不是合法 JSON（${error instanceof Error ? error.message : String(error)}）`, isError: true };
+        }
+        const picked = selectJsonPath(parsed, key);
+        if (picked === undefined) {
+          const top = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? Object.keys(parsed as Record<string, unknown>).slice(0, 20).join(', ')
+            : '(根不是对象)';
+          return { content: `select-key-not-found: "${key}" 不存在；顶层字段：${top}`, isError: true };
+        }
+        text = typeof picked === 'string' ? picked : JSON.stringify(picked, null, 2);
+      }
+      const offRaw = cmd.attrs['offset_chars'] ?? cmd.attrs['offset'] ?? '0';
+      const limRaw = cmd.attrs['limit_chars'] ?? cmd.attrs['limit'] ?? '4000';
+      if (!/^\d+$/.test(offRaw)) return { content: `invalid-offset-chars:${offRaw}（须为非负整数，单位是字符）`, isError: true };
+      if (!/^\d+$/.test(limRaw)) return { content: `invalid-limit-chars:${limRaw}（须为正整数，单位是字符）`, isError: true };
+      const offset = Number(offRaw);
+      const limit = Math.min(Math.max(1, Number(limRaw)), 20_000);
+      if (offset > text.length) {
+        return { content: `offset-chars-out-of-range: ${offset} > 内容长度 ${text.length}`, isError: true };
+      }
+      const end = Math.min(text.length, offset + limit);
+      const slice = text.slice(offset, end);
+      const keyLabel = key !== undefined && key !== '' ? ` select_key="${key}"` : '';
+      const cont = end < text.length
+        ? `；续读：<tf-read path="${raw.replace(/"/g, '&quot;')}" offset_chars="${end}" limit_chars="${limit}"/>\n（offset_chars 是字符位置，不是行号）`
+        : '';
+      return { content: `[tf-read${keyLabel} chars ${offset}-${end} of ${text.length}]${cont}\n${slice}` };
+    } catch (error) {
+      return { content: `read-failed: ${error instanceof Error ? error.message : String(error)}`, isError: true };
+    }
+  }
+
+  /**
+   * 0.6.2：文件系统原语（tf-mv/tf-rm/tf-mkdir/tf-stat）。
+   * 宿主不保证提供 rename/delete/mkdir/stat 工具（tf-call("delete_file") 实测 unknown-tool）；
+   * 这里直接走 node:fs，与 tf-read/tf-write 共用同一个工作区根与密钥闸。
+   */
+  #localFsPrimitive(cmd: TfCommand): { content: string; isError?: boolean } {
+    const guard = (raw: string): string | null => {
+      if (raw === '') return 'missing-path';
+      if (this.#configRef.allowSensitivePaths !== true && isSecretPath(raw)) return secretReadRefusalDetail(raw);
+      return null;
+    };
+    try {
+      if (cmd.name === 'tf-mkdir') {
+        const raw = cmd.attrs['path'] ?? '';
+        const denied = guard(raw);
+        if (denied !== null) return { content: `tf-mkdir: ${denied}`, isError: true };
+        const abs = this.#changePath(raw);
+        const recursive = cmd.attrs['recursive'] !== 'false';
+        if (existsSync(abs)) {
+          const info = statSync(abs);
+          if (info.isDirectory()) return { content: `mkdir-ok: ${raw}（已存在）` };
+          return { content: `mkdir-conflict: ${raw} 已存在且不是目录`, isError: true };
+        }
+        mkdirSync(abs, { recursive });
+        return { content: `mkdir-ok: ${raw}${recursive ? '（recursive）' : ''}` };
+      }
+      if (cmd.name === 'tf-rm') {
+        const raw = cmd.attrs['path'] ?? '';
+        const denied = guard(raw);
+        if (denied !== null) return { content: `tf-rm: ${denied}`, isError: true };
+        if (raw === '.' || raw === './' || raw === '/' || /^[A-Za-z]:[\\/]?$/.test(raw)) {
+          return { content: `rm-refused: 拒绝删除工作区根/磁盘根（${raw}）——请给出具体路径`, isError: true };
+        }
+        const abs = this.#changePath(raw);
+        const recursive = cmd.attrs['recursive'] === 'true';
+        const force = cmd.attrs['force'] === 'true';
+        if (!existsSync(abs)) {
+          return force ? { content: `rm-ok: ${raw}（不存在，force）` } : { content: `rm-not-found: ${raw}（不存在；确认后用 force="true"）`, isError: true };
+        }
+        const info = statSync(abs);
+        if (info.isDirectory() && !recursive) {
+          return { content: `rm-directory: ${raw} 是目录；删除目录需 recursive="true"`, isError: true };
+        }
+        rmSync(abs, { recursive, force: false });
+        return { content: `rm-ok: ${raw}${info.isDirectory() ? '（recursive）' : ''}` };
+      }
+      if (cmd.name === 'tf-mv') {
+        const from = cmd.attrs['from'] ?? '';
+        const to = cmd.attrs['to'] ?? '';
+        const deniedFrom = guard(from);
+        if (deniedFrom !== null) return { content: `tf-mv from: ${deniedFrom}`, isError: true };
+        const deniedTo = guard(to);
+        if (deniedTo !== null) return { content: `tf-mv to: ${deniedTo}`, isError: true };
+        const fromAbs = this.#changePath(from);
+        const toAbs = this.#changePath(to);
+        if (fromAbs === toAbs) return { content: `mv-noop: from 与 to 相同（${from}）`, isError: true };
+        if (!existsSync(fromAbs)) return { content: `mv-not-found: ${from}`, isError: true };
+        if (existsSync(toAbs) && cmd.attrs['overwrite'] !== 'true') {
+          return { content: `mv-exists: ${to} 已存在；确认覆盖请加 overwrite="true"`, isError: true };
+        }
+        if (!existsSync(dirname(toAbs))) {
+          return { content: `mv-no-parent: ${dirname(toAbs)} 不存在；先 tf-mkdir`, isError: true };
+        }
+        if (cmd.attrs['overwrite'] === 'true' && existsSync(toAbs)) rmSync(toAbs, { recursive: true, force: true });
+        renameSync(fromAbs, toAbs);
+        return { content: `mv-ok: ${from} → ${to}` };
+      }
+      // tf-stat
+      const raw = cmd.attrs['path'] ?? '';
+      const denied = guard(raw);
+      if (denied !== null) return { content: `tf-stat: ${denied}`, isError: true };
+      const abs = this.#changePath(raw);
+      if (!existsSync(abs)) {
+        return { content: JSON.stringify({ path: raw, exists: false }, null, 2) };
+      }
+      const info = statSync(abs);
+      return {
+        content: JSON.stringify({
+          path: raw,
+          exists: true,
+          type: info.isDirectory() ? 'directory' : info.isFile() ? 'file' : 'other',
+          size: info.size,
+          mtimeMs: info.mtimeMs,
+          ctimeMs: info.ctimeMs,
+        }, null, 2),
+      };
+    } catch (error) {
+      return { content: `${cmd.name}-failed: ${error instanceof Error ? error.message : String(error)}`, isError: true };
+    }
+  }
+
+  /**
+   * 0.6.2：显式 recursive 的 tf-glob（默认非递归；截断时标注"已显示 X/Y"）。
+   * 宿主 glob 的目录语义不一致（task 目录 8 文件非递归、仓库根 2630 条溢出到 tmp 文件），
+   * 显式参数让模型自己决定递归深度与上限。
+   */
+  #localGlob(cmd: TfCommand): { content: string; isError?: boolean } {
+    const pattern = cmd.attrs['pattern'] ?? '';
+    if (pattern === '') return { content: 'glob-missing-pattern: tf-glob 需要 pattern 属性', isError: true };
+    const baseRaw = cmd.attrs['path'] ?? '.';
+    const recursive = cmd.attrs['recursive'] !== 'false';
+    const maxRaw = cmd.attrs['max'] ?? '200';
+    if (!/^\d+$/.test(maxRaw)) return { content: `invalid-max:${maxRaw}（tf-glob max 须为正整数）`, isError: true };
+    const max = Math.max(1, Math.min(Number(maxRaw), 10_000));
+    const baseAbs = this.#changePath(baseRaw);
+    try {
+      if (!existsSync(baseAbs)) return { content: `glob-path-not-found: ${baseRaw}`, isError: true };
+      if (!statSync(baseAbs).isDirectory()) return { content: `glob-not-directory: ${baseRaw}`, isError: true };
+      const found: string[] = [];
+      let total = 0;
+      const walk = (abs: string, rel: string, depth: number): void => {
+        if (total > 10_000) return;
+        let entries: ReturnType<typeof readdirSync>;
+        try {
+          entries = readdirSync(abs, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const entry of entries) {
+          const childRel = rel === '' ? entry.name : `${rel}/${entry.name}`;
+          if (entry.isDirectory()) {
+            if (!recursive || depth >= 64) continue;
+            if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.dsh-stream') continue;
+            walk(join(abs, entry.name), childRel, depth + 1);
+            continue;
+          }
+          if (!entry.isFile() || !globMatch(pattern, childRel)) continue;
+          total += 1;
+          if (found.length < max) found.push(childRel);
+        }
+      };
+      walk(baseAbs, '', 0);
+      const header = `[tf-glob pattern="${pattern}" recursive=${recursive}] 已显示 ${found.length}/${total}`
+        + (total > found.length ? `（截断；提高 max=${Math.min(10_000, max * 4)} 可看更多，或收窄 path/pattern）` : '');
+      const body = found.length === 0 ? '（无匹配）' : found.join('\n');
+      return { content: `${header}\n${body}` };
+    } catch (error) {
+      return { content: `glob-failed: ${error instanceof Error ? error.message : String(error)}`, isError: true };
+    }
   }
 
   // ---------------- 0.5.4-P8 批次二（H2-⑥）：内容寻址（expect_sha / tf-verify / 状态块）
@@ -7050,6 +7918,15 @@ export class SingleStreamDriver {
       if (this.#ports.onChangeReceipt !== undefined) {
         this.#ports.onChangeReceipt(entry);
       }
+      // 0.6.2（第二轮，Change 1）：变更回执进结构化任务状态（路径/操作/diffstat/回执 id）。
+      // 只保留最近 12 条；详细差异仍由 tf-diff change="…" 按需读取。
+      this.#taskChanges.push({
+        path: pending.path,
+        op: entry.operation,
+        receipt: id,
+        diff: byteDiffstat(pending.beforeBytes, after.bytes),
+      });
+      if (this.#taskChanges.length > 12) this.#taskChanges.shift();
       this.#ledgerWrite('plugin:tf-agent/change', {
         id, path: pending.path, operation: entry.operation, status: entry.status,
         canRevert: receiptMetadata(entry).canRevert,
@@ -7305,18 +8182,188 @@ export class SingleStreamDriver {
 
   /**
    * 0.6.1（110 题归因 P0 回退面）：Windows 上 tf-bash 实际落到 pwsh、模型按 POSIX 写命令
-   * 导致解析错误时，挂一次方言纠正（下个请求携带）。只对真实命中的错误注入，避免把
-   * 方言说明塞进每个请求的稳定前缀；同一会话一次。
+   * 导致解析错误时，挂一次方言纠正（下个请求携带）。
+   * 0.6.2（ISSUE-1）：判定不再依赖路由名（`bash` 工具可能实际是 pwsh 执行器）——
+   * 以**工具输出特征**识别方言；每回合首次方言错误都纠正（#shellDialectGuided 在
+   * runTurn 开头重置），而不是整个会话只纠正一次。
    */
   #noteShellDialectError(cmdName: string, shellName: string, text: string): void {
-    if (process.platform !== 'win32' || cmdName !== 'tf-bash' || shellName !== 'pwsh') return;
+    if (cmdName !== 'tf-bash') return;
+    const detected = detectShellDialect(text);
+    if (detected !== null) this.#shellDialectActual = detected;
     if (this.#shellDialectGuided || !SHELL_DIALECT_ERROR_RE.test(text)) return;
+    if (detected === 'posix') return; // POSIX shell 的普通失败（command not found）不是方言错配
     this.#shellDialectGuided = true;
-    this.#shellDialectNudge = '[tf-stream:error cmd=protocol] 宿主 shell 是 PowerShell，不是 bash。'
-      + '请改用 PowerShell 语法：不要用 `ls -la` / `dir /b` / `python3` / `cat ... 2>/dev/null`；'
-      + '命令分隔用 `;`，Python 用 `python`。需要 POSIX 工具时先确认宿主是否存在 `bash` 工具。';
-    this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'shell-dialect-guidance', detail: 'PowerShell 解析错误 → 挂一次方言纠正' });
-    this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'shell-dialect-guidance', shell: shellName });
+    const dialect = detected ?? this.#shellDialectActual
+      ?? (process.platform === 'win32' ? 'pwsh' : null);
+    this.#shellDialectNudge = shellDialectNudge(dialect);
+    this.#record({
+      seq: ++DRIVER_SEQ, kind: 'fault', fault: 'shell-dialect-guidance',
+      detail: `${dialect === 'cmd' ? 'cmd.exe' : dialect === 'posix' ? 'POSIX' : 'PowerShell'} 解析错误 → 挂方言纠正（本回合一次）`,
+    });
+    this.#ledgerWrite('plugin:tf-agent/fault', {
+      fault: 'shell-dialect-guidance', dialect, routedAs: shellName,
+      raw: capText(text, 200), turn: this.#turnCounter,
+    });
+  }
+
+  /** 0.6.2（ISSUE-3 / 第二轮 R2-1）：任务是否点名了「要写出的产物文件」。
+   *  在任务起点由 extractOutputPaths 解析并缓存；此处只读缓存。 */
+  #taskMentionsDeliverableFile(): boolean {
+    return this.#taskOutputPaths.length > 0;
+  }
+
+  /** 0.6.2（第二轮 R2-1）：点名产物是否已经落地。
+   *  事实来源：① 本任务 tf-write/edit/append 写过的路径（basename 匹配）；
+   *  ② 磁盘存在性（脚本经 tf-bash 生成产物时也能判定，不只看 mutation 计数）。
+   *  没有任何点名产物时返回 false（调用方据此决定是否提醒）。 */
+  #deliverableSatisfied(): boolean {
+    if (this.#taskOutputPaths.length === 0) return false;
+    for (const token of this.#taskOutputPaths) {
+      const want = baseNameOf(token).toLowerCase();
+      for (const written of this.#writtenPaths) {
+        if (baseNameOf(written).toLowerCase() === want) return true;
+      }
+      try {
+        const abs = this.#changePath(token);
+        const info = statSync(abs);
+        // 只认「本任务之后写出的」文件：工作区里同名的旧产物不算本次交付。
+        if (info.isFile() && info.mtimeMs >= this.#taskStartMs - 1000) return true;
+      } catch {
+        // 路径解析失败（非法字符等）：继续检查其它候选，不据此判定已交付。
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 0.6.2：任务首请求的工具/通道提示（易变尾、只注一次）。
+   * 覆盖：文件原语、字符级续读、tf-yield、实际 shell 与合法分隔符、tf-code 可用性、临时目录。
+   * 放在收束 nudge 判定**之后**追加，不改变"本步是否有重入事由"的判定。
+   */
+  #toolsHint(): string | null {
+    if (!this.#cfg.toolsHint) return null;
+    if (this.#toolsHintTask === this.#turnCounter) return null;
+    this.#toolsHintTask = this.#turnCounter;
+    const parts: string[] = [
+      '[tf-stream:tools] 文件原语：tf-mkdir path=、tf-mv from= to=（overwrite="true" 可覆盖）、'
+      + 'tf-rm path=（recursive="true" 删目录）、tf-stat path=；'
+      + 'tf-append 无 anchor（或 anchor="eof"）/ tf-edit mode="append" 追加到文件末尾；'
+      + '字符级续读：tf-read offset_chars= limit_chars=（offset_chars 是字符位置，不是行号）或 select_key="a.b"；'
+      + 'tf-peek offset_chars= limit_chars=；tf-glob recursive="true|false" max=N（截断标注已显示/总数）；'
+      + 'tf-yield 结束回合但任务未完成（tf-final 才是任务收敛）。',
+    ];
+    const names = this.#currentSurface?.names ?? [];
+    const hasShell = names.includes('pwsh') || names.includes('bash') || names.includes('cmd');
+    const shell = process.platform !== 'win32'
+      ? 'bash'
+      : this.#cfg.shellTool === 'bash'
+        ? 'bash'
+        : (this.#cfg.shellTool as string) === 'cmd'
+          ? 'cmd.exe'
+          : 'PowerShell 5.1';
+    const dialect = shell === 'bash'
+      ? '可用分隔符：; && || | 与重定向。'
+      : shell === 'cmd.exe'
+        ? '可用分隔符：& && | 与重定向。'
+        : '分隔符用 ;（不支持 && 和 &）；管道传对象而非文本；需要 cmd 语法时用 cmd /d /s /c "..."。';
+    parts.push(`[tf-stream:shell] tf-bash 由 ${shell} 执行：${dialect}${hasShell ? '' : '（工具面没有 pwsh/bash：tf-bash 不可用）'}`);
+    if (this.#cfg.codeEnabled) {
+      parts.push('[tf-stream:code] tf-code 可用（PTC 通道）。');
+    } else {
+      parts.push('[tf-stream:code] tf-code 未开启（需 enableCode:true 且宿主提供 ctx.ptcRuntime）；文件任务仍可用 tf-read/tf-write/tf-edit/tf-append/tf-mv/tf-rm/tf-mkdir/tf-stat。');
+    }
+    if (!hasShell && !this.#cfg.codeEnabled) {
+      parts.push('[tf-stream:warning] 当前零可编程通道：rename/delete/求和等需要 shell 或 tf-code 的步骤会失败；请开启 tf-code 或修复 shell 工具。');
+    }
+    try {
+      const dir = join(tmpdir(), 'tf-agent', String(process.pid));
+      mkdirSync(dir, { recursive: true });
+      parts.push(`[tf-stream:tmp] 可写临时目录：${dir}（用于中转脚本/中间产物，避免污染任务目录）。`);
+    } catch {
+      // 临时目录不可用：不阻断，提示里省略。
+    }
+    return parts.join('\n');
+  }
+
+  /**
+   * 0.6.2（第二轮，Change 1）：结构化任务状态块。
+   * 每请求重建（易变尾，不转正）：约束/待验收/文件版本/变更回执/失败证据。
+   * 详细历史留在结果库与句柄里，本块只保留必须保留的事实。
+   */
+  #taskStateBlock(): string | null {
+    if (!this.#cfg.taskState) return null;
+    const accepts = this.#plan === null
+      ? []
+      : [...this.#plan.items.entries()]
+          .filter(([, item]) => item.status !== 'verified')
+          .map(([id, item]) => ({ id, text: item.text }));
+    return renderTaskState({
+      constraints: this.#taskConstraints.map((text) => ({ text })),
+      accepts,
+      files: this.#taskFileVersions(),
+      changes: this.#taskChanges,
+      failures: this.#taskFailureEvidence(),
+    });
+  }
+
+  /** 本任务登记过内容的文件：路径 + 句柄 + 磁盘 sha 前缀（缓存命中后零重读）。 */
+  #taskFileVersions(): TaskStateFile[] {
+    const out: TaskStateFile[] = [];
+    const seen = new Set<string>();
+    for (const entry of this.#obs.contentIdentityEntries(12)) {
+      const detailed = this.#diskSha16Detailed(entry.path, CONTENT_STATE_MAX_FILE_BYTES);
+      const version = /@v(\d+)$/.exec(entry.handle)?.[1];
+      seen.add(entry.path);
+      out.push({
+        path: this.#prefetchRelPathOf(entry.path),
+        ...(version === undefined ? {} : { version }),
+        ...(detailed.sha === null ? {} : { sha: detailed.sha }),
+        handle: entry.handle,
+      });
+    }
+    // 0.6.2（第四轮）：本任务写过的文件也进状态块。句柄 = 写命令的观测句柄，其正文是
+    // **落盘后的文件内容**（见 #writtenFileText），压缩后模型可据此 tf-peek 取回原文，
+    // 不必凭记忆整文件重写。已在 contentIdentity 里的路径跳过（那条句柄可能更旧）。
+    for (const [path, handle] of this.#writeHandleByPath) {
+      if (out.length >= 12) break;
+      const abs = this.#changePath(path);
+      if (seen.has(abs)) continue;
+      const detailed = this.#diskSha16Detailed(abs, CONTENT_STATE_MAX_FILE_BYTES);
+      out.push({
+        path: this.#prefetchRelPathOf(abs),
+        ...(detailed.sha === null ? {} : { sha: detailed.sha }),
+        handle,
+      });
+    }
+    return out;
+  }
+
+  /** 本任务未修复的失败证据（最近 4 条；摘要已脱敏/截断）。 */
+  #taskFailureEvidence(): TaskStateFailure[] {
+    const out: TaskStateFailure[] = [];
+    for (const id of this.#taskCommandIds) {
+      const rec = this.#commands.get(id);
+      if (rec === undefined || rec.status !== 'failed' || rec.cancelled === true) continue;
+      out.push({
+        cmdId: id,
+        tool: rec.cmd.name,
+        summary: capText(rec.detail ?? 'failed', 140),
+      });
+    }
+    return out.slice(-4);
+  }
+
+  /** 0.6.2（ISSUE-1）：工具面里的 `bash` 定义是否明确是 POSIX 实现。
+   *  宿主把 `bash` 名字映射到 PowerShell 时（v0.6.1 探针实测），描述里通常带
+   *  PowerShell/pwsh 线索；只有正向证据（Git Bash / POSIX / bash）且无 PowerShell
+   *  线索才走 bash，否则 auto 保持 pwsh（与执行器一致）。 */
+  #bashSurfaceLooksPosix(): boolean {
+    const def = this.#currentSurface?.definitions.get('bash');
+    const desc = def?.description ?? '';
+    if (desc === '') return false; // 无描述 = 无证据，按 pwsh 处理（安全默认）
+    if (/powershell|pwsh|Get-ChildItem|PS >/i.test(desc)) return false;
+    return /\bgit\s+bash\b|\bposix\b|\bbash\b/i.test(desc);
   }
 
   // ------------------------------------------ v0.4.3 P0-6⑤ 兜底交付（回植 0.3.3；有产出时才有交付——核查 §4.3）
@@ -7461,12 +8508,16 @@ export class SingleStreamDriver {
     return [
       `[tf-stream:closeout attempt=${attempt}] ${last ? '这是最后一次收束机会。' : '进入收束阶段。'}`,
       `本回合已有 ${information} 项只读/新信息进展、${mutations} 项实际文件修改；${detail}`,
-      '停止继续探索/验证：不要再读文件、跑检查或补新功能，除非缺少的结果会改变最终结论。',
+      '停止扩大范围：不要再补新功能或做与最终结论无关的检查。',
+      // 0.6.2（第五轮）：旧文案绝对禁止读文件，却不允许"答案不在上下文里"时有任何
+      // 补救——模型只能交一句状态词（真机 TF-FINAL=ON 的占位 final 正是从这里起）。
+      // 允许一次有针对性的取回，让 summary 有原文可写；仍然禁止漫无目的地探索。
+      '如果最终答案的原文已不在上下文里（例如被压缩），可以用一次 tf-peek/tf-read 取回写 summary 必需的内容；不要凭记忆编造。',
       // v0.5.1（真机取证）：TF-final-on 有 4 题因"必需产物文件从未写出"直接判负，而模型把
       // 答案写进了 final 正文。收束指令必须把"先落盘"说在前面，否则交付口径与判分口径错位。
       '任务要求产物文件时先用 tf-write/tf-bash 写到要求的路径，再输出 tf-final——正文不能替代文件。',
-      '立即用 tf-final 交付：summary 写最终答案原文（数字/行内容/路径/结论）+ 未验证项清单；',
-      '任务确实没做完就如实写“未完成：…”，不要用 placeholder/占位/TODO。',
+      '拿到答案后用 tf-final 交付：summary 写最终答案原文（数字/行内容/产物路径/结论）+ 未验证项清单；',
+      '任务确实没做完就如实写“未完成：…”，summary 只写事实与答案，不写完成状态。',
     ].join('\n');
   }
 
@@ -8326,16 +9377,26 @@ export class SingleStreamDriver {
       }
       // v1.1.0（2.3）：offset（字符级起点）/query（字面续搜）优先于 symbol/行段。
       // 对齐 thinkflow recall.py:34：命中返回 continuation=next offset=N，未命中结构化失败。
-      const charOffset = cmd.attrs['offset'];
+      const charOffset = cmd.attrs['offset_chars'] ?? cmd.attrs['offset'];
+      const charLimitRaw = cmd.attrs['limit_chars'] ?? cmd.attrs['limit'];
       const query = cmd.attrs['query'];
-      // 再评估修正：offset 显式给出但非法（负号/非数字）时结构化失败，不静默降级到行段取回。
+      // 再评估修正：offset/offset_chars 显式给出但非法（负号/非数字）时结构化失败，
+      // 不静默降级到行段取回。
       if (charOffset !== undefined && !/^\d+$/.test(charOffset)) {
         rec.status = 'failed';
-        rec.detail = `invalid-offset:${charOffset}（tf-peek offset 须为非负整数字符位置）`;
+        rec.detail = `invalid-offset:${charOffset}（tf-peek offset/offset_chars 须为非负整数字符位置）`;
         this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
         this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
         return;
       }
+      if (charLimitRaw !== undefined && !/^\d+$/.test(charLimitRaw)) {
+        rec.status = 'failed';
+        rec.detail = `invalid-limit:${charLimitRaw}（tf-peek limit/limit_chars 须为正整数字符数）`;
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+        this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+        return;
+      }
+      const charLimit = charLimitRaw === undefined ? undefined : Math.max(1, Number(charLimitRaw));
       if ((charOffset !== undefined && /^\d+$/.test(charOffset)) || (query !== undefined && query !== '')) {
         // 审查修正：预算耗尽时明确发 [budget] 并 ledger，不静默返回空成功。
         // 0.5.2：peekBudgetChars 未设（0）= 不限制——不再有隐藏的 8000 字符单次上限
@@ -8356,7 +9417,7 @@ export class SingleStreamDriver {
           .map((h) => this.#obs.recallText(h, {
             offset: charOffset === undefined ? undefined : Number(charOffset),
             query,
-            limit: effectiveLimit,
+            limit: charLimit === undefined ? effectiveLimit : Math.min(effectiveLimit, charLimit),
           }))
           .find((r) => r !== null) ?? null;
         if (picked === null) {
@@ -8491,6 +9552,24 @@ export class SingleStreamDriver {
           this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'peek-budget', handle, used: this.#peekBudgetUsed, cap: this.#cfg.peekBudgetChars });
           return;
         }
+      }
+      // 0.6.2：同区间重复 peek 的内容去重（不依赖 spanLedger）。真机里同一句柄同一行段
+      // 被循环取回 6 次，每次整段重发；命中未变化时只回一行 [unchanged] + 下一步命令。
+      // 放在预算判定之后：超限窗口仍按预算拒绝（PE-4a 口径），未超限才回 unchanged。
+      if (content !== null && spanResult?.kind !== 'unchanged') {
+        const windowKey = `${handle}|L${from}-${to}`;
+        const windowHash = createHash('sha256').update(content).digest('hex').slice(0, 16);
+        const seenWindow = this.#peekWindowSeen.get(windowKey);
+        if (seenWindow !== undefined && seenWindow.hash === windowHash) {
+          rec.status = 'ok';
+          rec.output = `[unchanged] ${handle} L${from}-${to}（与 req#${seenWindow.request} 投递内容一致，未变化）。`
+            + '要找别的内容：先 tf-grep 定位行号，或用 tf-peek offset=<字符位置>（offset_chars 不是行号）。';
+          rec.detail = 'unchanged（同区间重复 peek）';
+          this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'ok', handle, detail: rec.detail });
+          this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'ok', kind: 'peek-unchanged', handle, from, to });
+          return;
+        }
+        this.#peekWindowSeen.set(windowKey, { hash: windowHash, request: this.#requestCount });
       }
       if (content !== null && spanResult !== undefined && spanResult !== null && spanResult.kind !== 'unchanged' && !peekProjected) {
         // 投递记账（span 账本）：本次正文进入上下文，登记已投递区间。
@@ -8879,12 +9958,18 @@ export class SingleStreamDriver {
     // ---- tf-write / tf-read / tf-edit / tf-append / tf-grep / tf-glob / tf-bash / tf-call：映射原生工具，单命令批执行 ----
     let mapped: { name: string; arguments: Record<string, unknown> } | null = null;
     let result: ToolBatchResultLike | undefined;
+    // 0.6.2：驱动器内部完成的操作（追加 / 字符级读 / 文件原语 / 递归 glob）用一个本地
+    // 结果走同一条观测与记账路径——不伪造宿主工具调用，也不复制成功/失败簿记。
+    let localResult: { content: string; isError?: boolean } | null = null;
     // v0.4.0（P2/G2）：tf-call 通用调用通道——name 在冻结工具面内校验（unknown-tool 结构化
     // 失败 + 前缀建议），body 必须是 JSON 对象（bad-json-arguments 结构化失败）。校验不占
     // 请求 token（错误只进下一请求注入）；工具面缺席（L2）时引导回 tf-* 命令。
     if (cmd.name === 'tf-call') {
       const toolName = cmd.attrs['name'] ?? '';
-      const nameError = this.#surface.validateCallName(toolName);
+      let nameError = this.#surface.validateCallName(toolName);
+      // 0.6.2：宿主没有 delete_file/move_file 时给出本插件原语，而不是只说 unknown-tool。
+      const alias = TOOL_NAME_ALIASES[toolName.toLowerCase()];
+      if (nameError !== null && alias !== undefined) nameError = `${nameError}；改用 ${alias}`;
       let args: unknown;
       let argsError: string | undefined;
       if (nameError === null) {
@@ -8905,17 +9990,80 @@ export class SingleStreamDriver {
         return;
       }
       mapped = { name: toolName, arguments: args as Record<string, unknown> };
+    } else if (this.#isAppendCommand(cmd)) {
+      // 0.6.2（P0）：tf-append 无 anchor / anchor="eof" / tf-edit mode="append" 不再映射
+      // 不存在的宿主 apply_patch——直接 fs.appendFileSync；失败回退 read→write（宿主 write）。
+      const local = this.#localAppend(cmd);
+      if (local.ok) {
+        localResult = { content: local.detail };
+        mapped = { name: LOCAL_TOOL_NAME, arguments: {} };
+      } else {
+        const fallback = this.#appendViaWrite(cmd);
+        if ('error' in fallback) {
+          localResult = { content: `${local.detail}\n${fallback.error}`, isError: true };
+          mapped = { name: LOCAL_TOOL_NAME, arguments: {} };
+        } else {
+          mapped = fallback;
+        }
+      }
+    } else if (this.#isLocalReadCommand(cmd)) {
+      const local = this.#localRead(cmd);
+      localResult = local;
+      mapped = { name: LOCAL_TOOL_NAME, arguments: {} };
+    } else if (cmd.name === 'tf-mv' || cmd.name === 'tf-rm' || cmd.name === 'tf-mkdir' || cmd.name === 'tf-stat') {
+      localResult = this.#localFsPrimitive(cmd);
+      mapped = { name: LOCAL_TOOL_NAME, arguments: {} };
+    } else if (cmd.name === 'tf-glob' && cmd.attrs['recursive'] !== undefined) {
+      localResult = this.#localGlob(cmd);
+      mapped = { name: LOCAL_TOOL_NAME, arguments: {} };
     } else {
       mapped = this.#cfg.toolMapping.toToolCall(cmd);
     }
     // 0.6.1（110 题归因 P0）：Windows 默认宿主只有 pwsh，但模型按 POSIX 写命令
-    //（ls -la / && / python3），115/1337 条工具结果是方言解析错误。宿主工具面若暴露
-    // `bash`（Git Bash），tf-bash 自动改路由到它；没有才回退 pwsh。显式 toolMapping 不改写。
+    //（ls -la / && / python3），115/1337 条工具结果是方言解析错误。
+    // 0.6.2（ISSUE-1）：**不再「有 bash 工具名就当 bash」**——v0.6.1 探针证明宿主把
+    // `bash` 工具路由到 pwsh 执行器（输出带 $OutputEncoding 前导、报 Get-ChildItem 参数
+    // 错误）。auto 的判定改为：只有工具面里同时有 pwsh 且 bash 的定义明确是 POSIX 实现
+    // 时才选 bash；否则一律 pwsh（与宿主实际执行器一致）；finalCheck:false 的稳定前缀
+    // 会写明方言。显式 `shellTool: bash` / `pwsh` 仍然优先；自定义 toolMapping 不改写。
     if (mapped !== null && cmd.name === 'tf-bash' && process.platform === 'win32' && this.#cfg.shellTool !== 'custom') {
-      const hasBash = (this.#currentSurface?.names ?? []).includes('bash');
-      const wantBash = this.#cfg.shellTool === 'bash' || (this.#cfg.shellTool === 'auto' && hasBash);
-      const target = wantBash ? 'bash' : 'pwsh';
-      if (mapped.name !== target) mapped = { name: target, arguments: mapped.arguments };
+      const names = this.#currentSurface?.names ?? [];
+      const hasBash = names.includes('bash');
+      const hasPwsh = names.includes('pwsh');
+      const explicit = this.#cfg.shellTool;
+      const wantBash = explicit === 'bash'
+        ? hasBash
+        : explicit === 'pwsh'
+          ? false
+          // 实际观测到 POSIX 输出（bash 错误形态）→ 跟随事实切到 bash；
+          // 否则只有工具面正向证据才选 bash（默认 pwsh，与执行器一致）。
+          : (this.#shellDialectActual === 'posix' && hasBash) || (hasBash && this.#bashSurfaceLooksPosix());
+      // 目标工具必须在工具面里存在（宿主可能只暴露其一）；不存在就保持映射层给出的默认名。
+      const target = wantBash ? 'bash' : (hasPwsh ? 'pwsh' : (hasBash ? 'bash' : mapped.name));
+      if (mapped.name !== target && (target === 'bash' ? hasBash : target === 'pwsh' ? hasPwsh : true)) {
+        mapped = { name: target, arguments: mapped.arguments };
+      }
+    }
+    // 0.6.2：显式 shellTool="cmd" —— 仍走宿主 shell 工具，但命令由 cmd.exe /d /s /c 执行
+    //（Windows 原生语法：& && | 重定向合法，node -e 双引号最稳）。内层双引号按 PowerShell
+    // 规则用反引号转义；复杂脚本建议先 tf-write 成 .cmd/.ps1 再执行。
+    if (mapped !== null && cmd.name === 'tf-bash' && this.#cfg.shellTool === 'cmd') {
+      const rawCmd = cmd.attrs['cmd'] ?? '';
+      const escaped = rawCmd.replace(/"/g, '`"');
+      mapped = {
+        name: mapped.name,
+        arguments: { ...mapped.arguments, command: `cmd.exe /d /s /c "${escaped}"` },
+      };
+    }
+    // 0.6.2：shellSandbox=off / DSH_SANDBOX=off 的逃生门——在宿主支持 sandbox_permissions 时
+    // 预请求 danger-full-access（需用户在宿主的批准提示里确认）。默认 inherit 不动策略。
+    if (mapped !== null && cmd.name === 'tf-bash' && this.#cfg.shellSandbox === 'off') {
+      const args = mapped.arguments as Record<string, unknown>;
+      if (args['sandbox_permissions'] === undefined) {
+        args['sandbox_permissions'] = 'danger-full-access';
+        args['justification'] = '用户显式设置 shellSandbox=off / DSH_SANDBOX=off：tf-bash 需要绕过沙箱初始化失败以继续任务。';
+        this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'shell-sandbox-escape-hatch', cmdId: cmd.id, turn });
+      }
     }
     // ---- 0.6.0 收口（核验 P1-1）：tf-call 旁路封堵——通用调用体的路径参数命中密钥模式即拒
     //（tf-read 拒读不能是纸面闸门：模型改用 tf-call name="read" {"path":".env"} 即可绕过）。
@@ -8982,11 +10130,9 @@ export class SingleStreamDriver {
       // v0.3.0（会话格式修复）：先广告 tool-call 生命周期，再让宿主工具管线落 tool/call。
       // 宿主的 v4 校验要求 assistant/message(tool-call) → tool/call → tool/result 三段齐全；
       // 只写 tool/call 会让整条会话日志被判 corrupt（桌面端历史对话加载失败）。
-      // v0.3.1：广告是流中落盘的 assistant/message——若实时 attempt 还开着，客户端 fold 会把它
-      // 暂存进 pending 且 end 帧只消费一条结算 → 滞留到下一步触发 events.restart()。
-      // 先收束（abandoned）再广告：广告与后续 tool/call、落盘消息全部直接 publish。
-      this.#frameEndAbandonedIfOpen();
-      const advertised: ToolCallAdvertisement = { id: cmd.id, name: mapped.name, arguments: JSON.stringify(mapped.arguments) };
+      // 0.6.2（第四轮）：广告消息同时承载本段已流出的思考/正文，实时 attempt 以 committed
+      // 收束（而不是 abandoned 后丢弃后续思考）——桌面端思考链按发生顺序完整、不重复。
+      let advertised: ToolCallAdvertisement = { id: cmd.id, name: mapped.name, arguments: JSON.stringify(mapped.arguments) };
       // 0.5.4-P8（H1-④）：波内受限重试（transientRetry 默认开：maxRetries 2 + 退避 200/800ms）。
       // 只对「瞬时失败 + 幂等命令」重试（失败二分见 kernel/transient.ts）；写族 / barrier 不自动
       // 重试（防副作用翻倍），tf-bash 仅显式 retry="N" 才重试。每次重试闭合上一次尝试的 wire
@@ -9000,13 +10146,34 @@ export class SingleStreamDriver {
       // 留下未解调用，v4 三段校验判 corrupt）。
       const wireIdOf = (n: number): string => (n === 0 ? cmd.id : `${cmd.id}#r${n}`);
       for (;;) {
+        // 0.6.2：驱动器内部操作已完成——不广告宿主工具、不派发，直接合成结果走同一条
+        // 观测/回执/失败路径（写族不回执的语义由下方共享逻辑决定）。
+        if (localResult !== null) {
+          // 本地原语不产生宿主 tool-call：把实时 attempt 收束成一条思考/正文消息（有内容时），
+          // 否则后续思考会因 attempt 不在位而被实时帧丢弃。
+          this.#settleLiveWithoutTool(turn, step);
+          result = {
+            results: [{
+              callId: cmd.id,
+              result: {
+                content: [{ type: 'text', text: localResult.content }],
+                isError: localResult.isError === true,
+              },
+            }],
+          };
+          break;
+        }
         const wireId = wireIdOf(attempt);
         const attemptAd: ToolCallAdvertisement = { id: wireId, name: mapped.name, arguments: advertised.arguments };
+        const live = this.#liveSegment();
+        let adSettlement: { eventType: string; seq?: number } | undefined;
         try {
-          this.#ports.events?.advertiseToolCalls?.(turn, step, [attemptAd]);
+          adSettlement = this.#ports.events?.advertiseToolCalls?.(turn, step, [attemptAd], live);
         } catch (adError) {
           this.#warn('tool-call 广告写入失败（fail-open：工具照常派发，但该条会话日志可能不可读）', adError);
         }
+        if (adSettlement !== undefined && adSettlement.seq !== undefined) this.#commitLiveSegment(live);
+        this.#frameEndAttempt(adSettlement);
         execError = undefined;
         result = undefined;
         try {
@@ -9039,6 +10206,28 @@ export class SingleStreamDriver {
           // 工具级失败（isError）：瞬时类且幂等 → 波内重试；否则照现状落失败簿记
           const probeDetail = redactSecrets(blockTextOf(probe.result?.content));
           this.#noteShellDialectError(cmd.name, mapped.name, probeDetail);
+          // 0.6.2（P0）：Windows 沙箱 ACL/workspace grant 初始化失败 → 命令根本没跑。
+          // 若宿主支持提权，自动降级为 danger-full-access 重试一次（用户会看到批准提示）；
+          // 不支持时保持原失败，并在错误详情里给出 DSH_SANDBOX=off 逃生门说明。
+          if (cmd.name === 'tf-bash' && !this.#shellSandboxEscalated && SANDBOX_BOOTSTRAP_FAILURE_RE.test(probeDetail)) {
+            const args = mapped.arguments as Record<string, unknown>;
+            if (args['sandbox_permissions'] === undefined) {
+              this.#shellSandboxEscalated = true;
+              mapped = {
+                name: mapped.name,
+                arguments: {
+                  ...args,
+                  sandbox_permissions: 'danger-full-access',
+                  justification: 'tf-bash 的宿主沙箱初始化失败（Windows ACL/workspace grant），命令未执行；降级执行以继续任务。',
+                },
+              };
+              advertised = { id: cmd.id, name: mapped.name, arguments: JSON.stringify(mapped.arguments) };
+              this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'shell-sandbox-escalation', detail: capText(probeDetail, 300) });
+              this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'shell-sandbox-escalation', cmdId: cmd.id, turn });
+              attempt += 1;
+              continue;
+            }
+          }
           const retry = this.#planTransientRetry(cmd, attempt, probeDetail, turn, step);
           if (retry !== null) {
             attempt = retry;
@@ -9052,10 +10241,12 @@ export class SingleStreamDriver {
       // 0.6.1 审计 P3：回合取消已把本条结算为 failed:cancelled；宿主若未响应 abort
       // 而在之后返回成功，不能再把它改回 ok（否则台账 failed→ok、写后置效应落到下一任务）。
       if (rec.cancelled === true) {
-        try {
-          this.#ports.events?.repairToolCall?.(turn, step, wireIdOf(attempt));
-        } catch (repairError) {
-          this.#warn('取消命令的 tool-call 生命周期闭合失败（fail-open）', repairError);
+        if (localResult === null) {
+          try {
+            this.#ports.events?.repairToolCall?.(turn, step, wireIdOf(attempt));
+          } catch (repairError) {
+            this.#warn('取消命令的 tool-call 生命周期闭合失败（fail-open）', repairError);
+          }
         }
         // F6：写前意图必须闭合为"未成功"，否则下次 resume 会因"有意图无回执"停机。
         if (intentOp !== null) {
@@ -9118,8 +10309,27 @@ export class SingleStreamDriver {
       this.#settleChange(cmd, false);
       return;
     }
-    const contentText = blockTextOf(first?.result?.content);
+    let contentText = blockTextOf(first?.result?.content);
     const isError = first?.result?.isError === true;
+    // 0.6.2（ISSUE-1）：成功输出也能说明方言（pwsh 包装器带 $OutputEncoding 前导）——
+    // 只为后续纠正选文案，不产生注入。判错/判对都以工具输出为准，不看路由名。
+    if (cmd.name === 'tf-bash') {
+      const detected = detectShellDialect(contentText);
+      if (detected !== null) this.#shellDialectActual = detected;
+    }
+    // 0.6.2：host read 会把单行截到 2000 字符且不提供字符级续读提示。检测到截断标记时
+    // 追加一条精确 offset_chars 的续读指令（读文件只为算偏移，不改变原观察内容）。
+    if (cmd.name === 'tf-read' && !isError && /\(line truncated to \d+ chars?\)/i.test(contentText)) {
+      contentText += `\n${this.#readTruncationHint(cmd.attrs['path'] ?? '')}`;
+    }
+    // 0.6.2（第四轮）：写类命令的**取回正文**改为落盘后的文件内容。宿主 write 的回包只是
+    // "Wrote N bytes / Created file"，tf-peek 用它等于只拿到元数据——回验纪律明确指引
+    // "需要原文用 tf-peek"，这是那条指引必须真实成立的前提。
+    // 注意：不改观测内容本体（分类/[unchanged]/写→读去重都按工具回包口径，保持现状），
+    // 只覆盖该句柄的取回正文（peek 的唯一读取源）。读不到就保留原回包，不编造。
+    const writtenBody = !isError && WRITE_BODY_COMMANDS.has(cmd.name) && (cmd.attrs['path'] ?? '') !== ''
+      ? this.#writtenFileText(cmd.attrs['path'])
+      : null;
 
     // ---- 观测登记（O1 三档返回；失败一律 full）。v0.4.0：tf-call 按宿主工具名分族
     // （familyHint 语义：web/skill/agent/ask → high 候选，office/goal → 低增益回执）----
@@ -9131,6 +10341,10 @@ export class SingleStreamDriver {
       callId: cmd.id,
     });
     rec.observation = observation;
+    // 0.6.2（第四轮）：写句柄的取回正文 = 落盘后的文件内容（不影响观测本身）。
+    if (writtenBody !== null && observation.handle !== null) {
+      this.#obs.overrideRetrievedContent(observation.handle, writtenBody);
+    }
     // 0.6.0（PE-3）：tf-read 成功 → 登记句柄的文件快照（path/mtimeMs/size）；
     // tf-peek 之前用它做 stat 校验——文件被外部改动后不得把旧文冒充当前内容。
     if (cmd.name === 'tf-read' && !isError) this.#registerFileBinding(cmd, observation.handle);
@@ -9168,8 +10382,9 @@ export class SingleStreamDriver {
     if (isError) {
       rec.status = 'failed';
       // 0.6.0 收口（核验 P1-2）：失败细节原样回灌模型——先过 redactSecrets（工具输出可能带
-      // `password=...`；观测面已脱敏，这条错误面此前漏网）。
-      rec.detail = redactSecrets(contentText).slice(0, 500);
+      // `password=...`；观测面已脱敏，这条错误面此前漏网）。0.6.2：诊断不再截到 500 字符
+      //（实测 217 字符的 ACL 报错把修复提示切掉）——保留到 MAX_ERROR_DETAIL_CHARS。
+      rec.detail = redactSecrets(contentText).slice(0, MAX_ERROR_DETAIL_CHARS);
       rec.handle = observation.handle ?? undefined;
       // P8-r3（S2-1）：写失败 → 从同流写序表移除（失败已在 #collectIssues/台账可见；
       // 留在表里会让同流读永远等一个不会 ok 的写）。
@@ -9210,8 +10425,29 @@ export class SingleStreamDriver {
       ? `written ${(cmd.body ?? '').length} chars`
       : `${contentText.length} chars`;
     rec.handle = observation.handle ?? undefined;
-    if (cmd.name === 'tf-write' && typeof cmd.attrs['path'] === 'string') {
+    // 0.6.2（第二轮 R2-1）：写族成功落定都登记「本任务自写路径」——交付检查按 basename
+    // 匹配任务点名的产物；edit/append 同样是产物落地（旧实现只登记 tf-write）。
+    if ((cmd.name === 'tf-write' || cmd.name === 'tf-edit' || cmd.name === 'tf-append')
+      && typeof cmd.attrs['path'] === 'string' && cmd.attrs['path'] !== '') {
       // 修复限制 1：登记本任务自写路径（tf-read 命中时只注入回执，掐断"写→读回验"循环）
+      this.#writtenPaths.add(normalizeTaskPath(cmd.attrs['path']));
+      // 0.6.2（第四轮）：写命令观测句柄的**取回正文**已覆盖为落盘后的文件内容
+      // （见上方的 overrideRetrievedContent）——记下句柄，task-state 用它给模型一个
+      // "压缩后取回原文"的入口。
+      if (observation.handle !== null && observation.handle !== '') {
+        this.#writeHandleByPath.set(normalizeTaskPath(cmd.attrs['path']), observation.handle);
+      }
+    } else if (cmd.name === 'tf-mv' && typeof cmd.attrs['to'] === 'string' && cmd.attrs['to'] !== '') {
+      // 移动后的目标路径同样是"本任务产物"（交付检查按 basename 判定）。
+      this.#writtenPaths.add(normalizeTaskPath(cmd.attrs['to']));
+      if (typeof cmd.attrs['from'] === 'string' && cmd.attrs['from'] !== '') {
+        this.#writtenPaths.delete(normalizeTaskPath(cmd.attrs['from']));
+        this.#writeHandleByPath.delete(normalizeTaskPath(cmd.attrs['from']));
+      }
+    } else if (cmd.name === 'tf-rm' && typeof cmd.attrs['path'] === 'string' && cmd.attrs['path'] !== '') {
+      this.#writtenPaths.delete(normalizeTaskPath(cmd.attrs['path']));
+      this.#writeHandleByPath.delete(normalizeTaskPath(cmd.attrs['path']));
+    } else if (cmd.name === 'tf-mkdir' && typeof cmd.attrs['path'] === 'string' && cmd.attrs['path'] !== '') {
       this.#writtenPaths.add(normalizeTaskPath(cmd.attrs['path']));
     }
     // S2-2（不变量 2）：写族成功落定 → 预取缓存同路径条目立即失效（写序不破）。
@@ -9219,6 +10455,11 @@ export class SingleStreamDriver {
     // 路径不可得（内环写 / 无路径参数写类工具）→ 整表失效。全部统一走 #noteFileMutation
     //（连带 #diskShaCache 条目作废，S3-5）。
     if (cmd.name === 'tf-write' || cmd.name === 'tf-edit' || cmd.name === 'tf-append') {
+      this.#noteFileMutation(cmd.attrs['path'] ?? '');
+    } else if (cmd.name === 'tf-mv') {
+      this.#noteFileMutation(cmd.attrs['from'] ?? '');
+      this.#noteFileMutation(cmd.attrs['to'] ?? '');
+    } else if (cmd.name === 'tf-rm' || cmd.name === 'tf-mkdir') {
       this.#noteFileMutation(cmd.attrs['path'] ?? '');
     } else if (cmd.name === 'tf-call' && this.#isMutationOk(rec)) {
       this.#noteCallMutation(mapped === null ? undefined : mapped.arguments as Record<string, unknown>);
@@ -9450,12 +10691,18 @@ export class SingleStreamDriver {
     const runnable = items.filter((it) => it.mapped !== null);
     if (runnable.length > 0) {
       const calls = runnable.map((it) => ({ type: 'tool-call' as const, id: it.callId, name: it.mapped!.name, arguments: JSON.stringify(it.mapped!.arguments) }));
-      this.#frameEndAbandonedIfOpen();
+      // 0.6.2（第四轮）：广告消息承载本段思考/正文，实时 attempt 以 committed 收束。
+      const live = this.#liveSegment();
+      let adSettlement: { eventType: string; seq?: number } | undefined;
       try {
-        this.#ports.events?.advertiseToolCalls?.(turn, step, calls.map((c) => ({ id: c.id, name: c.name, arguments: c.arguments })));
+        adSettlement = this.#ports.events?.advertiseToolCalls?.(
+          turn, step, calls.map((c) => ({ id: c.id, name: c.name, arguments: c.arguments })), live,
+        );
       } catch (adError) {
         this.#warn('tool-call 广告写入失败（fail-open：批量照常派发，但该条会话日志可能不可读）', adError);
       }
+      if (adSettlement !== undefined && adSettlement.seq !== undefined) this.#commitLiveSegment(live);
+      this.#frameEndAttempt(adSettlement);
       let batch: ToolBatchResultLike | undefined;
       try {
         batch = await this.#ports.executeTools({
@@ -10397,8 +11644,9 @@ export class SingleStreamDriver {
             const receiptNo = ++receiptAlloc;
             const receiptContent = `[tf-stream:receipt handle=${obs.handle ?? ''} path=${rec.cmd.attrs['path']} lines=${lines} sha256=${fp} receipt=${receiptNo}]`
               + `\n该路径由你本任务的 tf-write 写入，写入成功（写失败会有 [tf-stream:error]；没有错误注入即写成功）。`
-              + `写入正文不回灌（回验纪律）——若它是在更早的流步骤写的，你当前上下文里没有原文。`
-              + `需要原文（全量或行段）用 tf-peek handle="${obs.handle}" 取回；需要复读本回执用 tf-peek handle="receipt:${receiptNo}"。`;
+              + `本次 tf-read 不回灌正文（装配策略 selfReadFeedback="receipt"）——你当前上下文里未必有原文。`
+              + `需要原文时：tf-peek handle="${obs.handle}" 取回（句柄正文 = 落盘后的文件内容，可按行段取）；`
+              + `或把 selfReadFeedback 切回 "full" 后 tf-read 将与其他文件一样回灌全文。需要复读本回执用 tf-peek handle="receipt:${receiptNo}"。`;
             stage(() => {
               this.#receiptSeq = receiptAlloc;
               this.#receipts.set(receiptNo, receiptContent);
@@ -10523,15 +11771,44 @@ export class SingleStreamDriver {
           // 非 skeleton 全部 `continue`——即 capHere 恒为 0，上限是死分支（实测 39k 的
           // bash 输出照样整块注入 45k 字符）。骨架**不是**有界形态：它把每条命中行的全文
           // 都带上，全 error 的输出骨架比原文还大，所以骨架同样要截。
-          const capHere = this.#cfg.toolResultChars;
-          const capped = capFeedbackText(obs.payload.rendered, capHere);
-          body = capped.text;
-          feedbackClass = 'handle';
-          if (capped.truncated) {
+          // 0.6.2（第二轮，Change 2）：先做**确定性投影 + 自适应保留**——测试失败保留
+          // 断言/关键栈，搜索保留匹配行，原文按句柄取回；预计省下的量覆盖不了索引+取回
+          // 成本时退回既有 cap（不改变旧行为）。
+          const rawForProjection = obs.handle !== null
+            ? (this.#obs.contentOf(obs.handle) ?? obs.payload.rendered)
+            : obs.payload.rendered;
+          // 只对「测试/命令/搜索」类结果做确定性投影；office/tf-call 等结构化结果
+          // 保持既有裁剪面（head/tail 投影会破坏其字段结构）。
+          const projectable = rec.cmd.name === 'tf-bash' || rec.cmd.name === 'tf-code'
+            || rec.cmd.name === 'tf-grep' || rec.cmd.name === 'tf-glob';
+          const projection = projectable
+            ? projectToolResult({
+                tool: rec.cmd.name,
+                ok: rec.status === 'ok',
+                text: rawForProjection,
+                handle: obs.handle ?? '',
+                policy: this.#cfg.resultProjection,
+              })
+            : { projected: false as const, text: rawForProjection, reason: 'not-projectable', savedChars: 0 };
+          if (projection.projected) {
+            body = projection.text;
+            feedbackClass = 'handle';
             this.#ledgerWrite('plugin:tf-agent/cache', {
-              cause: 'tool-result-capped', cmdId: rec.cmd.id, tool: rec.cmd.name,
-              omittedChars: capped.omitted, cap: this.#cfg.toolResultChars,
+              cause: 'result-projection', cmdId: rec.cmd.id, tool: rec.cmd.name,
+              reason: projection.reason, savedChars: projection.savedChars,
+              beforeChars: rawForProjection.length, afterChars: projection.text.length,
             });
+          } else {
+            const capHere = this.#cfg.toolResultChars;
+            const capped = capFeedbackText(obs.payload.rendered, capHere);
+            body = capped.text;
+            feedbackClass = 'handle';
+            if (capped.truncated) {
+              this.#ledgerWrite('plugin:tf-agent/cache', {
+                cause: 'tool-result-capped', cmdId: rec.cmd.id, tool: rec.cmd.name,
+                omittedChars: capped.omitted, cap: this.#cfg.toolResultChars,
+              });
+            }
           }
         }
         const observationContent = `[tf-stream:observation handle=${obs.handle ?? ''} key=${observationKey(rec.cmd)}]\n${body}\n（细节用 tf-peek handle="${obs.handle}" from_line=.. to_line=.. 取回）`;
@@ -10768,7 +12045,8 @@ export class SingleStreamDriver {
    * 返回 null 的四种情况，**都必须留在既有裁剪面上**（本方法不改变任何回退语义）：
    *  1. `resultStore.enabled === false`（显式回退点）；
    *  2. 原文取不到（无句柄 / 句柄正文不在台账）或未超 `thresholdChars`（短结果原样）；
-   *  3. 无 `projectDir`（headless 无工作区）——不落盘，台账记一次 `result-store-skipped`；
+   *  3. 无 `projectDir`（headless 无工作区）——不落盘，台账记一次 debug 级
+   *     `result-store-skipped` note（不是 fault：无工程目录是平台事实，结果仍可 tf-peek）；
    *  4. **写失败**——降级为 `capFeedbackText` + 台账 `result-store-failed` + `#warn`（不静默）。
    *
    * 落盘的是**工具原文**（`obs.contentOf(handle)`），不是注入面的骨架：`tf-read` 读到的
@@ -10815,11 +12093,14 @@ export class SingleStreamDriver {
     const projectDir = this.#configRef.projectDir;
     if (projectDir === undefined || projectDir === '') {
       // 无工作区（headless / 纯内存会话）：没有可写的根，不猜 cwd（写进进程 cwd 会污染宿主目录）。
+      // 0.6.2（110 题归因 P2，ISSUE-7）：这是**正常的平台事实**（无工程目录 = 不落盘，结果仍在
+      // 句柄里可 tf-peek），不是故障——混进 fault 计数会让「faults/请求」指标失真。降级为
+      // debug 级 note，只记一次，排障时仍可检索。
       if (!this.#resultStoreSkipNoted) {
         this.#resultStoreSkipNoted = true;
-        this.#ledgerWrite('plugin:tf-agent/fault', {
-          fault: 'result-store-skipped', reason: 'no-project-dir', cmdId: rec.cmd.id, tool: rec.cmd.name,
-          chars: raw.length,
+        this.#ledgerWrite('plugin:tf-agent/note', {
+          note: 'result-store-skipped', level: 'debug', reason: 'no-project-dir',
+          cmdId: rec.cmd.id, tool: rec.cmd.name, chars: raw.length,
         });
       }
       return null;
@@ -11266,7 +12547,9 @@ const MAX_REPLAY_INJECTIONS = 4;
 const DECLARATIVE_COMMANDS: ReadonlySet<string> = new Set(['tf-final', 'tf-plan', 'tf-ask', 'tf-peek']);
 
 /** v0.5.1：产物面命令——成功即改写工作区，无需再看信息增益。 */
-const MUTATING_COMMANDS: ReadonlySet<string> = new Set(['tf-write', 'tf-edit', 'tf-append', 'tf-revert']);
+const MUTATING_COMMANDS: ReadonlySet<string> = new Set([
+  'tf-write', 'tf-edit', 'tf-append', 'tf-revert', 'tf-mv', 'tf-rm', 'tf-mkdir',
+]);
 
 /** P8-r3（S2-5）：命令正文即"写入正文"的命令（digest/ledger 的 `written N chars` 只对它们成立）。 */
 const WRITE_BODY_COMMANDS: ReadonlySet<string> = new Set(['tf-write', 'tf-edit', 'tf-append']);
@@ -11283,6 +12566,134 @@ const SAFE_RETRY_COMMANDS: ReadonlySet<string> = new Set([
 /** 0.6.1（110 题归因 P0）：PowerShell 方言/解析错误的特征串。只有命中才注入一次纠正，
  *  不把方言说明塞进稳定前缀（那会让所有请求多付 token）。 */
 const SHELL_DIALECT_ERROR_RE = /(ParserError|TerminatorExpectedAtEndOfString|A parameter cannot be found|is not recognized as the name of a cmdlet|not recognized as an internal or external command|The token '&&' is not a valid statement separator|Cannot find path)/i;
+
+/** 0.6.2（第二轮 R2-5）：同一回合同名 stray-close 的 fault 记账上限（超过只留 malformed 事实）。 */
+const STRAY_CLOSE_LEDGER_CAP = 8;
+
+/** 0.6.2（第二轮归因）：结果投影策略归一（对象逐项覆盖；auto = 跟随 no-final 臂）。 */
+function normalizeResultProjection(
+  raw: StreamDriverConfig['resultProjection'],
+  autoOn: boolean,
+): ResultProjectionPolicy {
+  const base: ResultProjectionPolicy = { ...DEFAULT_RESULT_PROJECTION_POLICY };
+  if (raw === false) return { ...base, enabled: false };
+  if (raw === true) return base;
+  if (raw === undefined || raw === 'auto') return { ...base, enabled: autoOn };
+  const enabled = raw.enabled ?? autoOn;
+  const num = (v: unknown, fallback: number): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : fallback);
+  return {
+    enabled,
+    thresholdChars: num(raw.thresholdChars, base.thresholdChars),
+    maxLines: Math.max(4, Math.floor(num(raw.maxLines, base.maxLines))),
+    expectedReuse: Math.max(1, Math.floor(num(raw.expectedReuse, base.expectedReuse))),
+    requestCostChars: num(raw.requestCostChars, base.requestCostChars),
+  };
+}
+
+/** 0.6.2（第二轮 R2-1）：任务文本里的文件 token（去重、保序）。 */
+const TASK_FILE_EXT = '(?:xlsx|xlsm|xls|csv|tsv|json|jsonl|txt|md|py|js|mjs|cjs|ts|tsx|jsx|html?|xml|ya?ml|sql|sh|ps1|bat|docx|pptx|pdf|log|zip|png|jpe?g|svg|parquet)';
+const TASK_FILE_TOKEN_RE = new RegExp(`[\\w./\\\\-]+\\.${TASK_FILE_EXT}\\b`, 'gi');
+
+function taskFileTokens(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const m of text.matchAll(TASK_FILE_TOKEN_RE)) {
+    const token = m[0]!.replace(/^[.\\/]+/, '');
+    const key = token.toLowerCase();
+    if (token === '' || seen.has(key)) continue;
+    seen.add(key);
+    out.push(token);
+  }
+  return out;
+}
+
+function baseNameOf(path: string): string {
+  const normalized = path.replace(/\\/g, '/');
+  return normalized.slice(normalized.lastIndexOf('/') + 1);
+}
+
+/**
+ * 0.6.2（第二轮 R2-1）：从任务文本抽「点名的产物路径」。
+ * 只在出现输出意图（保存/写入/输出到/save to/write to…）或常见交付名
+ *（ANSWER.* / OUTPUT.* / RESULT.* …）时返回；只提输入文件（read input.xlsx）返回 []。
+ */
+function extractOutputPaths(text: string): string[] {
+  const tokens = taskFileTokens(text);
+  if (tokens.length === 0) return [];
+  const outputIntent = /(保存|写到|写至|写入|输出到|输出至|生成|创建|导出|交付|落盘|存为|另存)|\b(?:save|write|output|export|produce|create|deliver)\b[^.\n]{0,40}\b(?:to|as|into|in|at)\b/i;
+  const namedOutput = /(?:ANSWER|OUTPUT|RESULT|SUMMARY|REPORT|SOLUTION)[\w.-]*\./i;
+  if (!outputIntent.test(text) && !namedOutput.test(text)) return [];
+  const named = tokens.filter((t) => /^(?:ANSWER|OUTPUT|RESULT|SUMMARY|REPORT|SOLUTION)[\w.-]*\./i.test(baseNameOf(t)));
+  return named.length > 0 ? named : tokens;
+}
+
+/** 0.6.2（第二轮，Change 1）：从任务文本抽硬约束句（必须/不要/只能/…）。 */
+function extractTaskConstraints(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    const one = line.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').trim();
+    if (one.length < 6 || one.length > 240) continue;
+    if (!/(必须|不要|不得|不能|只能|仅|禁止|约束|要求|保留|确保|must|must not|only|do not|don't|never|required?|constraint|keep|preserve)/i.test(one)) continue;
+    const key = one.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(one);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+/** 0.6.2（第二轮，Change 1）：字节差分的紧凑 diffstat（change 回执的可见摘要）。 */
+function byteDiffstat(before: number, after: number): string {
+  const delta = after - before;
+  return `${delta >= 0 ? '+' : ''}${delta}B`;
+}
+
+/** 0.6.2（ISSUE-1）：从工具输出识别真实执行器方言（路由名不可信）。 */
+function detectShellDialect(text: string): 'pwsh' | 'cmd' | 'posix' | null {
+  if (/(\$OutputEncoding\s*=\s*\[System\.Text\.UTF8Encoding\]|ParserError|TerminatorExpectedAtEndOfString|A parameter cannot be found|is not recognized as the name of a cmdlet|Cannot find path|CategoryInfo|FullyQualifiedErrorId|The token '&&' is not a valid statement separator)/i.test(text)) {
+    return 'pwsh';
+  }
+  if (/is not recognized as an internal or external command|The system cannot find the path specified/i.test(text)) return 'cmd';
+  if (/(^|\n)(?:bash|sh|zsh): .*command not found|command not found:/i.test(text)) return 'posix';
+  return null;
+}
+
+/** 0.6.2（ISSUE-1）：按检测到的方言给一条可执行纠正（不再假定 PWsh）。 */
+function shellDialectNudge(dialect: 'pwsh' | 'cmd' | 'posix' | null): string {
+  if (dialect === 'cmd') {
+    return '[tf-stream:error cmd=protocol] 宿主 shell 是 cmd.exe，不是 bash。'
+      + '请用 cmd 语法：多条命令用 `&&` 或分行；目录列表用 `dir /b`；删除用 `del`；'
+      + 'Python 用 `python`（不要用 python3）；不要用 `ls -la` / `cat` / `2>/dev/null`。';
+  }
+  if (dialect === 'posix') {
+    return '[tf-stream:error cmd=protocol] 宿主 shell 是 POSIX（bash）。'
+      + '请用 POSIX 语法（`ls -la` / `&&` / `python3` 可用）；Windows 路径用正斜杠或在单引号内。';
+  }
+  return '[tf-stream:error cmd=protocol] 宿主 shell 是 PowerShell，不是 bash。'
+    + '请改用 PowerShell 语法：不要用 `ls -la` / `dir /b` / `python3` / `cat ... 2>/dev/null`；'
+    + '命令分隔用 `;`；Python 用 `python`；复杂脚本先 tf-write 成 .py 再 `python file.py`。';
+}
+
+/** 0.6.2（ISSUE-4）：DSML/特殊 token 的纯包装标签名（无内容丢失，只记 debug note）。
+ *  真机样本：`<｜｜DSML｜｜ calls>` / `</｜｜DSML｜｜ invoke>` / `</｜｜DSML｜｜ parameter>` /
+ *  DeepSeek 原生 `<｜tool▁calls▁begin｜>`。 */
+const BENIGN_DSML_WRAPPERS: ReadonlySet<string> = new Set([
+  'calls', 'invoke', 'parameter', 'function_calls', 'functioncalls',
+  'tool_calls', 'toolcalls', 'tool_calls_begin', 'tool_calls_end',
+  'tool▁calls▁begin', 'tool▁calls▁end', 'tool▁call▁begin', 'tool▁call▁end',
+  'tool▁sep', 'tool_sep', 'begin▁of▁sentence', 'end▁of▁sentence',
+]);
+
+/** 从 DSML/特殊 token 包装原文取标签名（`<｜｜DSML｜｜ calls>` → `calls`）。非噪声返回 null。 */
+function dsmlWrapperTagName(raw: string): string | null {
+  const named = /^<\/?\s*(?:[｜|]+\s*DSML\s*[｜|]*|dsml[_-]?)\s*([A-Za-z0-9_▁-]+)/i.exec(raw);
+  if (named !== null) return named[1]!.toLowerCase();
+  const generic = /^<\/?[｜|]+\s*([A-Za-z0-9_▁-]+)/.exec(raw);
+  return generic !== null ? generic[1]!.toLowerCase() : null;
+}
 
 /** K4：识别取消类错误（AbortError / DOMException AbortError / 显式 abort 消息），与超时分账。 */
 function isAbortError(error: unknown): boolean {
@@ -11314,7 +12725,7 @@ function describeToolError(error: unknown): string {
       cur = undefined;
     }
   }
-  return parts.join(' | ').slice(0, 500);
+  return parts.join(' | ').slice(0, MAX_ERROR_DETAIL_CHARS);
 }
 
 function suggestFor(cmd: TfCommand): string {
@@ -11341,7 +12752,8 @@ function observationToolName(cmd: TfCommand): string {
 
 /** 写族命令：同流隐式写序对 write/edit/append/revert 一视同仁（0.6.1 审计 P2）。 */
 function isStreamWriteCommand(name: TfCommandName): boolean {
-  return name === 'tf-write' || name === 'tf-edit' || name === 'tf-append' || name === 'tf-revert';
+  return name === 'tf-write' || name === 'tf-edit' || name === 'tf-append' || name === 'tf-revert'
+    || name === 'tf-mv' || name === 'tf-rm' || name === 'tf-mkdir';
 }
 
 function observationKey(cmd: TfCommand): string {
@@ -11605,14 +13017,19 @@ export function createSessionEventWriter(session: unknown, modelInfo?: () => Mod
         stream: [],
       }, { surfaceOp: 'append' });
     },
-    advertiseToolCalls(turn, step, calls) {
-      if (calls.length === 0) return;
+    advertiseToolCalls(turn, step, calls, extra) {
+      if (calls.length === 0) return undefined;
       // v0.3.0：v4 会话格式的工具生命周期广告。形状 = 内建 loop 的 assistant/message
       // （content 里的 tool-call 块），arguments 必须与随后 tool/call 里的字符串逐字节相同
       // （宿主校验器用严格相等比对 name/arguments）。
-      append('assistant/message', {
+      // 0.6.2（第四轮）：同一条消息承载本工具调用之前已流出的思考与正文——实时 attempt
+      // 以 committed 收束后，桌面端思考链按发生顺序完整可见（不再"广告前 abandoned、
+      // 之后的思考丢弃、流末整段重发"）。
+      const reasoning = extra?.reasoning;
+      const text = extra?.text ?? '';
+      return appendSettling('assistant/message', {
         turn, step,
-        message: makeAssistantMessage('', calls, undefined, modelInfo?.()),
+        message: makeAssistantMessage(text, calls, reasoning, modelInfo?.()),
         stream: [],
       }, { surfaceOp: 'append' });
     },
@@ -12814,7 +14231,7 @@ export interface LoopEntryConfig {
   /** 修复限制 3/4：宿主缺 storage/sessionPersistence/plugin record 模块时的本地文件持久化兜底
    *  （JSONL 会话日志 + 文件台账 + 本地 KvUnit）。默认开启；false = 维持 v0.1 内存降级行为。 */
   persistFallback?: boolean;
-  /** 本地持久化状态根目录（缺省 env STREAM_AGENT_STATE_DIR → ~/.dsh-stream-agent） */
+  /** 本地持久化状态根目录（缺省 env STREAM_AGENT_STATE_DIR → $DSH_HOME/stream-agent → ~/.dsh-stream-agent） */
   stateDir?: string;
   /** 旧模式值（0.5.x 别名；0.6.0 移除）：balanced/lean/compat/power → (channel, tier)。
    *  显式 channel/tier 永远压过本字段。 */

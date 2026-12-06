@@ -450,7 +450,7 @@ describe('结构件 A：compactionCount + 估算比值（resultLifecycle 关也�
       task: '压缩计数演练：连续读三个大文件后收尾。',
       files: { 'f-a.txt': bigFile('a'), 'f-b.txt': bigFile('b'), 'f-c.txt': bigFile('c') },
       config: {
-        maxInputTokens: 7_200, compactAggressiveness: 'balanced', keepRecent: 3, maxSummaryChars: 4_000,
+        maxInputTokens: 7_500, compactAggressiveness: 'balanced', keepRecent: 3, maxSummaryChars: 4_000,
         surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0,
         resultLifecycle: { enabled: false },
       },
@@ -494,7 +494,7 @@ describe('结构件 A：noteLog capture / section 两轴', () => {
     say('<tf-final id="f9" summary="done"/>'),
   ];
   const COMPACT: Partial<StreamDriverConfig> = {
-    maxInputTokens: 7_200, compactAggressiveness: 'balanced', keepRecent: 3, maxSummaryChars: 4_000,
+    maxInputTokens: 7_500, compactAggressiveness: 'balanced', keepRecent: 3, maxSummaryChars: 4_000,
     surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0,
   };
 

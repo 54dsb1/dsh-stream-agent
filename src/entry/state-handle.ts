@@ -58,7 +58,7 @@ export interface StateHandleConfig {
   /** 修复限制 3：宿主缺 storage backend 'json' 时的本地文件 KvUnit 兜底（durable，resume 可用）。
    *  默认开启；false = 维持 v0.1 内存降级行为。 */
   localFallback?: boolean;
-  /** 本地状态根目录（缺省 env STREAM_AGENT_STATE_DIR → ~/.dsh-stream-agent/storage） */
+  /** 本地状态根目录（缺省 env STREAM_AGENT_STATE_DIR → $DSH_HOME/stream-agent → ~/.dsh-stream-agent，再拼 /storage） */
   stateDir?: string;
 }
 

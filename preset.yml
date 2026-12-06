@@ -98,6 +98,21 @@
         # 截断全部停用，内容原样进请求（预算类 limits 仍生效）。控制栏 x / CLI `raw on`。
         # contextRaw: false
         #
+        # 结构化任务状态（0.6.2 第二轮，默认 auto = finalCheck:false 时开启）：
+        # 每个重入请求携带 [tf-stream:task-state]（约束/待验收/文件版本/变更回执/失败证据）。
+        # taskState: auto
+        #
+        # 工具结果投影（0.6.2 第二轮，默认 auto = finalCheck:false 时开启）：
+        # bash/code 测试失败保留断言+关键栈，grep/glob 保留匹配行；自适应规则不划算时回退 cap。
+        # resultProjection: auto
+        #   # 或逐项覆盖：{ enabled: true, thresholdChars: 2000, maxLines: 40,
+        #   #              expectedReuse: 3, requestCostChars: 4000 }
+        #
+        # 0.6.2 第三轮：
+        # shellTool: auto | bash | pwsh | cmd   # cmd = cmd.exe /d /s /c 包装（Windows 原生语法）
+        # shellSandbox: inherit | off           # off 或 DSH_SANDBOX=off = tf-bash 预请求 danger-full-access
+        # toolsHint: auto | true | false        # 任务首请求的工具/通道提示（默认跟随 finalCheck:false）
+        #
         # 默认密钥保护（默认开）：tf-read 拒读 .env/*.pem/id_rsa 等（allowSensitivePaths: true
         # 显式放行）；模型可见输出脱敏（redactOutput: false 显式回退）。
         # allowSensitivePaths: false

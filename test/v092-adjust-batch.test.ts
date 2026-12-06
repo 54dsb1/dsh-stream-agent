@@ -405,17 +405,16 @@ describe('调整①/② E2E：默认水位压缩入账 + 单次无进展不停�
 });
 
 describe('调整③ 无进展护栏两条台账路径', () => {
-  // 注意：maxInputTokens 受任务预算下限保护（须 ≥ 3×前缀估算，缺省前缀 ≈2275 → 下限 6825），
-  // 场景统一用 7000（触发水位 = 0.75×7000 = 5250），用 tf-read 的大观测块推高估算（确定性
-  // 高于散文回合：散文块截断上限低且重入预算受限）。
+  // 注意：maxInputTokens 受任务预算下限保护（须 ≥ 3×前缀估算，0.6.2 第五轮前缀 ≈2.5k →
+  // 下限 ≈7.5k），场景用 7500；highWater 降到 0.70 保持原触发点 5250。
   it('a. 可压缩块为 0 → compaction-skipped 记录 + compaction-no-progress 台账（reason=no-droppable-blocks，不 rebase）', async () => {
     const h = makeHarness({
       task: '无进展护栏演练：两个大观测推高估算，但 keepRecent 覆盖全部块。',
       files: { 'a.txt': bigFile('a'), 'b.txt': bigFile('b') },
       config: {
-        maxInputTokens: 7_000, keepRecent: 50, maxSummaryChars: 4_000,
+        maxInputTokens: 7_500, keepRecent: 50, maxSummaryChars: 4_000,
         // 本用例考 fixed 口径的护栏；feedback 水位会让触发点随反馈漂移，显式钉死。
-        compaction: { mode: 'fixed', highWater: 0.75, lowWater: 0.25 },
+        compaction: { mode: 'fixed', highWater: 0.70, lowWater: 0.25 },
         surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0,
       },
       script: (call) => {
@@ -438,8 +437,8 @@ describe('调整③ 无进展护栏两条台账路径', () => {
       task: '投影护栏演练：三个大观测触顶，但保留块 + 摘要行不比现状小。',
       files: { 'a.txt': bigFile('a'), 'b.txt': bigFile('b'), 'c.txt': bigFile('c') },
       config: {
-        maxInputTokens: 7_000, keepRecent: 1, maxSummaryChars: 16_000,
-        compaction: { mode: 'fixed', highWater: 0.75, lowWater: 0.25 },
+        maxInputTokens: 7_500, keepRecent: 1, maxSummaryChars: 16_000,
+        compaction: { mode: 'fixed', highWater: 0.70, lowWater: 0.25 },
         surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0,
       },
       script: (call) => {

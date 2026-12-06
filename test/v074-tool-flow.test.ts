@@ -40,9 +40,14 @@ const EXPECTED_FLOW: Readonly<Record<string, ToolFlow>> = {
   'tf-edit': 'delayed',
   'tf-append': 'delayed',
   'tf-revert': 'delayed',
+  // 0.6.2：文件系统原语（副作用命令）
+  'tf-mv': 'delayed',
+  'tf-rm': 'delayed',
+  'tf-mkdir': 'delayed',
   'tf-read': 'blocking',
   'tf-grep': 'blocking',
   'tf-glob': 'blocking',
+  'tf-stat': 'blocking',
   'tf-peek': 'blocking',
   'tf-call': 'blocking',
   'tf-skill': 'blocking',
@@ -56,12 +61,13 @@ const EXPECTED_FLOW: Readonly<Record<string, ToolFlow>> = {
   'tf-code': 'barrier',
   'tf-ask': 'barrier',
   'tf-final': 'barrier',
+  'tf-yield': 'barrier',
   'tf-plan': 'barrier',
 };
 
 describe('A. tool-flow 纯函数（表驱动）', () => {
-  it('A1. 19 个 tf-* 命令的 flow 判定符合规格（auto；P6 加 tf-batch，P8 批次二加 tf-verify）', () => {
-    assert.equal(Object.keys(EXPECTED_FLOW).length, 19, '规格表必须恰好 19 条（与 parser COMMAND_NAMES 一致；18 + H2-⑥ tf-verify）');
+  it('A1. 24 个 tf-* 命令的 flow 判定符合规格（auto；0.6.2 加文件原语与 tf-yield）', () => {
+    assert.equal(Object.keys(EXPECTED_FLOW).length, 24, '规格表必须恰好 24 条（与 parser COMMAND_NAMES 一致）');
     for (const [name, flow] of Object.entries(EXPECTED_FLOW)) {
       assert.equal(toolFlowOf(name), flow, `${name} 应判为 ${flow}`);
     }

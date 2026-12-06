@@ -435,13 +435,13 @@ test('S13. §6.4 高频例外：tf-skill / tf-ask 映射宿主工具（免 JSON 
   }
 });
 
-test('S14. 命令表上限（G2）：0.5.4 P8 批次二加 tf-verify 后 19 条（18 基线 + tf-verify），口径与 parser 一致', async () => {
+test('S14. 命令表上限（G2）：0.6.2 加文件原语与 tf-yield 后 24 条', async () => {
   const { readFileSync } = await import('node:fs');
   const parserSrc = readFileSync(join(import.meta.dirname, '..', 'src', 'kernel', 'parser.ts'), 'utf8');
   const names = parserSrc.match(/const COMMAND_NAMES: readonly TfCommandName\[\] =\s*\[([^\]]*)\]/);
   assert.ok(names !== null);
   const count = names![1]!.split(',').filter((s) => s.includes('tf-')).length;
-  // v0.4.0 硬上限 14；v1.5.0（0.6.0 正式版，changes 缺口修复）+3；0.5.4（P6，tf-batch）+1；
-  // 0.5.4-P8 批次二（H2-⑥，tf-verify）+1。
-  assert.equal(count, 19, '14 + tf-changes/tf-diff/tf-revert + tf-batch + tf-verify = 19（v1.5.0 + P6 + H2-⑥）');
+  // v0.4.0 硬上限 14；v1.5.0 +3；P6 tf-batch +1；H2-⑥ tf-verify +1；
+  // 0.6.2 tf-mv/tf-rm/tf-mkdir/tf-stat +4；tf-yield +1。
+  assert.equal(count, 24, '14 + 3 + 1 + 1 + 4 + 1 = 24');
 });

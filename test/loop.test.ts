@@ -1234,7 +1234,7 @@ describe('K. final 收束闸（v0.3.1 截断修复）', () => {
     const scenarios: Scenario[] = [
       {
         name: 'real-final',
-        match: { promptIncludes: 'summary 是占位内容' },
+        match: { promptIncludes: 'summary 没有包含最终答案' },
         chunking: fast,
         steps: [
           { type: 'text', text: '补上答案。\n' },
@@ -1264,7 +1264,7 @@ describe('K. final 收束闸（v0.3.1 截断修复）', () => {
       assert.ok(last !== undefined && last.kind === 'final');
       assert.ok(last.summary.includes('内容A'), `最终答案必须是真答案，实际 ${last.summary}`);
       assert.ok(
-        faultsOf(snap).some((f) => f.fault === 'premature-final' && f.detail.includes('占位')),
+        faultsOf(snap).some((f) => f.fault === 'premature-final' && f.detail.includes('没有包含最终答案')),
         '应记 premature-final fault',
       );
       const req2 = harness.wireRequests[1]!.contentTexts.join('\n');
@@ -1393,7 +1393,7 @@ describe('K. final 收束闸（v0.3.1 截断修复）', () => {
       },
       {
         name: 'second-placeholder',
-        match: { promptIncludes: 'summary 是占位内容' },
+        match: { promptIncludes: 'summary 没有包含最终答案' },
         chunking: fast,
         steps: [
           { type: 'text', text: '再占位一次。\n' },

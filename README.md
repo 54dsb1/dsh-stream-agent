@@ -13,12 +13,12 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `0.6.1`（协议规范 v1.6.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
+| 当前版本 | `0.6.2`（协议规范 v1.6.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（类型锚点 / 运行时实测 rc.3） |
 | 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |
-| 测试 | 1,052 用例 / 1,051 通过 / 0 失败 / 1 预置跳过（零 API） |
-| 构建 | `dist/` 50 个文件（提交入库，patch 直接引用 `../dist/`） |
+| 测试 | 1,101 用例 / 1,100 通过 / 0 失败 / 1 预置跳过（零 API） |
+| 构建 | `dist/` 52 个文件（提交入库，patch 直接引用 `../dist/`） |
 | 许可 | Apache-2.0（第三方归属见 [NOTICE](./NOTICE)） |
 
 ## 设计要点
@@ -148,7 +148,9 @@ span 账本去重、行锚索引、确定性压缩、效果折叠、计划性换
 `<tf-`，插件记录一次可恢复的 `protocol-error:reasoning-channel`，并向下一请求注入一次纠正；
 命令不会在思考通道执行，外部监控不应把该单次 fault 当作插件崩溃并直接终止进程。
 
-**安全**：默认密钥保护拒读 `.env` / `*.pem` / `*.key` 等 15 类敏感文件（结构化失败 `[secret]`），
+**安全**：默认密钥保护拒读 `.env` / `*.pem` / `*.key` 等 14 类敏感文件（结构化失败 `[secret]`；
+`config.json` 自 0.6.2 起不再默认拒读——它是长链路任务的常见输入，凭据仍由 `.env*` /
+`config.local.json` / `credentials.json` / `secrets.*` 与内容级脱敏覆盖），
 模型可见输出在登记前脱敏（密钥类赋值 → `[REDACTED]`）；变更类命令写前落意图（fsync），
 强杀三时点语义明确，resume 发现"有意图无回执" → 回合 `blocked`，人工 `intents --ack` 闭合。
 **行为约束**：`tf-code` 的 shell 绑定（`tools.pwsh` / `tools.bash` 等）默认 **fail-closed**
@@ -175,13 +177,34 @@ span 账本去重、行锚索引、确定性压缩、效果折叠、计划性换
 只读/新信息进展与实际文件修改分开计数；只有至少一次成功的 `tf-write` / `tf-edit` /
 `tf-append` / `tf-revert` 或写入族 `tf-call` 才能满足交付门槛，只读 final 与只读 prose 都不会被当作完成。
 
-**写后续跑与产物优先**：`finalCheck: false` 时，若一轮流只有成功写入、既无 final 也无交付正文，
-驱动器注入一次 `[tf-stream:receipt]` 并续跑，避免"写完辅助脚本就收工、脚本从未执行"；每回合一次，
-`writeReceiptReentry: false` 可关闭。同一开关下的系统提示要求：任务给出产物路径/格式时，必须先把
-文件写到要求路径，正文不能替代产物文件。
+**写后续跑与产物优先**：`finalCheck: false` 时，若一轮流只有成功写入、且本回合尚未交付
+（无 final、点名产物未落地），驱动器注入一次 `[tf-stream:receipt]` 并续跑——「写了文件 +
+说一句接下来做什么」也算未交付；每回合一次，`writeReceiptReentry: false` 可关闭。同一开关下
+的系统提示要求：任务给出产物路径/格式时，必须先把文件写到要求路径，正文不能替代产物文件。
 
-**Windows shell**：`tf-bash` 优先路由到宿主工具面的 `bash`（Git Bash、POSIX 语法），没有才回退
-`pwsh`；`shellTool: 'bash' | 'pwsh'` 可强制。显式 `toolMapping` 时不做任何改写。
+**Windows shell**：`shellTool: auto`（默认）只在宿主 `bash` 的工具定义明确是 POSIX 实现
+（Git Bash 等）时才路由到 `bash`，否则一律 `pwsh`——宿主可能把 `bash` 这个名字映射到 pwsh
+执行器。真实方言由工具输出识别，方言错误**每回合首次**纠正一次；`finalCheck: false` 的
+no-final 提示还会写明「宿主 shell 是 PowerShell」的等价写法（含复杂 Python 先写 .py 再执行）。
+`shellTool: 'bash' | 'pwsh'` 可强制；显式 `toolMapping` 时不做任何改写。
+
+**产物文件提醒**：任务文本点名产物文件且有输出意图、但这些路径本回合没有落地时（写路径
+basename 匹配 + 磁盘 mtime 判定，脚本经 `tf-bash` 生成也能识别），收束前注入一次
+`[tf-stream:delivery-check]` 并续跑（每任务一次；纯问答任务不触发）。
+
+**reasoning-only 收束守卫**：本步没有命令、没有正文、无交付但只有思考时，注入一次
+`[tf-stream:continue]` 并续跑（每回合一次）——模型在「想完」处结束流不再被当作完成。
+
+**结构化任务状态**（`taskState: 'auto' | true | false`，默认 auto = `finalCheck:false` 时开启）：
+每次重入请求携带 `[tf-stream:task-state]`——用户硬约束、待完成验收项、文件版本（路径 + sha +
+句柄）、变更回执（路径/操作/diffstat/回执 id）、未修复失败证据。已完成步骤的详细历史留在
+结果库/句柄里，按需 `tf-peek` 取回；写入后文件版本与 PE-3 stale 守卫使过期片段失效。
+
+**工具结果投影**（`resultProjection`，默认 auto = `finalCheck:false` 时开启）：bash/code 的
+测试失败只投影失败断言/关键栈，grep/glob 只投影匹配行，原文按句柄取回。是否投影由自适应
+规则决定：`(S−P)×reuse > P+S+requestCost`（取回若新增一次模型请求，把该请求的输入/输出
+也计入）；不划算时退回既有 cap。可逐项覆盖 `thresholdChars` / `maxLines` / `expectedReuse` /
+`requestCostChars`。
 
 ### 实验开关（默认关，按需开启）
 
@@ -229,7 +252,7 @@ STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...   # 一次性试跑�
 
 ---
 
-## 命令参考：19 条命令
+## 命令参考：24 条命令
 
 语法权威是 `src/kernel/parser.ts`（`COMMAND_NAMES`）；闭环语义见 [docs/protocol.md](docs/protocol.md)。
 
@@ -254,6 +277,11 @@ STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...   # 一次性试跑�
 | `tf-revert` | 守卫式回滚（`change` + `expected` 双重校验） | 恢复 before 内容；undo 回执登记；冲突结构化失败 |
 | `tf-batch` | 声明式批量执行（body = JSON `{"ops":[...],"head":N}`；N 个只读操作合成 1 次调用） | 逐操作投影（select/head/lines/count）合成一个观测块；超阈值落盘给指针 |
 | `tf-verify` | 内容寻址校验：`path` 当前内容 sha256 前 16 位与 `sha` 比对（需 `contentIdentity.enabled: true`） | 只回一行匹配/失配结果，不回正文（一致即免重读） |
+| `tf-mv` | 移动/重命名（`from`/`to`；`overwrite="true"` 可覆盖） | 成功只记台账；目标已存在时结构化提示 |
+| `tf-rm` | 删除文件（`path`；`recursive="true"` 删目录，`force="true"` 容忍不存在） | 成功只记台账 |
+| `tf-mkdir` | 创建目录（`path`；默认 recursive，`recursive="false"` 只建一层） | 成功只记台账 |
+| `tf-stat` | 查询路径事实（`path`） | 完整注入 JSON（exists/type/size/mtimeMs） |
+| `tf-yield` | 回合让出（`summary`/`reason`）：结束当前回合但任务未完成 | 以 blocked 上报 yielded，不记 completed；下一回合继续 |
 
 公共属性：`id`（缺省自动编号）、`depends_on`（成环具名失败）、`accepts`（验收关联）。
 两条协议纪律：**不要读自己刚写过的文件**、**不要用 `tf-bash` 做搜索**。

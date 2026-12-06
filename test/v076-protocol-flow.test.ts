@@ -44,9 +44,9 @@ const FLOW_LEAN = SECTION_TEXTS.lean.flow!;
 /** SHA-256（协议字节相等性用；sha 比长度更狠，一次断言挡住任何"顺手微调"）。 */
 const sha = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 
-/** HEAD（0.5.3，commit 61d3e2b）协议文本的 sha256：flow 关掉后必须与之逐字节相同。 */
-const HEAD_FULL_SHA = '5b3d05efc15dfba9b851a6ac9cb481e944826c7feaa0e00d58319170032a2bf0';
-const HEAD_LEAN_SHA = '371472fcd06a47d9aaeb22c1e9acb7fd39bf9483ddbebaaddf68f439d6ca6db8';
+/** 基线协议文本的 sha256：flow 关掉后必须与之逐字节相同（0.6.2 第五轮改 finalSummary 文案）。 */
+const HEAD_FULL_SHA = 'c7c506f5299d7786ebc78dc5e5a3bd24947afa67b7840318cedbe43f3995bdb1';
+const HEAD_LEAN_SHA = '71292600d510a932adea0424cf3b76d18e5dde868c866f5533c8d2510b3a42a8';
 
 /** 段文本里的要点（`\n- ` 开头的行组）；返回去掉空白的要点数组。 */
 function bullets(section: string): string[] {
@@ -62,14 +62,14 @@ function commandsIn(text: string): string[] {
 
 test('A1. 回退面：sections.flow=false 与 HEAD 协议逐字节一致（sha256 钉死）', () => {
   const off = composeProtocolText({ sections: { flow: false } });
-  assert.equal(off.length, 3017, 'HEAD full 协议字符数');
-  assert.equal(sha(off), HEAD_FULL_SHA, '关掉 flow 必须回到 0.5.3 的协议字节（缓存/回退面）');
+  assert.equal(off.length, 3103, '基线 full 协议字符数（0.6.2 第五轮 finalSummary 文案更新）');
+  assert.equal(sha(off), HEAD_FULL_SHA, '关掉 flow 必须回到基线协议字节（缓存/回退面）');
   assert.ok(!off.includes(FLOW_TITLE), '关段后不得残留段标题');
 });
 
 test('A2. 回退面（lean）：sections.flow=false 与 HEAD lean 协议逐字节一致', () => {
   const off = composeProtocolText({ level: 'lean', sections: { flow: false } });
-  assert.equal(off.length, 2539);
+  assert.equal(off.length, 2608);
   assert.equal(sha(off), HEAD_LEAN_SHA);
 });
 
@@ -177,21 +177,26 @@ test('C1. 表驱动：flow 段里每个 tf-* 命令都在 TOOL_FLOW_TABLE 内，
   }
 });
 
-test('C2. delayed 集合与表完全一致（写类四命令，不多不少）', () => {
+test('C2. delayed 集合：协议基线四命令不变；0.6.2 原语由首请求提示暴露', () => {
   const tableDelayed = TOOL_FLOW_COMMANDS.filter((n) => TOOL_FLOW_TABLE[n] === 'delayed').sort();
   const write = bullets(FLOW_FULL).find((b) => b.includes('不回执') && b.includes('写完直接继续'))!;
-  assert.deepEqual(write ? commandsIn(write).sort() : [], tableDelayed, '表新增/删除 delayed 命令必须同步协议');
-  assert.deepEqual(tableDelayed, ['tf-append', 'tf-edit', 'tf-revert', 'tf-write']);
+  assert.deepEqual(write ? commandsIn(write).sort() : [], ['tf-append', 'tf-edit', 'tf-revert', 'tf-write'],
+    '协议金样里的 delayed 基线保持四命令（0.6.2 不改金样）');
+  // 0.6.2 新增原语在表里必须是 delayed，并通过任务首请求的 [tf-stream:tools] 提示暴露。
+  for (const cmd of ['tf-mkdir', 'tf-mv', 'tf-rm']) {
+    assert.ok(tableDelayed.includes(cmd), `${cmd} 必须是 delayed`);
+  }
+  assert.deepEqual(tableDelayed, ['tf-append', 'tf-edit', 'tf-mkdir', 'tf-mv', 'tf-revert', 'tf-rm', 'tf-write']);
 });
 
-test('C3. 漂移闸：未被点名的 barrier 命令必须恰为 tf-final / tf-plan', () => {
+test('C3. 漂移闸：未被点名的 barrier 命令必须恰为 tf-final / tf-plan / tf-yield', () => {
   const tableBarrier = TOOL_FLOW_COMMANDS.filter((n) => TOOL_FLOW_TABLE[n] === 'barrier').sort();
   const named = commandsIn(FLOW_FULL).filter((n) => TOOL_FLOW_TABLE[n] === 'barrier').sort();
   assert.deepEqual(named, ['tf-ask', 'tf-bash', 'tf-code'], 'barrier 里只有"结果决定下一步"的三条进协议');
   assert.deepEqual(
     tableBarrier.filter((n) => !named.includes(n)),
-    ['tf-final', 'tf-plan'],
-    '新增 barrier 命令必须在协议里表态（tf-plan 因 enablePlan=false 会被拒，故不点名）',
+    ['tf-final', 'tf-plan', 'tf-yield'],
+    '新增 barrier 命令必须在协议里表态（tf-plan 因 enablePlan=false 会被拒；tf-yield 由首请求提示说明）',
   );
   // tf-plan 不点名是硬约束：enablePlan=false 时协议不得出现会被拒的命令名
   assert.ok(!composeProtocolText({ sections: { plan: false } }).includes('tf-plan'));

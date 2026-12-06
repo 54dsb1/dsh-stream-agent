@@ -24,14 +24,15 @@ import { ObservationLedger } from '../src/kernel/obs.ts';
 // ================================================================ S1：纯函数
 
 test('S1-1. 密钥路径判定：与 TF DEFAULT_SECRET_PATTERNS 逐项一致（basename，大小写不敏感）', () => {
-  for (const p of ['.env', '.env.local', '.env.production', 'config.json', 'config.local.json',
+  for (const p of ['.env', '.env.local', '.env.production', 'config.local.json',
     'config.app.local.json', 'server.pem', 'private.key', 'cert.p12', 'cert.pfx',
     'id_rsa', 'id_ed25519', '.npmrc', '.pypirc', 'credentials.json', 'secrets.yaml', 'secrets.json']) {
     assert.equal(isSecretPath(p), true, p);
     assert.equal(isSecretPath(`sub/dir/${p}`), true, `嵌套路径 ${p}`);
     assert.equal(isSecretPath(`sub\\dir\\${p}`), true, `Windows 分隔符 ${p}`);
   }
-  for (const p of ['main.ts', 'env.txt', 'README.md', 'config.jsonc', 'my.id_rsa.txt', 'package.json', '']) {
+  // 0.6.2（ISSUE-5）：config.json 不是天然密钥文件（长链路题的必需输入），默认放行。
+  for (const p of ['main.ts', 'env.txt', 'README.md', 'config.json', 'config.jsonc', 'my.id_rsa.txt', 'package.json', '']) {
     assert.equal(isSecretPath(p), false, p);
   }
   assert.equal(isSecretPath('.ENV'), true, '大小写不敏感');

@@ -31,7 +31,7 @@ import { isTakeoverActive, takeover, onTakeover } from './takeover-registry.js';
                 
                                             
                      
-                                                                                      
+                                                                                                               
                     
                                 
                    

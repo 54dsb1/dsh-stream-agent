@@ -199,7 +199,7 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
   notes.push('检查7 NOTICE 一致性：thinkflow 派生 / PTC 依赖分栏 / 两栏制条目齐备');
 }
 
-// ---- 检查 5（v0.4.0 G2；0.6.0 正式版 ADR-002；0.5.4-P8 ADR-003）：协议命令表 ≤ 19
+// ---- 检查 5（v0.4.0 G2；0.6.0 正式版 ADR-002；0.5.4-P8 ADR-003；0.6.2 文件原语 + tf-yield）：协议命令表 ≤ 24
 //      （14 条基线 + v1.5.0 变更回执三命令 tf-changes/tf-diff/tf-revert + 0.5.4 P6 tf-batch
 //       + 0.5.4-P8 批次二 H2-⑥ tf-verify；17 → 19 的加表流程见 docs/adr-003-tf-verify-command.md，
 //       17 的由来见 docs/adr-002-change-commands.md；规格见 plan §6.6）----
@@ -210,10 +210,10 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
     failures.push('检查5 parser.ts 缺 COMMAND_NAMES 清单（命令表唯一权威）');
   } else {
     const commands = namesBlock[1].split(',').map((s) => s.trim().replace(/'/g, '')).filter((s) => s.startsWith('tf-'));
-    if (commands.length > 19) {
-      failures.push(`检查5 协议命令表 ${commands.length} 条 > 19 硬上限（G2/§6.4 + ADR-002 + ADR-003；再加必须走 §8.1 + 新 ADR）`);
+    if (commands.length > 24) {
+      failures.push(`检查5 协议命令表 ${commands.length} 条 > 24 硬上限（0.6.2 加 tf-mv/tf-rm/tf-mkdir/tf-stat/tf-yield；再加必须走 §8.1 + 新 ADR）`);
     } else {
-      notes.push(`检查5 协议命令表 ${commands.length}/19（ADR-002 + ADR-003 + P6 + P8 批次二 H2-⑥）：${commands.join(', ')}`);
+      notes.push(`检查5 协议命令表 ${commands.length}/24（ADR-002 + ADR-003 + P6 + H2-⑥ + 0.6.2 文件原语/yield）：${commands.join(', ')}`);
     }
     const readmePath = join(pkgRoot, 'README.md');
     if (existsSync(readmePath)) {

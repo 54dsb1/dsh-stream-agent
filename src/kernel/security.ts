@@ -10,11 +10,14 @@
 // 内核纪律：零 IO、零框架依赖。路径判定只看 basename（与 TF 一致）；
 // 沙箱根约束 / 危险命令审批 / 进程持有仍属宿主职责（porting-matrix §5）。
 
-/** 与 [TF]/security.py:15-31 逐项一致的默认密钥文件名模式（fnmatch 语义）。 */
+/** 与 [TF]/security.py:15-31 逐项一致的默认密钥文件名模式（fnmatch 语义）。
+ *  0.6.2（110 题归因 P1，ISSUE-5）：`config.json` 移出默认列表——它不是天然密钥文件，
+ *  长链路题把它当**必需输入**（tf-read config.json 被拒后模型只能绕道 tf-bash 读，白烧步数）。
+ *  真正的凭据文件仍由 `.env*` / `config.local.json` / `credentials.json` / `secrets.*` 与
+ *  内容级脱敏（SENSITIVE_ASSIGNMENT_RE）覆盖；确需读取其它敏感路径可显式 allowSensitivePaths。 */
 export const DEFAULT_SECRET_PATTERNS: readonly string[] = [
   '.env',
   '.env.*',
-  'config.json',
   'config.local.json',
   'config.*.local.json',
   '*.pem',

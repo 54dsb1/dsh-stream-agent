@@ -84,8 +84,9 @@ const LOW_RECEIPT_FAMILIES                          = new Set([
 /** 工具名 → 工具族。tf-* 命令名与其同族名一一对应；未知工具归 other。 */
 export function classifyTool(tool        )             {
   const t = tool.toLowerCase();
-  if (t === 'tf-read' || t === 'read' || t === 'read_file' || t === 'cat' || t === 'read_image') return 'read';
-  if (t === 'tf-write' || t === 'write' || t === 'write_file' || t === 'edit' || t === 'tf-edit' || t === 'apply_patch') return 'write';
+  if (t === 'tf-read' || t === 'read' || t === 'read_file' || t === 'cat' || t === 'read_image' || t === 'tf-stat' || t === 'stat_file') return 'read';
+  if (t === 'tf-write' || t === 'write' || t === 'write_file' || t === 'edit' || t === 'tf-edit' || t === 'apply_patch'
+    || t === 'tf-mv' || t === 'tf-rm' || t === 'move_file' || t === 'rename_file' || t === 'delete_file' || t === 'remove_file') return 'write';
   // P8-r3（S3-8）：别名对称——写入族此前只认 write_file/read_file，`edit_file` /
   // `append_file` / `delete_file` / `move_file` / `rename` / `copy_file` 全部落到 other，
   // 结果被当成「低增益回执」或（更糟）在 tf-call 写族判定里漏掉（预取/缓存不失效）。
@@ -95,7 +96,7 @@ export function classifyTool(tool        )             {
   if (t === 'tf-bash' || t === 'bash' || t === 'shell') return 'bash';
   if (t === 'tf-code' || t === 'run_code') return 'code';
   if (t === 'tf-append' || t === 'append' || t === 'append_file') return 'append';
-  if (t === 'mkdir') return 'mkdir';
+  if (t === 'mkdir' || t === 'tf-mkdir') return 'mkdir';
   if (t === 'tf-grep' || t === 'grep' || t === 'search' || t === 'grep_search') return 'grep';
   if (t === 'tf-glob' || t === 'glob' || t === 'list' || t === 'ls') return 'glob';
   if (t.startsWith('web') || t === 'fetch' || t === 'http') return 'web';
@@ -167,6 +168,8 @@ export function classify(input                  , ctx                        )  
                                  
                                                            
                                    
+                                                 
+                                                         
  
 
 // 关键行匹配规则。同一行命中多类时按 error > class > def > import > heading 取主标签。
@@ -202,11 +205,13 @@ export function renderSkeleton(text        )               {
   }
   if (start !== null) nonEmptyRanges.push([start, lines.length]);
   const keyLines            = [];
+  const samples                                        = [];
   for (let i = 0; i < lines.length; i++) {
     const tag = matchKeyLine(lines[i]);
     if (tag !== null) keyLines.push({ line: i + 1, text: lines[i], tag });
+    if (samples.length < 3 && lines[i].trim() !== '') samples.push({ line: i + 1, text: lines[i] });
   }
-  return { totalLines: lines.length, nonEmptyRanges, keyLines };
+  return { totalLines: lines.length, nonEmptyRanges, keyLines, samples };
 }
 
 /** 骨架 → 确定性文本（装配器注入用；同一骨架渲染结果逐字节一致）。 */
@@ -217,7 +222,10 @@ export function skeletonToText(s              )         {
   const keys = s.keyLines
     .map((k) => `  L${k.line} [${k.tag}] ${k.text}`)
     .join('\n');
-  return `[骨架] 共 ${s.totalLines} 行\n非空区间: ${ranges || '(空)'}\n关键行:\n${keys || '  (无)'}`;
+  const samples = s.samples
+    .map((k) => `  L${k.line} ${k.text.length > 200 ? `${k.text.slice(0, 200)}…` : k.text}`)
+    .join('\n');
+  return `[骨架] 共 ${s.totalLines} 行\n非空区间: ${ranges || '(空)'}\n关键行:\n${keys || '  (无)'}\n样本（前 3 行）:\n${samples || '  (空)'}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -825,6 +833,20 @@ export class ObservationLedger {
    */
   contentOf(handle        )                {
     return this.contentByHandle.get(this.resolveHandle(handle)) ?? null;
+  }
+
+  /**
+   * 0.6.2（第四轮）：覆盖已登记句柄的**取回正文**（tf-peek 的唯一读取源）。
+   *
+   * 只用于"工具回包 ≠ 工具产出"的形态：写类命令的宿主回包是 `Wrote N bytes`，而模型
+   * 需要的是落盘后的文件内容（回验纪律/压缩后恢复都指引 tf-peek）。不新增观测、不改
+   * hash/目录/span 账本——分类、[unchanged] 与写→读去重仍按登记时的工具回包口径。
+   * 未知句柄（未登记/已淘汰）直接忽略，不制造内容。
+   */
+  overrideRetrievedContent(handle        , content        )       {
+    const resolved = this.resolveHandle(handle);
+    if (!this.contentByHandle.has(resolved)) return;
+    this.contentByHandle.set(resolved, content);
   }
 
   /**

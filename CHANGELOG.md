@@ -7,7 +7,133 @@
 > 本段说明。stable 线上一次发布是 `0.3.3`。
 >
 > **0.5 线编号说明**：`0.5.0 … 0.5.4` 与 `0.6.0-beta*` 是研发过程的内部编号，保留在下方
-> 作为过程记录。stable 线实际发布顺序为 `0.4.0` → `0.6.0`（2026-12-05）→ `0.6.1`（本条目）。
+> 作为过程记录。stable 线实际发布顺序为 `0.4.0` → `0.6.0`（2026-12-05）→ `0.6.1`；
+> `0.6.2` 是 2026-12-07 的支线本地 tag（未推送 GitHub、未发布 npm）。
+
+## [Unreleased]
+
+## [0.6.2] - 2026-12-07（支线本地 tag；未推送 GitHub / 未发布 npm）
+
+### Fixed
+
+- **tf-final 占位拒绝回环（第五轮 P0，TF-FINAL=ON 首轮取证）**：真机回合在 `finalCheck: true`
+  下以 `[未完成交付] … final 被拒且同一事由反复出现、此后零新增产出（tf-final 无效：summary
+  是占位内容（"占位"）…）` 收场，关掉 `finalCheck` 重跑同一任务即"通过"（占位 summary 被直接
+  当答案收下）。根因是**插件自己的模型可见文案把占位词递回了上下文**：`checkFinalSummary`
+  回显模型刚写的原词并点名"占位内容"，premature-final 注入紧接着说"用新 id 重发 tf-final…
+  不得占位"，收束指令又把 `placeholder/占位/TODO` 并排列出并绝对禁止读文件——模型手里没有
+  答案、又被要求立刻收尾，只能抄禁令里的词；第一次 `placeholder` 于是变成第二次 `占位`，
+  同一拒绝 kind + 零新增产出触发 `final-reject-exhausted`。修复：① 拒绝 detail 不再回显原词、
+  不再出现占位词表，改为"summary 没有包含最终答案"并明确**先继续工作/取回答案**，不把
+  "重发 final"作为第一步；② 协议 `finalSummary` 改为正面说明（问答类写数字/行内容/结论，
+  文件类写产物路径 + 关键校验结果），不变量/system 提示补"summary 写答案本身；答案还没拿到
+  就先继续工作"；③ 收束指令不再绝对禁止读文件——答案被压缩时允许**一次**有针对性的
+  `tf-peek/tf-read` 取回，避免"必须交 final 却没有原文"；④ 硬闸不变：占位 final 仍然不交付，
+  同因重复 + 零新增产出仍 `blocked` 并落未完成交付事实（P-1/K4 口径保持）。取证：
+  `test/v062-r5-final-answer.test.ts`（A1 拒绝文案 / B1 稳定前缀 / C1 收束可取回 / D1 硬闸对照）。
+  注：协议与金样字节随第五轮文案更新（`full` 4718 / `lean` 3577；flow 关闭基线 3103 / 2608），
+  相关 sha 钉与长度断言已同步。
+- **自写文件可读回（第四轮 P0，105 题反馈 §3.2④ / `code-lcb-3779`）**：模型"读完写过的文件只
+  得到回执"的体验有三层原因，全部修复：① **可见文案与默认策略矛盾**——协议 `## 回验纪律`
+  与不变量段仍写"tf-read 自写路径只会得到回执、不回灌全文"，而 `selfReadFeedback` 自 0.5.2
+  起默认就是 `full`；模型照抄这句话，于是不去读、凭记忆把整个文件重写（reasoning/输出双膨胀）。
+  文案改为与默认一致，并明确"上下文被压缩/跨多步后需要原文时直接读回，不要整文件重写"；
+  ② **回退点的恢复路径不成立**——`selfReadFeedback: 'receipt'` 的回执指引"用 tf-peek 取回
+  原文"，但写句柄登记的是宿主回包 `Wrote N bytes`。现在写句柄的**取回正文**覆盖为落盘后的
+  文件内容（`ObservationLedger.overrideRetrievedContent`，不改分类/去重/账本口径）；
+  ③ **压缩后没有"我写过哪些文件"的索引**——`[tf-stream:task-state]` 现在额外列出自写文件的
+  路径 + 写句柄 + 磁盘 sha，模型据此 `tf-peek` 即可恢复。
+  注：协议与金样字节随文案更新（`full` 4718 / `lean` 3577；flow 关闭基线 3103 / 2608，
+  第五轮再次更新），相关 sha 钉与该断言已同步——这是 0.6.2 的有意基线变更，不是漂移。
+- **思考链显示（第四轮 P0）**：桌面端思考链此前"不完整/重复/前后错序"——流中工具派发前
+  实时 attempt 以 `abandoned` 收束后**不再开新 attempt**，工具调用之后的 reasoning delta
+  全部被丢弃；流末 `assistant/message` 又把整段思考重发一次。现在派发前的 attempt 以
+  **committed** 收束到工具广告消息（同一条消息承载"本段思考 + 正文 + tool-call"，
+  v4 生命周期不变），后续 delta 惰性开新 attempt；流末消息只带未落盘的尾部。思考链
+  按发生顺序完整可见，且每段只出现一次（无 emitHostEvent 的 headless 路径不分段，
+  思考仍整段落盘）。
+- **回合内续接（第四轮 P0）**：工具专步（模型把内容放在思考/命令里、正文为空）此前在
+  追加区只留下 **user 角色**的 `[tf-stream:step]` 动作回执——整个回合没有 assistant 轮次，
+  下一请求像"用户任务 + 一串用户角色的工具回执"，模型据此从头重新理解任务（真机同一
+  回合两次连续请求复现"从零开始思考"）。动作回执（含 native 工具的 name+参数）在无正文
+  时改挂 **assistant** 角色（块数不变；有正文时保持 user 角色）。思考原文仍不回放进请求
+  （v077 既定契约）。`dist` 与 README 测试数同步（1,101/1,100）。
+- **Windows shell 方言（ISSUE-1）**：`shellTool: auto` 不再「工具面有 `bash` 名字就当 bash」
+  ——v0.6.1 探针证明宿主名为 `bash` 的工具仍由 pwsh 执行。auto 现在只有工具定义明确是
+  POSIX 实现时才走 bash，否则一律 pwsh（与执行器一致）；路由后的真实方言由工具输出特征
+  识别（`$OutputEncoding`/ParserError/cmd 报错/`command not found`）。`finalCheck:false`
+  的评测臂把方言事实写进稳定前缀（`宿主 shell 是 PowerShell：命令用 ; 分隔…`）；方言
+  纠错从「会话一次」改为**每回合首次错误各一次**。
+- **写后回执（ISSUE-2）**：`writeReceiptReentry` 不再被本步的纠错块一票否决——「本步有
+  成功写入、本回合未交付」独立成重入事由，回执与纠错块并存；文案明确「你刚写的文件尚未
+  被执行/验证」。
+- **交付文件纪律（ISSUE-3 / 第二轮 R2-1 / R2-6）**：`finalCheck:false` 的不变量重新包含
+  「任务要求产物文件时先写到要求路径——正文不能替代文件」。收束前检查从「本回合是否写过
+  任何文件」改为「任务点名的产物路径是否落地」（写路径 basename 匹配 + 磁盘 mtime 判定，
+  脚本经 tf-bash 生成产物也能识别）→ 未落地则注入 `[tf-stream:delivery-check]` 并续跑。
+  提醒不再以本步有 final/正文为前提：只要本回合写过东西且点名产物未落地就提醒，每任务
+  最多 2 次（纯问答任务不触发）。
+- **流错误空转（R2-6）**：持续性 provider 错误（如模型未声明 `reasoningEfforts` 导致
+  `UNSUPPORTED_REASONING_EFFORT`）此前被当作可重入，在 `finalCheck:false`、未配置
+  `maxReentries/maxSteps` 时零 token、零退避地空转（实测 60s 内 4,955 次请求）。
+  `UNSUPPORTED_*` 现在直接 fail-fast；任意连续 3 次 `stream-error` 也终止回合，
+  `turn/end` 以 error 上报最后一次 code/message（不依赖用户上限配置）。
+- **写后回执（第二轮 R2-2）**：回执不再以「流末正文为空」为前提——「写了文件 + 说一句
+  接下来做什么」也会续跑；正文是否为最终答案交给交付判定，不再由回执门判断。
+- **reasoning-only 收束（第二轮 R2-3）**：本步 0 命令、0 正文、无交付但只有 reasoning
+  时，注入一次 `[tf-stream:continue]` 并续跑（每回合一次）——覆盖 v0.6.0 的 25/44 形态。
+- **shell 方言补充（第二轮 R2-4）**：no-final 方言提示增加「复杂 Python 不要用
+  `python -c` 嵌套引号；先 tf-write 成 .py 再执行」。
+- **stray-close 洪水（第二轮 R2-5）**：同一回合同名 stray-close 超过 8 次后停止逐条记
+  fault，聚合为一条 debug note（malformed 事实仍保留在 snapshot）。
+- **协议噪声（ISSUE-4）**：parser 先归一化再判定——ASCII 竖线 `<|DSML| …>` / 无引号或
+  单引号属性 / DSML 包裹的命令闭合标签（`</｜｜DSML｜｜-write>` → `stray-close-tag:tf-write`）；
+  `calls`/`invoke`/`parameter` 等纯包装行降级为 debug note（不再计 `malformed-command`
+  fault），真正丢内容的残片在台账 detail 中带原文片段。
+- **密钥模式（ISSUE-5）**：`config.json` 移出默认密钥文件名列表（长链路任务的必需输入；
+  凭据仍由 `.env*` / `config.local.json` / `credentials.json` / `secrets.*` 与内容级脱敏覆盖）。
+- **状态目录（ISSUE-6）**：本地兜底状态根改为 `STREAM_AGENT_STATE_DIR` → `$DSH_HOME/stream-agent`
+  → `~/.dsh-stream-agent`；评测/CI 可随 run 清理 DSH_HOME 实现跨运行隔离。
+- **台账语义（ISSUE-7）**：无 `projectDir` 的 `result-store-skipped` 从 fault 降级为
+  `plugin:tf-agent/note`（`level: debug`），不再污染 faults/请求 指标。
+- **tf-append（第三轮 P0）**：无 anchor / `anchor="eof"` / `tf-edit mode="append"` 不再映射
+  宿主 `apply_patch`（真实宿主没有该工具，a1/a2 全部 unknown tool）——直接
+  `fs.appendFileSync`（缺行尾自动补换行），失败回退 read→write（宿主 `write`）。
+- **tf-read 单行截断（第三轮 P0）**：新增 `offset_chars` / `limit_chars` 字符级续读与
+  `select_key` JSON 字段投影；宿主 read 的 `line truncated to 2000 chars` 会附加精确的
+  字符偏移续读命令。`tf-peek` 同步支持 `offset_chars` / `limit_chars` 别名。
+- **Windows 沙箱 ACL（第三轮 P0）**：tf-bash 的 `sandbox_permissions`/`justification`
+  透传；检到 `sandbox runner itself failed` / `workspace grant failed` / `grantWrite`
+  等沙箱初始化失败时自动提权 `danger-full-access` 重试一次；`shellSandbox: "off"` 或
+  `DSH_SANDBOX=off` 可在每次 tf-bash 预请求提权（需宿主批准）。
+- **shell 方言提示（第三轮）**：PowerShell 5.1 提示明确“不支持 && 和 &；需要 cmd 语法时
+  用 cmd /d /s /c”；新增 `shellTool: "cmd"`（cmd.exe /d /s /c 包装）与
+  `[tf-stream:shell]` 首请求提示。`toolsHint` 控制该提示（默认跟随 `finalCheck:false`）。
+- **重复 peek（第三轮）**：同一句柄同一行段内容未变时直接回 `[unchanged]`（不依赖
+  spanLedger 配置），并提示改用 tf-grep / `offset_chars`。
+- **错误诊断（第三轮）**：工具失败详情上限从 500 提到 4000 字符，不再切掉修复提示；
+  `describeToolError` 同步放宽。
+- **骨架摘要（第三轮）**：`skeletonToText` 增加前 3 行样本，grep/glob 不再只回“关键行:(无)”。
+
+### Added
+
+- **文件系统原语（第三轮 P1）**：`tf-mv`（from/to，overwrite）、`tf-rm`（recursive/force）、
+  `tf-mkdir`（recursive）、`tf-stat`（exists/type/size/mtimeMs）；`tf-call("delete_file")`
+  unknown-tool 会提示改用 `tf-rm`。
+- **tf-yield（第三轮 P1）**：回合让出（结束当前回合但任务未完成），以 `blocked/yielded`
+  上报而不是 `completed`；`tf-final status="partial"` 等价于让出。
+- **tf-glob 显式递归（第三轮）**：`recursive="true|false"` + `max=N`，截断时标注
+  `已显示 X/Y`，默认非递归。
+- **结构化任务状态装配（第二轮 Change 1）**：新增 `[tf-stream:task-state]` 易变尾块，
+  每次重入请求携带「必须保留的事实」——用户硬约束、待完成验收项、文件版本（路径+sha+
+  句柄）、变更回执（路径/操作/diffstat/回执 id）、未修复失败证据。详细历史仍在结果库/
+  句柄里按需 `tf-peek`；写入后文件版本与既有 PE-3 stale 守卫共同使过期片段失效。
+  `taskState: 'auto' | true | false`（默认 auto = `finalCheck:false` 时开启）。
+- **工具结果投影 + 自适应保留（第二轮 Change 2）**：新增 `[tf-stream:projection]`——
+  bash/code 的测试失败保留失败断言/关键栈，grep/glob 保留匹配行，原文按句柄取回；
+  自适应规则 `(S−P)×reuse > P+S+requestCost`（取回若新增请求，计入该请求输入/输出）
+  不划算时退回既有 cap。`resultProjection` 支持 auto/true/false 与逐项覆盖
+  （thresholdChars/maxLines/expectedReuse/requestCostChars）。
 
 ## [0.6.1] - 2026-12-06
 

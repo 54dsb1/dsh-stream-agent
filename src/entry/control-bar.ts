@@ -31,7 +31,7 @@ export interface ControlBarConfig {
   lang?: string;
   /** 打印装载横幅（默认 true；patch 里显式 false 可静音） */
   announce?: boolean;
-  /** 状态根目录（与 loop 的 stateDir 保持一致；缺省 STREAM_AGENT_STATE_DIR → ~/.dsh-stream-agent） */
+  /** 状态根目录（与 loop 的 stateDir 保持一致；缺省 STREAM_AGENT_STATE_DIR → $DSH_HOME/stream-agent → ~/.dsh-stream-agent） */
   stateDir?: string;
   /** 覆盖版本号（测试用；生产缺省 VERSION） */
   version?: string;

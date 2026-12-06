@@ -15,12 +15,12 @@ explicitly reset the cache and are ledgered.
 
 | Item | Value |
 | --- | --- |
-| Version | `0.6.1` (protocol spec v1.6.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
+| Version | `0.6.2` (protocol spec v1.6.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | Host | DeepSeek Harness ≥ `0.2.2-rc.1` (type anchor / runtime tested on rc.3) |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
-| Tests | 1,052 cases / 1,051 passed / 0 failed / 1 intentional skip (zero API) |
-| Build | `dist/` 50 files (committed; patches reference `../dist/`) |
+| Tests | 1,101 cases / 1,100 passed / 0 failed / 1 intentional skip (zero API) |
+| Build | `dist/` 52 files (committed; patches reference `../dist/`) |
 | License | Apache-2.0 (third-party notices in [NOTICE](./NOTICE)) |
 
 ## Design highlights
@@ -159,8 +159,10 @@ source as the host provided it; `drop-stale` keeps the source shell but strips `
 `<tf-` appears in reasoning, the plugin records a recoverable
 `protocol-error:reasoning-channel` and injects one correction into the next request.
 
-**Security**: default secret protection refuses 15 classes of sensitive files (`.env` / `*.pem` /
-`*.key` …) with structured `[secret]` failures; model-visible output is redacted before it is
+**Security**: default secret protection refuses 14 classes of sensitive files (`.env` / `*.pem` /
+`*.key` …) with structured `[secret]` failures; `config.json` is no longer refused by default since
+0.6.2 (it is a common input for multi-step tasks; credentials remain covered by `.env*` /
+`config.local.json` / `credentials.json` / `secrets.*` and content-level redaction); model-visible output is redacted before it is
 recorded. Mutating commands write an intent (fsync) before touching the workspace; resume with
 "intent but no receipt" marks the turn `blocked` until `intents --ack`. `tf-code`
 shell bindings are fail-closed (`codeLoop.allowShell: true` required); write bindings likewise
@@ -187,14 +189,40 @@ progress separately; only a successful `tf-write` / `tf-edit` / `tf-append` / `t
 write-family `tf-call` satisfies delivery.
 
 **Write-then-continue and artifact-first**: with `finalCheck: false`, when a stream ends with
-successful writes but neither a final nor delivery prose, the driver injects one
-`[tf-stream:receipt]` and continues once per turn, so "wrote the helper script and stopped"
-does not become a structural failure. `writeReceiptReentry: false` opts out. The system prompt
-for this mode also requires writing to the requested artifact path — prose cannot replace it.
+successful writes and the turn is not delivered yet (no final, named artifacts not on disk), the
+driver injects one `[tf-stream:receipt]` and continues once per turn — "wrote the file and said
+what I will do next" also counts as undelivered. `writeReceiptReentry: false` opts out. The system
+prompt for this mode also requires writing to the requested artifact path — prose cannot replace it.
 
-**Windows shell**: `tf-bash` routes to the host's `bash` tool (Git Bash, POSIX syntax) when the
-tool surface exposes it, and falls back to `pwsh` otherwise; `shellTool: 'bash' | 'pwsh'` forces
-either. An explicit `toolMapping` disables this rewrite.
+**Windows shell**: with `shellTool: auto` (default), `tf-bash` routes to the host's `bash` only
+when its tool definition is clearly a POSIX implementation (Git Bash etc.); otherwise it uses
+`pwsh` — the host may map the name `bash` to a pwsh executor. The real dialect is detected from
+tool output and dialect errors are corrected on the **first occurrence in each turn**; the
+`finalCheck: false` no-final prompt also states the PowerShell equivalents (including writing
+complex Python to a `.py` file first). `shellTool: 'bash' | 'pwsh'` forces either. An explicit
+`toolMapping` disables this rewrite.
+
+**Artifact reminder**: when the task names output files with an output intent but those paths were
+not produced this turn (write-path basename match plus on-disk mtime, so script-generated outputs
+count), one `[tf-stream:delivery-check]` is injected before completion and the turn continues
+(once per task; pure Q&A tasks are not affected).
+
+**Reasoning-only guard**: a step with no commands, no prose and no delivery but reasoning content
+gets one `[tf-stream:continue]` and continues (once per turn) — ending a stream while planning is
+no longer treated as completed.
+
+**Structured task state** (`taskState: 'auto' | true | false`, auto = on with `finalCheck:false`):
+every continuation request carries `[tf-stream:task-state]` — user hard constraints, open
+acceptance items, file versions (path + sha + handle), change receipts (path/op/diffstat/receipt
+id) and unresolved failure evidence. Detailed completed-step history stays in the result store and
+is retrieved by handle; file versions plus the existing PE-3 stale guard invalidate old snippets.
+
+**Tool-result projection** (`resultProjection`, auto = on with `finalCheck:false`): bash/code test
+failures project failed assertions and key stack frames, grep/glob project matching lines, and the
+full text remains available by handle. Projection is chosen only when `(S−P)×reuse > P+S+requestCost`
+(an extra retrieval that triggers a model request includes that request's input/output); otherwise
+the existing cap applies. Overridable per field: `thresholdChars` / `maxLines` / `expectedReuse` /
+`requestCostChars`.
 
 ### Experimental switches (default off, opt-in)
 
@@ -243,7 +271,7 @@ out once). "Unlimited" gives you the count; the plugin keeps "never say the same
 
 ---
 
-## Commands: 19 commands
+## Commands: 24 commands
 
 The syntax authority is `src/kernel/parser.ts` (`COMMAND_NAMES`); semantics in
 [docs/protocol.md](docs/protocol.md).
@@ -269,6 +297,11 @@ The syntax authority is `src/kernel/parser.ts` (`COMMAND_NAMES`); semantics in
 | `tf-revert` | guarded rollback (`change` + `expected`) | restores before-content; undo receipt; structured conflict |
 | `tf-batch` | declarative batch (`{"ops":[...],"head":N}`; N reads → 1 call) | per-op projections in one observation block; oversized → pointer |
 | `tf-verify` | content-addressed check (`path` sha256-16 vs `sha`; requires `contentIdentity.enabled: true`) | one match/mismatch line, no body |
+| `tf-mv` | move/rename (`from`/`to`; `overwrite="true"` to replace) | success ledger only; existing target is a structured error |
+| `tf-rm` | remove a file (`path`; `recursive="true"` for dirs, `force="true"` if absent) | success ledger only |
+| `tf-mkdir` | create a directory (`path`; recursive by default, `recursive="false"` for one level) | success ledger only |
+| `tf-stat` | path facts (`path`) | full JSON (exists/type/size/mtimeMs) |
+| `tf-yield` | yield the turn (`summary`/`reason`): turn ends but the task is not complete | reported as blocked/yielded, never completed; next turn continues |
 
 Common attributes: `id`, `depends_on` (cycles fail by name), `accepts`.
 Two protocol rules: **do not read files you just wrote**, **do not use `tf-bash` for search**.

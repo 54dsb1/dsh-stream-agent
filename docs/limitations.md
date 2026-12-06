@@ -21,6 +21,11 @@
   `max_content_chars=0`（观测全文可见）与"模型看不见自己写的原文就再读一遍"的实测代价；
   取证改用 `test/fix-limits.test.ts` R1（`receipt` 回退点）/ R2（默认 `full`）与
   `test/v051-closeout.test.ts` V2.2-1/V2.2-2（全文回灌 + `dedup` 桶）。
+- **0.6.2（第四轮）文案与恢复路径补齐**：协议 `## 回验纪律` 与不变量段此前仍写"自写文件只回执、
+  不回灌全文"（与默认 `full` 相矛盾），真机模型照抄这句话后不去读、直接凭记忆整文件重写
+  （105 题反馈 §3.2④ / `code-lcb-3779`）。现在文案与默认策略一致；`receipt` 回退点下写句柄的
+  `tf-peek` 取回正文改为**落盘后的文件内容**（不再是宿主回包 `Wrote N bytes`），task-state 额外
+  列出"本任务写过的文件 + 句柄 + 磁盘 sha"，压缩后模型有确定的恢复入口。
 
 ### 2. W1 / C2 退出码 1，但产物正确
 
@@ -42,6 +47,22 @@
 - **余留**：内建 steer 会在流间立即接管下一步；本实现保证"下一请求可见"，不保证
   "当前流中途打断"——这是单流协议的结构性前提，不是缺陷。
 
+### 3b. tf-final 质量闸只拦"根本没有答案"的明确形态（0.6.2 第五轮如实声明）
+
+- **现象**：`finalCheck: true` 下模型可能交出 `summary="占位"` 这类状态词；闸会拒绝并注入
+  `[tf-stream:error cmd=tf-final]`，不会把它当交付。连续两次同因拒绝且零新增产出时回合
+  以 `blocked` 收场，并落一条明确标注 `[未完成交付]` 的台账事实说明。
+- **边界**：闸只做整串占位形态判定（`src/kernel/final.ts`），不判断答案是否正确/完整；
+  "已完成" 这类短答案按设计放行（宁可放过，也不把合法短答案判死）。
+- **0.6.2 第五轮修复**：旧拒绝 detail 回显模型刚写的原词并点名"占位内容"，premature-final
+  注入又写"重发 tf-final……不得占位"，收束指令并排列出 `placeholder/占位/TODO` 且绝对禁止
+  读文件——模型没有答案、又被要求收尾，只能抄禁令里的词，于是第一次 `placeholder` 变成
+  第二次 `占位`，触发结构性收场。现在：拒绝文案不回显原词、不列词表，先要求继续工作或
+  取回答案；收束期允许**一次**有针对性的 `tf-peek/tf-read`；协议 `finalSummary` 按任务类型
+  给出可执行口径（问答类写数字/行内容/结论，文件类写产物路径 + 校验结果）。
+- **取证**：`test/v062-r5-final-answer.test.ts`、`test/v051-progress.test.ts` P-1/P-6、
+  `test/loop.test.ts` K1/K4。
+
 ## 三、环境依赖
 
 ### 4. `dsh plugin` 需要 pnpm
@@ -54,7 +75,9 @@
 - **修复**：本地持久化兜底（`src/entry/json-persistence.ts`，零依赖）——
   ① state-handle 降级本地 JSON 文件 KvUnit（durable，resume 可重建句柄目录）；
   ② AgentFactory 降级本地 JSONL 会话日志（create 落盘、resume 冷读）。
-  状态根目录：`STREAM_AGENT_STATE_DIR` env → `~/.dsh-stream-agent`（子目录 `storage/`、`sessions/`、`ledger/`）。
+  状态根目录：`STREAM_AGENT_STATE_DIR` env → `$DSH_HOME/stream-agent` → `~/.dsh-stream-agent`
+  （子目录 `storage/`、`sessions/`、`ledger/`）。0.6.2 起优先落在宿主运行根 `DSH_HOME` 下，
+  评测/CI 可随 run 清理该目录实现跨运行隔离，不必再人工设置 `STREAM_AGENT_STATE_DIR`。
 - **取证**：`test/adapters.test.ts` A4（KvUnit 兜底 + 跨"重启" resume）、`test/fix-limits.test.ts` P1–P2。
 - **余留**：本地兜底的会话日志格式是插件私有的 JSONL，与宿主 zstd session log 不互通；
   宿主持久化在位时优先宿主。`persistFallback: false` / `localFallback: false` 可关闭（回内存降级）。

@@ -364,7 +364,7 @@ function bigFile(name: string): string {
 }
 
 const COMPACT: Partial<StreamDriverConfig> = {
-  maxInputTokens: 7_200,
+  maxInputTokens: 7_500,
   // 0.6.0：内容寻址默认关（成本审计），本组考状态块重放纪律，显式开启。
   contentIdentity: { enabled: true },
   // 0.5.4 调整批次：显式沿用旧水位（0.7/0.56）——本组断言重放去重/相对路径口径。

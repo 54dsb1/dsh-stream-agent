@@ -199,10 +199,24 @@ test('R3. 实时帧契约：start → 逐 delta chunk → end(committed, seq=落
     const chunks = chunkFrames.map((f) => f.frame['chunk'] as { type: string; text: string });
     assert.ok(chunks.every((c) => c.type === 'reasoning-delta'), '正文不进实时帧（协议标记不闪现）');
     assert.deepEqual(chunks.map((c) => c.text), ['先读文件，', '然后写结果。']);
-    // 首 attempt 收束：本流有工具广告（流中落盘 assistant/message）→ 广告前 abandoned 收束，
-    // 避免广告条目滞留客户端 pending（会触发下一步 events.restart()）
+    // 首 attempt 收束：本流有工具广告（流中落盘 assistant/message）→ 0.6.2（第四轮）起
+    // 以 **committed** 收束到这条广告消息（与广告一起承载本段思考/正文）。这样客户端
+    // 不会把这段思考当成"未结算的孤儿"，也不会在流末整段重发（旧行为 abandoned +
+    // 流末全量 reasoning → 桌面端思考链重复/错序）。
     const end = firstAttempt[firstAttempt.length - 1]!.frame;
-    assert.deepEqual(end['outcome'], { kind: 'abandoned' });
+    const outcome = end['outcome'] as { kind: string; eventType?: string; seq?: number };
+    assert.equal(outcome.kind, 'committed');
+    assert.equal(outcome.eventType, 'assistant/message');
+    assert.equal(typeof outcome.seq, 'number');
+    // 这条消息就是工具广告：带 reasoning + tool-call，且 reasoning 正是本段思考
+    const adMsg = assistantMessages(h.session).find((m) => m.seq === outcome.seq);
+    assert.ok(adMsg !== undefined, '结算 seq 必须指向真实落盘的 assistant/message');
+    assert.ok(adMsg!.message.content.some((b) => b.type === 'tool-call'), '广告消息必须含 tool-call 块（v4 生命周期）');
+    assert.equal(
+      adMsg!.message.content.find((b) => b.type === 'reasoning')?.text,
+      '先读文件，然后写结果。',
+      '本段思考随广告消息落盘（不再被丢弃/重复）',
+    );
     // attemptId 会话内稳定且逐流唯一
     const attemptId = h.frames[0]!.frame['attemptId'];
     assert.equal(typeof attemptId, 'string');

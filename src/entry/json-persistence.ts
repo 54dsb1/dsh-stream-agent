@@ -23,11 +23,19 @@ import type { KvUnitLike, Warn } from './adapter-kit.ts';
 // 状态目录
 // ---------------------------------------------------------------------------
 
-/** 状态根目录解析：config 显式指定 → env STREAM_AGENT_STATE_DIR → ~/.dsh-stream-agent */
+/** 状态根目录解析：config 显式指定 → env STREAM_AGENT_STATE_DIR → env DSH_HOME → ~/.dsh-stream-agent
+ *
+ *  0.6.2（110 题归因 P2，ISSUE-6）：旧实现直接落到用户主目录，评测里**所有任务/所有运行
+ *  共用**同一个状态文件（含与任务无关的桌面端 blob），跨运行污染只能靠
+ *  `STREAM_AGENT_STATE_DIR` 人工指走。DSH_HOME 是宿主自己的运行根（评测 harness 可按 run
+ *  清理/隔离），因此优先落在 `$DSH_HOME/stream-agent`；两者都没有时才回退主目录（桌面端
+ *  常规安装的稳定位置）。子目录名固定，避免与宿主自己的 cordis.patch.yml 等文件混放。 */
 export function resolveStateDir(configDir?: string): string {
   if (configDir !== undefined && configDir.trim() !== '') return configDir;
   const env = process.env.STREAM_AGENT_STATE_DIR;
   if (env !== undefined && env.trim() !== '') return env;
+  const dshHome = process.env.DSH_HOME;
+  if (dshHome !== undefined && dshHome.trim() !== '') return join(dshHome, 'stream-agent');
   return join(homedir(), '.dsh-stream-agent');
 }
 

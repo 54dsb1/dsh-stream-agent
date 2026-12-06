@@ -13,15 +13,20 @@
 | 命令 | 属性 | 语义 | 结果处理 |
 |---|---|---|---|
 | `tf-write` | `path`、`content`/`patch` | 写或改文件 | 成功只记 ledger，**绝不注入** |
-| `tf-read` | `path`，可选 `offset`/`limit`（1 基行号） | 读文件 | 读**外部文件**完整反馈一次（≤8000 字符，超限留头尾）；读**本任务 `tf-write` 写过的路径**默认同样全文注入（0.5.2 起，对齐上游 `max_content_chars=0`）；装配 `selfReadFeedback: 'receipt'` 则回退为只注入回执（`[tf-stream:receipt]`，行数 + sha256 指纹，0.2.0 O7）；补充走 `tf-peek` |
-| `tf-edit`（0.3.0 F1） | `path`，可选 `replace_all`；body = `<<<<<<< OLD` / 原文 / `=======` / 新文 / `>>>>>>> NEW` 标记块 | 精确替换（映射宿主 `edit`；不做模糊匹配，匹配失败结构化报错，绝不静默改全文） | 成功只记 ledger；失败注结构化原因 |
-| `tf-append`（0.3.0 F1） | `path`，可选 `anchor`（锚点原文）；body = 追加正文 | 只追加不改既有内容：有 anchor = 锚点后插入（映射宿主 `edit`）；无 anchor = EOF 追加（映射宿主 `apply_patch` 的 `*** End of File` 锚） | 成功只记 ledger |
+| `tf-read` | `path`，可选 `offset`/`limit`（1 基行号）、`offset_chars`/`limit_chars`（字符位置）、`select_key`（JSON 点路径） | 读文件；长单行可用字符窗口续读 | 读**外部文件**完整反馈一次（≤8000 字符，超限留头尾）；读**本任务 `tf-write` 写过的路径**默认同样全文注入（0.5.2 起，对齐上游 `max_content_chars=0`）；装配 `selfReadFeedback: 'receipt'` 则回退为只注入回执（`[tf-stream:receipt]`，行数 + sha256 指纹，0.2.0 O7）；补充走 `tf-peek` |
+| `tf-edit`（0.3.0 F1） | `path`，可选 `replace_all`、`mode="append"`/`anchor="eof"`；body = 标记块（替换）或追加正文 | 精确替换（映射宿主 `edit`）或 EOF 追加（`fs.appendFileSync`）；不做模糊匹配 | 成功只记 ledger；失败注结构化原因 |
+| `tf-append`（0.3.0 F1） | `path`，可选 `anchor`（锚点原文或 `eof`）；body = 追加正文 | 只追加不改既有内容：有字面 anchor = 锚点后插入（宿主 `edit`）；无 anchor / `eof` = `fs.appendFileSync`（失败回退 read→write） | 成功只记 ledger |
 | `tf-grep`（0.3.0 F2） | `pattern`，可选 `path`/`include` | 内容搜索（映射宿主 fs-search `grep`），只回匹配行（自带行号、按文件分组） | 首次/变化完整注入；超限句柄化 |
-| `tf-glob`（0.3.0 F2） | `pattern`，可选 `path` | 文件名搜索（映射宿主 fs-search `glob`），只回路径 | 同上 |
+| `tf-glob`（0.3.0 F2） | `pattern`，可选 `path`、`recursive`、`max` | 文件名搜索；显式 `recursive="true|false"` 时由驱动器遍历并标注 `已显示 X/Y` | 同上 |
 | `tf-bash` | `command`、`description` | 执行命令（Windows 宿主映射到 `pwsh`） | 失败注入，成功只记 ledger |
-| `tf-peek` | `handle`、`from`/`to` | 从句柄取回行段 | 按需注入 |
-| `tf-final` | `id`、`summary` | 声明任务完成 | 触发收束判定；同 id 携带新 summary = 覆盖最终答案（last-wins）；**有未验证验收项时判过早（F5）** |
+| `tf-peek` | `handle`、`from`/`to`、`offset`/`offset_chars`、`limit_chars` | 从句柄取回行段/字符窗口；同区间重复且未变化回 `[unchanged]` | 按需注入 |
+| `tf-final` | `id`、`summary`、可选 `status="partial"` | 声明任务完成（`partial` = 让出，不收敛） | 触发收束判定；同 id 携带新 summary = 覆盖最终答案（last-wins）；**有未验证验收项时判过早（F5）** |
 | `tf-code` | `description`，可选 `timeout`（毫秒）；body = async TS 函数体（可擦除语法） | 程序化工具调用（PTC 桥接）：绑定 `tools.read`（＋只读宿主工具面）与**受限写族**。0.5.4 起实际口径：①写族默认禁入（`tools.write/edit/append/apply_patch` 需 `codeLoop.allowWrite: true`）；②**shell 绑定（pwsh/bash/terminal…）默认 fail-closed**（`code-loop-shell-disabled`／台账 `code-loop-secret-shell`），需 `codeLoop.allowShell: true` 显式开启，开启后命令串仍按词元过 isSecretPath；③`-EncodedCommand/-enc`、数组顶层入参等不可审计形态一律拒绝。**0.3.0 K1：默认关闭**（协议段 0 字符），显式 `enableCode: true` 才启用；内环（codeLoop）另需 `codeLoop.enabled: true` | 成功：上限内值完整注入（F3，缺省 4000 字符；内环开启时只回 head 截断投影），超限骨架+句柄；失败：结构化 `[kind retry 结论]`（K3 八类 + quota-exceeded）。**K5 配额已废**：`DEFAULT_CODE_QUOTA` 三项均为 0 = 不限制（子调用数/输出字节/墙钟由用户 `limits.codeMax*` 显式恢复）；沙箱记账（mode/denied/enforcement，`partial` 显式可见）不变 |
+| `tf-mv`（0.6.2） | `from`、`to`，可选 `overwrite` | 移动/重命名（驱动器 fs） | 成功只记 ledger；目标已存在时结构化失败 |
+| `tf-rm`（0.6.2） | `path`，可选 `recursive`/`force` | 删除文件/目录（驱动器 fs） | 成功只记 ledger |
+| `tf-mkdir`（0.6.2） | `path`，可选 `recursive` | 创建目录（驱动器 fs） | 成功只记 ledger |
+| `tf-stat`（0.6.2） | `path` | 查询路径事实 | JSON 完整注入 |
+| `tf-yield`（0.6.2） | 可选 `summary`/`reason` | 回合让出（结束当前回合但任务未完成） | 以 blocked/yielded 上报，不记 completed |
 | `tf-call`（0.4.0 G2） | `name`（本会话工具面内的宿主工具名）；body = JSON 参数对象 | 透传 `ctx.tools.execute`（同一 guard/sandbox 管线）；结果按宿主工具分族（web/skill/agent/ask/job → high 候选，office/goal/todo → 回执）；unknown-tool 注入带前缀匹配建议（不回灌全表）；bad-json-arguments 结构化失败；`toolSurface: off` 或无宿主面时协议段 0 字符（回退点） |
 | `tf-ask`（0.4.0 §6.4） | `q` 必填；`header`/`options`（逗号分隔标签）可选 | 映射宿主 ask_user_question；用户回答完整注入；`id` 作为问题 id 回显 |
 | `tf-skill`（0.4.0 §6.4） | `name`（技能名） | 映射宿主 skill；技能说明完整注入（会话级行为变更） |
@@ -122,9 +127,13 @@ prose 透传：
 - **`agent/assistant-stream` 实时帧**：start → 逐 reasoning-delta chunk → end。契约对齐宿主
   两端 fold（服务端 `SessionAssistantStreamAccumulator.accept`：revision 逐帧 +1、chunk
   index 逐块 +1；客户端 `ClientAssistantStream.acceptFrame`）。正文不逐帧透传（协议标记不
-  闪现）；工具广告前收束 attempt（abandoned）——否则广告消息滞留客户端 pending，下一步
-  start 帧触发 `events.restart()` 整窗重建。思考过程以 `{type:'reasoning'}` 内容块随
-  assistant/message 落盘（块序镜像内建：思考先于正文），重放/历史加载同样可见。
+  闪现）。**流中工具派发**（0.6.2 第四轮起）：派发前把本段 attempt 以 **committed** 收束到
+  工具广告消息（同一条 `assistant/message` 承载「本段思考 + 正文 + tool-call」，v4 生命周期
+  不变）；后续 reasoning delta 到达时惰性开新 attempt，流末消息只带未落盘的尾部。于是
+  思考链按发生顺序完整可见、每段只出现一次（旧实现收束为 abandoned 后不再开 attempt：
+  工具之后的思考被丢弃，流末又整段重发）。无 `emitHostEvent` 的 headless 路径不做分段，
+  思考仍整段随流末消息落盘。思考过程以 `{type:'reasoning'}` 内容块随 assistant/message
+  落盘（块序镜像内建：思考先于正文），重放/历史加载同样可见。
 
 ## 思考通道与协议恢复（0.5.1）
 

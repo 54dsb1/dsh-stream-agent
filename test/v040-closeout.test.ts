@@ -222,7 +222,7 @@ test('C2. 停滞到顶 → 先注入收束指令（closeout），模型照做即
     assert.equal(harness.requests.length, 5, `停滞 → 收束一次 → final，共 5 个请求，实际 ${harness.requests.length}`);
     const closeOutPrompt = promptOf(harness, 4);
     assert.ok(closeOutPrompt.includes('[tf-stream:closeout attempt=1'), '收束请求必须带 closeout 指令');
-    assert.ok(closeOutPrompt.includes('立即用 tf-final 交付'), '收束指令要求立刻交付');
+    assert.ok(closeOutPrompt.includes('拿到答案后用 tf-final 交付'), '收束指令要求交付（但先确保手里有答案）');
     assert.ok(faultsOf(harness).includes('closeout-nudge'), '收束注入要落台账');
     assert.equal(harness.finalAnswers.length, 1);
     assert.ok(harness.finalAnswers[0]!.includes('已写入 a.md'), '交付的是模型自己的 final');

@@ -93,13 +93,18 @@ tf-bash / tf-write / tf-edit / tf-append 成功只记台账（回执），不回
 因此：要看命令输出或计算结果时，用 tf-peek 按句柄取回——handle 从 [tf-stream:observation]
 与句柄目录增量中取。答案依赖命令输出时，先 peek 再收尾。`;
 
-/** full.selfread：自写文件回验纪律（receipt 语义）。 */
+/** full.selfread：自写文件回验纪律（与默认 selfReadFeedback='full' 对齐）。
+ *  0.6.2（第四轮）：旧文案断言"tf-read 自写路径只会得到回执、不回灌全文"——那是
+ *  selfReadFeedback='receipt' 回退点的行为，0.5.2 起默认已是全文回灌。真机反馈里模型
+ *  照抄这句，以为读不回自己写的文件，于是凭记忆整文件重写（reasoning 与输出双膨胀）。
+ *  现在只说事实：别为"确认"而读；但上下文丢失后读回是允许且有效的。 */
 const FULL_SELFREAD = `## 回验纪律（省 token 的关键）
-- 你 tf-write 的正文全文就在你的上下文里：不要为了"确认写成功"而 tf-read 自己刚写过的
-  路径——那只会得到回执（行数 + 内容指纹，[tf-stream:receipt]），不会重复回灌全文。
+- 你 tf-write 的正文当时就在上下文里：不要为了"确认写成功"立刻 tf-read 自己刚写的路径——
   写失败一定会有 [tf-stream:error] 注入；没有错误注入就是写成功了。
-- tf-read 留给"读不是你写的文件"（任务要求读的既有文件、命令产出的文件）。
-- 确需局部比对自写文件时，用 tf-peek 按行段取回，不要全文重读。`;
+- 但"别急着回验"不等于"不能读回"：上下文被压缩、或改动跨了多步之后，tf-read 自己写的
+  路径与读其它文件一样回灌全文——需要原文时直接读回，不要凭记忆整文件重写。
+- tf-read 留给读不是你写的文件（任务要求读的既有文件、命令产出的文件）；
+  确需局部比对时用 tf-peek 按行段取回。`;
 
 /** full.timing：幂等/写序/peek 延迟/平台注意。 */
 const FULL_TIMING = `## 时序与重发规则
@@ -110,9 +115,15 @@ const FULL_TIMING = `## 时序与重发规则
   要么给 peek 加 depends_on 挂到产出命令上（如 <tf-peek ... depends_on="r1"/>），
   要么等下一请求（句柄会出现在句柄目录增量里）再 peek。`;
 
-/** full.finalSummary：tf-final 答案原文纪律。 */
-const FULL_FINALSUMMARY = `tf-final 的 summary 必须包含任务要求的最终答案原文（数字、行内容、路径、结论），
-不得写"已完成/占位"式描述；还没拿到答案就不要输出 tf-final。`;
+/** full.finalSummary：tf-final 答案原文纪律。
+ *  0.6.2（第五轮）：旧文案写"不得写'已完成/占位'式描述"——把两个可被照抄的词直接递给了
+ *  模型。真机 TF-FINAL=ON 回合里模型最终就交了 summary="占位"：它记住了禁令里的词，却没
+ *  有答案可写。改为**正面说明该写什么**（问答类写答案、文件类写产物路径 + 校验结果），
+ *  并明确"没答案先继续工作"，不再列举禁词。 */
+const FULL_FINALSUMMARY = `tf-final 的 summary 必须包含任务要求的最终答案原文：
+- 问答/计算类：数字、行内容或结论；
+- 文件类：产物路径 + 关键校验结果（例如“solution.py 已写入，样例输出 42”）。
+不能只写完成状态；还没拿到答案就不要输出 tf-final，先继续工作或取回必需结果。`;
 
 /** full.rules：规则 1-7（含 DSML/原生格式禁令）。 */
 const FULL_RULES = `规则：
@@ -163,8 +174,9 @@ tf-read 首次/内容变化的结果完整注入下一请求；tf-bash / tf-writ
 要看命令输出或计算结果时：用 tf-peek 按句柄取回（handle 从 [tf-stream:observation] 与句柄目录增量取）；答案依赖输出时，先 peek 再收尾。`;
 
 const LEAN_SELFREAD = `## 回验纪律（省 token 的关键）
-- tf-write 的正文全文就在你的上下文里：不要为了"确认写成功"而 tf-read 自己刚写过的路径——那只会得到回执（[tf-stream:receipt]，行数+指纹）不回灌全文；没有 [tf-stream:error] 注入就是写成功了。
-- tf-read 留给"读不是你写的文件"；确需局部比对自写文件用 tf-peek 按行段取回，不要全文重读。`;
+- tf-write 的正文当时就在上下文里：不要为"确认写成功"立刻 tf-read 自己刚写的路径——没有 [tf-stream:error] 注入就是写成功了。
+- 但上下文被压缩、或跨了多步后需要原文时，tf-read 自己写的路径与其它文件一样回灌全文，直接读回、不要整文件重写。
+- tf-read 留给"读不是你写的文件"；局部比对用 tf-peek 按行段取回。`;
 
 const LEAN_TIMING = `## 时序与重发规则
 - 同 id 同内容重复声明 = 幂等（返回原回执不重复执行）；同 id 不同内容被拒（换新 id）；被拒的命令可用原 id 修正后重发。
@@ -212,7 +224,7 @@ const MINIMAL_RESULTS = `## 结果获取（关键）
 tf-read 首次/变化结果完整注入；tf-bash / tf-write / tf-edit / tf-append 成功只记台账（回执）不回灌；失败以 [tf-stream:error] 注入——没有错误注入就是成功。
 要看输出用 tf-peek 按句柄取回；答案依赖输出时先 peek 再收尾。`;
 
-const MINIMAL_FINALSUMMARY = `tf-final 的 summary 必须包含任务要求的最终答案原文（数字、行内容、路径、结论）；没拿到答案就不要输出 tf-final。`;
+const MINIMAL_FINALSUMMARY = `tf-final 的 summary 必须包含任务要求的最终答案原文（问答类：数字/行内容/结论；文件类：产物路径 + 校验结果）；没拿到答案就不要输出 tf-final。`;
 
 const MINIMAL_RULES = `规则：
 1. 写文件一律用 tf-write；不要用原生工具写文件。

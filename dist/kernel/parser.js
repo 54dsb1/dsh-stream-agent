@@ -84,7 +84,11 @@
                                      
                                           
               
-                
+               
+                                                       
+                                              
+                                                
+               
 
                          
                               
@@ -107,24 +111,25 @@ const COMMAND_SCHEMAS                                                 = {
   // `lines="a-b"` 仍同时按下方既有规则归一为 from_line/to_line（tf-peek 的行段读取语义）；
   // tf-read 上 from_line/to_line 无消费者，`lines` 由驱动器投影算子接管（P7c 行段投影）。
   // 属性值都是字符串；归一与校验（re: 正则合法性）在驱动器（kernel/tool-batch.ts）。
-  'tf-read': { required: ['path'], optional: ['offset', 'limit', 'select', 'head', 'lines', 'count', 'expect_sha', 'where', 'aggregate'], hasBody: false },
+  'tf-read': { required: ['path'], optional: ['offset', 'limit', 'offset_chars', 'limit_chars', 'select_key', 'select', 'head', 'lines', 'count', 'expect_sha', 'where', 'aggregate'], hasBody: false },
   // F1：精确替换（body 用 OLD/NEW 标记行分隔两段字面量）与追加（body = 追加正文；
-  // anchor 给出插入锚点字面量，缺省 = 追加到文件末尾）。两者都映射宿主 edit/apply_patch，
-  // 不自建文件 IO。
+  // anchor 给出插入锚点字面量，缺省 = 追加到文件末尾）。两者都映射宿主 edit；EOF 追加
+  // 由驱动器 fs.appendFileSync 处理（0.6.2：宿主无 apply_patch）。
   // v1.1.0（4.1）：offset 声明编辑目标起始行（配合 revision 守卫的范围读覆盖检查）。
-  'tf-edit': { required: ['path'], optional: ['replace_all', 'offset'], hasBody: true },
+  // 0.6.2：mode="append" 或 anchor="eof" = 追加到文件末尾（body 即追加正文）。
+  'tf-edit': { required: ['path'], optional: ['replace_all', 'offset', 'mode', 'anchor'], hasBody: true },
   'tf-append': { required: ['path'], optional: ['anchor'], hasBody: true },
   // F2：搜索只回匹配行/路径（宿主 fs-search 的 grep/glob 映射），不回全文。
   'tf-grep': { required: ['pattern'], optional: ['path', 'include'], hasBody: false },
-  'tf-glob': { required: ['pattern'], optional: ['path'], hasBody: false },
+  'tf-glob': { required: ['pattern'], optional: ['path', 'recursive', 'max'], hasBody: false },
   // 0.5.4-P8（H1-④）：retry="N" = 模型显式声明该 bash 命令幂等——瞬时失败重试墙只对
   // 带本属性的 tf-bash 重试（maxRetries 钳制；其余语义不变，未声明时行为与现状逐字节一致）。
-  'tf-bash': { required: ['cmd'], optional: ['retry'], hasBody: false },
+  'tf-bash': { required: ['cmd'], optional: ['retry', 'workdir', 'timeout', 'sandbox_permissions', 'justification'], hasBody: false },
   // v1.1.0（2.3）：offset=字符级起点、query=字面续搜串（对齐 thinkflow recall.py:34）。
   // from_line/to_line/symbol 仍为行/符号定位；offset/query 为字符级，二者可共存但以 offset 优先。
   // 0.5.4（P7c）：select/head/count 投影属性（行段取回结果的形状声明；同 tf-read，见上）。
-  'tf-peek': { required: ['handle'], optional: ['from_line', 'to_line', 'symbol', 'offset', 'query', 'select', 'head', 'count', 'expect_sha', 'where', 'aggregate'], hasBody: false },
-  'tf-final': { required: [], optional: ['summary'], hasBody: false },
+  'tf-peek': { required: ['handle'], optional: ['from_line', 'to_line', 'symbol', 'offset', 'offset_chars', 'limit', 'limit_chars', 'query', 'select', 'head', 'count', 'expect_sha', 'where', 'aggregate'], hasBody: false },
+  'tf-final': { required: [], optional: ['summary', 'status'], hasBody: false },
   // F5：计划与验收——body 按行声明验收项（`- [id] 描述`）；计划状态在驱动器（宿主侧）持有，
   // 请求只注差分；tf-final 在存在未验证验收项时判定为过早。
   'tf-plan': { required: [], optional: [], hasBody: true },
@@ -155,10 +160,18 @@ const COMMAND_SCHEMAS                                                 = {
   // 比对，只回一行匹配/失配结果，不回正文（blocking；开关 contentIdentity.enabled=false 时
   // 命令级结构化失败）。语义校验（哈希格式）在驱动器。
   'tf-verify': { required: ['path', 'sha'], optional: [], hasBody: false },
+  // 0.6.2：宿主不保证提供 rename/delete/mkdir/stat 工具；这四个原语由驱动器直接操作文件系统
+  //（与 tf-append 同一安全闸：isSecretPath / 工作区根 / 变更台账）。
+  'tf-mv': { required: ['from', 'to'], optional: ['overwrite'], hasBody: false },
+  'tf-rm': { required: ['path'], optional: ['recursive', 'force'], hasBody: false },
+  'tf-mkdir': { required: ['path'], optional: ['recursive'], hasBody: false },
+  'tf-stat': { required: ['path'], optional: [], hasBody: false },
+  // 0.6.2：tf-yield = 回合结束但任务未完成（不触发 completed 记账）；tf-final 仍是任务收敛。
+  'tf-yield': { required: [], optional: ['summary', 'reason'], hasBody: false },
 };
 
 const COMMAND_NAMES                           =
-  ['tf-write', 'tf-read', 'tf-edit', 'tf-append', 'tf-grep', 'tf-glob', 'tf-bash', 'tf-peek', 'tf-final', 'tf-code', 'tf-plan', 'tf-call', 'tf-ask', 'tf-skill', 'tf-changes', 'tf-diff', 'tf-revert', 'tf-batch', 'tf-verify'];
+  ['tf-write', 'tf-read', 'tf-edit', 'tf-append', 'tf-grep', 'tf-glob', 'tf-bash', 'tf-peek', 'tf-final', 'tf-code', 'tf-plan', 'tf-call', 'tf-ask', 'tf-skill', 'tf-changes', 'tf-diff', 'tf-revert', 'tf-batch', 'tf-verify', 'tf-mv', 'tf-rm', 'tf-mkdir', 'tf-stat', 'tf-yield'];
 
                             
                       
@@ -296,7 +309,11 @@ export class TfStreamParser {
     } else if (this.mode === 'header') {
       if (isDsmlTag(this.buf)) {
         // DSML 尾巴（feed 期间已进 header 模式但流终止）：malformed 上报，不进 prose
-        events.push({ type: 'malformed', raw: this.buf, reason: 'dsml-wrapper' });
+        const closer = dsmlCloserTfName(this.buf);
+        events.push({
+          type: 'malformed', raw: this.buf,
+          reason: closer !== null ? `stray-close-tag:${closer}` : 'dsml-wrapper',
+        });
         this.buf = '';
       } else {
         events.push({ type: 'truncated', raw: this.buf, reason: 'unclosed-command-tag' });
@@ -360,7 +377,11 @@ export class TfStreamParser {
         events.push({ type: 'truncated', raw: tail, reason: 'unclosed-command-tag' });
       } else if (tailProbe === 'dsml') {
         if (lt > 0) events.push({ type: 'text', text: this.buf.slice(0, lt) });
-        events.push({ type: 'malformed', raw: tail, reason: 'dsml-wrapper' });
+        const closer = dsmlCloserTfName(tail);
+        events.push({
+          type: 'malformed', raw: tail,
+          reason: closer !== null ? `stray-close-tag:${closer}` : 'dsml-wrapper',
+        });
       } else if (tail.startsWith('</tf-') && (tailProbe === 'close-tag' || tailProbe === 'need-more')) {
         // v0.3.1：孤立闭合标签（含被流截断的半截）——记账丢弃，不进 prose
         if (lt > 0) events.push({ type: 'text', text: this.buf.slice(0, lt) });
@@ -643,6 +664,15 @@ export class TfStreamParser {
         this.dsmlBuf = raw;
         this.dsmlName = dsml.commandName;
         this.mode = 'dsml';
+        return true;
+      }
+      // 0.6.2（110 题归因 P1，ISSUE-4）：DSML 包裹的**命令闭合标签**先归一——
+      // 真机形态 `</｜｜DSML｜｜-write>` / `</｜｜DSML｜｜ write>`（v0.6.1 探针 seq 132）。
+      // 归一成 stray-close-tag:tf-write 后交给 loop 的既有口径：本流已解析同名命令 =
+      // 冗余闭合（只记账），未解析 = 一次定向纠错；绝不再笼统算 dsml-wrapper。
+      const dsmlCloser = dsmlCloserTfName(raw);
+      if (dsmlCloser !== null) {
+        events.push({ type: 'malformed', raw, reason: `stray-close-tag:${dsmlCloser}` });
         return true;
       }
       const inline = parseDsmlHeader(raw, close.selfClosing);
@@ -1088,15 +1118,73 @@ function findBodyClose(name        , buf        )                               
 // DSML 噪声归一化（v0.3.1）
 // ---------------------------------------------------------------------------
 
-/** DSML 前缀："<" 后跟全角竖线（U+FF5C）串 + "DSML" + 全角竖线串。观察到的真机形态：
- *  `<｜｜DSML｜｜ calls>`、`<｜｜DSML｜｜ invoke name="tf-plan" id="p1">`。
- *  0.6.1：同时接受 ASCII 变体 `<dsml_invoke ...>` / `<dsml-invoke ...>` /
- *  `<dsml_function_calls>`（模型有时把全角前缀写成普通标签名）。 */
-const DSML_TAG_RE = /^<\/?(?:｜+DSML｜*|dsml[_-][a-zA-Z0-9_-]*)/i;
+/** DSML 前缀：`<` 后跟全角竖线（U+FF5C）串 + `DSML` + 竖线串，或 ASCII 竖线变体
+ *  `<|DSML|>`，或普通标签名变体 `<dsml_invoke ...>` / `<dsml-invoke ...>` /
+ *  `<dsml_function_calls>`。0.6.2（110 题归因 P1，ISSUE-4）：还接受任何以竖线开头的
+ *  特殊 token 包裹（如 `<｜tool▁calls▁begin｜>`）——协议里不存在以 `<｜` / `<|` 开头的
+ *  合法命令，这些一律是噪声，不能作为 prose 泄漏。 */
+const DSML_TAG_RE = /^<\/?(?:[｜|]|dsml[_-]?)/i;
 
-/** 判定一段头部原文是否是 DSML 噪声标签（probeTag 'dsml' 的闭合侧复核）。 */
+/** 从 DSML / 特殊 token 包裹里剥出前缀之后的剩余段。返回 ok=false = 不是噪声标签。 */
+function stripDsmlPrefix(inner        )                                {
+  // `｜｜DSML｜｜` / `||DSML||` 形态（含单竖线）
+  const named = /^(?:｜+DSML｜*|\|+DSML\|*)/i.exec(inner);
+  if (named !== null) return { rest: inner.slice(named[0].length), ok: true };
+  // `<dsml_invoke>` / `<dsml-invoke>` / `<dsml>` 形态
+  const ascii = /^dsml[_-]?/i.exec(inner);
+  if (ascii !== null) return { rest: inner.slice(ascii[0].length), ok: true };
+  // 通用特殊 token 包裹：`｜tool▁calls▁begin｜` / `|tool_calls_begin|`
+  const generic = /^[｜|]+([\s\S]*?)[｜|]*$/.exec(inner);
+  if (generic !== null) return { rest: generic[1] , ok: true };
+  return { rest: inner, ok: false };
+}
+
+/** 无引号/单引号属性值归一为双引号（模型偶尔写 `name=tf-read` / `id='r1'`）。
+ *  引号感知：已加引号的值整段拷贝（值内的 `=` / 空格 / 引号不参与改写），
+ *  只改「等号后紧跟非引号值」与单引号值，幂等。 */
+function normalizeDsmlAttrs(segment        )         {
+  let out = '';
+  let i = 0;
+  while (i < segment.length) {
+    const m = /^([A-Za-z][A-Za-z0-9_-]*)\s*=\s*/.exec(segment.slice(i));
+    if (m !== null) {
+      const afterEq = i + m[0].length;
+      const q = segment[afterEq];
+      if (q === '"' || q === "'") {
+        const close = segment.indexOf(q, afterEq + 1);
+        if (close === -1) return out + segment.slice(i); // 未闭合：原样返回，交给上层判错
+        out += `${m[1]}="${segment.slice(afterEq + 1, close)}"`;
+        i = close + 1;
+        continue;
+      }
+      let j = afterEq;
+      while (j < segment.length && !/[\s>/]/.test(segment[j] )) j += 1;
+      out += `${m[1]}="${segment.slice(afterEq, j)}"`;
+      i = j;
+      continue;
+    }
+    out += segment[i] ;
+    i += 1;
+  }
+  return out;
+}
+
+/** 判定一段头部原文是否是 DSML/特殊 token 噪声标签（probeTag 'dsml' 的闭合侧复核）。 */
 function isDsmlTag(raw        )          {
   return DSML_TAG_RE.test(raw);
+}
+
+/** DSML 包裹的闭合标签若是已知 tf 命令（`</｜｜DSML｜｜-write>` / `</｜｜DSML｜｜ write>`），
+ *  归一成对应 tf-* 名字；`calls` / `invoke` / `parameter` 等纯包装返回 null。 */
+function dsmlCloserTfName(raw        )                {
+  if (!/^<\//.test(raw)) return null;
+  const inner = raw.slice(2).replace(/>$/, '');
+  const stripped = stripDsmlPrefix(inner).rest;
+  const m = /^\s*[-_\s]*([A-Za-z][A-Za-z0-9_-]*)/.exec(stripped);
+  if (m === null) return null;
+  const bare = m[1] .toLowerCase();
+  const tf = bare.startsWith('tf-') ? bare : `tf-${bare}`;
+  return COMMAND_NAMES.includes(tf                 ) ? tf : null;
 }
 
 /** 从孤立闭合标签原文取命令名（`</tf-bash>` → `tf-bash`；通配 `</tf-*>` → `tf-*`；
@@ -1108,8 +1196,9 @@ function closeTagName(raw        )         {
 
 /**
  * 尝试把 DSML 头部改写为等价 tf-* 头部。
- * 可改写形态：`<｜｜DSML｜｜ invoke name="tf-xxx" 其余属性/>`（或配对打开）——
- * 返回合成头部原文（`<tf-xxx 其余属性...>`）；包装行（calls 等）与无法解析的
+ * 可改写形态：`<｜｜DSML｜｜ invoke name="tf-xxx" 其余属性/>`（或配对打开），
+ * 属性值允许无引号/单引号（0.6.2 归一后再判定）——返回合成头部原文
+ * （`<tf-xxx 其余属性...>`）；包装行（calls 等）与无法解析的
  * 属性段返回 null（调用方按 malformed 上报丢弃，绝不作为 prose 透传）。
  */
 function parseDsmlHeader(raw        , selfClosing         )                               {
@@ -1117,12 +1206,16 @@ function parseDsmlHeader(raw        , selfClosing         )                     
   let inner = raw.slice(1);
   if (selfClosing && inner.endsWith('/>')) inner = inner.slice(0, -2);
   else if (inner.endsWith('>')) inner = inner.slice(0, -1);
-  const rest = inner.replace(/^\/?(?:｜+DSML｜*|dsml[_-])/i, '');
-  const invoke = rest.match(/^\s*invoke\s+name="(tf-[a-z]+)"([\s\S]*)$/);
+  const stripped = stripDsmlPrefix(inner);
+  if (!stripped.ok) return null;
+  const rest = stripped.rest.trim();
+  const invoke = /^invoke\b([\s\S]*)$/i.exec(rest);
   if (invoke === null) return null;
-  const [, name, attrsPart] = invoke                                       ;
-  if (!COMMAND_NAMES.includes(name                 )) return null;
-  // 属性段原样拼接：dsml 属性语法与 tf 协议一致（key="value"），交 parseHeader 统一校验
+  const attrsPart = normalizeDsmlAttrs(invoke[1] );
+  const attrs = parseAttrPairs(attrsPart);
+  const name = attrs['name'];
+  if (name === undefined || !COMMAND_NAMES.includes(name                 )) return null;
+  // 属性段归一后拼接：交 parseHeader 统一校验（值内 '>' 仍由引号感知扫描处理）
   return { synthetic: `<${name}${attrsPart}${selfClosing ? '/>' : '>'}` };
 }
 
@@ -1149,7 +1242,9 @@ function parseDsmlTag(raw        , selfClosing         )                 {
   if (closing) inner = inner.slice(1);
   if (inner.endsWith('/>')) inner = inner.slice(0, -2);
   else if (inner.endsWith('>')) inner = inner.slice(0, -1);
-  const m = inner.match(/^(?:｜+DSML｜*|dsml[_-])\s*([a-zA-Z][a-zA-Z0-9_-]*)([\s\S]*)$/i);
+  const stripped = stripDsmlPrefix(inner);
+  if (!stripped.ok) return null;
+  const m = /^\s*([a-zA-Z][a-zA-Z0-9_▁-]*)([\s\S]*)$/i.exec(stripped.rest);
   if (m === null) return null;
   const name = m[1] ;
   // v0.4.2：mangled name 值抢救——模型把全部属性塞进了 name 值且忘了闭引号
@@ -1157,7 +1252,8 @@ function parseDsmlTag(raw        , selfClosing         )                 {
   //  from_line="1" to_line="30" id="p3"/>`——整条 peek 丢失）。name 值以合法
   //  tf-* 命令名开头且带空格时，把 "name=\"tf-xxx " 改写为 "name=\"tf-xxx\" "，
   //  余段还原为正常属性对（引号结构本就完好）。
-  let attrSegment = m[2] ;
+  // 0.6.2（ISSUE-4）：先归一单引号/无引号属性值，再走既有引号结构抢救。
+  let attrSegment = normalizeDsmlAttrs(m[2] );
   const nameAttr = /\sname\s*=\s*"(tf-[a-z]+)\s+/.exec(attrSegment);
   if (nameAttr !== null && COMMAND_NAMES.includes(nameAttr[1]                 )) {
     attrSegment = attrSegment.replace(nameAttr[0], ` name="${nameAttr[1]}" `);
@@ -1346,12 +1442,13 @@ function findDsmlInvokeEnd(buf        , name                      )             
   // v0.4.2：缓冲分支现也接收**自闭合** invoke（mangled name 抢救后的形态）——开标签
   // 自身以 `/>` 结束时它就是块尾。end 约定 = 切片**含端点**（+1 跨过 `>` 本身，
   // 与 invokeClose/tagClose 分支的"一次过闭合标签"约定一致）。
+  // 0.6.2（ISSUE-4）：ASCII 竖线变体 `<|DSML| invoke .../>` 同样识别为自闭合块尾。
   const selfEnd = scanHeaderClose(buf);
-  if (selfEnd !== null && selfEnd.selfClosing && /^\s*<\s*(?:｜+DSML｜*|dsml[_-])\s*invoke\b/i.test(buf)) {
+  if (selfEnd !== null && selfEnd.selfClosing && /^\s*<\s*(?:[｜|]+\s*DSML\s*[｜|]*|dsml[_-]?)\s*invoke\b/i.test(buf)) {
     return { end: selfEnd.end + 1 };
   }
   let end = -1;
-  const invokeClose = /<\/\s*(?:｜+DSML｜*|dsml[_-])\s*invoke\s*>/gi;
+  const invokeClose = /<\/\s*(?:[｜|]+\s*DSML\s*[｜|]*|dsml[_-]?)\s*invoke\s*>/gi;
   const m = invokeClose.exec(buf);
   if (m !== null) end = m.index + m[0].length;
   if (name !== null) {
@@ -1392,7 +1489,7 @@ function tokenizeDsmlBlock(block        )              {
     }
     if (lt > i) out.push({ kind: 'text', text: block.slice(i, lt) });
     const after = block.slice(lt);
-    if (!/^<\/?(?:｜|dsml[_-])/i.test(after)) {
+    if (!/^<\/?(?:[｜|]|dsml[_-]?)/i.test(after)) {
       out.push({ kind: 'text', text: '<' });
       i = lt + 1;
       continue;
@@ -1679,7 +1776,9 @@ function probeTag(s        )           {
   if (s.length === 1) return 'need-more';
   // DSML 噪声（v0.3.1）："<" 后直接跟全角竖线（U+FF5C）——协议没有任何合法形式以
   // "<｜"（或 "</｜"）开头，无需等待更多数据即可判定（不再作为 prose 透传）。
-  if (s[1] === '｜' || (s[1] === '/' && s[2] === '｜')) return 'dsml';
+  // 0.6.2（ISSUE-4）：ASCII 竖线 `<|DSML|>` / `<|tool▁calls▁begin|>` 同纪律；全角/ASCII
+  // 竖线开头的任何 token 都只能是模型的原生调用格式，不是协议命令，也不是正文。
+  if (s[1] === '｜' || s[1] === '|' || ((s[1] === '/' && (s[2] === '｜' || s[2] === '|')))) return 'dsml';
   // 0.6.1：ASCII DSML 变体（`<dsml_invoke ...>` / `<dsml-function_calls>`）同样按噪声处理，
   // 不让包装标签作为 prose 泄漏；解析器内部会把 invoke 改写回 tf-*。
   if (/^<\/?dsml[_-]/i.test(s)) {

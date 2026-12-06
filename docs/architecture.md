@@ -76,6 +76,19 @@ profile 启动时按层叠加，后者覆盖前者（同 id 整行替换，`conf
 `resolves from multiple active Loader sources`，整个客户端 boot 失败。`scripts/build.mjs` 与
 `test/desktop-ui.test.ts` 都钉住了这条约束。
 
+## 结构化任务状态与结果投影（0.6.2 第二轮）
+
+三段式装配之外，驱动器维护一份**任务级结构化状态**（`src/kernel/task-state.ts`）：用户硬约束、
+待完成验收项、文件版本（路径 + sha + 句柄）、变更回执（路径/操作/diffstat/回执 id）、未修复
+失败证据。`taskState: auto`（默认 `finalCheck:false` 时开启）会把 `[tf-stream:task-state]`
+放进每个重入请求的易变尾——它每请求重建、不转正，详细历史仍在结果库/句柄里按需 `tf-peek`；
+写入后文件版本与 PE-3 stale 守卫共同使过期片段失效。
+
+工具结果在**返回时**做确定性投影（`src/kernel/projection.ts`）：测试/命令保留失败断言与关键栈，
+搜索保留匹配行；原文句柄始终有效。是否投影由自适应规则决定——预计少发送的量
+`(S−P)×reuse` 必须覆盖索引开销 `P`、一次取回 `S` 与可能的额外请求成本；不划算时退回既有
+cap（逐字节旧行为）。两项均可用 `taskState` / `resultProjection` 显式关闭或逐项覆盖。
+
 ## 接管与卸载
 
 `AgentRegistry.setFactory` 是全局唯一的工厂槽位。插件 init 时注册，卸载时该层消失——**不挂 patch 就回到内建回合制 loop，零残留**。这也是"不改上游源码"红线的落地方式。

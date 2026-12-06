@@ -137,6 +137,13 @@ const faults = (h: Harness, fault: string): Array<Record<string, unknown>> =>
     .map((r) => r.data as Record<string, unknown>)
     .filter((d) => d['fault'] === fault);
 
+/** 0.6.2（ISSUE-7）：无工程目录是平台事实，降级为 debug note（不再污染 fault 计数）。 */
+const notes = (h: Harness, note: string): Array<Record<string, unknown>> =>
+  h.ledger
+    .filter((r) => r.type === 'plugin:tf-agent/note')
+    .map((r) => r.data as Record<string, unknown>)
+    .filter((d) => d['note'] === note);
+
 // ---------------------------------------------------------------------------
 // S0. 纯函数契约（文件名 / 渲染 / 归一）
 // ---------------------------------------------------------------------------
@@ -365,9 +372,10 @@ describe('S4. 落盘失败 → 降级 + 台账', () => {
       const req2 = h.prompts[1]!;
       assert.match(req2, /中段省略 \d+ 字符/);
       assert.equal(countOf(req2, 'store='), 0);
-      const skipped = faults(h, 'result-store-skipped');
-      assert.equal(skipped.length, 1, '无工作区必须如实记一次 skipped（不静默跳过）');
+      const skipped = notes(h, 'result-store-skipped');
+      assert.equal(skipped.length, 1, '无工作区必须如实记一次 skipped note（不静默跳过，但不计 fault）');
       assert.equal(skipped[0]!['reason'], 'no-project-dir');
+      assert.equal(faults(h, 'result-store-skipped').length, 0, '平台事实不得混进 fault 计数');
     } finally {
       h.cleanup();
     }

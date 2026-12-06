@@ -45,7 +45,7 @@ export type ToolFlowMode = 'auto' | 'barrier-all';
 export const DEFAULT_TOOL_FLOW: ToolFlow = 'barrier';
 
 /**
- * 命令名 → flow 的唯一权威表（`tf-` 前缀的全量命令，19 条，与 parser COMMAND_NAMES 一致）。
+ * 命令名 → flow 的唯一权威表（`tf-` 前缀的全量命令，24 条，与 parser COMMAND_NAMES 一致）。
  *
  * 表驱动的原因：分类、单测、文档共用一份数据，避免"注释说 A、代码做 B"的漂移。
  * 主机工具名（宿主工具经 tf-call 透传）不在表内 → 走 `tf-` 前缀以外的未知分支（barrier）。
@@ -56,10 +56,15 @@ export const TOOL_FLOW_TABLE: Readonly<Record<string, ToolFlow>> = Object.freeze
   'tf-edit': 'delayed',
   'tf-append': 'delayed',
   'tf-revert': 'delayed',
+  // 0.6.2：文件系统原语——副作用命令，成功不回执。
+  'tf-mv': 'delayed',
+  'tf-rm': 'delayed',
+  'tf-mkdir': 'delayed',
   // ---- blocking：同批声明，批次结束一次反馈 ----
   'tf-read': 'blocking',
   'tf-grep': 'blocking',
   'tf-glob': 'blocking',
+  'tf-stat': 'blocking',
   'tf-peek': 'blocking',
   'tf-call': 'blocking',
   'tf-skill': 'blocking',
@@ -76,6 +81,7 @@ export const TOOL_FLOW_TABLE: Readonly<Record<string, ToolFlow>> = Object.freeze
   'tf-code': 'barrier',
   'tf-ask': 'barrier',
   'tf-final': 'barrier',
+  'tf-yield': 'barrier',
   'tf-plan': 'barrier',
 });
 
