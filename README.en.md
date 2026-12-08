@@ -357,6 +357,24 @@ Release (it does **not** publish to npm again, avoiding double publishes). Dry-r
 
 ---
 
+## Evaluation
+
+Full 110-task run on `dsh-bench-v1-public` (DSH 0.2.2-rc.1 headless · `deepseek-v4.1-flash` ·
+reasoning=high · standard channel · `finalCheck=false` · 4-way concurrency · 60s idle watchdog):
+
+| Metric | Result |
+|---|---:|
+| Accuracy | **93/110 (84.5%)** |
+| Coding / long-horizon / office / knowledge | 29/38 · 28/33 · 23/25 · 13/14 |
+| Cost per task (DeepSeek peak list price, notional) | **¥0.227** |
+
+Against the DSH standard mode (84.1%): **on par and slightly above**. Costs are notional
+token-based estimates (subscription route, not billed per token); per-task data and failure
+attribution follow the evaluation batch. Tasks whose prompt/hidden tests are contradictory
+or whose gold labels are wrong are outside what the plugin can fix.
+
+---
+
 ## Known boundaries
 
 | Area | Fact |

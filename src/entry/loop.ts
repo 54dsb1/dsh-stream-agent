@@ -1079,6 +1079,67 @@ function isNonRetryableStreamCode(code: string): boolean {
  */
 const MAX_CONSECUTIVE_STREAM_ERRORS = 3;
 
+/** 0.6.2（第七轮）：写完文件后的续接只由结构性条件驱动（本步确有写入、产物未落地、
+ *  未 final、无 ask/abort）。该计数只作防黑洞上限/遥测——旧实现 2 次就放行 completed，
+ *  导致第 3 次纯写步骤在"写完"处半途收束。
+ *  0.6.2（第九轮）：8 → 16。多脚本分步的长构建/长探查不能被 8 次回执腰斩
+ *（office-ssb-41-47：11 步 8 次 write-receipt 后，第 9 次纯写直接 completed）。 */
+const MAX_PROGRESS_CONTINUATIONS = 16;
+
+/** 0.6.2（第十轮）：`!expectsFinal`（评测臂）下"命令步"的静默续接上限。
+ *  原生 loop 每次工具调用后都会继续；本插件旧实现只要本步无其它重入事由就 completed，
+ *  于是长链题在写完/跑完一步、产物恰好已满足时被腰斩。命令步续接不注入文案，只让模型
+ *  看到工具结果；上限与 maxSteps 取小（maxSteps=0 时用本值）。 */
+const MAX_COMMAND_CONTINUATIONS = 40;
+
+/** 0.6.2（第七轮）：交付产物提醒预算。只在「模型停止动作」的本步触发；一旦本步有新的
+ *  写入落地就重置为 0（模型还在写东西不算提醒失效）。
+ *  0.6.2（第九轮）：辅助/探查文件已 ≥ SCRIPT_OVERLOAD_FILES 且产物仍未落地时不再重置——
+ *  否则每步写一个脚本都会把计数打回"第 1 次"，4 次预算形同虚设。 */
+const MAX_DELIVERY_FILE_REMINDERS = 4;
+
+/** 0.6.2（第九轮）：辅助/探查脚本过载阈值。`#writtenPaths.size` 达到它而点名产物仍未
+ *  落地时，即使本步有命令也发一次硬提醒（停止写探查脚本，先落产物）。第 1 步不可能触发。 */
+const SCRIPT_OVERLOAD_FILES = 4;
+
+/** 0.6.2（第七轮）：模型复述系统回执（assistant prose 以 `[tf-stream:` 开头）时的
+ *  纠正预算（每回合）。 */
+const MAX_PROTOCOL_ECHO_NUDGES = 4;
+
+/** 0.6.2（第八轮）：脚本/测试文件"写了/读了但没运行"的回执预算（每回合）。
+ *  与 write-only 续接（MAX_PROGRESS_CONTINUATIONS）独立计数，但同样计入
+ *  #progressContinuations 的防黑洞上限；两种回执共用本预算，避免叠加烧请求。 */
+const MAX_SCRIPT_RUN_NUDGES = 2;
+
+/** 0.6.2（第十一轮）：跑过测试之后又改了文件、却没再跑测试的收尾回执预算（每回合）。
+ *  真机形态：自测跑了一次（失败/不完整）→ 后续步骤重写实现与测试文件 → 回合 completed，
+ *  测试再没跑过（code-poly-javascript-tournament / python-grade-school / python-rest-api、
+ *  code-lcb-abc396_f）。与 #scriptRunNudges 独立计数：那一组管"从没跑过"，这一组管
+ *  "跑过之后又改脏"。上限 2，配合"回执后清空水位"防止同一陈旧测试反复触发。 */
+const MAX_POST_TEST_MUTATION_NUDGES = 2;
+
+/** 0.6.2（第十二轮）：任务原文要求「文本文件以换行符结尾」时的收尾回执预算（每回合）。
+ *  真机形态（benchmark long-chain-18-4 round4）：任务写明"规矩 3：所有文本文件以换行符结尾"，
+ *  模型写出 notes/beta_1.txt（正文 render-492，无尾换行）后做字节自验、打印 lastbyte=50，
+ *  却误读成"全部文件以 LF 结尾"，回合 completed，判分 newline_end=false。回执结构与第十一轮的
+ *  post-test-mutation-nudge 同构：在收尾判定处读取磁盘事实并按需续跑；预算用尽后 fail-open 放行
+ *  （不新增 blocked 状态，也不拦后续正常工作）。 */
+const MAX_NEWLINE_NUDGES = 2;
+
+/** 0.6.2（第十二轮）：任务原文里"文本文件以换行符结尾"约束的保守识别（只认明确写出的
+ *  结尾换行要求："以换行符结尾"/"行尾换行"/trailing newline/end with a newline）。
+ *  "以换行分隔""每行…"等无关表述不误伤。 */
+const NEWLINE_REQUIREMENT_RE = /换行符?结尾|以换行符?结尾|行尾换行|trailing\s+newline|end(?:s|ing)?\s+with\s+(?:a\s+)?newline/i;
+
+/** 0.6.2（第八轮）：视为"可执行脚本"的扩展名（写这类文件即须运行/自测）。 */
+const SCRIPT_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.py', '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.sh', '.ps1', '.rb',
+  '.go', '.rs', '.java', '.c', '.cc', '.cpp',
+]);
+
+/** 0.6.2（第八轮）：测试文件名的常见形态（Python / JS·TS）。 */
+const TEST_FILE_NAME_RE = /^(?:test_.+\.py|.+_test\.py|.+\.(?:spec|test)\.[cm]?[jt]sx?)$/i;
+
 /** 0.6.2：驱动器内部操作的伪工具名（不广告、不派发；仅用于走同一条观测/记账路径）。 */
 const LOCAL_TOOL_NAME = '__stream_agent_local';
 
@@ -2044,15 +2105,34 @@ export class SingleStreamDriver {
   /** 0.6.2：连续流错误计数（回合级；成功流清零）。连续 3 次终止回合并上报。 */
   #streamErrorStreak = 0;
   #finalNudges = 0;
-  /** 0.6.1：write-only 流末的续跑回执次数（每回合上限 1；false 配置时恒 0）。 */
-  #writeReceiptNudges = 0;
+  /** 0.6.2（第七轮）：write-only 流末的续跑回执次数（结构性续接；上限只作防黑洞）。 */
+  #progressContinuations = 0;
+  /** 0.6.2（第十轮）：`!expectsFinal` 下命令步的静默续接次数（每回合上限见 #commandContinuationLimit）。 */
+  #commandContinuations = 0;
+  /** 0.6.2（第八轮）：脚本/测试文件未执行回执次数（每回合上限 MAX_SCRIPT_RUN_NUDGES）。 */
+  #scriptRunNudges = 0;
+  /** 0.6.2（第十一轮）：本回合最近一次测试族命令**执行点**的成功写入水位
+   *  （#mutationOkCount 口径，取该命令派发前已完成写入数；见 #mutationOkBeforeLastTest）。
+   *  null = 本回合还没有跑过测试，或刚发过回执（不允许同一陈旧测试重复触发）。 */
+  #lastTestRunMutationCount: number | null = null;
+  /** 0.6.2（第十一轮）：测试后改文件回执次数（每回合上限 MAX_POST_TEST_MUTATION_NUDGES）。 */
+  #postTestMutationNudges = 0;
+  /** 0.6.2（第十二轮）：任务要求"文本文件以换行符结尾"时，缺尾换行回执次数
+   *  （每回合上限 MAX_NEWLINE_NUDGES；与其它回执共用 #progressContinuations 防黑洞上限）。 */
+  #newlineNudges = 0;
+  /** 0.6.2（第八轮）：本任务已提醒过"脚本未执行"的路径（每个路径只提醒一次）。 */
+  readonly #scriptNudgePaths = new Set<string>();
+  /** 0.6.2（第八轮）：本任务已提醒过"测试文件未运行"的文件/模式（每个只提醒一次）。 */
+  readonly #testFileNudgePaths = new Set<string>();
+  /** 0.6.2（第七轮）：模型复述系统回执的纠正次数（每回合上限 MAX_PROTOCOL_ECHO_NUDGES）。 */
+  #protocolEchoNudges = 0;
   /** 0.6.2：模型显式让出回合（tf-yield / tf-final status="partial"）——回合结束但任务未完成，
    *  不得记 completed。每任务重置。 */
   #yieldSeen = false;
   #yieldSummary = '';
   /** 0.6.2（ISSUE-3）：最近一次用户任务原文（只用于「任务是否点名产物文件」的通用判定）。 */
   #taskText = '';
-  /** 0.6.2（第二轮 R2-6）：交付文件提醒已注入次数（每任务最多 2 次）。 */
+  /** 0.6.2（第七轮）：交付文件提醒已注入次数（每任务预算；本步有新写入落地即重置）。 */
   #deliveryFileNudges = 0;
   /** 0.6.2：文件原语/执行通道提示只在每个任务的首请求注入一次。 */
   #toolsHintTask = -1;
@@ -4305,6 +4385,9 @@ export class SingleStreamDriver {
     // 不清会让下一个任务读上文产物时只拿回执、没有正文，且被误判为"无产出"。
     this.#writtenPaths.clear();
     this.#writeHandleByPath.clear();
+    // 0.6.2（第八轮）：脚本/测试文件的"已提醒"账是任务级——新任务应重新获得提醒。
+    this.#scriptNudgePaths.clear();
+    this.#testFileNudgePaths.clear();
     // S2-2：写记录面随任务边界清空（口径与 #writtenPaths 一致：任务级）。
     this.#prefetchWritten.clear();
     // S3-2（R2）：预取/批次状态同样是**任务级**面——跨任务不清会让 #batchFingerprints /
@@ -4765,7 +4848,15 @@ export class SingleStreamDriver {
     this.#reentryCount = 0;
     this.#streamErrorStreak = 0;
     this.#finalNudges = 0;
-    this.#writeReceiptNudges = 0;
+    this.#progressContinuations = 0;
+    this.#commandContinuations = 0;
+    this.#scriptRunNudges = 0;
+    // 0.6.2（第十一轮）：测试后改文件的复验闸（回合级水位与预算）
+    this.#lastTestRunMutationCount = null;
+    this.#postTestMutationNudges = 0;
+    // 0.6.2（第十二轮）：缺尾换行回执（回合级预算）
+    this.#newlineNudges = 0;
+    this.#protocolEchoNudges = 0;
     this.#nudgeMark = null;
     this.#finalOnlyRequests = 0;
     // v0.3.1：final 收束闸的回合级状态（命令序按回合重置——上一回合的 final 不得收敛本回合）
@@ -5399,6 +5490,58 @@ export class SingleStreamDriver {
       const expectsFinal = this.#cfg.channel === 'standard' && this.#cfg.finalCheck;
       // steer 在本流期间到达 → 不能带着未消费的 steer 收敛（对齐内建：插话必须被下一步看到）
       const pendingSteerCount = this.#pendingSteers.length;
+      // 0.6.2（第七轮）：识别「模型复述系统回执」——assistant prose 以 `[tf-stream:`
+      // 开头说明它把注入块当成了自己的输出，而不是在推进任务。这段文本不得当交付正文，
+      // 也不能作为任何交付判定的证据；注入纠正并强制重入（回显优先，不叠加其它提醒）。
+      // 0.6.2（第十三轮）：无正文的工具专步会把动作摘要以 assistant 角色挂进历史，块头是
+      // 「【系统自动记录 · 第 N 步工具回执（不是模型输出）】」（见本文件 ~7147 行）。真机
+      // round4 有 6 题把这段摘要当自己的流末正文复述（arc195_b / arc194_c / pov / dot-dsl /
+      // grade-school / paasio），旧判据只认 `[tf-stream:` 前缀，回显被当成交付、回合照常
+      // completed（arc194_c/arc195_b 还因此截断了待跑的样例测试）。
+      // 第三种形态（office-ssb-374-31）：模型把 tf-* 命令直接写进正文（`[tf-read path=“…”/]`
+      // 用了智能引号，解析器认不出，于是原样成为"最终答案"）。任何以 `[tf-` 开头的正文都
+      // 不是可执行命令、也不是交付正文，一并按回显纠正（只看前缀，正文中间出现 tf- 不误伤）。
+      // normalizeProse 已 trim，检查本身不改存储正文。
+      const rawProse = normalizeProse(this.#streamProse);
+      const protocolEcho = rawProse !== ''
+        && (rawProse.startsWith('[tf-') || rawProse.startsWith('【系统自动记录'));
+      const protocolEchoExhausted = protocolEcho
+        && this.#protocolEchoNudges >= MAX_PROTOCOL_ECHO_NUDGES
+        && this.#askPending === null
+        && level !== 'final-only'
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted';
+      const protocolEchoReentry = protocolEcho
+        && !protocolEchoExhausted
+        && this.#askPending === null
+        && level !== 'final-only'
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted';
+      if (protocolEchoReentry) {
+        this.#protocolEchoNudges += 1;
+        injections.blocks.push({
+          role: 'user' as const,
+          content: '[tf-stream:protocol-error] 你的流末正文是系统回执或 tf-* 命令的复述'
+            + '（[tf-…] 或【系统自动记录…】），那不是可执行的命令，也不是你的最终答案。'
+            + '不要复述系统记录、也不要把命令写在正文里；直接发 tf-* 命令推进任务，完成后再在流末给出最终答案。',
+        });
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'protocol-echo', detail: capText(rawProse, 120) });
+        this.#ledgerWrite('plugin:tf-agent/fault', {
+          fault: 'protocol-echo', preview: capText(rawProse, 200), attempt: this.#protocolEchoNudges, turn,
+        });
+      }
+      // 本步命令数（reasoning-only 收束守卫与交付提醒的判据）。
+      const stepCommandCount = this.#turnCommandIds.size - commandsBeforeStep;
+      const deliverableDone = this.#deliverableSatisfied();
+      // 0.6.2（第七轮）：本步有新的写入落地 → 交付提醒预算重置（模型还在写东西，
+      // 不算"提醒失效"）。必须在下面的提醒判定之前执行。
+      // 0.6.2（第九轮）：辅助/探查文件过载且产物仍未落地时**不重置**——否则每步写一个
+      // 脚本都会把 4 次预算打回 0，硬提醒可以无限重复（office-ssb-41-47 的 9 个探查脚本）。
+      if (this.#mutationOkCount() > mutationsBeforeStep
+        && !(this.#writtenPaths.size >= SCRIPT_OVERLOAD_FILES && !deliverableDone)) {
+        this.#deliveryFileNudges = 0;
+      }
+
       // 0.6.1（110 题归因 P0）：本步只成功写了文件、流末既无 final 也无交付正文时，
       // 旧实现没有任何重入事由 → 回合在"写完"处结束，模型永远没机会运行辅助脚本
       //（23/110 题即此形态）。注入一条极短回执并续跑一次；每回合上限 1 次，
@@ -5410,19 +5553,22 @@ export class SingleStreamDriver {
       // 0.6.2（第二轮 R2-2）：「写后未交付」不再以「流末正文为空」为前提。模型写完文件
       // 顺口说一句「我改用脚本文件处理」是最自然的形态（41-47），旧条件让回执失效。
       // 正文是不是最终答案由交付判定负责；这里只判「本回合还没有交付」+「本步有写入」。
+      // 0.6.2（第七轮）：续接是**结构性**的——第 3 次及以后的纯写步骤同样续接，不再用
+      // 2 次预算放行 completed；#progressContinuations 只作防黑洞上限/遥测。
       const writeOnlyThisStep = this.#cfg.writeReceiptReentry
+        && !protocolEcho
         && !finalSeen
-        && this.#writeReceiptNudges < 1
+        && this.#progressContinuations < MAX_PROGRESS_CONTINUATIONS
         && level !== 'final-only'
         && this.#askPending === null
         && prematureFinal === undefined
         && pendingSteerCount === 0
-        && !this.#deliverableSatisfied()
+        && !deliverableDone
         && streamOutcome.finish.kind !== 'error'
         && streamOutcome.finish.kind !== 'aborted'
         && this.#mutationOkCount() > mutationsBeforeStep;
       if (writeOnlyThisStep) {
-        this.#writeReceiptNudges += 1;
+        this.#progressContinuations += 1;
         const files = this.#writtenPaths.size;
         injections.blocks.push({
           role: 'user' as const,
@@ -5433,38 +5579,198 @@ export class SingleStreamDriver {
         this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'write-receipt-reentry', detail: `files=${files}` });
         this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'write-receipt-reentry', files, turn });
       }
+      // 0.6.2（第八轮）：**产物已落地**不能成为跳过自检的理由。真机形态
+      // （code-poly-python-dot-dsl）：产物 dot_dsl.py 已写出 → #deliverableSatisfied 为真，
+      // 旧 writeOnlyThisStep 整条不成立，于是同回合刚写的 _selfcheck.py（或读过的
+      // dot_dsl_test.py）从未运行，回合直接 completed。这里把"产物已落地"与"脚本/测试
+      // 尚未执行"解绑：本步写了脚本却查不到执行痕迹，或本回合读过测试文件而此后没跑测试，
+      // 都注入一次回执并续跑。每脚本/测试文件只提醒一次；每回合与 write-only 回执共用
+      // MAX_SCRIPT_RUN_NUDGES 预算（独立计数，避免把 42 题都变成无限续跑）。
+      const unrunScript = deliverableDone ? this.#unrunScriptThisStep() : null;
+      const unrunTestFile = deliverableDone && unrunScript === null ? this.#unrunTestFileThisTurn() : null;
+      const verificationNudge = (unrunScript !== null || unrunTestFile !== null)
+        && this.#cfg.writeReceiptReentry
+        && !protocolEcho
+        && !finalSeen
+        && this.#progressContinuations < MAX_PROGRESS_CONTINUATIONS
+        && this.#scriptRunNudges < MAX_SCRIPT_RUN_NUDGES
+        && level !== 'final-only'
+        && this.#askPending === null
+        && prematureFinal === undefined
+        && pendingSteerCount === 0
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted';
+      if (verificationNudge) {
+        this.#scriptRunNudges += 1;
+        this.#progressContinuations += 1;
+        if (unrunScript !== null) {
+          this.#scriptNudgePaths.add(unrunScript);
+          injections.blocks.push({
+            role: 'user' as const,
+            content: `[tf-stream:receipt] 本步写了脚本 ${baseNameOf(unrunScript)}，但本回合还没有运行它。`
+              + '即使产物已落地，也请现在运行它（或项目自带测试），根据结果修正后再收尾；'
+              + '确认无误后再在流末给出最终答案。',
+          });
+          this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'script-run-nudge', detail: unrunScript });
+          this.#ledgerWrite('plugin:tf-agent/fault', {
+            fault: 'script-run-nudge', path: unrunScript, attempt: this.#scriptRunNudges, turn,
+          });
+        } else if (unrunTestFile !== null) {
+          this.#testFileNudgePaths.add(unrunTestFile.key);
+          injections.blocks.push({
+            role: 'user' as const,
+            content: `[tf-stream:receipt] 你读过测试文件 ${unrunTestFile.label}，但本回合还没有运行它；`
+              + '请先运行（例如 pytest / python -m pytest / npm test / node <测试文件>），'
+              + '根据失败修正，再收尾。',
+          });
+          this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'test-run-nudge', detail: unrunTestFile.label });
+          this.#ledgerWrite('plugin:tf-agent/fault', {
+            fault: 'test-run-nudge', file: unrunTestFile.label, attempt: this.#scriptRunNudges, turn,
+          });
+        }
+      }
+      // 0.6.2（第十一轮）：测试跑过之后又改文件、却没重跑测试的复验闸。
+      // 真机形态（round3）：自测跑了一次（FAIL / AssertionError / 不完整）→ 后续步骤重写
+      // 实现与测试文件 → 回合 completed，测试再没跑过（code-poly-javascript-tournament /
+      // python-grade-school / python-rest-api、code-lcb-abc396_f）。第八轮的 script-run-nudge /
+      // test-run-nudge 只覆盖"从没跑过"，这条补"跑过之后改脏"。
+      // 水位在**本步跑过测试命令**时记录（#mutationOkBeforeLastTest：按派发序取测试执行前的
+      // 成功写入数，同一请求里"先跑测试又改文件"也能判出来）；只在**本步零命令**（模型停止
+      // 动作）时提醒——有命令的步已被第十轮 commandStep 静默续接，在那里抢跑只会重复续接。
+      // 与 verificationNudge 互斥：同一句"去跑吧"不叠加两次；回执后水位清空，同一陈旧测试
+      // 不会二次触发（模型重跑测试才会重新武装），再加每回合预算，杜绝无限循环。
+      if (this.#stepRanTestCommand()) {
+        const mark = this.#mutationOkBeforeLastTest();
+        if (mark !== null) this.#lastTestRunMutationCount = mark;
+      }
+      const testRunMark = this.#lastTestRunMutationCount;
+      const mutationsSinceTest = testRunMark === null ? 0 : this.#mutationOkCount() - testRunMark;
+      const postTestMutationNudge = testRunMark !== null
+        && mutationsSinceTest > 0
+        && !verificationNudge
+        && stepCommandCount === 0
+        && this.#cfg.writeReceiptReentry
+        && !finalSeen
+        && !protocolEcho
+        && this.#postTestMutationNudges < MAX_POST_TEST_MUTATION_NUDGES
+        && this.#progressContinuations < MAX_PROGRESS_CONTINUATIONS
+        && level !== 'final-only'
+        && this.#askPending === null
+        && prematureFinal === undefined
+        && pendingSteerCount === 0
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted';
+      if (postTestMutationNudge) {
+        this.#postTestMutationNudges += 1;
+        this.#progressContinuations += 1;
+        injections.blocks.push({
+          role: 'user' as const,
+          content: '[tf-stream:receipt] 最近一次测试运行之后你又修改了文件'
+            + `（此后已有 ${mutationsSinceTest} 次成功写入），当前状态没有被任何测试验证过。`
+            + '请现在重新运行上次的测试命令（pytest / python -m pytest / npm test / node --test 等），'
+            + '根据失败修正后再收尾；如果本任务确实没有测试、或改动已经验证过，直接说明这一点再给最终答案。',
+        });
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'post-test-mutation-nudge', detail: `mutations=${mutationsSinceTest}` });
+        this.#ledgerWrite('plugin:tf-agent/fault', {
+          fault: 'post-test-mutation-nudge', mutations: mutationsSinceTest, attempt: this.#postTestMutationNudges, turn,
+        });
+        // 清空水位：同一陈旧测试运行不得二次触发（下一次测试执行会重新记录）。
+        this.#lastTestRunMutationCount = null;
+      }
+      // 0.6.2（第十二轮）：任务要求「文本文件以换行符结尾」的收尾闸。
+      // 真机形态（long-chain-18-4 round4）：任务写明"规矩 3：所有文本文件以换行符结尾"，
+      // 模型写出 notes/beta_1.txt（正文 render-492）后做字节自验、打印 lastbyte=50，却误读成
+      // "全部文件以 LF 结尾"，回合 completed，判分 newline_end=false。这里在收尾判定处读本任务
+      // 写过的文本文件末字节：仍有缺尾换行的就回执要求补齐再收尾。
+      // 归一与闸：路径经 #changePath 归一去重；缺失/空/超 1MB/含 NUL（二进制）跳过。
+      // 只由任务原文驱动（保守正则），每回合最多 MAX_NEWLINE_NUDGES 次；预算用尽后 fail-open
+      // 放行，不新增 blocked 状态。与 r10/r11 的续接各自独立，仅共用 #progressContinuations
+      // 防黑洞上限；放在 otherReentry 之前，使回执经由 needsReentry 生效。
+      const newlineRequirement = NEWLINE_REQUIREMENT_RE.test(this.#taskText);
+      const newlineOffenders = newlineRequirement ? this.#newlineOffenders() : [];
+      const newlineNudge = newlineRequirement
+        && newlineOffenders.length > 0
+        && this.#newlineNudges < MAX_NEWLINE_NUDGES
+        && !finalSeen
+        && !protocolEcho
+        && this.#askPending === null
+        && prematureFinal === undefined
+        && pendingSteerCount === 0
+        && level !== 'final-only'
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted'
+        && this.#progressContinuations < MAX_PROGRESS_CONTINUATIONS;
+      if (newlineNudge) {
+        this.#newlineNudges += 1;
+        this.#progressContinuations += 1;
+        const listed = newlineOffenders.slice(0, 5).join(', ');
+        injections.blocks.push({
+          role: 'user' as const,
+          content: `[tf-stream:receipt] 任务要求所有文本文件以换行符（LF，\\n）结尾，但本任务写过的这些文件末字节不是换行符：${listed}。`
+            + '请用 tf-write 重写（正文末尾补一个换行符）或用 tf-append 追加一个换行符，'
+            + '逐个确认文本文件都以 \\n 结尾后再给最终答案。',
+        });
+        this.#record({
+          seq: ++DRIVER_SEQ, kind: 'fault', fault: 'trailing-newline-nudge',
+          detail: `${newlineOffenders.length} 个文件缺尾换行: ${capText(listed, 200)}`,
+        });
+        this.#ledgerWrite('plugin:tf-agent/fault', {
+          fault: 'trailing-newline-nudge', paths: newlineOffenders.slice(0, 8),
+          attempt: this.#newlineNudges, turn,
+        });
+      }
       // 0.6.2（第二轮 R2-1）：提醒的判据从「本回合是否写过任何文件」改成
       // 「任务点名的产物路径是否落地」——写了 helper 但没写 output.xlsx 才是真实失败形态。
-      // 0.6.2（第二轮 R2-6）：提醒**不再要求**本步有 final/prose——只要本回合写过东西
-      //（tf-write/edit/append 落定）且点名产物未落地就再续一次，每任务最多 2 次。
-      // `finalSeen` 也在触发面内：合法 final 但产物缺失时不收束，先提醒补文件（2 次后放行）。
+      // 0.6.2（第七轮）：只在「模型停止动作」的本步提醒——已给 final，或本步零命令且
+      // 本回合已有生产性产出（模型在写正文/空转）。有命令的步（例如 bash 读表）不提醒：
+      // 它自然会被 observation 续接；第 1 步烧掉一次预算正是真机 105-24 的失败形态。
       const otherReentry = issues.length > 0 || injections.blocks.length > 0 || prematureFinal !== undefined
         || pendingSteerCount > 0 || (promotedBlock !== null && !finalSeen);
-      const deliveryFileReminder = this.#deliveryFileNudges < 2
+      // 0.6.2（第九轮）：辅助/探查脚本过载——写了 ≥4 个文件、点名产物仍未落地时，
+      // 即使本步有命令（bash 探查/读表）也提醒一次，逼模型先落产物。第 1 步（<4）不触发。
+      const scriptOverload = this.#writtenPaths.size >= SCRIPT_OVERLOAD_FILES
+        && !deliverableDone
+        && this.#taskMentionsDeliverableFile();
+      const progressExhausted = this.#progressContinuations >= MAX_PROGRESS_CONTINUATIONS;
+      const deliveryFileReminder = this.#deliveryFileNudges < MAX_DELIVERY_FILE_REMINDERS
+        && !progressExhausted
+        && !protocolEcho
         && this.#askPending === null
         && level !== 'final-only'
         && streamOutcome.finish.kind !== 'error'
         && streamOutcome.finish.kind !== 'aborted'
-        && !this.#deliverableSatisfied()
-        && (this.#mutationOkCount() > 0 || finalSeen || normalizeProse(this.#streamProse) !== '')
+        && !deliverableDone
+        && (finalSeen || (stepCommandCount === 0 && this.#productiveOkCount() > 0) || scriptOverload)
         && this.#taskMentionsDeliverableFile();
       if (deliveryFileReminder) {
         this.#deliveryFileNudges += 1;
         const named = this.#taskOutputPaths.slice(0, 4).join(', ');
-        injections.blocks.push({
-          role: 'user',
-          content: `[tf-stream:delivery-check] 任务点名了产物文件（${named}），但本回合还没有写到这些路径。`
-            + '请现在用 tf-write/tf-bash 写到要求的路径，再给出最终答案——正文不能替代文件。'
-            + '若本任务确实只要求正文回答（例如纯问答），忽略本条，直接给出最终答案。',
+        if (scriptOverload) {
+          injections.blocks.push({
+            role: 'user',
+            content: `[tf-stream:delivery-check] 你已经写了 ${this.#writtenPaths.size} 个辅助/探查脚本，`
+              + `产物 ${named} 仍未落地；停止继续写探查脚本，直接用现有结论写产物。写完再给最终答案。`,
+          });
+        } else {
+          injections.blocks.push({
+            role: 'user',
+            content: `[tf-stream:delivery-check] 任务点名了产物文件（${named}），但本回合还没有写到这些路径。`
+              + '请立刻停止检查和辅助脚本，直接用 tf-write/tf-bash 写到要求的路径（不要再用正文或辅助脚本替代），写完再给最终答案。'
+              + '若本任务确实只要求正文回答（例如纯问答），忽略本条，直接给出最终答案。',
+          });
+        }
+        this.#record({
+          seq: ++DRIVER_SEQ, kind: 'fault', fault: 'delivery-file-reminder',
+          detail: scriptOverload
+            ? `辅助脚本过载 ${this.#writtenPaths.size} 个，未落地: ${named}（第 ${this.#deliveryFileNudges} 次）`
+            : `未落地: ${named}（第 ${this.#deliveryFileNudges} 次）`,
         });
-        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'delivery-file-reminder', detail: `未落地: ${named}（第 ${this.#deliveryFileNudges} 次）` });
         this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'delivery-file-reminder', paths: this.#taskOutputPaths.slice(0, 8), attempt: this.#deliveryFileNudges, turn });
       }
       // 0.6.2（第二轮 R2-3）：reasoning-only 收束守卫。模型在「想完」处结束流（0 命令、
       // 0 正文、无交付）时，旧实现直接 completed（v0.6.0 44 道失败里 25 道是此形态）。
       // 本回合已有产出或任务点名产物 → 注入一次 continue nudge，让模型把计划变成命令。
-      const stepCommandCount = this.#turnCommandIds.size - commandsBeforeStep;
-      const reasoningOnly = !otherReentry && !deliveryFileReminder
+      const reasoningOnly = !otherReentry && !deliveryFileReminder && !protocolEcho
         && !finalSeen
         && this.#reasoningOnlyNudges < 1
         && this.#askPending === null
@@ -5472,7 +5778,7 @@ export class SingleStreamDriver {
         && streamOutcome.finish.kind !== 'error'
         && streamOutcome.finish.kind !== 'aborted'
         && stepCommandCount === 0
-        && normalizeProse(this.#streamProse) === ''
+        && rawProse === ''
         && streamOutcome.reasoningChars > 0
         && (this.#productiveOkCount() > 0 || this.#taskMentionsDeliverableFile());
       if (reasoningOnly) {
@@ -5486,7 +5792,38 @@ export class SingleStreamDriver {
         this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'reasoning-only-continue', detail: `reasoning=${streamOutcome.reasoningChars} chars` });
         this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'reasoning-only-continue', reasoningChars: streamOutcome.reasoningChars, turn });
       }
-      const needsReentry = otherReentry || deliveryFileReminder || reasoningOnly;
+      const needsReentry = otherReentry || deliveryFileReminder || reasoningOnly || protocolEchoReentry;
+      // 0.6.2（第七轮）：交付提醒预算耗尽但点名产物仍未落地 → 不得再走 completed。
+      // 只在"本步已无任何重入事由"时收束为 blocked（有产出性工作仍继续，不打断模型）。
+      // 0.6.2（第九轮）：progress 续接预算耗尽（MAX_PROGRESS_CONTINUATIONS）同样视为
+      // "提醒预算用尽"——长探查把 16 次回执烧完而产物仍未落地时必须如实 blocked，
+      // 不得再 completed（office-ssb-41-47：第 8 次回执后纯写直接 completed）。
+      const deliveryExhausted = (this.#deliveryFileNudges >= MAX_DELIVERY_FILE_REMINDERS || progressExhausted)
+        && this.#taskMentionsDeliverableFile()
+        && !deliverableDone
+        && this.#askPending === null
+        && level !== 'final-only'
+        && !finalSeen
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted';
+      const deliveryMissing = deliveryExhausted && !needsReentry && !protocolEchoExhausted;
+
+      // 0.6.2（第十轮）：命令步不得自动收束。`!expectsFinal` 的 completed 分支原本
+      // 只看"本步无重入事由"，不看"本步是否执行过命令"——长链题在写完/跑完一步、
+      // 产物恰好已满足时被直接 completed（long-chain-12-1/14-2/16-3、office-ssb-374）。
+      // 原生 loop 每次工具调用后都会继续：这里对命令步**静默续接**（不注入文案，模型
+      // 下一步自然看到工具结果）；每回合上限 min(MAX_COMMAND_CONTINUATIONS, maxSteps)。
+      const commandLimit = this.#commandContinuationLimit();
+      const commandStep = this.#cfg.writeReceiptReentry
+        && !expectsFinal
+        && stepCommandCount > 0
+        && !finalSeen
+        && !yielded
+        && this.#askPending === null
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted';
+      const commandBudgetExhausted = commandStep && this.#commandContinuations >= commandLimit;
+      if (commandStep && !commandBudgetExhausted) this.#commandContinuations += 1;
 
       // ---- 0.5.1（1.1）：提问即收束 + 流末正文即交付 ----
       // ① 等待用户：tf-ask 的结果是宿主 timed ask 的 pending 形态（用户还没回答）——
@@ -5520,7 +5857,7 @@ export class SingleStreamDriver {
       // tf-final 上——不写 final 的回合完全绕过门（门形同不存在）。这里在交付判定前补一次；
       // 不通过就不交付，事由挂进下一次请求（#pendingNotes 在 buildInjections 里消费）。
       if (lastFinal === undefined && expectsFinal && this.#cfg.verifyScript.enabled
-        && !needsReentry && this.#streamProse.trim() !== '') {
+        && !needsReentry && !protocolEcho && rawProse !== '') {
         await this.#checkDeliveryScript(proj, runner, this.#ports.runVerification === undefined);
         if (this.#verifyFailure !== undefined) {
           this.#pendingNotes.push(
@@ -5530,7 +5867,7 @@ export class SingleStreamDriver {
       }
       const acceptanceOpen = this.#cfg.enablePlan && this.#plan !== null
         && [...this.#plan.items.values()].some((item) => item.status !== 'verified');
-      const deliveryProse = normalizeProse(this.#streamProse);
+      const deliveryProse = protocolEcho ? '' : rawProse;
       const proseDelivery = expectsFinal && this.#cfg.requireFinal !== true
         && !finalSeen && !yielded && !needsReentry && !awaitingUser && !acceptanceOpen
         && rejectedFinal === undefined && prematureFinal === undefined && this.#buildFailure === undefined
@@ -5552,10 +5889,20 @@ export class SingleStreamDriver {
         break;
       }
 
-      if (!expectsFinal && !needsReentry && !yielded && streamOutcome.finish.kind !== 'error' && streamOutcome.finish.kind !== 'aborted') {
+      // 0.6.2 修复（Bug A）：finalCheck=false 是评测臂的单回合形态，没有"下一回合"。
+      // 此时 tf-yield / tf-final status="partial" 不得落 blocked（DSH 进程会 exit 1）——
+      // 视为正常收束，由 bench 对工作区评分。finalCheck=true 时 yield 仍走下面的 blocked。
+      // 0.6.2（第七轮）：交付提醒预算耗尽（产物未落地）或模型反复复述系统回执时不得 completed。
+      // 0.6.2（第十轮）：命令步不得 completed——本步执行过命令（写文件/跑脚本/探查）时
+      // 静默续接下一请求（见上面 commandStep），把"回合终点"留给零命令的收尾步。
+      // 显式 writeReceiptReentry=false 保持旧行为（写后即收束，见 v061 回归）。
+      if (!expectsFinal && !needsReentry && !deliveryMissing && !protocolEchoExhausted
+        && (stepCommandCount === 0 || !this.#cfg.writeReceiptReentry)
+        && (!yielded || this.#cfg.finalCheck === false)
+        && streamOutcome.finish.kind !== 'error' && streamOutcome.finish.kind !== 'aborted') {
         // 代码通道收束：无 tf-final、无验收闸——流正常终止且无事由即完成（§3.2 能力矩阵）
         reason = { kind: 'completed' };
-        const prose = normalizeProse(this.#streamProse);
+        const prose = protocolEcho ? '' : normalizeProse(this.#streamProse);
         if (prose !== '') {
           try {
             this.#ports.events?.finalAnswer?.(turn, step, prose);
@@ -5573,7 +5920,7 @@ export class SingleStreamDriver {
 
       // 0.6.2：显式让出回合——结束当前回合，但以 blocked 上报"任务未完成"（不是 completed）。
       // 有其它重入事由（失败/观测/提问）时先让它们照常重入；下一流若给真 final 则收敛。
-      if (yielded && !finalSeen && !needsReentry && !awaitingUser
+      if (yielded && this.#cfg.finalCheck && !finalSeen && !needsReentry && !awaitingUser
         && streamOutcome.finish.kind !== 'error' && streamOutcome.finish.kind !== 'aborted') {
         const summary = capText(this.#yieldSummary.trim(), 300);
         reason = {
@@ -5663,7 +6010,8 @@ export class SingleStreamDriver {
       });
       const hardCap = stepLimit.atLimit;
       const stallExhausted = this.#cfg.stallReentries > 0 && this.#stallReentries >= this.#cfg.stallReentries;
-      const atWall = finalOnlyGate || nudgeExhausted || hardCap || stallExhausted || finalRejectExhausted;
+      const atWall = finalOnlyGate || nudgeExhausted || hardCap || stallExhausted || finalRejectExhausted
+        || deliveryMissing || protocolEchoExhausted || commandBudgetExhausted;
       let wallDetail = '';
       let closeOut = false;
       let ending = false;
@@ -5681,13 +6029,19 @@ export class SingleStreamDriver {
           detail: `final 被拒且同一事由反复出现、此后零新增产出（${capText(rejectedFinal ?? '', 200)}）：不把无效/未验证/过期答案当交付`,
         };
       } else if (atWall) {
-        wallDetail = finalOnlyGate
-          ? '预算进入 final-only 档'
-          : hardCap
-            ? stepLimit.reason
-            : stallExhausted
-              ? `连续 ${this.#cfg.stallReentries} 次重入无新增产出`
-              : '流终止且无 tf-final、无重入事由（提示一次后仍未收敛）';
+        wallDetail = protocolEchoExhausted
+          ? `模型反复复述系统回执/把 tf-* 命令写进正文（[tf-…] / 【系统自动记录…】）且纠正预算已用尽（${MAX_PROTOCOL_ECHO_NUDGES} 次）`
+          : deliveryMissing
+            ? `任务点名产物未落地且交付提醒预算已用尽（${this.#taskOutputPaths.slice(0, 4).join(', ')}）`
+            : commandBudgetExhausted
+              ? `命令步静默续接达到上限（${commandLimit} 次）且本回合未交付`
+              : finalOnlyGate
+                ? '预算进入 final-only 档'
+                : hardCap
+                  ? stepLimit.reason
+                  : stallExhausted
+                    ? `连续 ${this.#cfg.stallReentries} 次重入无新增产出`
+                    : '流终止且无 tf-final、无重入事由（提示一次后仍未收敛）';
         // 收束期只对"有事实可交付"的回合开放：零产出回合没有可交付内容，多烧一次请求
         // 只会再得到一段 prose（真机 nudge 空转的形态）。final-only 档不开放（该档自身
         // 已带 degraded 收束注入）。0.5.0（§4.5.2）：maxSteps 触顶同样先给收束期——
@@ -5696,19 +6050,26 @@ export class SingleStreamDriver {
         // 0.5.3：收束期次数不再预设。撞墙事由做**结构性去重**——同一事由只收束一次
         //（重复的收束指令 = 同一句话再说一遍，信息面零增量，只会白烧请求），用户显式
         // 设 closeOutRequests > 0 才是硬次数上限。
-        const closeOutKey = finalOnlyGate
-          ? 'final-only'
-          : hardCap
-            ? `steps:${stepLimit.reason}`
-            : stallExhausted
-              ? 'stall'
-              : 'no-final';
+        const closeOutKey = protocolEchoExhausted
+          ? 'protocol-echo'
+          : deliveryMissing
+            ? 'delivery-missing'
+            : commandBudgetExhausted
+              ? 'command-budget'
+              : finalOnlyGate
+                ? 'final-only'
+                : hardCap
+                  ? `steps:${stepLimit.reason}`
+                  : stallExhausted
+                    ? 'stall'
+                    : 'no-final';
         const closeOutCap = this.#cfg.closeOutRequests;
         const closeOutLeft = closeOutCap > 0 ? closeOutCap - this.#closeOutRequests : 1;
         const closeOutSeen = this.#closeOutReasons.has(closeOutKey);
         // 0.6.0（§0 A2）：finalCheck=false 时收束 nudge 一并关闭——它存在的唯一目的就是
         // 逼出一条 tf-final；闸门关了还催收等于凭空多烧一次请求。
-        if (deliverable && this.#cfg.finalCheck && !finalSeen && !closeOutSeen && closeOutLeft > 0 && level !== 'final-only') {
+        if (deliverable && this.#cfg.finalCheck && !finalSeen && !closeOutSeen && closeOutLeft > 0
+          && level !== 'final-only' && !deliveryMissing && !protocolEchoExhausted) {
           this.#closeOutRequests += 1;
           this.#closeOutReasons.add(closeOutKey);
           this.#closeOutActive = true;
@@ -5755,6 +6116,19 @@ export class SingleStreamDriver {
       }
 
       if (ending) {
+        // 0.6.2（第七轮）：如实记账——提醒预算用尽且点名产物仍未落地时不得伪装完成。
+        if (reason.kind === 'blocked' && deliveryMissing) {
+          const named = this.#taskOutputPaths.slice(0, 8);
+          this.#record({
+            seq: ++DRIVER_SEQ, kind: 'fault', fault: 'delivery-missing',
+            detail: `产物未落地且提醒预算用尽: ${named.slice(0, 4).join(', ')}`,
+          });
+          this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'delivery-missing', paths: named, turn });
+        }
+        if (reason.kind === 'blocked' && protocolEchoExhausted) {
+          this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'protocol-echo-exhausted', detail: `attempts=${this.#protocolEchoNudges}` });
+          this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'protocol-echo-exhausted', attempts: this.#protocolEchoNudges, turn });
+        }
         // 兜底交付：必须在 step/end 之前写（assistant/message 需落在打开的 turn+step 内）
         if (reason.kind === 'blocked') this.#deliverFallbackFinal(turn, step, reason.detail);
         this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'turn-blocked', detail: reason.kind === 'blocked' ? reason.detail : reason.kind });
@@ -5950,7 +6324,8 @@ export class SingleStreamDriver {
     // v0.3.2：本步摘要与截断事实（续写注入 + 追加区转录用）
     this.#stepCommandIds = [];
     this.#stepNatives = [];
-    this.#truncation = null;
+    // 0.6.2 修复：截断事实跨下一步保留，直到某个正文命令成功落盘（或重试上限）。
+    // 旧实现每条新流都清空，模型若只回一句"我需要重写"就再也没人提醒它，回合直接结束。
     // 0.6.2（第四轮）：实时帧分段游标（思考链完整/不重复的关键，见字段注释）。
     this.#liveReasoningParts = [];
     this.#liveReasoningCommittedChars = 0;
@@ -6729,6 +7104,13 @@ export class SingleStreamDriver {
     this.#lastStepDigest = null;
     if (digest === null) return;
     const prose = normalizeProse(digest.prose);
+    // 0.6.2（第七轮）：模型复述系统回执（以 `[tf-stream:` 开头）不是它的输出，
+    // 不得作为 assistant 正文落史——否则后续每一步都会继续看到这段回显。
+    // 0.6.2（第十三轮）：同一判据扩展到摘要块头（【系统自动记录…】）与正文里的伪 tf-*
+    // 命令（`[tf-`）——这三种回显都不是模型输出，落史只会让后续步骤继续模仿。
+    const committedProse = prose !== ''
+      && !prose.startsWith('[tf-')
+      && !prose.startsWith('【系统自动记录');
     const lines: string[] = [];
     for (const id of digest.cmdIds) {
       const rec = this.#commands.get(id);
@@ -6764,7 +7146,7 @@ export class SingleStreamDriver {
     // 既定契约为"思考原文不进请求"（v077-reasoning-continuity：回放状态由 source 承载，
     // 正文才是模型可见的轨迹）。思考仍完整落会话日志（assistant/message 的 reasoning
     // 块），桌面端与回放可见。
-    if (prose !== '') {
+    if (committedProse) {
       // v0.4.2：assistant 历史块必须带 source（宿主 forAdapter 无防护读
       // source.replayState；缺失 = 请求崩溃。provider/model 取驱动器实时路由）。
       this.#renderer.appendHistory({ role: 'assistant', content: capText(prose, STEP_PROSE_COMMIT_LIMIT), source: this.modelSource() });
@@ -6774,8 +7156,10 @@ export class SingleStreamDriver {
     // 轮次，模型面对"用户任务 + 一串用户角色的工具回执"会从头重新理解任务）。改挂
     // assistant 角色——它本来就是模型自己的动作记录；块数不变（原 user 块原位改角色），
     // 压缩/降冷等按块布局计数的路径不受影响。
-    const digestBlock = `[tf-stream:step step=${digest.step} 上一步动作与结果]\n${lines.join('\n')}`;
-    this.#renderer.appendHistory(prose !== ''
+    // 0.6.2（第七轮）：块头改成不带协议前缀的中性标记，减少模型模仿内部 DSL 回显的
+    // 机会（真机 105-24 第 7 步把 `[tf-stream:step …]` 原样当正文回显）。
+    const digestBlock = `【系统自动记录 · 第 ${digest.step} 步工具回执（不是模型输出）】\n${lines.join('\n')}`;
+    this.#renderer.appendHistory(committedProse
       ? { role: 'user', content: digestBlock }
       : { role: 'assistant', content: digestBlock, source: this.modelSource() });
   }
@@ -7033,6 +7417,54 @@ export class SingleStreamDriver {
    */
   #changePath(raw: string): string {
     return resolve(this.#fileRoot, raw);
+  }
+
+  /** 0.6.2（第十一轮 B）：目标文件当前字节数；缺失 / 非普通文件 / stat 失败 → null。
+   *  空正文覆盖守卫用（fail-open：拿不到事实时不拦写）。 */
+  #nonEmptyTargetBytes(raw: string): number | null {
+    try {
+      const abs = this.#changePath(raw);
+      if (!existsSync(abs)) return null;
+      const info = statSync(abs);
+      return info.isFile() ? info.size : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 0.6.2（第十二轮）：本任务写过的文件里，末字节不是换行符（`\n`）的文本文件清单。
+   *  只读事实，不改任何状态；收尾步的缺尾换行回执用（第十二轮）。
+   *  闸与 #writtenFileText 同口径：缺失 / 非普通文件 / 空文件 / 超 1MB / 前 4KB 含 NUL
+   *  （二进制，末字节无意义）→ 跳过；路径经 #changePath 归一并对同一文件去重。
+   *  任何读取失败一律 fail-open（拿不到事实就不拦收尾）。 */
+  #newlineOffenders(): string[] {
+    const offenders: string[] = [];
+    const seen = new Set<string>();
+    for (const written of this.#writtenPaths) {
+      const abs = this.#changePath(written);
+      const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        if (!existsSync(abs)) continue;
+        const info = statSync(abs);
+        if (!info.isFile() || info.size <= 0 || info.size > CONTENT_STATE_MAX_FILE_BYTES) continue;
+        const fd = openSync(abs, 'r');
+        try {
+          const head = Buffer.alloc(Math.min(4096, info.size));
+          readSync(fd, head, 0, head.length, 0);
+          if (head.includes(0)) continue; // 二进制：文本结尾约束不适用
+          const tail = Buffer.alloc(1);
+          readSync(fd, tail, 0, 1, info.size - 1);
+          if (tail[0] !== 0x0a) offenders.push(written);
+        } finally {
+          closeSync(fd);
+        }
+      } catch {
+        // fail-open：读不到文件事实就不把该路径当作违规
+      }
+    }
+    return offenders;
   }
 
   /** 0.6.2（第四轮）：写类命令落盘后的文件正文（供观测句柄/tf-peek 取回）。
@@ -8236,6 +8668,142 @@ export class SingleStreamDriver {
     return false;
   }
 
+  /** 0.6.2（第十轮）：命令步静默续接的每回合上限。与 maxSteps 取小（0 = 不限制，
+   *  此时用 MAX_COMMAND_CONTINUATIONS）。 */
+  #commandContinuationLimit(): number {
+    const maxSteps = this.effectiveLimits().maxSteps;
+    return maxSteps > 0 ? Math.min(MAX_COMMAND_CONTINUATIONS, maxSteps) : MAX_COMMAND_CONTINUATIONS;
+  }
+
+  /** 0.6.2（第八轮）：路径是否是指定扩展名的可执行脚本。 */
+  #isScriptPath(path: string): boolean {
+    const base = baseNameOf(path).toLowerCase();
+    const dot = base.lastIndexOf('.');
+    return dot >= 0 && SCRIPT_FILE_EXTENSIONS.has(base.slice(dot));
+  }
+
+  /** 0.6.2（第八轮）：路径是否就是任务点名的交付产物（basename 归一比较，与
+   *  #deliverableSatisfied 同口径）。交付物本身即使是 .py/.js 也不算"待运行脚本"——
+   *  否则 dot_dsl.py 这类交付模块会被反复提醒"运行它"，把模型拖进读回→重写循环。 */
+  #isDeliverablePath(path: string): boolean {
+    const base = baseNameOf(path).toLowerCase();
+    if (base === '') return false;
+    return this.#taskOutputPaths.some((token) => baseNameOf(token).toLowerCase() === base);
+  }
+
+  /** 0.6.2（第八轮）：本步成功写入、且本回合查不到执行痕迹的脚本（只取第一个）。
+   *  用 #stepCommandIds 保证"本步写的"；用 #scriptNudgePaths 保证同一路径只提醒一次；
+   *  任务点名的交付路径跳过（交付物不需要单独运行）。 */
+  #unrunScriptThisStep(): string | null {
+    for (const id of this.#stepCommandIds) {
+      const rec = this.#commands.get(id);
+      if (rec === undefined || rec.status !== 'ok') continue;
+      if (!WRITE_BODY_COMMANDS.has(rec.cmd.name)) continue;
+      const raw = rec.cmd.attrs['path'];
+      if (typeof raw !== 'string' || raw === '') continue;
+      if (!this.#isScriptPath(raw)) continue;
+      const path = normalizeTaskPath(raw);
+      if (this.#isDeliverablePath(path)) continue;
+      if (this.#scriptNudgePaths.has(path)) continue;
+      if (this.#scriptWasRun(path)) continue;
+      return path;
+    }
+    return null;
+  }
+
+  /** 0.6.2（第八轮）：本回合是否执行过该脚本。
+   *  口径：任一成功 tf-bash/tf-code 的命令串包含脚本 basename（不区分大小写），
+   *  或该串属于测试命令族（pytest / npm test / jest …）——测试跑过即算自检发生。 */
+  #scriptWasRun(path: string): boolean {
+    const want = baseNameOf(path).toLowerCase();
+    if (want === '') return false;
+    for (const id of this.#turnCommandIds) {
+      const rec = this.#commands.get(id);
+      if (rec === undefined || rec.status !== 'ok') continue;
+      if (rec.cmd.name !== 'tf-bash' && rec.cmd.name !== 'tf-code') continue;
+      const cmd = (rec.cmd.attrs['cmd'] ?? '').toLowerCase();
+      if (cmd === '') continue;
+      if (cmd.includes(want) || isTestCommand(cmd)) return true;
+    }
+    return false;
+  }
+
+  /** 0.6.2（第八轮）：本回合用 tf-read 读过、或 tf-glob 匹配到测试文件，且**此后**没有
+   *  执行过任何测试命令 → 返回该测试文件。每个普通路径/文件只提醒一次；优先 tf-read。
+   *  0.6.2（第十三轮）：只接受普通路径（不含 `*`/`?` 的 glob 通配符）——通配 pattern
+   *  不是具体文件，不能作为"测试文件未运行"的证据（food-chain 假阳性）。 */
+  #unrunTestFileThisTurn(): { key: string; label: string } | null {
+    const ids = [...this.#turnCommandIds];
+    for (let i = 0; i < ids.length; i += 1) {
+      const rec = this.#commands.get(ids[i]!);
+      if (rec === undefined || rec.status !== 'ok') continue;
+      let hit: { key: string; label: string } | null = null;
+      if (rec.cmd.name === 'tf-read') {
+        const raw = rec.cmd.attrs['path'];
+        if (typeof raw === 'string' && isPlainFilePath(raw) && isTestFileName(raw)) {
+          const base = baseNameOf(raw);
+          hit = { key: `read:${base.toLowerCase()}`, label: base };
+        }
+      } else if (rec.cmd.name === 'tf-glob') {
+        const pattern = rec.cmd.attrs['pattern'];
+        if (typeof pattern === 'string' && isPlainFilePath(pattern) && isTestFilePattern(pattern)) {
+          hit = { key: `glob:${pattern.toLowerCase()}`, label: `（tf-glob pattern=${pattern}）` };
+        }
+      }
+      if (hit === null || this.#testFileNudgePaths.has(hit.key)) continue;
+      let testedAfter = false;
+      for (let j = i + 1; j < ids.length; j += 1) {
+        const later = this.#commands.get(ids[j]!);
+        if (later === undefined || later.status !== 'ok') continue;
+        if (later.cmd.name !== 'tf-bash' && later.cmd.name !== 'tf-code') continue;
+        if (isTestCommand(later.cmd.attrs['cmd'] ?? '')) {
+          testedAfter = true;
+          break;
+        }
+      }
+      if (!testedAfter) return hit;
+    }
+    return null;
+  }
+
+  /** 0.6.2（第十一轮）：本步是否**执行过**测试族命令（tf-bash/tf-code 的 cmd 命中 isTestCommand）。
+   *  只认真正跑起来的命令：ok（跑通/有输出）与 failed（跑起来但失败——测试失败正是"要修"的
+   *  信号）都算；rejected / cancelled / pending 不算（没执行就没有"测试运行点"）。 */
+  #stepRanTestCommand(): boolean {
+    for (const id of this.#stepCommandIds) {
+      const rec = this.#commands.get(id);
+      if (rec === undefined || rec.cancelled === true) continue;
+      if (rec.cmd.name !== 'tf-bash' && rec.cmd.name !== 'tf-code') continue;
+      if (rec.status !== 'ok' && rec.status !== 'failed') continue;
+      if (isTestRunCommand(rec.cmd.attrs['cmd'] ?? rec.cmd.attrs['command'] ?? '')) return true;
+    }
+    return false;
+  }
+
+  /** 0.6.2（第十一轮）：本回合最近一次测试族命令**执行前**的成功写入水位（#mutationOkCount 口径）。
+   *  用 #turnCommandIds 的派发顺序（Set 保持插入序）计数：同一请求里"先跑测试、又改文件"
+   *  也算"测试后改文件"——取流末总数会把同一步的改动错误地算到测试之前，从而漏掉
+   *  真机最常见的形态（自测失败 → 同段/下一段重写实现与测试文件）。
+   *  本回合没有执行过的测试命令 → null（没有可复验的测试点）。 */
+  #mutationOkBeforeLastTest(): number | null {
+    const ids = [...this.#turnCommandIds];
+    let lastTest = -1;
+    for (let i = 0; i < ids.length; i += 1) {
+      const rec = this.#commands.get(ids[i]!);
+      if (rec === undefined || rec.cancelled === true) continue;
+      if (rec.cmd.name !== 'tf-bash' && rec.cmd.name !== 'tf-code') continue;
+      if (rec.status !== 'ok' && rec.status !== 'failed') continue;
+      if (isTestRunCommand(rec.cmd.attrs['cmd'] ?? rec.cmd.attrs['command'] ?? '')) lastTest = i;
+    }
+    if (lastTest < 0) return null;
+    let n = 0;
+    for (let i = 0; i < lastTest; i += 1) {
+      const rec = this.#commands.get(ids[i]!);
+      if (rec !== undefined && rec.status === 'ok' && this.#isMutationOk(rec)) n += 1;
+    }
+    return n;
+  }
+
   /**
    * 0.6.2：任务首请求的工具/通道提示（易变尾、只注一次）。
    * 覆盖：文件原语、字符级续读、tf-yield、实际 shell 与合法分隔符、tf-code 可用性、临时目录。
@@ -9110,6 +9678,19 @@ export class SingleStreamDriver {
     return next;
   }
 
+  /**
+   * 0.6.2 修复（Bug B）：路径是否为本任务自写（tf-write/edit/append/mv/mkdir 落定）。
+   * 自写路径的整文件改写不应再被 read_required 拦住；比较时忽略 `./` 前缀（与
+   * RevisionGuard 的归一化口径保持等价）。
+   */
+  #isSelfWrittenPath(path: string): boolean {
+    const key = normalizeTaskPath(path).replace(/^\.\//, '');
+    for (const written of this.#writtenPaths) {
+      if (written.replace(/^\.\//, '') === key) return true;
+    }
+    return false;
+  }
+
   async #executeCommand(rec: CommandRecord, turn: number, step: number): Promise<void> {
     const cmd = rec.cmd;
 
@@ -9132,6 +9713,13 @@ export class SingleStreamDriver {
     // ---- 4.1：文件版本冲突守卫（edit/append 派发前；revisionFacts 在位才启用）----
     if ((cmd.name === 'tf-write' || cmd.name === 'tf-edit' || cmd.name === 'tf-append') && this.#ports.revisionFacts !== undefined) {
       const targetPath = cmd.attrs['path'] ?? '';
+      // 0.6.2 修复（Bug B）：本任务自写文件再次改写被 read_required 误拒（写后 noteWrite
+      // 在无读观察时是空操作）——自写即视为已读，在守卫判定前按当前 revision 登记全文读
+      // 观察。只对自写路径生效：模型没写过的已有文件仍必须先 tf-read（read_required 不变）。
+      if (targetPath !== '' && this.#isSelfWrittenPath(targetPath)) {
+        const rev = this.#ports.revisionFacts.revision(targetPath);
+        if (rev !== null) this.#revisionGuard.observeRead(targetPath, rev);
+      }
       const verdict = this.#revisionGuard.guardEdit(targetPath, this.#ports.revisionFacts, {
         exactEdit: cmd.name === 'tf-edit',
         targetRange: cmd.attrs['offset'] !== undefined && /^\d+$/.test(cmd.attrs['offset'])
@@ -9143,6 +9731,30 @@ export class SingleStreamDriver {
         rec.detail = `${verdict.reason}: ${verdict.detail}`;
         this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'rejected', detail: rec.detail });
         this.#ledgerWrite('plugin:tf-agent/command', { cmdId: cmd.id, name: cmd.name, status: 'rejected', reason: verdict.reason, detail: verdict.detail });
+        return;
+      }
+    }
+
+    // ---- 0.6.2（第十一轮 B）：空正文覆盖守卫（benchmark long-chain-18-4）。----
+    // 真机形态：模型本想用干净 JSON 重写 config.json，工具调用参数在流中途被截断，
+    // 实际到达的 content 只有 "\n"；插件照常执行，把有效配置抹成空文件，回合随即收尾
+    //（判分 frac 0.875 = config 检查掉分）。判据刻意收窄：只在 tf-write + body 去空白后
+    // 为空 + 目标已存在且**非空**时拒绝；新建空文件（目标缺失 / size=0）照常放行，
+    // stat 失败 fail-open（守卫绝不能误伤正常写入）。
+    if (cmd.name === 'tf-write' && (cmd.body ?? '').trim() === '') {
+      const rawPath = cmd.attrs['path'] ?? '';
+      const existingBytes = rawPath === '' ? null : this.#nonEmptyTargetBytes(rawPath);
+      if (existingBytes !== null && existingBytes > 0) {
+        rec.status = 'failed';
+        rec.detail = `empty-overwrite-rejected: tf-write 正文为空（去空白后 0 字符），但目标 ${rawPath} 已有 ${existingBytes} 字节内容——`
+          + '这通常是工具调用参数在传输中被截断。请用新 id 重发完整内容（不要复用本 id）；'
+          + '确实要清空该文件就显式用 tf-bash（例如写空内容到该路径），不要用空正文 tf-write 覆盖。';
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
+        this.#ledgerWrite('plugin:tf-agent/command', {
+          cmdId: cmd.id, name: cmd.name, status: 'failed', kind: 'empty-overwrite', path: rawPath, bytes: existingBytes,
+        });
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'empty-overwrite-guard', detail: `${rawPath}（${existingBytes} 字节）` });
+        this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'empty-overwrite-guard', path: rawPath, bytes: existingBytes, turn, step });
         return;
       }
     }
@@ -10424,6 +11036,11 @@ export class SingleStreamDriver {
     rec.detail = WRITE_BODY_COMMANDS.has(cmd.name)
       ? `written ${(cmd.body ?? '').length} chars`
       : `${contentText.length} chars`;
+    // 0.6.2 修复：正文命令成功落盘 → 截断待办解除（重试计数归零）。
+    if (WRITE_BODY_COMMANDS.has(cmd.name)) {
+      this.#truncation = null;
+      this.#truncationRetries = 0;
+    }
     rec.handle = observation.handle ?? undefined;
     // 0.6.2（第二轮 R2-1）：写族成功落定都登记「本任务自写路径」——交付检查按 basename
     // 匹配任务点名的产物；edit/append 同样是产物落地（旧实现只登记 tf-write）。
@@ -12610,6 +13227,84 @@ function taskFileTokens(text: string): string[] {
 function baseNameOf(path: string): string {
   const normalized = path.replace(/\\/g, '/');
   return normalized.slice(normalized.lastIndexOf('/') + 1);
+}
+
+/** 0.6.2（第八轮）：文件名是否是常见测试文件（test_*.py / *_test.py / *.spec.js / *.test.js）。 */
+function isTestFileName(path: string): boolean {
+  return TEST_FILE_NAME_RE.test(baseNameOf(path));
+}
+
+/** 0.6.2（第八轮）：tf-glob 的 pattern 是否在找测试文件。
+ *  通配符替换成占位字符后按测试文件名形态判定（`**\/*_test.py` → `x_test.py`）。 */
+function isTestFilePattern(pattern: string): boolean {
+  const base = baseNameOf(pattern).replace(/\*/g, 'x').replace(/\?/g, 'x');
+  return TEST_FILE_NAME_RE.test(base);
+}
+
+/** 0.6.2（第十三轮）：候选是否是一条"普通路径"（非空、不含 glob 通配符 `*`/`?`）。
+ *  food-chain 真机：tf-glob 的 `**\/*.test.js` 被 `#unrunTestFileThisTurn` 当成"读过的
+ *  测试文件"，回执里出现 `file: "（tf-glob pattern=**\/*.test.js）"`——通配模式不是文件，
+ *  不得作为"测试文件未运行"的证据。普通路径（如 `dot_dsl_test.py`）不受影响。 */
+function isPlainFilePath(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed !== '' && !/[*?]/.test(trimmed);
+}
+
+/** 0.6.2（第八轮）：命令串是否属于测试命令族（不要求 basename 命中）。
+ *  覆盖 pytest / python -m pytest|unittest / npm|yarn|pnpm test / jest|vitest|mocha /
+ *  cargo|go|dotnet test / mvn|gradle test / node --test / make test。 */
+function isTestCommand(cmd: string): boolean {
+  const c = cmd.trim();
+  if (c === '') return false;
+  return /(?:^|[\s;&|()"'`])(?:pytest|py\.test|tox|nox|jest|vitest|mocha|rspec|phpunit|ctest)(?=$|[\s;&|()"'`])/i.test(c)
+    || /python[0-9.]*\s+-m\s+(?:pytest|unittest)\b/i.test(c)
+    || /(?:npm|yarn|pnpm)\s+(?:run\s+)?test\b/i.test(c)
+    || /(?:npx|bunx)\s+(?:jest|vitest|mocha)\b/i.test(c)
+    || /(?:cargo|go|dotnet)\s+test\b/i.test(c)
+    || /(?:mvn|gradlew?|make)\b[^\n]*\stest\b/i.test(c)
+    || /node\s+--test\b/i.test(c)
+    || /\bbun\s+test\b/i.test(c);
+}
+
+/** 0.6.2（第十一轮 A）：脚本解释器/运行器——只有**它后面**的脚本参数才算"执行了脚本"。
+ *  grep / Get-Content / cat / type 这类"提到测试文件"不算执行（保守口径）。 */
+const SCRIPT_RUNNER_RE = /^(?:python[0-9.]*|py|node|nodejs|deno|bun|tsx|ts-node|bash|sh|zsh|pwsh|powershell|ruby|perl|php)$/;
+
+/** 0.6.2（第十一轮 A）：自检脚本文件名形态（test* / check* / verify* / _test* / _check*）。 */
+const TEST_SCRIPT_NAME_RE = /^(?:test|check|verify|_test|_check)[\w.-]*$/i;
+
+/** 0.6.2（第十一轮 A）：`_t.py` / `_t.js` 这类最短自检脚本名（真机 grade-school 形态）。 */
+const TEST_SHORT_SCRIPT_NAMES: ReadonlySet<string> = new Set(['_t.py', '_t.js']);
+
+/** 0.6.2（第十一轮 A）：命令串是否构成"跑过测试/自检"。
+ *  = isTestCommand（测试框架命令族）**或**"解释器 + 测试/校验脚本"形态。
+ *  真机失败轨迹都走裸脚本：python _t.py / python test_tmp.py / node test_tmp.mjs /
+ *  node check-trio.cjs / python check_pov.py——isTestCommand 全部漏判。
+ *  保守口径：脚本必须作为**解释器参数**出现且带脚本扩展名（SCRIPT_FILE_EXTENSIONS），
+ *  basename 命中 TEST_FILE_NAME_RE / TEST_SCRIPT_NAME_RE / TEST_SHORT_SCRIPT_NAMES；
+ *  `python analyze.py`、`Get-Content test_tmp.py`、`grep … test_tmp.py` 都不算。 */
+export function isTestRunCommand(command: string): boolean {
+  if (isTestCommand(command)) return true;
+  for (const segment of command.split(/[;\n|&]+/)) {
+    const tokens = segment.split(/\s+/)
+      .map((token) => token.replace(/^["'`(]+/, '').replace(/["'`),]+$/, ''))
+      .filter((token) => token !== '');
+    for (let i = 0; i < tokens.length; i += 1) {
+      const runner = baseNameOf(tokens[i]!).toLowerCase().replace(/\.exe$/, '');
+      if (!SCRIPT_RUNNER_RE.test(runner)) continue;
+      for (let j = i + 1; j < tokens.length; j += 1) {
+        const token = tokens[j]!;
+        if (token.startsWith('-')) continue; // 解释器开关（-u / -X utf8 / --experimental-*）
+        const base = baseNameOf(token).toLowerCase();
+        const dot = base.lastIndexOf('.');
+        if (dot < 0) continue; // 开关的值（编码名等）不是脚本参数
+        if (!SCRIPT_FILE_EXTENSIONS.has(base.slice(dot))) continue;
+        if (TEST_FILE_NAME_RE.test(base) || TEST_SCRIPT_NAME_RE.test(base) || TEST_SHORT_SCRIPT_NAMES.has(base)) return true;
+        break; // 明确执行了一个非测试脚本 → 本段不是测试运行
+      }
+    }
+  }
+  return false;
 }
 
 /**

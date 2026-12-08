@@ -132,9 +132,9 @@ test('A1. 工具专步（正文为空）：动作摘要挂 assistant 角色，�
     const roles = req2.messages.map((m) => m.role);
     assert.ok(roles.includes('assistant'), '第二步请求必须带 assistant 历史（旧实现只有 user 角色）');
     const assistantTexts = req2.messages.filter((m) => m.role === 'assistant').map((m) => m.content.map((b) => b.text).join(''));
-    assert.ok(assistantTexts.some((t) => t.includes('[tf-stream:step step=1')), '动作摘要以 assistant 角色回放');
+    assert.ok(assistantTexts.some((t) => t.includes('【系统自动记录 · 第 1 步工具回执')), '动作摘要以 assistant 角色回放');
     const userStep = req2.messages.filter((m) => m.role === 'user').map((m) => m.content.map((b) => b.text).join(''));
-    assert.ok(!userStep.some((t) => t.includes('[tf-stream:step step=1')), '动作摘要不得再以 user 角色出现（会造成"没有助手轮次"）');
+    assert.ok(!userStep.some((t) => t.includes('【系统自动记录 · 第 1 步工具回执')), '动作摘要不得再以 user 角色出现（会造成"没有助手轮次"）');
     // 思考原文仍不进请求（v077 既定契约）
     assert.ok(!requestText(req2).includes('R1 先读 a.txt。'), 'reasoning 原文不回放进请求');
   } finally {
@@ -157,7 +157,7 @@ test('A2. 有正文的步：正文 + user 角色动作摘要（保持块数与�
     const asAssistant = req2.messages.filter((m) => m.role === 'assistant').map((m) => m.content.map((b) => b.text).join(''));
     const asUser = req2.messages.filter((m) => m.role === 'user').map((m) => m.content.map((b) => b.text).join(''));
     assert.ok(asAssistant.some((t) => t.includes('我先读取 a.txt。')), '正文仍在 assistant 轮次');
-    assert.ok(asUser.some((t) => t.includes('[tf-stream:step step=1')), '有正文时动作摘要保持 user 角色（原行为）');
+    assert.ok(asUser.some((t) => t.includes('【系统自动记录 · 第 1 步工具回执')), '有正文时动作摘要保持 user 角色（原行为）');
   } finally {
     h.cleanup();
   }

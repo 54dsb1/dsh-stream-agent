@@ -188,7 +188,10 @@ test('tf-mkdir / tf-mv / tf-stat / tf-rm 直接操作文件系统', withRoot(asy
 }));
 
 test('tf-yield：回合结束但上报 blocked/yielded，不记 completed', withRoot(async (root) => {
+  // 0.6.2 修复（Bug A）：blocked 语义只在 finalCheck=true 保留；finalCheck=false 的
+  // 单回合评测臂把 yield 当正常收束（见 v062-r6-fixes.test.ts）。这里显式钉住 true。
   const h = harness(root, {
+    config: { finalCheck: true },
     stream: async function* () {
       yield text('<tf-write path="a.txt" id="w1">A</tf-write>\n');
       yield text('<tf-yield id="y1" summary="step 3 done, more to go"/>\n');
@@ -204,6 +207,7 @@ test('tf-yield：回合结束但上报 blocked/yielded，不记 completed', with
 
 test('tf-final status="partial"：不构成收敛（blocked），tf-final 默认仍是 completed', withRoot(async (root) => {
   const partial = harness(root, {
+    config: { finalCheck: true },
     stream: async function* () {
       yield text('<tf-final id="f1" summary="half done" status="partial"/>\n');
       yield stop();

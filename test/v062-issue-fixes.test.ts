@@ -149,8 +149,8 @@ test('ISSUE-3 任务点名产物文件、零文件写入 → 收束前提醒一�
   });
   h.driver.pushUserTask('Compute the total and save it to result.csv');
   const reason = await h.driver.runTurn();
-  assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-  assert.equal(requests.length, 3, `提醒后应续跑一次（实际 ${requests.length}）`);
+    assert.equal(reason.kind, 'completed', JSON.stringify(reason));
+    assert.equal(requests.length, 4, `提醒后续跑 + 写入命令步再静默续接一次（实际 ${requests.length}）`);
   assert.ok(requestText(requests[2]!).includes('[tf-stream:delivery-check]'), '提醒必须出现在下一次请求');
   assert.ok(h.driver.snapshot().records.some((r) => r.kind === 'fault' && r.fault === 'delivery-file-reminder'));
 });
@@ -494,24 +494,38 @@ const streamError = (code: string, message = code): unknown => ({
   reason: { kind: 'error', message, code },
 });
 
-test('R2-6 点名产物未落地 + 本回合写过东西 → 不依赖 final/prose 也提醒（每任务最多 2 次）', async () => {
+test('R2-6 交付提醒只在停止动作的步触发，且有新写入落地时重置预算', async () => {
+  // 0.6.2（第七轮）语义变更：提醒触发面 = finalSeen 或「本步零命令且本回合已有生产性产出」。
+  // 有命令的步（如读表）不提醒；提醒预算在本步有新的写入落地时重置为 0。
   const requests: StreamRequestOptions[] = [];
   let n = 0;
   const h = harness({
     scenarios: [{ name: 'unused', steps: [{ type: 'finish', reason: 'stop' }] }],
     requests,
-    // 关掉写后回执，单独验证交付提醒：否则回执会先制造一次重入，掩盖本条的判定。
-    config: { finalCheck: false, writeReceiptReentry: false, maxReentries: 8 },
+    config: { finalCheck: false, writeReceiptReentry: true, stallReentries: 0, maxReentries: 8 },
     stream: async function* () {
       n += 1;
       if (n === 1) {
-        // 只写 helper，既无 final 也无正文——旧条件 (finalSeen || prose) 不会提醒。
-        yield text('<tf-write path="inspect.py" id="w1">print(1)</tf-write>\n');
+        // 有命令的步：读取本身会因 observation 续接，不得消耗交付提醒预算。
+        yield text('<tf-read path="input.csv" id="r1"/>\n');
         yield stop();
         return;
       }
       if (n === 2) {
-        // 本步什么都不写：仍是「本回合写过东西」+ 产物未落地 → 第二次提醒。
+        // 停止动作（零命令）+ 本回合已有生产性产出 → 第 1 次提醒。
+        yield text('还差输出文件。\n');
+        yield stop();
+        return;
+      }
+      if (n === 3) {
+        // 新的写入落地 → 预算重置；纯写步由写后回执续接（不是交付提醒）。
+        yield text('<tf-write path="inspect.py" id="w1">print(1)</tf-write>\n');
+        yield stop();
+        return;
+      }
+      if (n === 4) {
+        // 再次停止动作：预算已重置 → 仍记为「第 1 次」提醒。
+        yield text('继续。\n');
         yield stop();
         return;
       }
@@ -522,11 +536,12 @@ test('R2-6 点名产物未落地 + 本回合写过东西 → 不依赖 final/pro
   h.driver.pushUserTask('Compute the total and save it to output.csv');
   const reason = await h.driver.runTurn();
   assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-  assert.equal(requests.length, 3, `应共 3 次请求（2 次提醒后交付），实际 ${requests.length}`);
-  assert.ok(requestText(requests[1]!).includes('[tf-stream:delivery-check]'), '第一次提醒');
-  assert.ok(requestText(requests[2]!).includes('[tf-stream:delivery-check]'), '第二次提醒');
+    assert.equal(requests.length, 6, `2 次提醒 + 中间写入重置 + 产物写入命令步静默续接（实际 ${requests.length}）`);
+  assert.ok(requestText(requests[2]!).includes('[tf-stream:delivery-check]'), '零命令步第一次提醒');
+  assert.ok(requestText(requests[4]!).includes('[tf-stream:delivery-check]'), '写入落盘后预算重置，仍可再次提醒');
   const reminders = h.driver.snapshot().records.filter((r) => r.kind === 'fault' && r.fault === 'delivery-file-reminder');
-  assert.equal(reminders.length, 2, '每任务最多 2 次');
+  assert.equal(reminders.length, 2, '两次提醒');
+  assert.ok(reminders.every((r) => String(r.detail ?? '').includes('第 1 次')), '写入落盘后提醒计数重置为 1');
 });
 
 test('流错误：UNSUPPORTED_REASONING_EFFORT 不可重试 → 立即终止（1 次请求）', async () => {
