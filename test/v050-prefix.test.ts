@@ -267,13 +267,15 @@ describe('0.5.0 前缀：driver E2E', () => {
   });
 
   it('L1. 换基限流：maxRebasesPerTurn=0 → 压缩被跳过且记 compaction-skipped（不静默）', async () => {
-    const bigFile = Array.from({ length: 120 }, (_, i) => `filler ${i + 1} padding padding padding padding`).join('\n');
+    // v0.6.3（R45）：三个文件必须**内容各不相同**——内容级重复观测去重会把相同正文的第二三次
+    // 读取换成一行指针，注入量骤降后本用例压不到水位（本用例考的是换基限流，不是去重）。
+    const bigFile = (tag: string) => Array.from({ length: 120 }, (_, i) => `filler ${i + 1} ${tag} padding padding padding padding`).join('\n');
     const readStream = (id: string) => [blockStart, { type: 'text-delta', index: 0, text: `读。\n<tf-read path="f-${id}.txt" id="r-${id}"/>\n` }, stop];
     const h = makeHarness({
       task: '限流演练：读三个大文件后收尾。',
       streams: [readStream('a'), readStream('b'), readStream('c'),
         [blockStart, { type: 'text-delta', index: 0, text: '<tf-final id="f1" summary="完成：答案原文为限流演练通过。"/>\n' }, stop]],
-      files: { 'f-a.txt': bigFile, 'f-b.txt': bigFile, 'f-c.txt': bigFile },
+      files: { 'f-a.txt': bigFile('alpha'), 'f-b.txt': bigFile('bravo'), 'f-c.txt': bigFile('charlie') },
       // 0.5.2：token 估算按 CJK 加权（汉字 ≈0.9 token/字符），前缀估算从 ~560 涨到 ~2015——
       // 6_000 会低于"3×前缀"下限保护，按新口径抬到 8_000（仍能触顶触发压缩判定）。
       // 0.6.0：本用例考换基限流（需要确定触发压缩），显式 fixed 水位；feedback 水位随反馈漂移。

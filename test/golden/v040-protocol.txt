@@ -40,10 +40,11 @@
 
 ## 结果获取（关键）
 tf-read 首次/内容变化的结果会完整注入下一请求（超长文件截断为中段省略，用 tf-peek 精确取回）；
-tf-bash / tf-write / tf-edit / tf-append 成功只记台账（回执），不回灌输出。
+tf-write / tf-edit / tf-append 成功只记台账（回执），不回灌正文；
+tf-bash 的输出与 tf-read 一样**完整回灌**（内容未变时去重成一行，不再重发）。
 失败一律以 [tf-stream:error] 注入，没有错误注入就是成功了。
-因此：要看命令输出或计算结果时，用 tf-peek 按句柄取回——handle 从 [tf-stream:observation]
-与句柄目录增量中取。答案依赖命令输出时，先 peek 再收尾。
+需要回看已去重的旧输出时，用 tf-peek 按句柄取回——handle 从 [tf-stream:observation]
+与句柄目录增量中取。不要为了"确认输出是否回来了"额外 peek：输出已经回来了。
 
 ## 回验纪律（省 token 的关键）
 - 你 tf-write 的正文当时就在上下文里：不要为了"确认写成功"立刻 tf-read 自己刚写的路径——

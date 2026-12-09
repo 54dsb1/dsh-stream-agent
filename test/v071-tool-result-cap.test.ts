@@ -140,5 +140,9 @@ test('P1-1/5. tf-read 的幂等回灌不受 8192 影响（读取面有自己的�
   const replay = texts.find((t) => t.includes('[tf-stream:replay') && t.includes('tf-read'));
   assert.ok(replay !== undefined, '前置条件：tf-read 回灌块已注入');
   assert.ok(!/中段省略/.test(replay!), 'tf-read 回灌不该被工具结果上限截断（口径 = 非 tf-read）');
-  assert.ok(replay!.includes('TAIL-END') && replay!.includes('q'.repeat(1_000)), '回灌必须是原文而非片段');
+  // v0.6.3（R45）：内容级重复观测去重生效后，回灌有两种合法形态——原文（整段）或一行指针
+  //（"同一段正文已在 req#N 投递过"）。两者都不是 8192 片段；指针形态下模型按 handle 走 tf-peek。
+  const isPointer = replay!.includes('同一段正文已在 req#');
+  const isFullText = replay!.includes('TAIL-END') && replay!.includes('q'.repeat(1_000));
+  assert.ok(isPointer || isFullText, '回灌必须是原文或去重指针，不能是 8192 片段');
 });

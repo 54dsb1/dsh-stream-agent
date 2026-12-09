@@ -441,7 +441,7 @@ describe('S2-2/S2-3 压缩边界重放：去重 + 相对路径', () => {
       // 0.5.4 调整批次：noteLog 默认改 'auto'（首次压缩前不捕获，本用例的笔记声明在压缩前
       // → 会被门控吞掉）。本组考显式开启下的去重纪律，故显式 noteLog: true（auto 行为见
       // test/v092-adjust-batch.test.ts）。
-      config: { ...COMPACT, noteLog: true },
+      config: { ...COMPACT, maxInputTokens: 7_800, noteLog: true },
       script: (call) => {
         if (call === 0) return say('<tf-read path="f-a.txt" id="r1"/>\n[note: 事实一：a 有 200 行]');
         if (call < 7) return say(prose);

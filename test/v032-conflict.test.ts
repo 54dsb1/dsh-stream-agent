@@ -227,9 +227,10 @@ test('W7. 写入类 digest 尺寸如实：detail = 写入正文大小（不是�
   try {
     const reason = await harness.driver.runTurn();
     assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-    // 第 2 请求的 digest 摘要行：detail 必须是写入正文的大小（26），不是回执包装长度（~144）
+    // 第 2 请求的 digest 摘要行：detail 必须是写入正文的大小（v0.6.3 前导换行规范化后 21），
+    // 不是回执包装长度（~144）
     const second = harness.wireRequests[1]!.map((m) => (m.content as Array<{ text: string }>).map((b) => b.text).join('')).join('\n');
-    assert.ok(second.includes('written 22 chars'), `digest 应显示写入正文大小（written 26 chars）：${second.slice(0, 300)}`);
+    assert.ok(second.includes('written 21 chars'), `digest 应显示写入正文大小（written 21 chars）：${second.slice(0, 300)}`);
     assert.ok(!second.includes('144 chars'), '不得再出现回执包装长度（模型误读为文件大小的根因）');
   } finally {
     harness.cleanup();

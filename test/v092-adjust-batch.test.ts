@@ -342,7 +342,7 @@ describe('调整①/② E2E：默认水位压缩入账 + 单次无进展不停�
       task: '默认水位压缩演练：连续读三个大文件后收尾。',
       files: { 'f-a.txt': bigFile('a'), 'f-b.txt': bigFile('b'), 'f-c.txt': bigFile('c') },
       config: {
-        maxInputTokens: 7_200, keepRecent: 3, maxSummaryChars: 4_000,
+        maxInputTokens: 7_500, keepRecent: 3, maxSummaryChars: 4_000,
         surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0,
       },
       script: (call) => {
@@ -376,7 +376,7 @@ describe('调整①/② E2E：默认水位压缩入账 + 单次无进展不停�
       task: '边际 rebase 演练：读一次大文件后连续产正文，收尾。',
       files: FILES,
       config: {
-        maxInputTokens: 7_200, compactAggressiveness: 'balanced',
+        maxInputTokens: 7_500, compactAggressiveness: 'balanced',
         compaction: { highWater: 0.7, lowWater: 0.56 },
         keepRecent: 3, maxSummaryChars: 4_000,
         surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0,
@@ -483,7 +483,7 @@ describe('调整④ L1 笔记 auto：短任务零税 / 首次压缩后自动开'
       task: 'L1 auto 演练：连续读大文件，压缩后记一条笔记，收尾。',
       files: { 'f-a.txt': bigFile('a'), 'f-b.txt': bigFile('b'), 'f-c.txt': bigFile('c') },
       config: {
-        maxInputTokens: 7_200, keepRecent: 3, maxSummaryChars: 4_000,
+        maxInputTokens: 7_500, keepRecent: 3, maxSummaryChars: 4_000,
         surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0,
       },
       script: (call) => {

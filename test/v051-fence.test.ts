@@ -142,3 +142,41 @@ test('F8. 思考通道里的命令 0 执行，且注入一次纠正（protocol-e
     rmSync(sandboxDir, { recursive: true, force: true });
   }
 });
+
+test('F9. 思考里只出现 `<tf-` 前缀 / 讨论协议写法 → 不算违规（R54 判据收窄，不注噪声）', async () => {
+  const sandboxDir = mkdtempSync(join(tmpdir(), 'tf-v051-fence-'));
+  const requests: string[][] = [];
+  const responses: Array<readonly StreamChunkLike[]> = [
+    // 只出现前缀与"协议写法"讨论：没有完整命令名 → 不触发纠正。
+    [
+      { type: 'reasoning-delta', index: 0, text: '先确认格式：命令都以 <tf-' } as StreamChunkLike,
+      { type: 'reasoning-delta', index: 0, text: ' 开头，例如 <tf-…> 这种写法，我不会在思考里执行。' } as StreamChunkLike,
+      textDelta('按协议在正文执行。\n'),
+      { type: 'finish', reason: { kind: 'stop' } } as StreamChunkLike,
+    ],
+    [textDelta('<tf-final id="f1" summary="完成：没有思考通道违规。"/>\n'), { type: 'finish', reason: { kind: 'stop' } } as StreamChunkLike],
+  ];
+  let call = 0;
+  const ports: DriverPorts = {
+    stream: (options) => {
+      requests.push(options.messages.map((m) => m.content.map((b) => b.text).join('')));
+      const chunks = responses[Math.min(call, responses.length - 1)]!;
+      call += 1;
+      return { [Symbol.asyncIterator]: () => (async function* () { for (const c of chunks) yield c; })() } as AsyncIterable<StreamChunkLike>;
+    },
+    executeTools: async (input) => ({
+      results: input.calls.map((c) => ({ callId: c.id, result: { content: [{ type: 'text', text: 'should-not-run' }], isError: false } })) as ToolBatchResultLike['results'],
+    }),
+  };
+  const driver = new SingleStreamDriver(ports, { provider: 'mock', model: 'mock-v051-reasoning-discuss' });
+  driver.pushUserTask('思考区讨论协议写法的探针。');
+  try {
+    const reason = await driver.runTurn();
+    assert.equal(reason.kind, 'completed', JSON.stringify(reason));
+    const faults = driver.snapshot().records.filter((r) => r.kind === 'fault').map((r) => String((r as { fault?: string }).fault));
+    assert.ok(!faults.includes('protocol-error:reasoning-channel'), `讨论协议写法不得报违规：${JSON.stringify(faults)}`);
+    assert.ok(!requests[1]!.join('\n').includes('reasoning-channel'), '下一请求不注入思考通道纠正');
+  } finally {
+    rmSync(sandboxDir, { recursive: true, force: true });
+  }
+});

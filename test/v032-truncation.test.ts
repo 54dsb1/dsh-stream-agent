@@ -227,12 +227,12 @@ test('T2. 第 3 个请求仍能看到第 1 步的观测内容与命令摘要（�
     assert.equal(harness.requests.length, 3);
 
     assert.ok(harness.requests[1]!.join('\n').includes('AAAA-READ-CONTENT'), '第 2 请求带首读观测');
-    assert.ok(harness.requests[1]!.join('\n').includes('【系统自动记录 · 第 1 步工具回执'), '第 2 请求带第 1 步摘要');
+    assert.ok(harness.requests[1]!.join('\n').includes('（内部动作记录：第 1 步）'), '第 2 请求带第 1 步摘要');
 
     // 回归点：0.3.1 在第 3 个请求里已经看不到 AAAA-READ-CONTENT（观测只注入一次）。
     assert.ok(promptOf(harness, 2).includes('AAAA-READ-CONTENT'), '第 3 请求仍能看到第 1 步的读取内容');
-    assert.ok(promptOf(harness, 2).includes('【系统自动记录 · 第 1 步工具回执'), '第 1 步摘要持久');
-    assert.ok(promptOf(harness, 2).includes('【系统自动记录 · 第 2 步工具回执'), '第 2 步摘要已追加');
+    assert.ok(promptOf(harness, 2).includes('（内部动作记录：第 1 步）'), '第 1 步摘要持久');
+    assert.ok(promptOf(harness, 2).includes('（内部动作记录：第 2 步）'), '第 2 步摘要已追加');
 
     // 前缀单调：后一请求的前 N 条消息必须与前一请求逐条一致（只追加，不重写历史）
     const prev = harness.requests[1]!;

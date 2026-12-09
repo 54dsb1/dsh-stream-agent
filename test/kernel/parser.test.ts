@@ -41,7 +41,7 @@ test('tf-write 正文跨 chunk 边界闭合（拆 3 个 delta 喂完一条命令
   assert.equal(cmds[0].id, 'w1');
   assert.equal(
     cmds[0].body,
-    '\n第一段正文......第二段正文，中间被切断 > 重定向符号也在正文里\n...最后一段',
+    '第一段正文......第二段正文，中间被切断 > 重定向符号也在正文里\n...最后一段',
   );
   assert.deepEqual(cmds[0].depends_on, ['r1']);
   // prose 透传：开头与结尾的文本原样保留
@@ -335,7 +335,7 @@ test('混合流：prose + 三条命令 + malformed 混合，全部事件齐全',
   ]);
   const cmds = commandsOf(events);
   assert.equal(cmds[0].id, 'r1');
-  assert.equal(cmds[1].body, '\n内容\n');
+  assert.equal(cmds[1].body, '内容\n');
   assert.equal(cmds[2].name, 'tf-final');
 });
 

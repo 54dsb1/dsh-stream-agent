@@ -13,9 +13,9 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 
 import { SingleStreamDriver, normalizeStreamShim } from '../src/entry/loop.ts';
 import type {
@@ -45,10 +45,20 @@ function harness(opts: {
       return normalizeStreamShim((async function* () { for (const c of list) yield c; })());
     },
     executeTools: async (input: ToolBatchInputLike): Promise<ToolBatchResultLike> => ({
-      results: input.calls.map((c) => ({
-        callId: c.id,
-        result: { content: [{ type: 'text', text: `${c.name}:ok` }], isError: false },
-      })),
+      results: input.calls.map((c) => {
+        // R54-C：写路径要真实落盘——过载提醒按"仍在磁盘的文件"计数。
+        const args = JSON.parse(c.arguments || '{}') as Record<string, unknown>;
+        const target = String(args['file_path'] ?? args['path'] ?? '');
+        if (target !== '') {
+          const abs = isAbsolute(target) ? target : join(root, target);
+          mkdirSync(dirname(abs), { recursive: true });
+          writeFileSync(abs, String(args['content'] ?? ''), 'utf8');
+        }
+        return {
+          callId: c.id,
+          result: { content: [{ type: 'text', text: `${c.name}:ok` }], isError: false },
+        };
+      }),
     }),
     events: {
       turnStart: () => {}, stepStart: () => {},
@@ -190,5 +200,30 @@ test('R9-4 第 1 步文件数不足 4 → 不触发硬提醒', async () => {
     assert.equal(h.requests.length, 3, `纯写回执续接 + 产物写入命令步静默续接（实际 ${h.requests.length} 次请求）`);
   } finally {
     h.cleanup();
+  }
+});
+
+test('R9-5. 工作区外的中转脚本不计入过载（$TMP 脚本是用完即弃的执行载体）', async () => {
+  const outside = mkdtempSync(join(tmpdir(), 'tf-r9-outside-'));
+  const h = harness({
+    chunks: (call) => {
+      if (call === 0) return [
+        text('<tf-write path="a.py" id="w1">print(1)</tf-write>\n'),
+        text('<tf-write path="b.py" id="w2">print(2)</tf-write>\n'),
+        text('<tf-write path="c.py" id="w3">print(3)</tf-write>\n'),
+        text(`<tf-write path="${join(outside, 's1.py').split('\\').join('/')}" id="w4">print(4)</tf-write>\n`),
+        text(`<tf-write path="${join(outside, 's2.py').split('\\').join('/')}" id="w5">print(5)</tf-write>\n`),
+        text('<tf-bash cmd="echo probe" id="b1"/>\n'),
+        stop(),
+      ];
+      return [text('<tf-final id="f1" summary="done"/>\n'), stop()];
+    },
+  });
+  try {
+    await h.driver.runTurn();
+    assert.equal(faults(h, 'delivery-file-reminder').length, 0, '工作区外脚本不得触发过载提醒');
+  } finally {
+    h.cleanup();
+    rmSync(outside, { recursive: true, force: true });
   }
 });

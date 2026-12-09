@@ -155,3 +155,26 @@ test('B2. 对照组：写句柄登记的是文件内容——task-state 的句�
     h.cleanup();
   }
 });
+
+test('B3. 读后写同一路径 → task-state 用写句柄覆盖写前读句柄（R56-A）', async () => {
+  // code-lcb 真机：solution.py 第 1 步 read、第 2 步 write；task-state 却给出
+  // "新 sha + 写前读句柄"，模型花 ~900 字符对账，差点按旧句柄把 5 行 stub 恢复回去。
+  const h = harness({
+    // 写后必须再发一次请求才能观察 task-state：写回合的续接开着。
+    config: { writeReceiptReentry: true },
+    chunks: (call) => {
+      if (call === 0) return [text('<tf-read path="a.txt" id="r1"/>\n'), stop()];
+      if (call === 1) return [text('<tf-write path="a.txt" id="w2">NEW-BODY</tf-write>\n'), stop()];
+      return [text('<tf-final id="f1" summary="done"/>\n'), stop()];
+    },
+  });
+  try {
+    writeFileSync(join(h.root, 'a.txt'), 'OLD-BODY', 'utf8');
+    assert.equal((await h.driver.runTurn()).kind, 'completed');
+    const req3 = h.requestText(2);
+    const line = req3.split('\n').find((l) => l.includes('文件:') && l.includes('a.txt')) ?? '';
+    assert.ok(line.includes('handle=obs:write:w2@'), `task-state 必须用写句柄：${line}`);
+    assert.ok(!line.includes('obs:read:'), `不得再给写前读句柄：${line}`);
+    assert.ok(/sha=[0-9a-f]{16}/.test(line), `sha 仍需保留：${line}`);
+  } finally { h.cleanup(); }
+});

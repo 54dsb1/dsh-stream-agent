@@ -546,7 +546,7 @@ describe('S3-5 笔记脱敏', () => {
   it('S3-5. [note:] 里的密钥赋值被 redactSecrets（台账/清单都不落原文）', async () => {
     const h = makeHarness({
       task: '笔记脱敏演练。',
-      config: { ...COMPACT, noteLog: true },
+      config: { ...COMPACT, maxInputTokens: 7_800, noteLog: true },
       script: (call) => (call === 0
         ? say('<tf-read path="a.txt" id="r1"/>\n[note: 记住 API_KEY=super-secret-value-12345]')
         : (call < 6 ? say(`padding ${'read '.repeat(400)}`) : say('<tf-final id="f9" summary="done"/>'))),

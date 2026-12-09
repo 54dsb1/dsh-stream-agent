@@ -90,6 +90,18 @@
         #   keepRecent: 60           # 覆盖默认层的示例
         #   maxSteps: 40             # 轮数（用户显式定义才生效；插件永不预设）
         #
+        # ---- 成本纪律（默认关；阈值是任务级"花费 tokens"（miss + output，不含缓存命中））----
+        # 软提示 = ratio × observeBudgetTokens：给出"已花 N tokens"的事实 + 两条出路
+        #           （有答案立即 tf-final；否则只做一次能直接产出答案的动作再收尾）。
+        # 硬边界 = 2 × ratio × observeBudgetTokens：文案升级为"本请求只允许 tf-final"。
+        # 注意：宿主配置合并只保留它认识的键，**必须用标量写法**（嵌套对象会被丢）。
+        #   observeBudgetTokens: 12000
+        #   budgetDiscipline: 1          # 1 = 开（0/缺省 = 关，逐字节现状）
+        #   budgetDisciplineRatio: 0.9   # 软 10.8k / 硬 21.6k
+        # 另有硬闸加档（默认关，不建议开：可能拒掉交付物本身）：
+        #   budgetDisciplineEnforce: 1   # fail-open，连续拒绝达阈值后放行
+        #   budgetDisciplineStrict: 1    # 更严格的拒绝阈值
+        #
         # wire 推理/思考配置（字符串设置；默认 provider-required / disabled）：
         # reasoningStrategy: provider-required   # drop-stale = 回放状态不回传（thinkflow 等价语义）
         # thinkingMode: disabled                 # enabled = 请求携带 thinking + reasoning_effort（默认 high）

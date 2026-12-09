@@ -88,10 +88,11 @@ const FULL_PLAN = `## 计划与验收（复合任务推荐）
 /** full.results：结果获取与句柄语义。 */
 const FULL_RESULTS = `## 结果获取（关键）
 tf-read 首次/内容变化的结果会完整注入下一请求（超长文件截断为中段省略，用 tf-peek 精确取回）；
-tf-bash / tf-write / tf-edit / tf-append 成功只记台账（回执），不回灌输出。
+tf-write / tf-edit / tf-append 成功只记台账（回执），不回灌正文；
+tf-bash 的输出与 tf-read 一样**完整回灌**（内容未变时去重成一行，不再重发）。
 失败一律以 [tf-stream:error] 注入，没有错误注入就是成功了。
-因此：要看命令输出或计算结果时，用 tf-peek 按句柄取回——handle 从 [tf-stream:observation]
-与句柄目录增量中取。答案依赖命令输出时，先 peek 再收尾。`;
+需要回看已去重的旧输出时，用 tf-peek 按句柄取回——handle 从 [tf-stream:observation]
+与句柄目录增量中取。不要为了"确认输出是否回来了"额外 peek：输出已经回来了。`;
 
 /** full.selfread：自写文件回验纪律（与默认 selfReadFeedback='full' 对齐）。
  *  0.6.2（第四轮）：旧文案断言"tf-read 自写路径只会得到回执、不回灌全文"——那是
@@ -166,12 +167,13 @@ const LEAN_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 <tf-peek handle="obs:read:c3@v1" from_line="10" to_line="20" id="p1"/>
 <tf-final id="f1" summary="一句话完成说明"/>
 
+（tf-bash 的 cmd 是协议属性值：**可以含换行、可以内嵌双引号**（也可写 &quot; / &apos; / &amp;）；多行脚本直接写。一次性聚合直接用 python -c '...'（外层单引号，Python 代码里的双引号写 &quot;）；需要反复修改/复用的脚本才 tf-write 成 .py。）
 （改既有文件用 tf-edit/tf-append，不整文件重写；找内容用 tf-grep/tf-glob，不要用 tf-bash 调 shell 搜索，也不要把搜索当"读文件"——grep 结果超长会截断并提示 tf-peek。）
 （tf-read 可选 offset/limit，大文件按行段取，省 token。收尾纪律：命令全部闭合后，本流必须以 tf-final 结束。）`;
 
 const LEAN_RESULTS = `## 结果获取（关键）
-tf-read 首次/内容变化的结果完整注入下一请求；tf-bash / tf-write / tf-edit / tf-append 成功只记台账（回执）不回灌输出；失败一律以 [tf-stream:error] 注入——没有错误注入就是成功。
-要看命令输出或计算结果时：用 tf-peek 按句柄取回（handle 从 [tf-stream:observation] 与句柄目录增量取）；答案依赖输出时，先 peek 再收尾。`;
+tf-read 首次/内容变化的结果完整注入下一请求；tf-bash 的输出同样完整回灌（未变化时去重一行）；tf-write / tf-edit / tf-append 成功只记台账（回执）不回灌正文；失败一律以 [tf-stream:error] 注入——没有错误注入就是成功。
+回看已去重的旧输出才用 tf-peek 按句柄取回（handle 从 [tf-stream:observation] 与句柄目录增量取）；不要为确认而 peek。`;
 
 const LEAN_SELFREAD = `## 回验纪律（省 token 的关键）
 - tf-write 的正文当时就在上下文里：不要为"确认写成功"立刻 tf-read 自己刚写的路径——没有 [tf-stream:error] 注入就是写成功了。
@@ -217,12 +219,13 @@ const MINIMAL_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 <tf-peek handle="obs:read:c3@v1" from_line="10" to_line="20" id="p1"/>
 <tf-final id="f1" summary="一句话完成说明"/>
 
+（tf-bash 的 cmd 可含换行、可内嵌双引号（或写 &quot;）。一次性聚合直接用 python -c '...'（外层单引号，Python 代码里的双引号写 &quot;）；需要反复修改的脚本才 tf-write。）
 （改既有文件用 tf-edit/tf-append，不整文件重写；找内容用 tf-grep/tf-glob，不要用 tf-bash 搜。）
 （收尾纪律：命令全部闭合后，本流必须以 tf-final 结束。）`;
 
 const MINIMAL_RESULTS = `## 结果获取（关键）
-tf-read 首次/变化结果完整注入；tf-bash / tf-write / tf-edit / tf-append 成功只记台账（回执）不回灌；失败以 [tf-stream:error] 注入——没有错误注入就是成功。
-要看输出用 tf-peek 按句柄取回；答案依赖输出时先 peek 再收尾。`;
+tf-read 首次/变化结果完整注入；tf-bash 输出同样完整回灌（未变化去重一行）；tf-write / tf-edit / tf-append 成功只记台账（回执）不回灌正文；失败以 [tf-stream:error] 注入——没有错误注入就是成功。
+回看已去重的旧输出才用 tf-peek 按句柄取回。`;
 
 const MINIMAL_FINALSUMMARY = `tf-final 的 summary 必须包含任务要求的最终答案原文（问答类：数字/行内容/结论；文件类：产物路径 + 校验结果）；没拿到答案就不要输出 tf-final。`;
 

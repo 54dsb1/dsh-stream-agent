@@ -449,7 +449,9 @@ describe('H2-⑩ 预言式收尾·形态 B（barrier 分支预写）', () => {
       await h.driver.runTurn();
       assert.ok(!h.toolCalls.some((c) => c.name === 'write'), '不命中 → 分支零执行（fail-safe）');
       const req2 = h.wireRequests[1]!.contentTexts.join('\n');
-      assert.ok(req2.includes('[骨架]') && req2.includes('120 tests'), 'barrier 结果照常边界回灌（bash 骨架形态，现状语义）');
+      // v0.6.3（成本轮）：非文件读取类结果不再退回 3 行骨架，按 toolResultChars 注入原文
+      // （105-24 的 23 行 bash 输出此前只剩 3 行，模型被迫花 20k 字符反推行号）。
+      assert.ok(req2.includes('120 tests'), 'barrier 结果照常边界回灌（原文注入，不再是 3 行骨架）');
       assert.ok(h.ledger.some((r) => r.type === 'plugin:tf-agent/command' && (r.data as Record<string, unknown>)['kind'] === 'tf-on-skip'), '跳过落台账');
     } finally { h.cleanup(); }
   });

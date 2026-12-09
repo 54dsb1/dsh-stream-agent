@@ -653,6 +653,17 @@ export class TfStreamParser {
       // 模式，非正文命令的 DSML 包装残片会被吞到流末才以 malformed 露出
       // （真机 session-8f22c7a0 step 2：三条闭合标签残片）。
       const dsml = parseDsmlTag(raw, close.selfClosing);
+      // v0.6.3（R54-F）：**认不出命令名的 invoke 也要整块吞掉**。真机 lb2 第 1 步：
+      // `<｜｜DSML｜｜ invoke name="tf-bash cmd">` + `<parameter name="cmd">…`——旧实现
+      // 只在 commandName 合法时进块缓冲，这条走 malformed 分支丢弃开标签，随后 parameter
+      // 的值作为普通正文泄漏（命令 0 执行、白烧一个请求）。进 dsml 模式后由 parseDsmlBlock
+      // 以 dsml-unknown-invoke 记账并整块丢弃，正文不再被参数值污染。
+      if (dsml !== null && dsml.name === 'invoke' && !dsml.closing && dsml.commandName === null) {
+        this.dsmlBuf = raw;
+        this.dsmlName = null;
+        this.mode = 'dsml';
+        return true;
+      }
       if (
         dsml !== null
         // v0.4.2：自闭合 invoke（`.../>`）同样走缓冲——mangled name 抢救后属性齐全的
@@ -812,6 +823,17 @@ export class TfStreamParser {
     // 本身）；剥离后程序体首尾各去一个换行（与嵌套写法的换行习惯对齐）。无 tf-on 段时
     // 逐字节现状。
     let emittedBody = schema.hasBody ? body : undefined;
+    // v0.6.3（成本轮）：正文类命令剥离开标签后的**一个**换行。模型普遍写成
+    //   <tf-write path="a.txt">
+    //   342
+    //   </tf-write>
+    // 旧语义把标签后的换行算进正文：文件变成 "\n342\n"（long-chain-14-2 五处
+    // `b'\nitem,qty…'` / needle 的 `\n342`），模型再逐个 lstrip 返工。只剥一个，
+    // 想写前导空行的模型仍可写两个换行。DSML parameter 路径早已同口径。
+    if (emittedBody !== undefined
+      && (name === 'tf-write' || name === 'tf-edit' || name === 'tf-append' || name === 'tf-code')) {
+      emittedBody = emittedBody.replace(/^\r?\n/, '');
+    }
     let emittedOn                                              ;
     if (this.branchPrewrite && name === 'tf-code' && emittedBody !== undefined) {
       const ext = extractTfOnFromBody(emittedBody);
@@ -1458,8 +1480,22 @@ function findDsmlInvokeEnd(buf        , name                      )             
       end = tagClose.end;
     }
     if (!COMMAND_SCHEMAS[name].hasBody) {
-      const boundary = findNonBodyBoundary(buf);
-      if (boundary !== -1 && (end === -1 || boundary < end)) end = boundary;
+      if (tagClose !== null) {
+        // v0.6.3（成本轮）：非正文命令以自身闭合标签收尾时（DSML invoke + `</tf-peek>`），
+        // 把闭合标签**包含在块内**，由 parseDsmlBlock 剥掉；否则块在 `</tf-` 处截断，
+        // 闭合标签会作为 stray-close-tag 再报一次（55085 step3：peek 三连 fault 之一）。
+        if (end === -1) end = tagClose.end;
+      } else {
+        const boundary = findNonBodyBoundary(buf);
+        if (boundary !== -1) {
+          // v0.6.3（成本轮）：流式分片时闭合标签可能只到了一半（`</tf-pee`）——
+          // 此时不能把块截在边界上，否则命令先发、完整闭合标签随后再以
+          // stray-close-tag 报一次（真机 peek 的第三条 fault）。
+          const tail = buf.slice(boundary);
+          if (!tail.includes('>') && /^<\/\s*tf-[a-z0-9*-]*$/i.test(tail)) return null;
+          if (end === -1 || boundary < end) end = boundary;
+        }
+      }
     }
   }
   return end === -1 ? null : { end };
@@ -1489,6 +1525,41 @@ function tokenizeDsmlBlock(block        )              {
     }
     if (lt > i) out.push({ kind: 'text', text: block.slice(i, lt) });
     const after = block.slice(lt);
+    // v0.6.3（成本轮）：DSML invoke 内的 parameter 允许写成**无 DSML 前缀**的
+    // `<parameter name="handle">…</parameter>`。真机（55085 step3）：
+    //   <｜｜DSML｜｜ invoke name="tf-peek">
+    //   <parameter name="handle">obs:bash:b1@v1</parameter>…
+    // 旧 tokenizer 只认 `｜`/`dsml_` 前缀，parameter 被当正文 → peek 缺 handle 被丢弃，
+    // 模型只好写脚本重跑（该题 374% lean 的直接起点）。
+    const bareParam = /^<(\/?)parameter(?=[\s/>])/i.exec(after);
+    if (bareParam !== null) {
+      const close = scanHeaderClose(after);
+      if (close === null) {
+        out.push({ kind: 'text', text: after });
+        break;
+      }
+      const raw = after.slice(0, close.end + 1);
+      const closing = bareParam[1] === '/';
+      // 去掉 `<`、可选的 `/`、标签名与结尾的 `/>`（或 `>`），剩余段交给属性解析
+      let attrsPart = raw.slice(1);
+      if (attrsPart.startsWith('/')) attrsPart = attrsPart.slice(1);
+      attrsPart = attrsPart.slice('parameter'.length);
+      if (close.selfClosing && attrsPart.endsWith('/>')) attrsPart = attrsPart.slice(0, -2);
+      else if (attrsPart.endsWith('>')) attrsPart = attrsPart.slice(0, -1);
+      out.push({
+        kind: 'tag',
+        tag: {
+          name: 'parameter',
+          closing,
+          selfClosing: close.selfClosing,
+          attrs: closing ? {} : parseAttrPairs(attrsPart),
+          commandName: null,
+        },
+        raw,
+      });
+      i = lt + close.end + 1;
+      continue;
+    }
     if (!/^<\/?(?:[｜|]|dsml[_-]?)/i.test(after)) {
       out.push({ kind: 'text', text: '<' });
       i = lt + 1;
@@ -1571,10 +1642,17 @@ function parseDsmlBlock(
         if (tailClose !== null) text = text.slice(0, tailClose.index);
       }
       body = bodyFromParam ?? text.replace(/^\r?\n/, '').replace(/\r?\n$/, '');
-    } else if (bodyFromParam !== undefined || item.text.trim() !== '') {
-      malformed.push({ raw: item.raw + item.text, reason: 'unexpected-body' });
-      if (name === 'tf-final' && attrs['summary'] === undefined) {
-        attrs['summary'] = (bodyFromParam ?? item.text).trim();
+    } else {
+      // v0.6.3（成本轮）：非正文命令的尾闭合可能已被 findDsmlInvokeEnd 包含进块
+      //（DSML invoke + `</tf-peek>`）——先剥掉，避免误报 unexpected-body。
+      let text = item.text;
+      const tailClose = new RegExp(`<\\/${name}\\s*(\\s[^>]*)?>\\s*$`).exec(text);
+      if (tailClose !== null) text = text.slice(0, tailClose.index);
+      if (bodyFromParam !== undefined || text.trim() !== '') {
+        malformed.push({ raw: item.raw + text, reason: 'unexpected-body' });
+        if (name === 'tf-final' && attrs['summary'] === undefined) {
+          attrs['summary'] = (bodyFromParam ?? text).trim();
+        }
       }
     }
     const validated = validateCommandAttrs(name, attrs);
@@ -1713,6 +1791,25 @@ function buildDependsOn(attrs                        )           {
                       
 
 /**
+ * 无引号属性值的**安全键**白名单（v0.6.3）。
+ *
+ * 实测来源（dsh-bench office-ssb-55085 思考链）：模型写出
+ *   `<tf-peek handle=obs:bash:b5@v1 from_line=1 to_line=107 id="p1"/>`
+ * ——handle 未加引号，`parseAttrs` 只接受 `key="..."`，直接返回
+ * `bad-attribute-syntax:handle=obs:bash:b5@v`。该题共 36 次 malformed-command、
+ * 70 处 `&lt;tf-`；每次 fault 注入约 230 字符并诱发重试，最终模型把回执块当模板
+ * 续写 57k 字符伪造回执——本轮最大的单点输出浪费。
+ *
+ * 只对「值无空格、且语义不敏感」的安全键放宽：这些键都是标识符/整数型
+ * （句柄、命令 id、行号、偏移、条数），无引号被截断也不会改变语义。
+ * cmd/path/pattern/正文等含空格或语义敏感的键**仍要求引号**——无引号值会在
+ * 第一个空白处截断，半截命令被执行比直接报错更危险（如 `cmd=echo hi` 只剩 `echo`）。
+ */
+const SAFE_UNQUOTED_ATTR_KEYS                      = new Set([
+  'handle', 'id', 'from_line', 'to_line', 'offset', 'limit', 'offset_chars', 'limit_chars',
+]);
+
+/**
  * 解析头部原文（形如 `<tf-read path="a.ts" id="r1"/>`）。
  * 自闭合与否由调用方判定，这里只取名字与属性；schema 校验失败返回 error。
  */
@@ -1736,6 +1833,18 @@ function parseHeader(raw        )              {
       continue;
     }
     if (rest === '') break;
+    // v0.6.3：安全键的无引号属性值（`handle=obs:bash:b5@v1`）。必须在引号分支**之前**
+    // 尝试；值字符类排除空白与 `"'`<>`，因此 `from_line=1 to_line=107` 逐对切分、
+    // 自闭合 `/>` 与 `>` 也不会被吞进值里（parseHeader 已先剥离尾部 `/>`/`>`）。
+    // 非安全键不匹配此分支，仍落到下面 `key="..."` 的判定（cmd 等写法不变）。
+    const unquoted = rest.match(/^([a-zA-Z][a-zA-Z0-9_-]*)\s*=\s*([^\s"'`<>]+)/);
+    if (unquoted !== null && SAFE_UNQUOTED_ATTR_KEYS.has(unquoted[1] )) {
+      const key = unquoted[1] ;
+      if (key in attrs) return { error: `duplicate-attribute:${key}` };
+      attrs[key] = decodeXmlEntities(unquoted[2] );
+      rest = rest.slice(unquoted[0].length);
+      continue;
+    }
     // v0.4.2：属性值容忍内嵌引号。简单正则 `([^"]*)` 在值含 `"` 时撑破
     // （真机 session-ec100f8a seq 134：PowerShell cmd 内嵌引号 → 整条命令丢失）。
     // 闭引号判定：`"` 后面跟（下一段 `key="` 模式 | 标签结尾 `>`/`/>` | inner 末尾）。

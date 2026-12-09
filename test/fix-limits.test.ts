@@ -64,7 +64,7 @@ function createSandboxExecutor(sandboxDir: string) {
 interface Harness {
   driver: SingleStreamDriver;
   model: MockModel;
-  wireRequests: Array<StreamRequestOptions & { contentTexts: string[] }>;
+  wireRequests: Array<StreamRequestOptions & { contentTexts: string[]; messageRoles: string[] }>;
   sandboxDir: string;
   cleanup: () => void;
 }
@@ -79,12 +79,12 @@ function makeHarness(opts: {
   const sandboxDir = mkdtempSync(join(tmpdir(), 'tf-fix-'));
   for (const [name, content] of Object.entries(opts.seed ?? {})) writeFileSync(join(sandboxDir, name), content, 'utf8');
   const model = createMockModel({ scenarios: opts.scenarios, provider: 'mock' });
-  const wireRequests: Array<StreamRequestOptions & { contentTexts: string[] }> = [];
+  const wireRequests: Array<StreamRequestOptions & { contentTexts: string[]; messageRoles: string[] }> = [];
   let settled = false;
   let driverRef: SingleStreamDriver | undefined;
   const ports: DriverPorts = {
     stream: (options) => {
-      wireRequests.push({ ...options, contentTexts: options.messages.map((m) => m.content.map((b) => b.text ?? '').join('\n')) });
+      wireRequests.push({ ...options, contentTexts: options.messages.map((m) => m.content.map((b) => b.text ?? '').join('\n')), messageRoles: options.messages.map((m) => m.role) });
       return normalizeStreamShim(model.adapter.stream({ provider: options.provider, model: options.model, messages: options.messages, signal: options.signal }));
     },
     executeTools: createSandboxExecutor(sandboxDir),
@@ -149,8 +149,12 @@ describe('修复限制 1：自写回验（0.5.1 默认 full；receipt 为 0.4.x 
       assert.ok(/sha256=[0-9a-f]{16}/.test(receipt), 'receipt 应带内容指纹');
       assert.ok(receipt.includes('lines='), 'receipt 应带行数');
       assert.ok(!receipt.includes('内容A-独一无二-42'), 'receipt 不得回灌自写文件全文');
-      // 完整反馈块也不该出现
-      assert.ok(!req2.contentTexts.some((t) => t.includes('内容A-独一无二-42')), '自写文件全文不得进任何注入块');
+      // 完整反馈块也不该出现（R54-A 后：写正文以 **assistant 自己的历史** 回史是允许的——
+      // 那是模型输出，不是注入块；user 角色的注入块仍不得回灌全文）。
+      assert.ok(
+        !req2.contentTexts.some((t, i) => req2.messageRoles[i] === 'user' && t.includes('内容A-独一无二-42')),
+        '自写文件全文不得进任何 user 注入块',
+      );
     } finally {
       harness.cleanup();
     }

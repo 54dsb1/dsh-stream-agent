@@ -84,7 +84,7 @@ const STREAMS = [
 ];
 
 const COMPACT_CONFIG: Partial<StreamDriverConfig> = {
-  maxInputTokens: 7_200,
+  maxInputTokens: 7_500,
   // 0.5.4 调整批次：本组考既有生命周期口径，显式沿用旧水位（0.7 触发 / 0.56 目标）；默认已改 0.75/0.25。
   compaction: { highWater: 0.7, lowWater: 0.56 },
   compactAggressiveness: 'balanced',

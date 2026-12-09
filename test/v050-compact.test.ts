@@ -234,7 +234,7 @@ describe('0.5.0 压缩：driver E2E（maxInputTokens 触顶）', () => {
         'f-d.txt': bigFile('d'),
       },
       // maxInputTokens 6k：0.7 触发 = 4200 tokens ≈ 16.8k 字符——两个 6k 文件回灌后即触顶。
-      config: { maxInputTokens: 7_200, compactAggressiveness: 'balanced', keepRecent: 2, maxSummaryChars: 4_000, surfaceCompaction: true, spanLedger: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0 },
+      config: { maxInputTokens: 7_500, compactAggressiveness: 'balanced', keepRecent: 2, maxSummaryChars: 4_000, surfaceCompaction: true, spanLedger: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0 },
     });
     try {
       const reason = await h.driver.runTurn();
@@ -327,7 +327,7 @@ describe('0.5.0 压缩：driver E2E（maxInputTokens 触顶）', () => {
       task: '压缩取回演练：读三个大文件、按 request:1 取回、收尾。',
       streams,
       files: { 'a.txt': bigFile('a'), 'b.txt': bigFile('b'), 'c.txt': bigFile('c') },
-      config: { maxInputTokens: 7_200, compactAggressiveness: 'balanced', keepRecent: 2, maxSummaryChars: 4_000, surfaceCompaction: true, observeBudgetTokens: 0 },
+      config: { maxInputTokens: 7_500, compactAggressiveness: 'balanced', keepRecent: 2, maxSummaryChars: 4_000, surfaceCompaction: true, observeBudgetTokens: 0 },
     });
     try {
       const reason = await h.driver.runTurn();
@@ -349,7 +349,7 @@ describe('0.5.0 压缩：driver E2E（maxInputTokens 触顶）', () => {
   it('C3. 回退点：surfaceCompaction=false / maxInputTokens=0 → 永不压缩', async () => {
     const variants = [
       { maxInputTokens: 0, surfaceCompaction: true, maxReadChars: 1, peekIndex: false, readFeedbackLimit: 8000 },
-      { maxInputTokens: 7_200, surfaceCompaction: false, peekIndex: false, readFeedbackLimit: 8000 },
+      { maxInputTokens: 7_500, surfaceCompaction: false, peekIndex: false, readFeedbackLimit: 8000 },
     ];
     for (const variant of variants) {
       const h = makeBigHarness({
