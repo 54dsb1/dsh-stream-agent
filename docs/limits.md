@@ -29,7 +29,7 @@
 
 ---
 
-## 2. 全部键（30 个）
+## 2. 全部键（32 个）
 
 | 键 | 单位 | 说明 |
 |----|------|------|
@@ -53,6 +53,8 @@
 | `maxSummaryChars` | 字符 | 压缩摘要总长上限（`0` = 不设上限） |
 | `segmentMaxChars` | 字符 | 追加区段边界阈值（超出在新回合边界整块丢弃） |
 | `effectElisionKeepRecent` | 条 | 已验收效果的折叠门槛（`0` = 不折叠） |
+| `compactionHighPercent` | % | 压缩触发高水位（`0–100`）；与低水位同设即 fixed（0.6.4） |
+| `compactionLowPercent` | % | 压缩目标低水位（`0–100`，须小于高水位）；0.6.4 |
 | `maxRebasesPerTurn` | 次 | 每回合换基上限（未设 = 不限制，`0` = 禁止） |
 | `maxRebasesPerSession` | 次 | 每会话换基上限（未设 = 不限制，`0` = 禁止） |
 | `maxReentries` | 次 | 重入上限 |
@@ -68,10 +70,9 @@
 `maxRebases→maxRebasesPerSession`、`peekBudget→peekBudgetChars`、
 `maxSubcalls→codeMaxSubcalls`、`maxOutputBytes→codeMaxOutputBytes`、`maxWallMs→codeMaxWallMs`。
 
-### 2.0 压缩水位（不是 limits 键，是装配 config）
+### 2.0 压缩水位（limits 标量键 + 装配 config）
 
-压缩的触发/停止水位不在 30 键里，而是 `config.compaction`（两层暴露：
-`StreamDriverConfig.compaction` 与 `LoopConfig.compaction`）：
+压缩的触发/停止水位有两种写法，**标量 limits 键优先于 `config.compaction` 与模式默认**：
 
 ```ts
 compaction?: {
@@ -80,6 +81,13 @@ compaction?: {
   lowWater?: number;            // fixed = 压缩目标；feedback = 初始目标
 };
 ```
+
+- **limits 标量键（0.6.4，面板/CLI 可调）**：`compactionHighPercent` /
+  `compactionLowPercent`（0–100）。生效顺序：`config.compactionHighWater`（若有）>
+  `compactionHighPercent / 100` > `config.compaction.highWater` > 模式默认。
+  低水位同理。任一项显式给出即进入 fixed（另一项取 fixed 默认 0.75/0.25）；要保留
+  feedback 学习，请显式写 `config.compaction.mode='feedback'`。
+- **`config.compaction`**：装配层对象，适合一次性写死整组语义（含 `mode`）。
 
 - **`feedback`（0.6.0 默认）**：静态高水位**不触发压缩**。插件从模型侧反馈学习水位：
   - 成功响应的 `usage`（input + cacheRead + cacheWrite）→ 实际占用率；高水位 =

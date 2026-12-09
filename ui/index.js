@@ -13,12 +13,12 @@
 // 0.5.3 区块 C：POST 面再增 {limits?: {k:v}, limitsReplace?: boolean}——
 // 上限一律由用户在控制页定义（未定义/0 = 不限制），路由层只做校验与落盘，不注入任何默认值。
 // 0.5.0 两区块（§3.3）：POST 面 = {channel?, tier?, lang?, mode?, budget?}——
-// mode 是 0.5.x 别名（0.6.0 移除）；区块 A 不出现"PTC 模式"字样（来源是探测结果）。
+// mode 自 0.6.4 起接受 a|b|c（三模式）；旧别名（balanced/lean/compat/power）继续兼容。
 //
 // 刻意不引入任何 npm 依赖：只 import 本包 dist/ 里已有的内核模块。
 
 import { readPersistedControl, writePersistedControl, parseSwitchValue } from '../dist/entry/control-state.js';
-import { isChannelId, isTierId, isLegacyModeId, publicChannelCatalog, publicTierCatalog, publicLegacyModeCatalog, getTier } from '../dist/kernel/modes.js';
+import { isChannelId, isTierId, isLegacyModeId, normalizeAgentMode, getAgentMode, publicChannelCatalog, publicTierCatalog, publicLegacyModeCatalog, publicModeCatalog, getTier } from '../dist/kernel/modes.js';
 import { isLang, switchSummaryLine } from '../dist/kernel/control-bar.js';
 // 0.5.2：降级视图要给"生效参数"报账，语义必须与运行时同源（0 = 不限制）
 import { limitOf, mergeLimits, publicLimitCatalog, sanitizeLimitPatch, THINKFLOW_ALIGNED_LIMITS } from '../dist/kernel/limits.js';
@@ -70,6 +70,8 @@ function fallbackStatus() {
     tier: persisted.state.tier,
     tierSource: persisted.found ? 'file' : 'default',
     tierLocked: isTierId(process.env.STREAM_AGENT_TIER) || isLegacyModeId(process.env.STREAM_AGENT_MODE),
+    mode: persisted.state.mode ?? null,
+    modes: publicModeCatalog(),
     aliased: persisted.aliased === true,
     lang: persisted.state.lang,
     langSource: persisted.found ? 'file' : 'default',
@@ -292,7 +294,11 @@ export async function handleControlRequest(ctx, req, res) {
     return;
   }
   if (wantsMode && typeof body.mode !== 'string') {
-    sendJson(res, 400, { ok: false, error: { code: 'invalid-mode', message: `legacy mode must be a string (balanced|lean|compat|power)` }, status: live });
+    sendJson(res, 400, { ok: false, error: { code: 'invalid-mode', message: `mode must be a string (a|b|c, or legacy balanced|lean|compat|power)` }, status: live });
+    return;
+  }
+  if (wantsMode && normalizeAgentMode(body.mode) === undefined && !isLegacyModeId(body.mode)) {
+    sendJson(res, 400, { ok: false, error: { code: 'invalid-mode', message: `unknown mode: ${String(body.mode)}（valid: a | b | c）` }, status: live });
     return;
   }
   if (wantsLang && !isLang(body.lang)) {
@@ -415,15 +421,22 @@ export async function handleControlRequest(ctx, req, res) {
   }
 
   // 降级：loop 没接管（装载失败/headless），只改状态文件，并明确告知需要重启。
+  const agentMode = wantsMode ? normalizeAgentMode(body.mode) : undefined;
+  const modeSpec = agentMode === undefined ? undefined : getAgentMode(agentMode);
   const next = {
-    channel: wantsMode
-      ? ({ balanced: 'standard', lean: 'light', compat: 'deep', power: 'code' }[body.mode] !== undefined
-        ? (body.mode === 'power' ? 'code' : 'standard')
-        : live.channel)
-      : (wantsChannel ? body.channel : live.channel),
-    tier: wantsMode
-      ? ({ balanced: 'standard', lean: 'light', compat: 'deep', power: 'standard' }[body.mode] ?? live.tier)
-      : (wantsTier ? body.tier : live.tier),
+    ...(agentMode === undefined ? {} : { mode: agentMode }),
+    channel: modeSpec
+      ? modeSpec.channel
+      : (wantsMode
+        ? ({ balanced: 'standard', lean: 'light', compat: 'deep', power: 'code' }[body.mode] !== undefined
+          ? (body.mode === 'power' ? 'code' : 'standard')
+          : live.channel)
+        : (wantsChannel ? body.channel : live.channel)),
+    tier: modeSpec
+      ? modeSpec.tier
+      : (wantsMode
+        ? ({ balanced: 'standard', lean: 'light', compat: 'deep', power: 'standard' }[body.mode] ?? live.tier)
+        : (wantsTier ? body.tier : live.tier)),
     lang: wantsLang ? body.lang : live.lang,
   };
   // BUGFIX（0.5.3）：降级分支此前只写 channel/tier/lang —— 用户定义的上限会在

@@ -32,8 +32,9 @@ import {
   publicChannelCatalog,
   publicTierCatalog,
   publicLegacyModeCatalog,
+  publicModeCatalog,
 } from './modes.ts';
-import type { ChannelId, ChannelSpec, TierId, TierSpec } from './modes.ts';
+import type { AgentMode, ChannelId, ChannelSpec, TierId, TierSpec } from './modes.ts';
 import type { LimitKey, LimitValues } from './limits.ts';
 import { THINKFLOW_ALIGNED_LIMITS, formatLimitValue, hasLimit, limitSpecOf, mergeLimits, publicLimitCatalog } from './limits.ts';
 
@@ -423,6 +424,8 @@ export interface ControlState {
   finalCheck?: boolean;
   /** 0.6.0 正式版：上下文"完全不处理"（压缩/折叠/段丢弃/去重抑制/读取与回灌截断全停）。默认 false。 */
   contextRaw?: boolean;
+  /** 0.6.4：三模式（a 精简 / b 复核 / c PTC兼容）。 */
+  mode?: AgentMode;
 }
 
 export function createControlState(partial: Partial<ControlState> = {}): ControlState {

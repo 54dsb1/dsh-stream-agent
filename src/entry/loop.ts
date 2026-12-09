@@ -25,7 +25,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { writeFileSync, existsSync, readdirSync, readFileSync, statSync, renameSync, mkdirSync, openSync, readSync, closeSync, appendFileSync, rmSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, dirname } from 'node:path';
-import { tmpdir } from 'node:os';
 import { TfStreamParser, splitEditBody } from '../kernel/parser.ts';
 import type { TfCommand, ParserEvent } from '../kernel/parser.ts';
 import { ContextRenderer, assertRequestPrefix, PrefixBrokenError, renderHash, contextRebasedLine } from '../kernel/render.ts';
@@ -163,8 +162,11 @@ import {
   publicChannelCatalog,
   publicTierCatalog,
   publicLegacyModeCatalog,
+  publicModeCatalog,
+  normalizeAgentMode,
+  getAgentMode,
 } from '../kernel/modes.ts';
-import type { ChannelId, TierId, TierValues } from '../kernel/modes.ts';
+import type { AgentMode, ChannelId, TierId, TierValues } from '../kernel/modes.ts';
 import { limitOf, mergeLimits, publicLimitCatalog, sanitizeLimitPatch, THINKFLOW_ALIGNED_LIMITS } from '../kernel/limits.ts';
 import type { LimitKey, LimitValues } from '../kernel/limits.ts';
 import { isLang, switchSummaryLine } from '../kernel/control-bar.ts';
@@ -636,6 +638,17 @@ export interface StreamDriverConfig {
   channel?: ChannelId;
   /** 上下文档位（0.5.0 §4.2）：light / standard / deep——只改数值。 */
   tier?: TierId;
+  /** 0.6.4：用户模式（a=精简 / b=复核 / c=PTC兼容）。模式给出 channel/tier/finalCheck/
+   *  review/protocolLevel/enablePlan/压缩水位的默认值；显式字段可覆盖数值项。 */
+  mode?: AgentMode | string;
+  /** 0.6.4：复核层总开关（默认 true）。false = 关闭写回执续接、脚本/测试催跑、
+   *  交付提醒、尾换行检查、自动运行检查脚本、churn 提示与 task-state 注入。
+   *  A 模式固定 false；B/C 为 true。 */
+  review?: boolean;
+  /** 0.6.4：压缩水位可调（标量，宿主配置合并不会丢；优先于 compaction 对象）。 */
+  compactionHighWater?: number;
+  compactionLowWater?: number;
+  compactionMode?: 'feedback' | 'fixed';
   /** v0.4.0（自 0.3.3 回流）：单请求 tf-read 完整正文注入预算（字符）。超出部分转"预览 +
    *  句柄"，下一请求再按需补全——把新内容摊平，避免一次读五个文件造成缓存大块 miss。
    *  0/负数 = 关闭（回退点）；缺省 DEFAULT_READ_FEEDBACK_BUDGET_PER_REQUEST。 */
@@ -2080,6 +2093,7 @@ export class SingleStreamDriver {
   /** 0.6.0：流末验收闸（tf-final / accepts / premature-final / 收束 nudge） */
   finalCheck: boolean;
   /** 0.6.1（110 题归因 P0）：write-only 流末的续跑回执（默认 = !finalCheck）。 */
+  review: boolean;
   writeReceiptReentry: boolean;
   /** 0.6.1（110 题归因 P0）：Windows 上 tf-bash 的宿主 shell 选择（custom = 不改写）。 */
   shellTool: 'auto' | 'bash' | 'pwsh' | 'cmd' | 'custom';
@@ -2283,6 +2297,10 @@ export class SingleStreamDriver {
    *  依据 code-lcb：模型写了 check.py 却没跑，插件只催"去跑"——模型选择心算重推，单步
    *  33.9k 字符；lean 拿到真实失败输出后只用 674 字符修好。这里替它跑一次、把结果给它。 */
   readonly #autoRunPaths = new Set<string>();
+  /** 0.6.4：python -c 自动落盘文件序号（任务级单调，避免同名覆盖）。 */
+  #inlinePySeq = 0;
+  /** 0.6.4：产物已落地后仍写 helper 的收尾提醒（每任务一次）。 */
+  #wrapUpNudges = 0;
   /** v0.6.3（R57-A）：自动运行结果块——下一次实际发送的请求注入，commit 后清空。 */
   #autoRunBlocks: Array<{ role: 'user'; content: string }> = [];
   /**
@@ -2766,6 +2784,26 @@ export class SingleStreamDriver {
   }
 
   constructor(ports: DriverPorts, config: StreamDriverConfig, renderer?: ContextRenderer, obs?: ObservationLedger) {
+    // 0.6.4：模式先落默认值，再走原有构造路径（显式字段仍可覆盖数值项）。
+    const modeSpec = getAgentMode(config.mode);
+    const agentMode = normalizeAgentMode(config.mode);
+    if (modeSpec !== undefined) {
+      config = {
+        ...config,
+        channel: modeSpec.channel,
+        tier: modeSpec.tier,
+        finalCheck: modeSpec.finalCheck,
+        review: modeSpec.review,
+        protocolLevel: modeSpec.protocolLevel,
+        enablePlan: modeSpec.enablePlan,
+        ...(agentMode === 'a'
+          ? {
+              protocolSections: { ...(config.protocolSections ?? {}), finalSummary: false, flow: false },
+              protocolAppend: [config.protocolAppend ?? '', '写成功后不要立刻 tf-read 自己刚写的文件；写失败会以 [tf-stream:error] 注入。'].filter(Boolean).join('\n'),
+            }
+          : {}),
+      };
+    }
     this.#ports = ports;
     this.#configRef = config;
     // 0.5.2（审计 M17）：PTC 运行时描述符（装配层构造执行器时取得）——进协议段与状态面。
@@ -2940,7 +2978,25 @@ export class SingleStreamDriver {
       (ports.onWarning ?? (() => {}))(`[stream-loop] noteLog.keepRecent 必须是 ≥ 1 的整数，实际 ${String(noteLogKeepRecentRaw)}；已按默认 ${DEFAULT_NOTE_LOG_KEEP_RECENT} 处理`);
     }
     // 0.5.4 调整批次：压缩区间归一（默认 highWater 0.75 / lowWater 0.25；非法回默认 + 告警）。
-    const compactionOptions = normalizeCompactionWatermarks(config.compaction);
+    // 0.6.4：标量 compactionHighWater/LowWater/Mode 优先（宿主合并不会丢标量键），面板可调。
+    const compactionHighPercent = activeLimits.compactionHighPercent !== undefined
+      ? limitOf(activeLimits, 'compactionHighPercent') : undefined;
+    const compactionLowPercent = activeLimits.compactionLowPercent !== undefined
+      ? limitOf(activeLimits, 'compactionLowPercent') : undefined;
+    const compactionHigh = config.compactionHighWater
+      ?? (compactionHighPercent === undefined ? undefined : compactionHighPercent / 100);
+    const compactionLow = config.compactionLowWater
+      ?? (compactionLowPercent === undefined ? undefined : compactionLowPercent / 100);
+    const compactionInput = (compactionHigh !== undefined || compactionLow !== undefined
+      || config.compactionMode !== undefined)
+      ? {
+          ...(config.compaction ?? {}),
+          ...(config.compactionMode === undefined ? {} : { mode: config.compactionMode }),
+          ...(compactionHigh === undefined ? {} : { highWater: compactionHigh }),
+          ...(compactionLow === undefined ? {} : { lowWater: compactionLow }),
+        }
+      : (config.compaction ?? modeSpec?.compaction);
+    const compactionOptions = normalizeCompactionWatermarks(compactionInput);
     if (compactionOptions.warnings.length > 0) {
       const warn = ports.onWarning ?? (() => {});
       for (const message of compactionOptions.warnings) warn(`[stream-loop] ${message}`);
@@ -3043,6 +3099,7 @@ export class SingleStreamDriver {
       surfacePolicy: config.surfacePolicy ?? 'reserved-only',
       channel: requestedChannel,
       tier: config.tier ?? DEFAULT_TIER,
+      mode: agentMode,
       tierValues: tv,
       observeBudgetTokens: config.observeBudgetTokens ?? config.budgetTokens
         ?? (activeLimits.observeBudgetTokens !== undefined ? limitOf(activeLimits, 'observeBudgetTokens') : DEFAULT_BUDGET_TOKENS_OBSERVE),
@@ -3081,7 +3138,8 @@ export class SingleStreamDriver {
       nativeToolSchemasEnabled: config.nativeToolSchemas !== undefined,
       enablePlan: config.enablePlan ?? true,
       finalCheck: config.finalCheck !== false,
-      writeReceiptReentry: config.writeReceiptReentry ?? (config.finalCheck === false),
+      review: config.review !== false,
+      writeReceiptReentry: (config.review !== false) && (config.writeReceiptReentry ?? (config.finalCheck === false)),
       shellTool: config.toolMapping !== undefined
         ? 'custom'
         : (config.shellTool ?? 'auto'),
@@ -3089,7 +3147,7 @@ export class SingleStreamDriver {
       toolsHint: config.toolsHint === true || (config.toolsHint !== false && config.finalCheck === false),
       // 0.6.2（第二轮归因）：两项结构面默认跟随 no-final 臂（评测配置）；
       // 显式 true/false 可覆盖（host 模式的既有逐字节测试不受影响）。
-      taskState: config.taskState === true || (config.taskState !== false && config.finalCheck === false),
+      taskState: (config.review !== false) && (config.taskState === true || (config.taskState !== false && config.finalCheck === false)),
       resultProjection: normalizeResultProjection(config.resultProjection, config.finalCheck === false),
       requireFinal: config.requireFinal ?? false,
       requireDeliveryFileMutation: config.requireDeliveryFileMutation === true,
@@ -4262,6 +4320,7 @@ export class SingleStreamDriver {
     return {
       channel: this.#cfg.channel,
       tier: this.#cfg.tier,
+      ...(this.#cfg.mode === undefined ? {} : { mode: this.#cfg.mode }),
       codeSource: this.#cfg.channel === 'code' ? this.#codeSource : undefined,
       channelFallback: this.#channelFallback,
       requestedChannel: this.#requestedChannel,
@@ -5911,6 +5970,7 @@ export class SingleStreamDriver {
       const newlineRequirement = NEWLINE_REQUIREMENT_RE.test(this.#taskText);
       const newlineOffenders = newlineRequirement ? this.#newlineOffenders() : [];
       const newlineNudge = newlineRequirement
+        && this.#cfg.review
         && newlineOffenders.length > 0
         && this.#newlineNudges < MAX_NEWLINE_NUDGES
         && !finalSeen
@@ -5957,7 +6017,8 @@ export class SingleStreamDriver {
         && !deliverableDone
         && this.#taskMentionsDeliverableFile();
       const progressExhausted = this.#progressContinuations >= MAX_PROGRESS_CONTINUATIONS;
-      const deliveryFileReminder = this.#deliveryFileNudges < MAX_DELIVERY_FILE_REMINDERS
+      const deliveryFileReminder = (this.#cfg.review || this.#cfg.mode === 'a')
+        && this.#deliveryFileNudges < (this.#cfg.mode === 'a' ? 1 : MAX_DELIVERY_FILE_REMINDERS)
         && !progressExhausted
         && !protocolEcho
         && this.#askPending === null
@@ -5965,13 +6026,15 @@ export class SingleStreamDriver {
         && streamOutcome.finish.kind !== 'error'
         && streamOutcome.finish.kind !== 'aborted'
         && !deliverableDone
-        && (finalSeen || (stepCommandCount === 0 && this.#productiveOkCount() > 0) || scriptOverload)
+        && (finalSeen || (stepCommandCount === 0 && this.#productiveOkCount() > 0) || scriptOverload
+          // 0.6.4：mode A 关闭了写回执；本步写了工作区文件（多半是 helper 脚本）而点名产物
+          // 仍未落地时，给一次极短交付提醒——否则模型会在"写完脚本"处直接收尾（self-region/lb2）。
+          || (this.#cfg.mode === 'a' && stepCommandCount > 0 && this.#stepWroteInsideWorkspace()))
         && this.#taskMentionsDeliverableFile();
       if (deliveryFileReminder) {
         this.#deliveryFileNudges += 1;
         const named = this.#taskOutputPaths.slice(0, 4).join(', ');
-        if (scriptOverload) {
-          injections.blocks.push({
+        if (scriptOverload) {          injections.blocks.push({
             role: 'user',
             content: `[tf-stream:delivery-check] 你已经写了 ${liveWritten.length} 个辅助/探查脚本，`
               + `产物 ${named} 仍未落地；停止继续写探查脚本，直接用现有结论写产物。写完再给最终答案。`,
@@ -5992,6 +6055,47 @@ export class SingleStreamDriver {
         });
         this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'delivery-file-reminder', paths: this.#taskOutputPaths.slice(0, 8), attempt: this.#deliveryFileNudges, turn });
       }
+      const emptyDeliverable = this.#cfg.mode === 'a' && this.#deliveryFileNudges < 1
+        && !finalSeen
+        && level !== 'final-only'
+        && this.#askPending === null
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted'
+        ? this.#emptyDeliverable()
+        : null;
+      if (emptyDeliverable !== null) {
+        this.#deliveryFileNudges += 1;
+        injections.blocks.push({
+          role: 'user',
+          content: `[tf-stream:delivery-check] 产物 ${emptyDeliverable} 已存在但内容为空/只有空白；`
+            + '请把真正的答案或数据写进去，写完再结束。',
+        });
+        this.#record({
+          seq: ++DRIVER_SEQ, kind: 'fault', fault: 'delivery-empty-reminder',
+          detail: `空产物: ${emptyDeliverable}`,
+        });
+        this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'delivery-empty-reminder', path: emptyDeliverable, turn });
+      }
+      // 0.6.4（迭代 3）：产物已落地、本步又在写非产物 helper → 提醒一次收尾
+      //（41-47：产物完成后仍为额外脚本多跑十余步）。
+      const wrapUpReminder = this.#cfg.mode === 'a' && this.#wrapUpNudges < 1
+        && deliverableDone
+        && !finalSeen
+        && level !== 'final-only'
+        && this.#askPending === null
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted'
+        && this.#stepWroteHelperFile();
+      if (wrapUpReminder) {
+        this.#wrapUpNudges += 1;
+        injections.blocks.push({
+          role: 'user',
+          content: '[tf-stream:delivery-check] 任务点名的产物已经落地；任务没有要求额外的脚本/工具，'
+            + '不需要再创建 helper 或做额外验证。请直接结束本回合（给出简短完成说明即可）。',
+        });
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'delivery-wrapup-reminder', detail: 'artifact done, helper written' });
+        this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'delivery-wrapup-reminder', turn });
+      }
       // 0.6.2（第七轮）：交付提醒预算耗尽但点名产物仍未落地 → 不得再走 completed。
       // 只在"本步已无任何重入事由"时收束为 blocked（有产出性工作仍继续，不打断模型）。
       // 0.6.2（第九轮）：progress 续接预算耗尽（MAX_PROGRESS_CONTINUATIONS）同样视为
@@ -5999,7 +6103,8 @@ export class SingleStreamDriver {
       // 不得再 completed（office-ssb-41-47：第 8 次回执后纯写直接 completed）。
       // v0.6.3：上移到浅交付守卫之前——预算是"收束为 blocked"的终态，不能再被一次
       // 浅交付续跑（R7-4：4 次提醒用尽后多烧了一次 continue 才 blocked）。
-      const deliveryExhausted = (this.#deliveryFileNudges >= MAX_DELIVERY_FILE_REMINDERS || progressExhausted)
+      const deliveryExhausted = this.#cfg.review
+        && (this.#deliveryFileNudges >= MAX_DELIVERY_FILE_REMINDERS || progressExhausted)
         && this.#taskMentionsDeliverableFile()
         && !deliverableDone
         && this.#askPending === null
@@ -6017,7 +6122,7 @@ export class SingleStreamDriver {
       //   ③ 整段正文只有一个"完成/done"，且本回合零生产性产出、从未触发回显纠正
       //      （真有产出的收尾句不该被误伤）。
       // 已有其它重入事由（含上面的交付提醒）时让它们先走；只续跑一次，之后 fail-open。
-      const needsReentryBeforeShallow = otherReentry || deliveryFileReminder;
+      const needsReentryBeforeShallow = otherReentry || deliveryFileReminder || emptyDeliverable !== null || wrapUpReminder;
       const shallowPlaceholder = SHALLOW_PLACEHOLDER_RE.test(rawProse);
       const shallowWeakConfirm = SHALLOW_WEAK_CONFIRM_RE.test(rawProse)
         && this.#productiveOkCount() === 0
@@ -6072,7 +6177,8 @@ export class SingleStreamDriver {
         this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'reasoning-only-continue', detail: `reasoning=${streamOutcome.reasoningChars} chars` });
         this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'reasoning-only-continue', reasoningChars: streamOutcome.reasoningChars, turn });
       }
-      const needsReentry = otherReentry || deliveryFileReminder || reasoningOnly || protocolEchoReentry
+      const needsReentry = otherReentry || deliveryFileReminder || emptyDeliverable !== null || wrapUpReminder
+        || reasoningOnly || protocolEchoReentry
         || shallowCompletion;
       const deliveryMissing = deliveryExhausted && !needsReentry && !protocolEchoExhausted;
 
@@ -9041,6 +9147,26 @@ export class SingleStreamDriver {
     return false;
   }
 
+  /**
+   * 0.6.4（迭代 2）：任务点名产物已存在但内容为空/纯空白——返回该路径。
+   * 真机 needle：模型 thinking 已算出 342，最后写 ANSWER.txt 却只写了 "\n"。
+   */
+  #emptyDeliverable(): string | null {
+    for (const token of this.#taskOutputPaths) {
+      try {
+        const abs = this.#changePath(token);
+        const info = statSync(abs);
+        if (!info.isFile() || info.mtimeMs < this.#taskStartMs - 1000) continue;
+        if (info.size > 65536) continue;
+        const text = readFileSync(abs, 'utf8');
+        if (text.trim() === '') return token;
+      } catch {
+        // 不存在/不可读：交给"未落地"分支。
+      }
+    }
+    return null;
+  }
+
   /** 0.6.2（第十轮）：命令步静默续接的每回合上限。与 maxSteps 取小（0 = 不限制，
    *  此时用 MAX_COMMAND_CONTINUATIONS）。 */
   #commandContinuationLimit(): number {
@@ -9251,9 +9377,11 @@ export class SingleStreamDriver {
       parts.push('[tf-stream:warning] 当前零可编程通道：rename/delete/求和等需要 shell 或 tf-code 的步骤会失败；请开启 tf-code 或修复 shell 工具。');
     }
     try {
-      const dir = join(tmpdir(), 'tf-agent', String(process.pid));
+      // 0.6.4：临时目录固定在工作区内（`.tf-tmp`）——任务常约束"只在当前目录"，
+      // 指向系统 tmp 会让模型 cd 出去后找不到任务文件（585/105-24 真机）。
+      const dir = join(this.#fileRoot, '.tf-tmp');
       mkdirSync(dir, { recursive: true });
-      parts.push(`[tf-stream:tmp] 可写临时目录：${dir}（用于中转脚本/中间产物，避免污染任务目录）。`);
+      parts.push(`[tf-stream:tmp] 工作区内可写临时目录：.tf-tmp（相对任务目录；用于中转脚本/中间产物）。`);
     } catch {
       // 临时目录不可用：不阻断，提示里省略。
     }
@@ -9549,6 +9677,24 @@ export class SingleStreamDriver {
       if (typeof raw !== 'string' || raw === '') continue;
       const rel = relative(root, resolve(this.#changePath(raw)));
       if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) return true;
+    }
+    return false;
+  }
+
+  /**
+   * 0.6.4（迭代 3）：本步是否写了"非任务产物"的工作区文件（helper/探针脚本）。
+   * 用于"产物已落地后仍在加 helper"的收尾提醒（41-47 真机：产物 s8 已完成，
+   * 之后又为 split_out_cas.py 多跑 13 步）。
+   */
+  #stepWroteHelperFile(): boolean {
+    const deliverables = new Set(this.#taskOutputPaths.map((p) => baseNameOf(p).toLowerCase()));
+    if (deliverables.size === 0) return false;
+    for (const id of this.#stepCommandIds) {
+      const rec = this.#commands.get(id);
+      if (rec === undefined || rec.status !== 'ok' || !this.#isContentMutationOk(rec)) continue;
+      const raw = rec.cmd.attrs['path'];
+      if (typeof raw !== 'string' || raw === '') continue;
+      if (!deliverables.has(baseNameOf(raw).toLowerCase())) return true;
     }
     return false;
   }
@@ -10197,8 +10343,42 @@ export class SingleStreamDriver {
     return false;
   }
 
+  /**
+   * 0.6.4（迭代 2）：`python -c '<code>'` 在 PowerShell 5.1 下会被二次剥引号
+   *（`input.xlsx` → `input . xlsx`；`&quot;` 解码后同样失效），真机 10 题 24 次失败。
+   * 不做提示词改写，直接把单条 python -c 的代码落成工作区 `.tf-py/*.py` 再执行——
+   * 机械、幂等、不影响思考链。含其它 shell 组合的命令保持原样。
+   */
+  #inlinePythonCommand(command: string): string | null {
+    if (this.#cfg.shellTool === 'custom') return null;
+    const m = /^\s*(?:python|py)(?:\.exe)?\s+-c\s+([\s\S]+?)\s*$/.exec(command);
+    if (m === null) return null;
+    let code = m[1].trim();
+    const q = code[0];
+    if ((q !== "'" && q !== '"') || code[code.length - 1] !== q) return null;
+    code = code.slice(1, -1);
+    if (code.trim() === '') return null;
+    const dir = join(this.#fileRoot, '.tf-py');
+    try {
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, `inline-${process.pid}-${++this.#inlinePySeq}.py`);
+      writeFileSync(file, code, 'utf8');
+      this.#ledgerWrite('plugin:tf-agent/note', {
+        note: 'inline-python-materialized', level: 'debug', file, chars: code.length,
+      });
+      return `python "${file}"`;
+    } catch {
+      return null;
+    }
+  }
+
   async #executeCommand(rec: CommandRecord, turn: number, step: number): Promise<void> {
-    const cmd = rec.cmd;
+    let cmd = rec.cmd;
+    if (cmd.name === 'tf-bash') {
+      const command = cmd.attrs['cmd'] ?? '';
+      const inline = this.#inlinePythonCommand(command);
+      if (inline !== null) cmd = { ...cmd, attrs: { ...cmd.attrs, cmd: inline } };
+    }
 
     // ---- 准入（kernel/gate.ts 的 admit 面；缺省无门）----
     if (this.#gate !== undefined) {
@@ -10232,6 +10412,18 @@ export class SingleStreamDriver {
           ? { start: Number(cmd.attrs['offset']), end: Number(cmd.attrs['offset']) + 1 }
           : undefined,
       });
+      // 0.6.4（模式 A / 复核关闭）：整文件 tf-write 是显式覆盖，不再要求先读；
+      // 记一次当前 revision 观察后放行（省一个"先读再写"请求；edit/append 仍受保护）。
+      if (verdict.verdict === 'deny' && this.#cfg.review === false && cmd.name === 'tf-write'
+        && verdict.reason === 'read_required') {
+        const rev = this.#ports.revisionFacts.revision(targetPath);
+        if (rev !== null) {
+          this.#revisionGuard.observeRead(targetPath, rev);
+          this.#ledgerWrite('plugin:tf-agent/note', {
+            note: 'read-required-bypassed', level: 'debug', path: targetPath, turn, step,
+          });
+        }
+      }
       if (verdict.verdict === 'deny') {
         rec.status = 'rejected';
         rec.detail = `${verdict.reason}: ${verdict.detail}`;
@@ -12722,6 +12914,7 @@ export class SingleStreamDriver {
    * 生产性调试（每次改动修掉一个新异常）不应被打断，插件只负责让 churn 可见。
    */
   #churnNotices(): Array<{ path: string; text: string }> {
+    if (!this.#cfg.review) return [];
     const writes = new Map<string, number>();
     for (const id of this.#taskCommandIds) {
       const rec = this.#commands.get(id);
@@ -15619,6 +15812,14 @@ export interface LoopEntryConfig {
   channel?: string;
   /** 上下文档位：'light' / 'standard'（默认）/ 'deep'——只改数值。旧 mode 值走别名映射。 */
   tier?: string;
+  /** 0.6.4：三模式（a 精简 / b 复核 / c PTC兼容）。 */
+  mode?: string;
+  /** 0.6.4：复核层开关。 */
+  review?: boolean;
+  /** 0.6.4：压缩水位标量（面板可调；宿主合并不会丢）。 */
+  compactionHighWater?: number;
+  compactionLowWater?: number;
+  compactionMode?: 'feedback' | 'fixed';
   /** 单任务请求数上限（N 上限；缺省档位值）。0 = 无上限。 */
   maxSteps?: number;
   /** 单请求上下文上限（C 上限，token 估算；缺省档位值）。0 = 不压缩。装配级不可逾越上限。 */
@@ -16127,8 +16328,9 @@ export default function apply(ctx: {
   // 0.5.0（§4.2）：档位只提供数值默认（maxSteps/maxInputTokens/压缩/取回），不再携带
   // 任何工具面/并行度副作用（D2/D3 的成因正是旧预设顺手改了工具面）。
   const resolveEffective = (): {
-    channel: ChannelId;
-    tier: TierId;
+  channel: ChannelId;
+  tier: TierId;
+  mode?: AgentMode;
     selfReadFeedback: 'receipt' | 'full';
     enableCode: boolean | undefined;
     persistFallback: boolean;
@@ -16326,6 +16528,7 @@ export default function apply(ctx: {
         // ---- 0.5.0 两轴 + 0.5.2 用户上限（§4.2/§4.5）----
         channel: live.channel,
         tier: live.tier,
+        mode: live.mode,
         limits: live.limits,
         limitsByChannel: live.limitsByChannel,
         limitsByTier: live.limitsByTier,
@@ -16334,6 +16537,12 @@ export default function apply(ctx: {
         compactAggressiveness: config.compactAggressiveness,
         // 0.5.4 调整批次：压缩区间（归一在驱动器构造期做，装配层只透传用户原值）
         compaction: config.compaction,
+        // 0.6.4：三种用户模式 + 复核开关 + 标量压缩水位（面板可调；嵌套对象会被宿主合并丢弃）
+        mode: normalizeAgentMode(config.mode),
+        review: config.review,
+        compactionHighWater: config.compactionHighWater,
+        compactionLowWater: config.compactionLowWater,
+        compactionMode: config.compactionMode,
         keepRecent: config.keepRecent,
         maxSummaryChars: config.maxSummaryChars,
         peekBudgetChars: config.peekBudgetChars,
@@ -16703,6 +16912,8 @@ export default function apply(ctx: {
       channel: control.channel,
       channelSource: control.channelSource,
       channelLocked: control.channelSource === 'config' || control.channelSource === 'env',
+      mode: control.mode ?? null,
+      modes: publicModeCatalog(),
       tier: control.tier,
       tierSource: control.tierSource,
       tierLocked: control.tierSource === 'config' || control.tierSource === 'env',
@@ -16914,6 +17125,28 @@ export default function apply(ctx: {
       ?? { ok: false, code: 'no-driver', detail: '当前没有活动会话驱动器' };
   };
   const applyMode = (next: string): { ok: boolean; code?: string; detail?: string; persisted?: boolean; aliased?: boolean } => {
+    // 0.6.4：a/b/c 三模式（优先于旧别名）
+    const agentMode = normalizeAgentMode(next);
+    if (agentMode !== undefined) {
+      if (control.channelSource === 'config' || control.channelSource === 'env'
+        || control.tierSource === 'config' || control.tierSource === 'env') {
+        return { ok: false, code: 'locked' };
+      }
+      const spec = getAgentMode(agentMode)!;
+      const channelResult = applyChannel(spec.channel);
+      if (!channelResult.ok) return channelResult;
+      const tierResult = applyTier(spec.tier);
+      if (!tierResult.ok) return tierResult;
+      applySwitches({ finalCheck: spec.finalCheck });
+      control.mode = agentMode;
+      try {
+        persistControlState();
+      } catch (error) {
+        warning(`控制栏模式已在本进程生效，但落盘失败（重启后会回到旧值）：${control.file}`, error);
+        return { ok: true, persisted: false };
+      }
+      return { ok: true, persisted: true };
+    }
     // 0.5.x 别名（0.6.0 移除）：旧模式值 → (channel, tier) 两路应用 + warn。
     if (!isLegacyModeId(next)) return { ok: false, code: 'invalid-mode' };
     if (control.channelSource === 'config' || control.channelSource === 'env'

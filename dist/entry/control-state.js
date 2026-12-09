@@ -30,10 +30,12 @@ import {
   isLegacyModeId,
   isTierId,
   LEGACY_MODE_ALIAS,
+  normalizeAgentMode,
+  getAgentMode,
   reverseLegacyMode,
   resolveLegacyMode,
 } from '../kernel/modes.js';
-                                                                          
+                                                                                     
 import { mergeLimits, sanitizeLimitPatch, THINKFLOW_ALIGNED_LIMITS } from '../kernel/limits.js';
                                                        
 import { resolveStateDir } from './json-persistence.js';
@@ -62,6 +64,8 @@ export const CONTROL_FILE = 'control.json';
                   
                                                                
                       
+                                                       
+                     
                     
  
 
@@ -147,6 +151,12 @@ export function readPersistedControl(
     }
     const sanitized = sanitizeLimitPatch(raw.limits, `control.json:${file}`);
     for (const message of sanitized.warnings) onWarning?.(`[control] ${message}`);
+    const agentMode = normalizeAgentMode(raw.agentMode);
+    if (agentMode !== undefined) {
+      const spec = getAgentMode(agentMode) ;
+      channel = spec.channel;
+      tier = spec.tier;
+    }
     const contextFold = parseSwitchValue(raw.contextFold);
     if (raw.contextFold !== undefined && contextFold === undefined) {
       onWarning?.(`[control] control.json 的 contextFold=${JSON.stringify(raw.contextFold)} 不是布尔值，已按默认 true 处理`);
@@ -171,6 +181,7 @@ export function readPersistedControl(
       ...(contextFold === undefined ? {} : { contextFold }),
       ...(finalCheck === undefined ? {} : { finalCheck }),
       ...(contextRaw === undefined ? {} : { contextRaw }),
+      ...(agentMode === undefined ? {} : { mode: agentMode }),
     };
     return {
       state,
@@ -193,7 +204,7 @@ export function writePersistedControl(state              , stateDir         )   
   const file = controlFileOf(stateDir);
   mkdirSync(resolveStateDir(stateDir), { recursive: true });
   // 0.6.0：保留未知字段（外部工具/未来版本写入的键不因本插件写回而丢失）。
-  const known = new Set(['schema', 'channel', 'tier', 'lang', 'limits', 'contextFold', 'finalCheck', 'contextRaw', 'preset', 'mode', 'updatedAt']);
+  const known = new Set(['schema', 'channel', 'tier', 'lang', 'limits', 'contextFold', 'finalCheck', 'contextRaw', 'preset', 'mode', 'agentMode', 'updatedAt']);
   const extras                          = {};
   if (existsSync(file)) {
     try {
@@ -223,6 +234,7 @@ export function writePersistedControl(state              , stateDir         )   
     finalCheck: state.finalCheck !== false,
     contextRaw: state.contextRaw === true,
     ...(legacy === undefined ? {} : { mode: legacy }),
+    ...(state.mode === undefined ? {} : { agentMode: state.mode }),
     updatedAt: new Date().toISOString(),
   };
   const tmp = `${file}.${process.pid}.tmp`;
@@ -318,6 +330,24 @@ export function resolveControlState(
   }
 
   // —— 装配显式 config（永远最高；旧 mode 值同样走别名）——
+  // 0.6.4：a/b/c 三模式优先于旧别名（模式给出通道/档位默认值）。
+  let agentMode                        = persisted.state.mode;
+  if (normalizeAgentMode(envMode) !== undefined) {
+    agentMode = normalizeAgentMode(envMode);
+    const spec = getAgentMode(agentMode) ;
+    channel = spec.channel;
+    tier = spec.tier;
+    channelSource = 'env';
+    tierSource = 'env';
+  }
+  if (normalizeAgentMode(explicit.mode) !== undefined) {
+    agentMode = normalizeAgentMode(explicit.mode);
+    const spec = getAgentMode(agentMode) ;
+    channel = spec.channel;
+    tier = spec.tier;
+    channelSource = 'config';
+    tierSource = 'config';
+  }
   if (isLegacyModeId(explicit.mode) && !isChannelId(explicit.channel)) {
     const mapped = resolveLegacyMode(explicit.mode);
     channel = mapped.channel;
@@ -437,6 +467,7 @@ export function resolveControlState(
     finalCheckSource,
     contextRawSource,
     aliased,
+    ...(agentMode === undefined ? {} : { mode: agentMode }),
     ...(legacyMode === undefined ? {} : { legacyMode }),
     file: persisted.file,
   };

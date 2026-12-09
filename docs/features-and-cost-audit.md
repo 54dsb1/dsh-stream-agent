@@ -60,7 +60,7 @@
 | 功能 | 默认 | 说明 |
 | --- | --- | --- |
 | 三个行为开关 | 折叠开 / 验收开 / 原样关 | `contextFold` / `finalCheck` / `contextRaw` |
-| 30 键用户上限 | 默认层（thinkflow 对齐） | 未设 = 默认层；0 = 不限制；面板/CLI 显式显示默认/生效 |
+| 32 键用户上限 | 默认层（thinkflow 对齐） | 未设 = 默认层；0 = 不限制；面板/CLI 显式显示默认/生效 |
 | 档位 light/standard/deep | standard | 只影响压缩强度与参考数值展示 |
 | 终端控制栏 / CLI / 桌面控制页 | — | 同一份 `control.json`；装配 config 永远压过面板 |
 

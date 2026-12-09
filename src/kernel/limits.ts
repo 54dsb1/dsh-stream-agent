@@ -37,6 +37,9 @@ export const LIMIT_KEYS = [
   'maxSummaryChars',
   'segmentMaxChars',
   'effectElisionKeepRecent',
+  // 0.6.4：压缩水位（百分比；高/低都设 = fixed 模式，便于面板/CLI 调频）
+  'compactionHighPercent',
+  'compactionLowPercent',
   // —— 换基与重入 ——
   'maxRebasesPerTurn',
   'maxRebasesPerSession',
@@ -90,6 +93,8 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
   { key: 'maxSummaryChars', unit: 'chars', group: 'compaction', zh: '摘要总长上限', en: 'Summary length cap' },
   { key: 'segmentMaxChars', unit: 'chars', group: 'compaction', zh: '段投影字符上限', en: 'Segment projection cap' },
   { key: 'effectElisionKeepRecent', unit: 'count', group: 'compaction', zh: '效果折叠保留最近条数', en: 'Effects kept unfolded' },
+  { key: 'compactionHighPercent', unit: 'count', group: 'compaction', zh: '压缩高水位（百分比 0–100；任一项显式即 fixed）', en: 'Compaction high watermark (%)' },
+  { key: 'compactionLowPercent', unit: 'count', group: 'compaction', zh: '压缩低水位（百分比 0–100）', en: 'Compaction low watermark (%)' },
   { key: 'maxRebasesPerTurn', unit: 'count', group: 'rebase', zh: '每回合换基上限', en: 'Rebases per turn' },
   { key: 'maxRebasesPerSession', unit: 'count', group: 'rebase', zh: '每会话换基上限', en: 'Rebases per session' },
   { key: 'maxReentries', unit: 'count', group: 'rebase', zh: '重入上限', en: 'Max re-entries' },

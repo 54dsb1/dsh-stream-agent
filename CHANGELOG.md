@@ -12,6 +12,40 @@
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-10
+
+### Added
+
+- **三种工作模式（面板唯一入口）**：
+  - `modeA` 精简：标准通道，关闭复核/续接/验收注入与 `tf-final` 要求，协议取 `minimal`
+    并去掉 finalSummary/flow；上下文治理（句柄、去重、压缩、写正文回史）保持不变。
+  - `modeB` 复核：保留 v0.6.3 的复核与验收行为，压缩水位更保守（默认 85/35）。
+  - `modeC` PTC兼容：代码通道，来源判定沿用 0.5.0。
+  模式提供 channel/tier/finalCheck/review/protocolLevel/enablePlan/压缩水位默认值；
+  装配显式字段仍可覆盖数值项。
+- **压缩水位可调**：新增 limits 键 `compactionHighPercent` / `compactionLowPercent`
+  （0–100，标量；两项同设即 fixed 模式），面板参数区与 CLI `limits --set` 直接可改。
+- **`review` 总开关**：false 时关闭写回执续接、脚本/测试催跑、交付提醒、尾换行检查、
+  自动运行检查脚本、churn 与 task-state 注入（modeA 固定 false）。
+- **modeA 交付守卫（轻量）**：一次“产物未落地”提醒、空产物提醒、产物完成后仍写 helper
+  的收尾提醒；不是验收闸，不要求 `tf-final`。
+- **`python -c` 自动落盘执行**：单条 `python -c '<code>'` 自动写入工作区 `.tf-py/*.py`
+  再执行，绕开 PowerShell 5.1 的引号二次解析。
+- **工作区临时目录**：`.tf-tmp` 取代系统 tmp 提示（避免任务约束“只在当前目录”时的 cwd 漂移）。
+
+### Changed
+
+- **modeA 下整文件 `tf-write` 不再被 `read_required` 拦截**（记一次 revision 观察后放行；
+  edit/append 仍受保护）。
+- 桌面控制页改为三模式卡片；参数/开关默认折叠；说明文字收进“说明”链接，点击才展开。
+- 控制状态新增 `agentMode` 字段（与旧 `mode` 别名无关），CLI 新增 `mode a|b|c`。
+- 新增 [docs/intelligence-neutrality.md](./docs/intelligence-neutrality.md)：设计边界清单——
+  不改权重/采样/思考预算，不读取或改写思考通道，只改上下文表示与命令派发；README 增加入口。
+
+### Verification
+
+- 单元测试全量通过；装配一致性 7/7；离线门禁 G1–G3 通过。
+
 ## [0.6.3] - 2026-12-08
 
 ### Added

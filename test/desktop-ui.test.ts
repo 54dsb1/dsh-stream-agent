@@ -371,6 +371,53 @@ test('降级路径：运行时缺席时写状态文件（旧 mode 值按别名�
   }
 });
 
+test('降级路径：mode a|b|c 落 agentMode 并按模式写 channel/tier', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tf-ui-mode-fallback-'));
+  const previous = process.env.STREAM_AGENT_STATE_DIR;
+  process.env.STREAM_AGENT_STATE_DIR = dir;
+  try {
+    const res = await invoke(
+      ctxWith({}),
+      makeReq({
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode: 'a' }),
+      }),
+    );
+    assert.equal(res.status, 200);
+    const body = JSON.parse(res.payload);
+    assert.equal(body.degraded, true);
+    const saved = JSON.parse(readFileSync(join(dir, 'control.json'), 'utf8'));
+    assert.equal(saved.agentMode, 'a');
+    assert.equal(saved.channel, 'standard');
+    assert.equal(saved.tier, 'light');
+  } finally {
+    if (previous === undefined) delete process.env.STREAM_AGENT_STATE_DIR;
+    else process.env.STREAM_AGENT_STATE_DIR = previous;
+  }
+});
+
+test('降级路径：未知 mode 值返回 400，不写状态文件', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tf-ui-mode-bad-'));
+  const previous = process.env.STREAM_AGENT_STATE_DIR;
+  process.env.STREAM_AGENT_STATE_DIR = dir;
+  try {
+    const res = await invoke(
+      ctxWith({}),
+      makeReq({
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode: 'z' }),
+      }),
+    );
+    assert.equal(res.status, 400);
+    assert.equal(existsSync(join(dir, 'control.json')), false);
+  } finally {
+    if (previous === undefined) delete process.env.STREAM_AGENT_STATE_DIR;
+    else process.env.STREAM_AGENT_STATE_DIR = previous;
+  }
+});
+
 test('降级视图的生效参数来自用户 limits（0 = 不限），不拿档位参考值冒充', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tf-ui-effective-'));
   const previous = process.env.STREAM_AGENT_STATE_DIR;

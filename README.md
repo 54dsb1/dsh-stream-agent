@@ -12,13 +12,13 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `0.6.3`（协议规范 v1.6.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
+| 当前版本 | `0.6.4`（协议规范 v1.6.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1` |
 | 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |
 | 许可 | Apache-2.0（第三方归属见 [NOTICE](./NOTICE)） |
 | 构建产物 | `dist/` 52 个文件 |
-| 单元测试 | 1212 用例 / 1211 通过 |
+| 单元测试 | 1217 用例 / 1216 通过 |
 
 ---
 
@@ -55,20 +55,23 @@ dsh-stream-agent bar          # 想先调上限再跑任务：按 u 进入上限
 
 ## 工作原理
 
-插件用两条**正交轴**描述自己：**执行通道**决定“命令怎么执行”，**上下文档位**只提供参考数值。
+控制面只暴露三种**工作模式**（底层仍由“执行通道 × 上下文档位”两轴实现，装配里可直接写两轴做高级配置）：
 
-| | 标准通道 `standard`（A） | PTC兼容模式 `code`（B） |
-| --- | --- | --- |
-| 模型侧入口 | `tf-*` 命令（逐条 XML 标签） | 单一 `run_code` 程序（或受限的 `tf-code`） |
-| 谁执行 | 插件驱动器：解析 → 派发 → 映射宿主工具 | `preset` 来源：宿主 PTC 全权；`bridge` 来源：插件窄桥 |
-| 协议注入 | 按档位注入完整的单流协议段 | `preset` 来源完全让位；`bridge` 来源只注入窄桥段 |
-| 验收闸 | 有（`tf-plan` + `accepts` 回执 + 过早 final 拦截） | 无（流正常终止且无事由即完成） |
-| 适用 | 日常读写改查、需要“可验收”的任务 | 多步数据加工、批处理、写程序算 |
+| | `modeA` 精简 | `modeB` 复核 | `modeC` PTC兼容 |
+| --- | --- | --- | --- |
+| 模型侧入口 | `tf-*` 命令（`minimal` 协议） | `tf-*` 命令（完整协议） | 单一 `run_code` 程序（或受限 `tf-code`） |
+| 复核/验收 | 关闭（不要求 `tf-final`、不催跑、不回执续接） | 保留 v0.6.3 行为（`tf-plan` + `accepts` + 流末验收） | 无验收闸 |
+| 上下文治理 | 句柄 / 去重 / 压缩 / 写正文回史全保留 | 同左，压缩更保守 | 同左 |
+| 适用 | 成本敏感、交付物明确的日常任务 | 需要逐步核验的复杂任务 | 多步数据加工、批处理 |
 
-**B 模式来源判定是显式优先**：`codeChannelSource: 'preset' | 'bridge'` 直接钉死；`'auto'` 时先探测
+模式钉住 `channel` / `tier` / `finalCheck` / `review` / `protocolLevel` / `enablePlan` 这组结构
+语义；数值项仍可覆盖——limits 的 `compactionHighPercent` / `compactionLowPercent` 优先于模式默认
+水位，其余 limits 照常生效。`modeA` 的 `review:false` 是模式语义本身（面板不可单独关）。
+
+**代码通道（`modeC`）来源判定是显式优先**：`codeChannelSource: 'preset' | 'bridge'` 直接钉死；`'auto'` 时先探测
 宿主 PTC preset 工具面、再探测 `ctx.ptcRuntime`。探测是**惰性实时**的——会话创建与切换通道时
-现取宿主服务重新判定，PTC preset 按窗口/会话后挂载也能进入；两种来源都没有 → **拒绝进入并回退
-A**（不静默降级）。`bridge` 来源支持 `sandbox_permissions` **单次提权**（与 `justification` 成对，
+现取宿主服务重新判定，PTC preset 按窗口/会话后挂载也能进入；两种来源都没有 → **拒绝进入代码
+通道并回退标准通道**（不静默降级）。`bridge` 来源支持 `sandbox_permissions` **单次提权**（与 `justification` 成对，
 经宿主审批，只覆盖本次执行）。
 
 **上下文治理**（两条通道共用）：
@@ -193,7 +196,7 @@ STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...   # 一次性试跑�
 | `tf-peek` | 按句柄取回（行段 / 符号 / `offset` / `query`） | 按需注入；未命中给候选 |
 | `tf-plan` | 声明/修订计划与验收项 | 状态在驱动器侧，请求只注差分 |
 | `tf-final` | 收尾（`summary` 含答案原文） | 有未验证验收项时判过早；流末正文即可同轮交付 |
-| `tf-code` | 程序化工具调用（A 模式默认关闭；B 模式主要入口） | 上限内完整注入；超限骨架 + 句柄 |
+| `tf-code` | 程序化工具调用（标准通道默认关闭；`modeC` 的主要入口） | 上限内完整注入；超限骨架 + 句柄 |
 | `tf-ask` | 阻塞式提问 | 回答完整注入 |
 | `tf-skill` | 装载技能 | 技能说明完整注入 |
 | `tf-call` | 通用调用通道：`name` = 宿主工具名，body = JSON 参数 | 按宿主工具分族（读类注入、写类回执） |
@@ -225,12 +228,12 @@ dsh-stream-agent protocol --level minimal --no-plan
 
 三个入口操作同一份 `<stateDir>/control.json`（原子写盘，坏文件告警回默认、绝不阻断装载）：
 
-- **终端交互栏**：`dsh-stream-agent bar`——`1-5` 选通道/档位、`c`/`t` 快切、`u` 编辑上限、
+- **终端交互栏**：`dsh-stream-agent bar`——三模式快选、`u` 编辑上限、
   `f`/`v`/`x` 切开关、`l` 中英、`?` 指南、`r` 重置、`q` 退出。
-- **CLI 子命令**：`channel` / `tier` / `fold` / `final` / `raw` / `lang` / `limits` /
-  `intents` / `protocol` / `status --json` / `help`。
-- **桌面控制页**：接管状态、通道与来源、生效参数、通道/档位卡、上限编辑区、开关区块、
-  压缩水位（模式 / 高 / 低 / 反馈样本 / 溢出 / 待压缩）、宿主 preset 名册只读展示、中英切换。
+- **CLI 子命令**：`mode a|b|c` / `channel` / `tier` / `fold` / `final` / `raw` / `lang` /
+  `limits` / `intents` / `protocol` / `status --json` / `help`。
+- **桌面控制页**：三模式卡片；参数与开关默认折叠，说明文字收进“说明”链接（点击展开）；
+  上限编辑区含压缩高/低水位与运行状态、宿主 preset 名册只读展示、中英切换。
 
 **装配里显式写的配置永远压过面板选择。**
 
@@ -246,11 +249,24 @@ dsh-stream-agent protocol --level minimal --no-plan
 
 ---
 
+## 设计边界：不改变模型智力
+
+插件不改权重、不改采样参数、不设思考预算（`maxTokens` / `thinkingBudget` 默认 `0` = 委托
+provider），不注入“少想/别想/缩短推理”类指令，也不读取、改写或回写思考通道——
+`reasoning-delta` 只用于显示，思考区里的命令不会执行。它改的只是上下文表示与命令派发：
+被裁剪或句柄化的工具结果可按 `tf-peek` / `tf-read` 取回，压缩只作用于旧消息历史，交付提醒
+是事件触发的一次性事实提示、可忽略且不阻断命令。
+
+完整清单（含可审查的代码边界与“只有用户显式设置才生效”的项）见
+[docs/intelligence-neutrality.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/intelligence-neutrality.md)。
+
+---
+
 ## 已知边界
 
 | 面 | 事实 |
 | --- | --- |
-| 执行面 | B 模式 `preset` 来源下插件完全不执行代码；B 模式无验收闸；单次提权只在可选段（默认不注入）；沙箱只覆盖文件效果，Windows 档 `partial` |
+| 执行面 | 代码通道 `preset` 来源下插件完全不执行代码；代码通道无验收闸；单次提权只在可选段（默认不注入）；沙箱只覆盖文件效果，Windows 档 `partial` |
 | 传输面 | `max_tokens` / `stream_options` / `thinking` 等字段经宿主 `llm.stream` 透传——宿主识别即落到 HTTP body，不识别则忽略；插件不直连 HTTP |
 | 水位面 | feedback 模式依赖模型侧 `usage`；适配器不上报且 `streamUsage=0` 时只有安全网压缩。要完整反馈请设 `streamUsage=1`，并保持 `maxInputTokens > 0` |
 | 语义面 | `tf-plan` 验收项只存内存（resume 要重新声明）；协议档位构造期冻结（改了要新会话）；不提供 diff 统计（用 `tf-bash git diff --stat`） |
@@ -269,6 +285,7 @@ dsh-stream-agent protocol --level minimal --no-plan
 | [docs/limits.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/limits.md) | 上限全表、三级来源、压缩水位、结构性收敛 |
 | [docs/architecture.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/architecture.md) | 分层与装配（kernel 零 IO / sidecar 顺序） |
 | [docs/channel-matrix.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/channel-matrix.md) | 通道 × 档位能力矩阵 |
+| [docs/intelligence-neutrality.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/intelligence-neutrality.md) | 设计边界：不改变模型智力的机制清单 |
 | [docs/limitations.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/limitations.md) | 已知限制长清单 |
 | [profiles/stream/README.md](./profiles/stream/README.md) | 专用 profile 安装 / 卸载 / 回退 |
 | [CONTRIBUTING.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/CONTRIBUTING.md) | 提交纪律 |

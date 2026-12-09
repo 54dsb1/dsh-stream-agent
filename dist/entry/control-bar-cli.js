@@ -5,7 +5,7 @@
 //   dsh-stream-agent bar        同上（显式）
 //   dsh-stream-agent bar --once 打印一次面板就退出（非 TTY 自动如此）
 //   dsh-stream-agent status     一行状态（--json 输出机器可读）
-//   dsh-stream-agent mode lean  直接切模式（balanced / lean / compat / power）
+//   dsh-stream-agent mode a|b|c  直接切三模式（旧值 balanced / lean / compat / power 继续兼容）
 //   dsh-stream-agent lang en    直接切语言（zh / en）
 //   dsh-stream-agent help       全模式指南
 //
@@ -15,7 +15,7 @@
 // 保证 CLI 与插件装载横幅的中英文案、宽度、语义完全一致）。
 
 import { readdirSync } from 'node:fs';
-import { CHANNEL_SPECS, TIER_SPECS, getChannel, getTier, isChannelId, isLegacyModeId, isTierId, resolveLegacyMode } from '../kernel/modes.js';
+import { CHANNEL_SPECS, TIER_SPECS, getChannel, getTier, getAgentMode, normalizeAgentMode, isChannelId, isLegacyModeId, isTierId, resolveLegacyMode } from '../kernel/modes.js';
 import { PROTOCOL_LEVELS, PROTOCOL_SECTION_IDS, protocolPreview, SECTION_TEXTS } from '../kernel/protocol.js';
                                                                                                       
 import { DEFAULT_CODE_PROTOCOL_SECTION, DEFAULT_CALL_PROTOCOL_SECTION } from './loop.js';
@@ -483,8 +483,17 @@ function main(argv                   )         {
       // 0.5.x 别名（0.6.0 移除）：旧模式值 → (channel, tier)，输出一行 warn
       const target = rest[1];
       if (target === undefined) {
-        print([`${t('mode', state.lang)}: balanced / lean / compat / power（${state.lang === 'zh' ? '旧值，走别名' : 'legacy values, aliased'}）`]);
+        print([`${t('mode', state.lang)}: a / b / c（${state.lang === 'zh' ? '精简 / 复核 / PTC兼容' : 'minimal / review / PTC-compat'}）；${state.lang === 'zh' ? '旧值' : 'legacy'}: balanced|lean|compat|power`]);
         return 1;
+      }
+      const agentMode = normalizeAgentMode(target);
+      if (agentMode !== undefined) {
+        const spec = getAgentMode(agentMode) ;
+        const next               = { ...state, channel: spec.channel, tier: spec.tier, mode: agentMode, finalCheck: spec.finalCheck };
+        const file = save(next);
+        if (json) process.stdout.write(`${renderJson(next, { version: VERSION })}\n`);
+        else print([`mode=${agentMode} (${spec.label[state.lang]}) → channel=${spec.channel} tier=${spec.tier} finalCheck=${spec.finalCheck ? 'on' : 'off'}`, `${t('saved', state.lang)}: ${file}`]);
+        return 0;
       }
       if (!isLegacyModeId(target)) {
         print([`${t('unknownChannel', state.lang)} / ${t('unknownTier', state.lang)}（${state.lang === 'zh' ? '旧模式值可选: balanced|lean|compat|power' : 'legacy values: balanced|lean|compat|power'}）`]);

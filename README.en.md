@@ -14,13 +14,13 @@ compaction, segmentation and channel switches reset the cache explicitly and are
 
 | Item | Value |
 | --- | --- |
-| Version | `0.6.3` (protocol spec v1.6.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
+| Version | `0.6.4` (protocol spec v1.6.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | Host | DeepSeek Harness ≥ `0.2.2-rc.1` |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
 | License | Apache-2.0 (third-party notices in [NOTICE](./NOTICE)) |
 | Build | `dist/` 52 files |
-| Unit tests | 1212 cases / 1211 passed |
+| Unit tests | 1217 cases / 1216 passed |
 
 ---
 
@@ -58,22 +58,27 @@ dsh-stream-agent bar          # adjust limits first with `u`
 
 ## How it works
 
-Two orthogonal axes describe the plugin: the **execution channel** decides *how commands run*, while
-the **context tier** only supplies reference values.
+Two orthogonal axes (execution channel × context tier) drive the internals, but the control surface
+exposes just three **working modes** (the axes remain available as explicit assembly config):
 
-| | Standard channel `standard` (A) | PTC-compatible `code` (B) |
-| --- | --- | --- |
-| Model entry | `tf-*` commands (XML tags) | a single `run_code` program (or restricted `tf-code`) |
-| Executor | plugin driver: parse → dispatch → map to host tools | `preset` source: host PTC; `bridge` source: plugin narrow bridge |
-| Protocol injection | full single-stream protocol, tiered | `preset`: none; `bridge`: narrow bridge only |
-| Acceptance gate | yes (`tf-plan` + `accepts` + premature-final intercept) | none (normal stream end = done) |
-| Best for | read/write/edit/search with acceptance semantics | multi-step data work, batch jobs, write-a-program-and-run |
+| | `modeA` Minimal | `modeB` Review | `modeC` PTC-compat |
+| --- | --- | --- | --- |
+| Model entry | `tf-*` commands (`minimal` protocol) | `tf-*` commands (full protocol) | a single `run_code` program (or restricted `tf-code`) |
+| Review / acceptance | off (no `tf-final`, no re-entry nudges) | v0.6.3 behavior (`tf-plan` + `accepts` + final gate) | no acceptance gate |
+| Context governance | handles / dedupe / compaction / write-body replay kept | same, more conservative compaction | same |
+| Best for | cost-sensitive tasks with explicit deliverables | step-by-step verification work | multi-step data work, batch jobs |
 
-Channel B source selection is explicit-first: `codeChannelSource: 'preset' | 'bridge'` pins it;
-with `'auto'` the plugin probes the host PTC preset surface, then `ctx.ptcRuntime`. Probing is lazy
-and live — a preset mounted later can still be picked up. If neither source exists, the plugin
-**refuses to enter B and falls back to A** (never silently degrades). The `bridge` source supports
-one-shot `sandbox_permissions` escalation paired with `justification`, approved by the host.
+A mode pins its structural semantics — `channel` / `tier` / `finalCheck` / `review` /
+`protocolLevel` / `enablePlan`. Numeric settings stay overridable: `compactionHighPercent` /
+`compactionLowPercent` take precedence over the mode's default watermarks, and other limits apply
+as usual. `review:false` is part of modeA's semantics.
+
+Code-channel (`modeC`) source selection is explicit-first: `codeChannelSource: 'preset' | 'bridge'`
+pins it; with `'auto'` the plugin probes the host PTC preset surface, then `ctx.ptcRuntime`. Probing
+is lazy and live — a preset mounted later can still be picked up. If neither source exists, the
+plugin **refuses the code channel and falls back to standard** (never silently degrades). The
+`bridge` source supports one-shot `sandbox_permissions` escalation paired with `justification`,
+approved by the host.
 
 **Context governance** (shared by both channels):
 
@@ -214,7 +219,7 @@ The syntax authority is `src/kernel/parser.ts` (`COMMAND_NAMES`); closed-loop se
 | `tf-peek` | fetch by handle (line range / symbol / `offset` / `query`) | injected on demand; candidates on miss |
 | `tf-plan` | declare/revise plan and acceptance items | driver-side state; requests get diffs only |
 | `tf-final` | finish (`summary` carries the answer) | premature if acceptance items are unverified |
-| `tf-code` | programmatic tool calls (off in A; main entry in B) | full value within quota; skeleton + handle beyond |
+| `tf-code` | programmatic tool calls (off on the standard channel; main entry for `modeC`) | full value within quota; skeleton + handle beyond |
 | `tf-ask` | blocking question | answer injected fully |
 | `tf-skill` | load a skill | skill text injected fully |
 | `tf-call` | generic host-tool call (`name`, JSON body) | family-specific (read inject, write receipt) |
@@ -248,12 +253,13 @@ dsh-stream-agent protocol --level minimal --no-plan
 Three entry points share one `<stateDir>/control.json` (atomic writes; a corrupt file warns and
 falls back to defaults without blocking load):
 
-- **Terminal bar**: `dsh-stream-agent bar` — `1-5` channel/tier, `c`/`t` quick switch, `u` limits,
+- **Terminal bar**: `dsh-stream-agent bar` — three-mode switch, `u` limits,
   `f`/`v`/`x` toggles, `l` language, `?` guide, `r` reset, `q` quit.
-- **CLI**: `channel` / `tier` / `fold` / `final` / `raw` / `lang` / `limits` / `intents` /
-  `protocol` / `status --json` / `help`.
-- **Desktop page**: takeover status, channel and source, effective parameters, channel/tier cards,
-  limits editor, switches, compaction watermarks, host preset roster (read-only), language switch.
+- **CLI**: `mode a|b|c` / `channel` / `tier` / `fold` / `final` / `raw` / `lang` / `limits` /
+  `intents` / `protocol` / `status --json` / `help`.
+- **Desktop page**: three mode cards; parameters and switches collapsed by default with hints
+  behind click-to-open "Details" links; limits editor includes compaction high/low watermarks,
+  plus runtime status, host preset roster (read-only) and language switch.
 
 **Explicit assembly config always wins over panel choices.**
 
@@ -271,11 +277,26 @@ path check.
 
 ---
 
+## Design boundary: intelligence-neutral
+
+The plugin does not alter weights or sampling parameters, does not set a thinking budget
+(`maxTokens` / `thinkingBudget` default to `0`, delegated to the provider), and does not inject
+"think less / skip reasoning" instructions. It never reads, rewrites or replays the reasoning
+channel — `reasoning-delta` is display-only, and commands appearing in reasoning are not executed.
+What it changes is context representation and command dispatch: trimmed or handle-ized tool
+results stay retrievable via `tf-peek` / `tf-read`, compaction only touches old message history,
+and delivery reminders are one-shot factual notices that can be ignored and never block commands.
+
+The full checklist (reviewable code boundaries and opt-in-only settings) is in
+[docs/intelligence-neutrality.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/intelligence-neutrality.md).
+
+---
+
 ## Known limits
 
 | Area | Fact |
 | --- | --- |
-| Execution | In channel B `preset` mode the plugin does not execute code; B has no acceptance gate; one-shot escalation is optional and off by default; sandboxing covers file effects only (`partial` on Windows) |
+| Execution | In code-channel `preset` mode the plugin does not execute code; the code channel has no acceptance gate; one-shot escalation is optional and off by default; sandboxing covers file effects only (`partial` on Windows) |
 | Transport | `max_tokens` / `stream_options` / `thinking` pass through the host `llm.stream`; the host writes recognized fields to the HTTP body and ignores the rest. The plugin never talks HTTP directly |
 | Watermarks | Feedback mode depends on provider `usage`; without it (and with `streamUsage=0`) only the safety net compacts. Set `streamUsage=1` and keep `maxInputTokens > 0` |
 | Semantics | `tf-plan` acceptance items live in memory (re-declare on resume); protocol tiers freeze at construction (new session to change); no diff stats (use `tf-bash git diff --stat`) |
@@ -295,6 +316,7 @@ Convergence, recovery and long-session semantics:
 | [docs/limits.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/limits.md) | Full limit table, sources, watermarks, convergence |
 | [docs/architecture.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/architecture.md) | Layers and assembly (zero-IO kernel / sidecar order) |
 | [docs/channel-matrix.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/channel-matrix.md) | Channel × tier capability matrix |
+| [docs/intelligence-neutrality.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/intelligence-neutrality.md) | Design boundary: why the plugin does not change model intelligence |
 | [docs/limitations.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/limitations.md) | Long-form limitations |
 | [profiles/stream/README.md](./profiles/stream/README.md) | Dedicated profile install / uninstall / rollback |
 | [CONTRIBUTING.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/CONTRIBUTING.md) | Contribution rules |

@@ -75,7 +75,7 @@ test('L1b. 0.6.0 面板显式化：catalog 带 default/effective/note（非对�
   assert.equal(keep.effective, 50, '生效值优先于默认值');
   const bindings = catalog.find((c) => c.key === 'maxParallelBindings')!;
   assert.ok(bindings.note && bindings.note.zh.includes('跟随宿主'), '宿主跟随类键给出可读注记');
-  assert.equal(catalog.length, LIMIT_KEYS.length, '30 键全部出现在目录里');
+  assert.equal(catalog.length, LIMIT_KEYS.length, '全部 limits 键都出现在目录里');
 });
 
 test('L2. 未定义 = 不限制（limitOf 返回 0）；显式 0 也是 0', () => {

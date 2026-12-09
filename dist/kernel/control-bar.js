@@ -32,8 +32,9 @@ import {
   publicChannelCatalog,
   publicTierCatalog,
   publicLegacyModeCatalog,
+  publicModeCatalog,
 } from './modes.js';
-                                                                           
+                                                                                      
                                                          
 import { THINKFLOW_ALIGNED_LIMITS, formatLimitValue, hasLimit, limitSpecOf, mergeLimits, publicLimitCatalog } from './limits.js';
 
@@ -423,6 +424,8 @@ function labeled(label        , value        , width        , labelWidth        
                        
                                                                  
                        
+                                          
+                   
  
 
 export function createControlState(partial                        = {})               {

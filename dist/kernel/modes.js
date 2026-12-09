@@ -18,6 +18,74 @@
 // 轴一：执行通道
 // ---------------------------------------------------------------------------
 
+// 0.6.4：三种用户模式（面板只暴露这三个）
+//   A 精简：标准通道 + 关闭一切复核/续接/验收注入（finalCheck=false, review=false），
+//           协议只留 syntax/results/peek（minimal 再去 finalSummary），上下文治理保持。
+//   B 复核：0.6.3 行为（finalCheck=true, review=true, full 协议），压缩更保守。
+//   C PTC兼容：代码通道（来源判定沿用 0.5.0），复核保持。
+export const AGENT_MODES = ['a', 'b', 'c']         ;
+                                                     
+
+export function normalizeAgentMode(value         )                        {
+  if (typeof value !== 'string') return undefined;
+  const v = value.toLowerCase();
+  return v === 'a' || v === 'b' || v === 'c' ? (v             ) : undefined;
+}
+
+                                
+                
+                
+                                    
+                                      
+                     
+               
+                      
+                                          
+                  
+                                             
+                      
+                                                                                  
+ 
+
+export const MODE_SPECS                           = [
+  {
+    id: 'a', order: 1,
+    label: { zh: '精简', en: 'Minimal' },
+    tagline: { zh: '不要求复核与收尾验收，极致省 token；上下文治理不变。', en: 'No review or final gate; minimal tokens, same context governance.' },
+    channel: 'standard', tier: 'light', finalCheck: false, review: false,
+    protocolLevel: 'minimal', enablePlan: false,
+    compaction: { mode: 'feedback', highWater: 0.65, lowWater: 0.2 },
+  },
+  {
+    id: 'b', order: 2,
+    label: { zh: '复核', en: 'Review' },
+    tagline: { zh: '保留 v0.6.3 的复核与验收行为；压缩更保守。', en: 'v0.6.3 review and acceptance behavior; more conservative compaction.' },
+    channel: 'standard', tier: 'standard', finalCheck: true, review: true,
+    protocolLevel: 'full', enablePlan: true,
+    compaction: { mode: 'feedback', highWater: 0.85, lowWater: 0.35 },
+  },
+  {
+    id: 'c', order: 3,
+    label: { zh: 'PTC兼容', en: 'PTC-compat' },
+    tagline: { zh: '单一 run_code 入口；复核保持。', en: 'Single run_code entry; review kept.' },
+    channel: 'code', tier: 'standard', finalCheck: false, review: true,
+    protocolLevel: 'full', enablePlan: false,
+    compaction: { mode: 'feedback', highWater: 0.75, lowWater: 0.25 },
+  },
+];
+
+const MODE_BY_ID = new Map                       (MODE_SPECS.map((m) => [m.id, m]));
+
+export function getAgentMode(id         )                            {
+  return MODE_BY_ID.get(normalizeAgentMode(id) ?? '');
+}
+
+export function publicModeCatalog() {
+  return MODE_SPECS.map(({ id, order, label, tagline, channel, finalCheck, review }) => ({
+    id, order, label, tagline, channel, finalCheck, review,
+  }));
+}
+
 export const CHANNELS = ['standard', 'code']         ;
                                                   
 export const DEFAULT_CHANNEL            = 'standard';
