@@ -41,8 +41,8 @@ const SWITCHES = [
   {
     id: 'tier-standard',
     plan: "tier: 'standard'",
-    expect: '数值回默认：maxSteps 24 / maxInputTokens 20k / peek 24k / keepRecent 30 / 摘要 16k',
-    cases: ['档位数值（§4.2 表）'],
+    expect: '数值回默认：未设置即不限制；参考值对齐 thinkflow 且无 maxSteps',
+    cases: ['档位数值（0.5.2）'],
   },
   {
     id: 'effectElision-false',
