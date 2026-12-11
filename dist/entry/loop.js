@@ -645,6 +645,9 @@ export const DEFAULT_TOOL_MAPPING              = {
                                                   
                                  
                    
+                                                           
+                                                               
+                               
                                                       
                                
                               
@@ -1186,6 +1189,32 @@ const PROTOCOL_ECHO_PREFIXES                    = [
  *  极短、只陈述"命令已执行"，不给模型可模仿的工具输出模板。 */
 const STEP_DIGEST_ACK = '（已执行上一步命令，结果见随后的工具回执。）';
 
+/** 0.6.5（失败归因）：正文只是插件自己落史的中性 ACK 时，视为**没有正文**。
+ *  真机 long-needle-chain-L-0 第 18 步把这条 ACK 原样抄回当最终答案；因为 v0.6.3 把它从
+ *  PROTOCOL_ECHO_PREFIXES 移除（无伪造风险），它既不算 protocol-echo，又耗掉了唯一的
+ *  shallow 预算，于是零守卫 completed。ACK 不是模型交付，不能当正文参与交付判定。 */
+export function isPluginDigestProse(text        )          {
+  const trimmed = text.trim();
+  if (trimmed === '') return false;
+  // 0.6.5：带载荷的两种模板形态同样不是模型正文——
+  //   ① `（已执行上一步命令；probe4.py 872 字节 · 末字节 0x0A（LF）。…）`
+  //   ② 写正文回史块头 `（本步的写入/代码内容（原样回史…` / `（本步的代码/写入内容…`
+  // 真机 office-ssb-55085 第 7 步把 ①+② 抄成正文，误以为 probe4.py 已落盘（第 8 步
+  // 文件不存在）；office-ssb-50486 的 final 正文就是 ②。
+  if (/（本步的(?:写入|代码)\/(?:代码|写入)内容/.test(trimmed)) return true;
+  // 带载荷的 ACK：只有"ACK 之后为空或仍接着写正文回史块"才算插件模板——
+  // 模型在 ACK 后补一段真实答案（"…\n答案 342"）时不能被吞掉。
+  const firstLine = trimmed.split('\n')[0] .trim();
+  if (/^（已执行上一步命令[；;]/.test(firstLine)) {
+    const rest = trimmed.slice(firstLine.length).trim();
+    return rest === '' || /^（本步的(?:写入|代码)\//.test(rest);
+  }
+  const accept = (line        )          => line === STEP_DIGEST_ACK
+    || line === '（已执行上一步命令）'
+    || line === '（已执行上一步命令，结果见随后的工具回执）';
+  return trimmed.split('\n').map((line) => line.trim()).filter((line) => line !== '').every(accept);
+}
+
 /** v0.6.3（R54-A）：写入正文回史上限。
  *  真机 needle：19 次调用里 7 次是"自写脚本看不到内容 → tf-read 读回 / 重写"；
  *  R54 之前空正文步只落了一句 ACK，模型自己的写入正文从上下文里消失。写正文是后续
@@ -1216,6 +1245,12 @@ const SHALLOW_PLACEHOLDER_RE = /^(占位|placeholder|todo|tbd|待补|待定|未�
 /** v0.6.3：弱确认词——整段正文只有一个"完成/done"，且本回合**零生产性产出**、
  *  从未触发回显纠正时才算浅交付（否则正常收尾句会被误伤）。 */
 const SHALLOW_WEAK_CONFIRM_RE = /^(已完成|完成|done|ok)[。.!！\s]*$/i;
+
+/** 0.6.5（失败归因）：点名产物整文件只有占位符时视为"未交付"。
+ *  code-lcb-abc390_f：modeA 的 read_required 假绕过把首写拒掉后，模型把 solution.py
+ *  改写成 `...`（3 字节），#deliverableSatisfied 只看存在/大小，随即 wrap-up 提醒"产物已落地"。
+ *  只在文件 ≤512 字节时按整文件**全等**匹配，避免误伤正文里的 "..."。 */
+const PLACEHOLDER_DELIVERABLE_RE = /^(?:\.{3,}|…+|todo|tbd|placeholder|占位|占位符|待补|待定|待实现|未完成|未实现)[。.!！\s]*$/i;
 
 /** 0.6.2（第八轮）：脚本/测试文件"写了/读了但没运行"的回执预算（每回合）。
  *  与 write-only 续接（MAX_PROGRESS_CONTINUATIONS）独立计数，但同样计入
@@ -2095,6 +2130,8 @@ export class SingleStreamDriver {
                                                                 
                   
                                
+                                            
+                              
                                                                         
                                                          
                                                                          
@@ -2281,6 +2318,14 @@ export class SingleStreamDriver {
   #commandContinuations = 0;
   /** 0.6.2（第八轮）：脚本/测试文件未执行回执次数（每回合上限 MAX_SCRIPT_RUN_NUDGES）。 */
   #scriptRunNudges = 0;
+  /** 0.6.5：modeA 的"写了脚本却没运行"续接次数（每回合上限 1，见 #modeAScriptNudge）。 */
+  #modeAScriptNudges = 0;
+  /** 0.6.5：正文是 <invoke>/<parameter> 伪工具调用的纠错次数（每回合上限 1）。 */
+  #invokeEchoNudges = 0;
+  /** 0.6.5：零输出步（无命令/无正文/无思考但有历史产出）的续接次数（每回合上限 1）。 */
+  #emptyStepNudges = 0;
+  /** 0.6.5：正文复述"写回执"但本步没有成功写入的纠错次数（每回合上限 1）。 */
+  #fakeWriteNudges = 0;
   /** 0.6.2（第十一轮）：本回合最近一次测试族命令**执行点**的成功写入水位。
    *  v0.6.3（B 组）：口径改为**内容修改**（#contentMutationOkCount），删除/建目录/移动
    *  不再让水位前进——见 #contentMutationOkBeforeLastTest。
@@ -3139,7 +3184,10 @@ export class SingleStreamDriver {
       enablePlan: config.enablePlan ?? true,
       finalCheck: config.finalCheck !== false,
       review: config.review !== false,
-      writeReceiptReentry: (config.review !== false) && (config.writeReceiptReentry ?? (config.finalCheck === false)),
+      // 0.6.5：显式配置优先。旧实现把 `review !== false` 放在最外层，装配里写了
+      // writeReceiptReentry:true 也会被 modeA 静默忽略（子代理归因时无法解释的"配置不生效"）。
+      writeReceiptReentry: config.writeReceiptReentry ?? ((config.review !== false) && (config.finalCheck === false)),
+      autoRunCheckScript: config.autoRunCheckScript !== false,
       shellTool: config.toolMapping !== undefined
         ? 'custom'
         : (config.shellTool ?? 'auto'),
@@ -5116,6 +5164,10 @@ export class SingleStreamDriver {
     this.#progressContinuations = 0;
     this.#commandContinuations = 0;
     this.#scriptRunNudges = 0;
+    this.#modeAScriptNudges = 0;
+    this.#invokeEchoNudges = 0;
+    this.#emptyStepNudges = 0;
+    this.#fakeWriteNudges = 0;
     // 0.6.2（第十一轮）：测试后改文件的复验闸（回合级水位与预算）
     this.#lastTestRunMutationCount = null;
     this.#postTestMutationNudges = 0;
@@ -5773,10 +5825,64 @@ export class SingleStreamDriver {
       // 用了智能引号，解析器认不出，于是原样成为"最终答案"）。任何以 `[tf-` 开头的正文都
       // 不是可执行命令、也不是交付正文，一并按回显纠正（只看前缀，正文中间出现 tf- 不误伤）。
       // normalizeProse 已 trim，检查本身不改存储正文。
-      const rawProse = normalizeProse(this.#streamProse);
+      // 0.6.5：插件自己写的 ACK 被模型抄回时按"零正文"处理（见 isPluginDigestProse）。
+      const normalizedProse = normalizeProse(this.#streamProse);
+      const digestEcho = isPluginDigestProse(normalizedProse);
+      const rawProse = digestEcho ? '' : normalizedProse;
       // v0.6.3：前缀集合单点定义（PROTOCOL_ECHO_PREFIXES）——第十三轮两种回显形态之外，
       // 新增 digest 新块头「（内部动作记录」与空正文步前导「（已执行上一步命令」。
       const protocolEcho = rawProse !== '' && startsWithProtocolEcho(rawProse);
+      // 本步命令数（reasoning-only 收束守卫与交付提醒的判据）。
+      const stepCommandCount = this.#turnCommandIds.size - commandsBeforeStep;
+      const deliverableDone = this.#deliverableSatisfied();
+      // 0.6.5（失败归因）：模型改用宿主工具调用格式（`<invoke name="tf-bash"><parameter …>`）
+      // 时，解析器不认这种标签、命令被静默丢弃，正文却会被当成最终答案——office-ssb-50916
+      // 第 4/6 步连续丢掉三条命令，回合在伪调用标签处 completed（frac 0）。这里识别
+      // "伪工具调用正文"（本步零命令）并纠错一次；预算与其它回执独立。
+      const invokeEcho = /<invoke\s+name=["']?tf-[a-z0-9-]+/i.test(normalizedProse)
+        && this.#invokeEchoNudges < 1
+        && this.#askPending === null
+        && level !== 'final-only'
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted'
+        && stepCommandCount === 0
+        && !finalSeen;
+      // 0.6.5（失败归因）：模型复述"（已执行上一步命令；<file> N 字节…）"这类**带载荷**的
+      // 写回执，但本步没有任何成功写入——这是把插件模板当成事实（55085 第 7 步）。
+      // 回执不是本步产物，必须让它先核实文件是否存在。
+      const fakeWriteProse = /^（已执行上一步命令[；;]/.test(normalizedProse)
+        && this.#contentMutationOkCount() === contentMutationsBeforeStep
+        && this.#fakeWriteNudges < 1
+        && this.#askPending === null
+        && level !== 'final-only'
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted'
+        && !finalSeen;
+      if (fakeWriteProse) {
+        this.#fakeWriteNudges += 1;
+        injections.blocks.push({
+          role: 'user'         ,
+          content: '[tf-stream:protocol-error] 你复述的这段写回执是插件模板，本步并没有发生对应的写入。'
+            + '请先用 tf-stat/tf-glob 确认目标文件是否真的存在；需要就重新 tf-write（完整正文），再继续任务。',
+        });
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'fake-write-receipt', detail: capText(normalizedProse, 120) });
+        this.#ledgerWrite('plugin:tf-agent/fault', {
+          fault: 'fake-write-receipt', preview: capText(normalizedProse, 200), turn,
+        });
+      }
+      if (invokeEcho) {
+        this.#invokeEchoNudges += 1;
+        injections.blocks.push({
+          role: 'user'         ,
+          content: '[tf-stream:protocol-error] 你用了 <invoke>/<parameter> 工具调用格式，但当前协议只接受 '
+            + 'tf-* 命令标签（例如 <tf-bash cmd="..."/>、<tf-write path="...">正文</tf-write>）。'
+            + '这些调用没有被执行；请改用 tf-* 命令重发同一操作，不要把这段标签当最终答案。',
+        });
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'invoke-prose-continue', detail: capText(normalizedProse, 120) });
+        this.#ledgerWrite('plugin:tf-agent/fault', {
+          fault: 'invoke-prose-continue', preview: capText(normalizedProse, 200), turn,
+        });
+      }
       const protocolEchoExhausted = protocolEcho
         && this.#protocolEchoNudges >= MAX_PROTOCOL_ECHO_NUDGES
         && this.#askPending === null
@@ -5802,14 +5908,14 @@ export class SingleStreamDriver {
           fault: 'protocol-echo', preview: capText(rawProse, 200), attempt: this.#protocolEchoNudges, turn,
         });
       }
-      // 本步命令数（reasoning-only 收束守卫与交付提醒的判据）。
-      const stepCommandCount = this.#turnCommandIds.size - commandsBeforeStep;
-      const deliverableDone = this.#deliverableSatisfied();
       // 0.6.2（第七轮）：本步有新的写入落地 → 交付提醒预算重置（模型还在写东西，
       // 不算"提醒失效"）。必须在下面的提醒判定之前执行。
       // 0.6.2（第九轮）：辅助/探查文件过载且产物仍未落地时**不重置**——否则每步写一个
       // 脚本都会把 4 次预算打回 0，硬提醒可以无限重复（office-ssb-41-47 的 9 个探查脚本）。
-      if (this.#mutationOkCount() > mutationsBeforeStep
+      // 0.6.5：modeA 的交付提醒只发一次——写一个新 helper 就重置预算会把同一句
+      // "产物未落地"重复 4–5 次（needle 真机），既烧 token 又打断检索。
+      if (this.#cfg.mode !== 'a'
+        && this.#mutationOkCount() > mutationsBeforeStep
         && !(this.#liveWrittenPaths().length >= SCRIPT_OVERLOAD_FILES && !deliverableDone)) {
         this.#deliveryFileNudges = 0;
       }
@@ -5827,7 +5933,12 @@ export class SingleStreamDriver {
       // 正文是不是最终答案由交付判定负责；这里只判「本回合还没有交付」+「本步有写入」。
       // 0.6.2（第七轮）：续接是**结构性**的——第 3 次及以后的纯写步骤同样续接，不再用
       // 2 次预算放行 completed；#progressContinuations 只作防黑洞上限/遥测。
-      const writeOnlyThisStep = this.#cfg.writeReceiptReentry
+      // 0.6.5：modeA 关闭了复核层，但"只写文件就收束"不是省 token，是漏交付。
+      // 任务点名了产物、产物还没落地时，保留一条**最简续接**（不催验证、不要求 tf-final）。
+      const modeAWriteContinuation = this.#cfg.mode === 'a'
+        && this.#taskMentionsDeliverableFile()
+        && !deliverableDone;
+      const writeOnlyThisStep = (this.#cfg.writeReceiptReentry || modeAWriteContinuation)
         && this.#stepNonWriteCommands === 0
         && !protocolEcho
         && !finalSeen
@@ -5847,9 +5958,12 @@ export class SingleStreamDriver {
         const files = this.#liveWrittenPaths().length;
         injections.blocks.push({
           role: 'user'         ,
-          content: `[tf-stream:receipt] 本步写入已落盘${files > 0 ? `（本任务已写 ${files} 个文件）` : ''}，但回合尚未交付。`
-            + '你刚写的文件尚未被执行/验证。若任务要求运行、构建或自测（尤其是你刚写的辅助脚本），'
-            + '请现在执行并根据结果修正；确认完成后再在流末给出最终答案。',
+          content: modeAWriteContinuation
+            ? `[tf-stream:receipt] 本步只有写入${files > 0 ? `（本任务已写 ${files} 个文件）` : ''}，`
+              + '任务点名的产物尚未落地。请继续完成：写出产物，或给出最终答案。'
+            : `[tf-stream:receipt] 本步写入已落盘${files > 0 ? `（本任务已写 ${files} 个文件）` : ''}，但回合尚未交付。`
+              + '你刚写的文件尚未被执行/验证。若任务要求运行、构建或自测（尤其是你刚写的辅助脚本），'
+              + '请现在执行并根据结果修正；确认完成后再在流末给出最终答案。',
         });
         this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'write-receipt-reentry', detail: `files=${files}` });
         this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'write-receipt-reentry', files, turn });
@@ -5907,6 +6021,42 @@ export class SingleStreamDriver {
             fault: 'test-run-nudge', file: unrunTestFile.label, attempt: this.#scriptRunNudges, turn,
           });
         }
+      }
+      // 0.6.5（失败归因）：modeA 没有复核层，模型写完辅助脚本就直接 completed 的形态
+      //（office-self-organize-0：第 2 步写 sort_dates.py 后 12.7s 收尾，脚本从未运行，
+      // 交付目录原样不动；41-47 第 6 步写 analyze2.py 后同样 completed）。
+      // 与 write-only 续接互补：那条只在"点名产物未落地"时生效，这条覆盖"交付是目录/数据
+      // 状态、没有点名产物"的任务。只催运行、不催 tf-final；每回合上限 1 次，不改变
+      // modeA 的"少请求"定位。产物已落地时不发（交给 wrap-up 提醒，避免自相矛盾）。
+      const modeAScriptPath = this.#cfg.mode === 'a' && !this.#cfg.writeReceiptReentry
+        && !writeOnlyThisStep
+        && !deliverableDone
+        && this.#modeAScriptNudges < 1
+        && !protocolEcho
+        && !finalSeen
+        && this.#progressContinuations < MAX_PROGRESS_CONTINUATIONS
+        && level !== 'final-only'
+        && this.#askPending === null
+        && prematureFinal === undefined
+        && pendingSteerCount === 0
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted'
+        ? this.#unrunScriptThisStep()
+        : null;
+      if (modeAScriptPath !== null) {
+        this.#modeAScriptNudges += 1;
+        this.#scriptNudgePaths.add(modeAScriptPath);
+        this.#progressContinuations += 1;
+        injections.blocks.push({
+          role: 'user'         ,
+          content: `[tf-stream:receipt] 本步写了脚本 ${baseNameOf(modeAScriptPath)}，但本回合还没有运行它。`
+            + '请现在运行它（或项目自带测试），确认产物/结果真的落地后再收尾；'
+            + '若脚本只是中途废弃的尝试，删掉它并直接完成任务。',
+        });
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'script-run-nudge', detail: modeAScriptPath });
+        this.#ledgerWrite('plugin:tf-agent/fault', {
+          fault: 'script-run-nudge', path: modeAScriptPath, attempt: 1, turn, mode: 'a',
+        });
       }
       // 0.6.2（第十一轮）：测试跑过之后又改文件、却没重跑测试的复验闸。
       // 真机形态（round3）：自测跑了一次（FAIL / AssertionError / 不完整）→ 后续步骤重写
@@ -6067,8 +6217,8 @@ export class SingleStreamDriver {
         this.#deliveryFileNudges += 1;
         injections.blocks.push({
           role: 'user',
-          content: `[tf-stream:delivery-check] 产物 ${emptyDeliverable} 已存在但内容为空/只有空白；`
-            + '请把真正的答案或数据写进去，写完再结束。',
+          content: `[tf-stream:delivery-check] 产物 ${emptyDeliverable} 已存在但内容为空/只有空白/只是占位`
+            + '（例如 ... 或 TODO）；请把真正的答案或数据写进去，写完再结束。',
         });
         this.#record({
           seq: ++DRIVER_SEQ, kind: 'fault', fault: 'delivery-empty-reminder',
@@ -6078,8 +6228,11 @@ export class SingleStreamDriver {
       }
       // 0.6.4（迭代 3）：产物已落地、本步又在写非产物 helper → 提醒一次收尾
       //（41-47：产物完成后仍为额外脚本多跑十余步）。
+      // 0.6.5：wrap-up 用"全部点名产物"（#deliverableSatisfied 是"任一"）——long-chain-12-1
+      // 第 2 步只写出 notes/report_3.txt 就被判交付完成，随即被劝"直接结束"，模型第 3 步
+      // 只写了一个 1 字节空脚本，后 10 步全部未执行。
       const wrapUpReminder = this.#cfg.mode === 'a' && this.#wrapUpNudges < 1
-        && deliverableDone
+        && this.#deliverablesAllSatisfied()
         && !finalSeen
         && level !== 'final-only'
         && this.#askPending === null
@@ -6090,8 +6243,9 @@ export class SingleStreamDriver {
         this.#wrapUpNudges += 1;
         injections.blocks.push({
           role: 'user',
-          content: '[tf-stream:delivery-check] 任务点名的产物已经落地；任务没有要求额外的脚本/工具，'
-            + '不需要再创建 helper 或做额外验证。请直接结束本回合（给出简短完成说明即可）。',
+          content: '[tf-stream:delivery-check] 任务点名的产物已经落地；不需要再创建新的 helper。'
+            + '若你刚写的脚本是验证/自检用途且还没运行过，先跑一次再结束；否则请直接结束本回合'
+            + '（给出简短完成说明即可）。',
         });
         this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'delivery-wrapup-reminder', detail: 'artifact done, helper written' });
         this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'delivery-wrapup-reminder', turn });
@@ -6177,8 +6331,35 @@ export class SingleStreamDriver {
         this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'reasoning-only-continue', detail: `reasoning=${streamOutcome.reasoningChars} chars` });
         this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'reasoning-only-continue', reasoningChars: streamOutcome.reasoningChars, turn });
       }
+      // 0.6.5（失败归因）：零输出步——本步没有命令、没有正文（含插件 ACK 回显）、没有思考，
+      // 但本回合已有生产性产出。单流下这只能是模型/宿主空流，不能当"任务完成"：
+      // long-needle-chain-L-0 第 18 步只回了两行插件 ACK，ANSWER.txt 从未落地却 completed。
+      const emptyStep = !expectsFinal && !otherReentry && !deliveryFileReminder
+        && !protocolEcho && !invokeEcho && !finalSeen && !yielded
+        && this.#emptyStepNudges < 1
+        && this.#askPending === null
+        && level !== 'final-only'
+        && streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted'
+        && stepCommandCount === 0
+        && rawProse === ''
+        // 只在"模型把插件 ACK 抄回来"这一确定形态触发：真正空的流在既有预算语义里
+        // 是合法收尾（多个 R9/R11/R12 回归用例即此形态），不能被这条守卫改写。
+        && digestEcho
+        && streamOutcome.reasoningChars === 0
+        && this.#productiveOkCount() > 0;
+      if (emptyStep) {
+        this.#emptyStepNudges += 1;
+        injections.blocks.push({
+          role: 'user'         ,
+          content: '[tf-stream:continue] 上一流没有任何命令、正文或思考内容。'
+            + '任务尚未交付：请立刻写出产物或给出最终答案；若还需要执行命令，请直接发 tf-* 命令。',
+        });
+        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'empty-step-continue', detail: 'zero output step' });
+        this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'empty-step-continue', turn });
+      }
       const needsReentry = otherReentry || deliveryFileReminder || emptyDeliverable !== null || wrapUpReminder
-        || reasoningOnly || protocolEchoReentry
+        || reasoningOnly || protocolEchoReentry || invokeEcho || emptyStep
         || shallowCompletion;
       const deliveryMissing = deliveryExhausted && !needsReentry && !protocolEchoExhausted;
 
@@ -6188,7 +6369,12 @@ export class SingleStreamDriver {
       // 原生 loop 每次工具调用后都会继续：这里对命令步**静默续接**（不注入文案，模型
       // 下一步自然看到工具结果）；每回合上限 min(MAX_COMMAND_CONTINUATIONS, maxSteps)。
       const commandLimit = this.#commandContinuationLimit();
-      const commandStep = this.#cfg.writeReceiptReentry
+      // 0.6.5（失败归因）：modeA 的命令步同样不得自动收束——只要任务点名了产物且产物尚未
+      // 落地，本步执行过命令就静默续接（下一请求自然带工具结果）。50486/55085 的形态是
+      // "删 inspect.py / 跑 probe / 写 probe5"这类含非写命令的步骤后流末一停就 completed，
+      // 纯写续接（要求本步只有写入）覆盖不到。
+      const commandStep = (this.#cfg.writeReceiptReentry
+          || (this.#cfg.mode === 'a' && this.#taskMentionsDeliverableFile() && !deliverableDone))
         && !expectsFinal
         && stepCommandCount > 0
         && !finalSeen
@@ -6276,7 +6462,8 @@ export class SingleStreamDriver {
         && streamOutcome.finish.kind !== 'error' && streamOutcome.finish.kind !== 'aborted') {
         // 代码通道收束：无 tf-final、无验收闸——流正常终止且无事由即完成（§3.2 能力矩阵）
         reason = { kind: 'completed' };
-        const prose = protocolEcho ? '' : normalizeProse(this.#streamProse);
+        // 0.6.5：插件 ACK 回显同样不算交付正文（与 rawProse 同口径）。
+        const prose = protocolEcho ? '' : (isPluginDigestProse(normalizedProse) ? '' : normalizedProse);
         if (prose !== '') {
           try {
             this.#ports.events?.finalAnswer?.(turn, step, prose);
@@ -9147,6 +9334,27 @@ export class SingleStreamDriver {
     return false;
   }
 
+  /** 0.6.5（失败归因）：点名产物是否**全部**落地。
+   *  #deliverableSatisfied 是"任一落地"（写续接/空产物判定用），但"收尾提醒"必须确认
+   *  没有别的点名产物还欠着：long-chain-12-1 第 2 步写出 `notes/report_3.txt` 就被判
+   *  `deliverableDone=true`，插件随即注入"产物已落地…请直接结束"，模型第 3 步只写了
+   *  一个 1 字节空脚本就收尾，后 10 步全未执行（评分 0.375）。 */
+  #deliverablesAllSatisfied()          {
+    if (this.#taskOutputPaths.length === 0) return false;
+    return this.#taskOutputPaths.every((token) => {
+      const want = baseNameOf(token).toLowerCase();
+      for (const written of this.#writtenPaths) {
+        if (baseNameOf(written).toLowerCase() === want) return true;
+      }
+      try {
+        const info = statSync(this.#changePath(token));
+        return info.isFile() && info.mtimeMs >= this.#taskStartMs - 1000;
+      } catch {
+        return false;
+      }
+    });
+  }
+
   /**
    * 0.6.4（迭代 2）：任务点名产物已存在但内容为空/纯空白——返回该路径。
    * 真机 needle：模型 thinking 已算出 342，最后写 ANSWER.txt 却只写了 "\n"。
@@ -9159,7 +9367,9 @@ export class SingleStreamDriver {
         if (!info.isFile() || info.mtimeMs < this.#taskStartMs - 1000) continue;
         if (info.size > 65536) continue;
         const text = readFileSync(abs, 'utf8');
-        if (text.trim() === '') return token;
+        const trimmedFile = text.trim();
+        if (trimmedFile === '') return token;
+        if (info.size <= 512 && PLACEHOLDER_DELIVERABLE_RE.test(trimmedFile)) return token;
       } catch {
         // 不存在/不可读：交给"未落地"分支。
       }
@@ -9381,7 +9591,8 @@ export class SingleStreamDriver {
       // 指向系统 tmp 会让模型 cd 出去后找不到任务文件（585/105-24 真机）。
       const dir = join(this.#fileRoot, '.tf-tmp');
       mkdirSync(dir, { recursive: true });
-      parts.push(`[tf-stream:tmp] 工作区内可写临时目录：.tf-tmp（相对任务目录；用于中转脚本/中间产物）。`);
+      parts.push(`[tf-stream:tmp] 工作区内可写临时目录：.tf-tmp（相对任务目录；用于中转脚本/中间产物）。`
+        + '插件自己的 .tf-py 是内联 python 的运行目录，不要删除或清理它。');
     } catch {
       // 临时目录不可用：不阻断，提示里省略。
     }
@@ -9694,7 +9905,12 @@ export class SingleStreamDriver {
       if (rec === undefined || rec.status !== 'ok' || !this.#isContentMutationOk(rec)) continue;
       const raw = rec.cmd.attrs['path'];
       if (typeof raw !== 'string' || raw === '') continue;
-      if (!deliverables.has(baseNameOf(raw).toLowerCase())) return true;
+      const base = baseNameOf(raw).toLowerCase();
+      if (deliverables.has(base)) continue;
+      // 0.6.5：check/test/verify 一类脚本是"自检"，不是 helper 泛滥——modeA 的
+      // 收尾提醒不得把它们当成"产物完成后还在乱写"而催模型结束。
+      if (TEST_FILE_NAME_RE.test(base) || /^(?:check|test|verify|validate|assert)/i.test(base)) continue;
+      return true;
     }
     return false;
   }
@@ -10357,12 +10573,21 @@ export class SingleStreamDriver {
     const q = code[0];
     if ((q !== "'" && q !== '"') || code[code.length - 1] !== q) return null;
     code = code.slice(1, -1);
+    // 0.6.5（失败归因）：属性可能已被解码一次，代码里仍残留 `&quot;` 这类实体
+    //（55085 第 1 步的 .tf-py 脚本因此 SyntaxError）。这里对已知实体再解一遍；
+    // Python 代码需要这些字面量的场景可以忽略不计。
+    code = code.replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
     if (code.trim() === '') return null;
     const dir = join(this.#fileRoot, '.tf-py');
     try {
       mkdirSync(dir, { recursive: true });
       const file = join(dir, `inline-${process.pid}-${++this.#inlinePySeq}.py`);
-      writeFileSync(file, code, 'utf8');
+      // 0.6.5（失败归因）：`python <file>` 的 sys.path[0] 是脚本目录（.tf-py），
+      // `from solution import ...` / `import pov` 全部 ModuleNotFoundError（3733/paasio/pov
+      // 各烧 1–2 步）。落盘时在源代码前插一行把任务根放进 sys.path；`__future__`
+      // 导入必须保持文件首语句，前置注释/空行与 future 行都原样保留在其前。
+      writeFileSync(file, this.#inlinePythonSource(code), 'utf8');
       this.#ledgerWrite('plugin:tf-agent/note', {
         note: 'inline-python-materialized', level: 'debug', file, chars: code.length,
       });
@@ -10370,6 +10595,17 @@ export class SingleStreamDriver {
     } catch {
       return null;
     }
+  }
+
+  /** 0.6.5：给 `.tf-py` 内联脚本加一行 sys.path 引导（见 #inlinePythonCommand）。 */
+  #inlinePythonSource(code        )         {
+    const rootPath = this.#fileRoot.split(String.fromCharCode(92)).join('/');
+    const preamble = `import sys as _tf_sys; _tf_sys.path.insert(0, ${JSON.stringify(rootPath)})`;
+    const lines = code.split('\n');
+    let at = 0;
+    while (at < lines.length && /^\s*(?:#.*)?$/.test(lines[at] )) at += 1;
+    while (at < lines.length && /^\s*from\s+__future__\s+import\s+/.test(lines[at] )) at += 1;
+    return [...lines.slice(0, at), preamble, ...lines.slice(at)].join('\n');
   }
 
   async #executeCommand(rec               , turn        , step        )                {
@@ -10414,17 +10650,20 @@ export class SingleStreamDriver {
       });
       // 0.6.4（模式 A / 复核关闭）：整文件 tf-write 是显式覆盖，不再要求先读；
       // 记一次当前 revision 观察后放行（省一个"先读再写"请求；edit/append 仍受保护）。
-      if (verdict.verdict === 'deny' && this.#cfg.review === false && cmd.name === 'tf-write'
-        && verdict.reason === 'read_required') {
+      // 0.6.5（失败归因）：这里的旁路原先只记 note、不改 verdict，紧接着仍走 reject——
+      // modeA 承诺的"整文件覆盖不要求先读"实际从未生效（code-lcb-abc390_f 第 1 步先
+      // read-required-bypassed、后 w1 rejected:read_required，随后三次重试把正文写成
+      // `...`）。现在旁路自成一个 allow 分支，reject 只对未旁路的 deny 生效。
+      const readRequiredBypassed = verdict.verdict === 'deny' && this.#cfg.review === false
+        && cmd.name === 'tf-write' && verdict.reason === 'read_required';
+      if (readRequiredBypassed) {
         const rev = this.#ports.revisionFacts.revision(targetPath);
-        if (rev !== null) {
-          this.#revisionGuard.observeRead(targetPath, rev);
-          this.#ledgerWrite('plugin:tf-agent/note', {
-            note: 'read-required-bypassed', level: 'debug', path: targetPath, turn, step,
-          });
-        }
+        if (rev !== null) this.#revisionGuard.observeRead(targetPath, rev);
+        this.#ledgerWrite('plugin:tf-agent/note', {
+          note: 'read-required-bypassed', level: 'debug', path: targetPath, rev: rev ?? 'null', turn, step,
+        });
       }
-      if (verdict.verdict === 'deny') {
+      if (verdict.verdict === 'deny' && !readRequiredBypassed) {
         rec.status = 'rejected';
         rec.detail = `${verdict.reason}: ${verdict.detail}`;
         this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'rejected', detail: rec.detail });
@@ -10442,10 +10681,21 @@ export class SingleStreamDriver {
     if (cmd.name === 'tf-write' && (cmd.body ?? '').trim() === '') {
       const rawPath = cmd.attrs['path'] ?? '';
       const existingBytes = rawPath === '' ? null : this.#nonEmptyTargetBytes(rawPath);
-      if (existingBytes !== null && existingBytes > 0) {
+      // 0.6.5：新建空脚本 / 点名产物写空也要拒绝——模型常把被截断的 content 写成空串
+      // 或单个换行，旧守卫只看"目标已存在且非空"，于是 .tf-tmp/build.py（33722）、
+      // ANSWER.txt（66f599）被 "Created file" 静默接受，下一步才发现是空的。
+      const base = baseNameOf(rawPath).toLowerCase();
+      const scriptExt = /\.(?:py|pyw|js|mjs|cjs|ts|sh|bash|ps1|bat|cmd|rb|pl|go|rs|java|c|cc|cpp|h)$/.test(base);
+      const namedDeliverable = base !== ''
+        && this.#taskOutputPaths.some((token) => baseNameOf(token).toLowerCase() === base);
+      if ((existingBytes !== null && existingBytes > 0) || scriptExt || namedDeliverable) {
+        const reason = existingBytes !== null && existingBytes > 0
+          ? `但目标 ${rawPath} 已有 ${existingBytes} 字节内容`
+          : `目标是${scriptExt ? '可执行脚本' : '任务点名的交付产物'} ${rawPath}，空正文会让它不可用`;
         rec.status = 'failed';
-        rec.detail = `empty-overwrite-rejected: tf-write 正文为空（去空白后 0 字符），但目标 ${rawPath} 已有 ${existingBytes} 字节内容——`
-          + '这通常是工具调用参数在传输中被截断。请用新 id 重发完整内容（不要复用本 id）；'
+        rec.detail = `empty-overwrite-rejected: tf-write 正文为空（去空白后 0 字符），${reason}——`
+          + '这通常是工具调用参数在传输中被截断（多行 JSON / DSML 参数被截断时 content 会变成空串）。'
+          + '请用新 id 重发完整内容（不要复用本 id）；正文较长时把 JSON 压成单行、避免裸换行；'
           + '确实要清空该文件就显式用 tf-bash（例如写空内容到该路径），不要用空正文 tf-write 覆盖。';
         this.#record({ seq: ++DRIVER_SEQ, kind: 'command', id: cmd.id, name: cmd.name, status: 'failed', detail: rec.detail });
         this.#ledgerWrite('plugin:tf-agent/command', {
@@ -12980,7 +13230,7 @@ export class SingleStreamDriver {
    * 工作区内且文件仍在；只用宿主已有的 shell 工具；任何失败 fail-open（不阻塞回合）。
    */
   async #maybeAutoRunCheckScript(turn        , step        )                {
-    if (!this.#cfg.writeReceiptReentry) return;
+    if (!this.#cfg.autoRunCheckScript) return;
     if (!this.#deliverableSatisfied()) return;
     const path = this.#unrunScriptThisStep();
     if (path === null || this.#autoRunPaths.has(path)) return;
@@ -13003,7 +13253,7 @@ export class SingleStreamDriver {
         break;
       }
     }
-    const SIDE_EFFECT_RE = /\b(?:open\s*\([^)]*['"](?:w|a|x|wb|ab)|to_excel|\.save\s*\(|write_text|write_bytes|shutil\.|os\.remove|os\.unlink|rmtree|subprocess\.|os\.system|\.rename\s*\(|os\.replace)/i;
+    const SIDE_EFFECT_RE = /\b(?:open\s*\([^)]*['"](?:w|a|x|wb|ab)|to_excel|\.save\s*\(|write_text|write_bytes|shutil\.|os\.remove|os\.unlink|rmtree|subprocess\.|os\.system|\.rename\s*\(|os\.replace|writeFileSync|appendFileSync|createWriteStream|unlinkSync|rmSync|execSync|spawnSync|child_process|fs\.promises\.(?:writeFile|unlink|rm))/i;
     if (SIDE_EFFECT_RE.test(scriptBody)) {
       this.#ledgerWrite('plugin:tf-agent/note', {
         note: 'check-auto-run-skip', level: 'debug', reason: 'side-effect-suspected', path, turn, step,
@@ -16616,6 +16866,7 @@ export default function apply(ctx
         // 0.5.4（P5）：结果落文档（归一在驱动器构造期做，装配层只透传用户原值）
         resultStore: config.resultStore,
         verifyScript: config.verifyScript,
+        autoRunCheckScript: config.autoRunCheckScript,
         enablePlan: config.enablePlan,
         contextFold: control.contextFold,
         finalCheck: control.finalCheck,

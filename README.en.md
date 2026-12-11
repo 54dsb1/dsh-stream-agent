@@ -14,13 +14,13 @@ compaction, segmentation and channel switches reset the cache explicitly and are
 
 | Item | Value |
 | --- | --- |
-| Version | `0.6.4` (protocol spec v1.6.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
+| Version | `0.6.5` (protocol spec v1.6.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | Host | DeepSeek Harness ≥ `0.2.2-rc.1` |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
 | License | Apache-2.0 (third-party notices in [NOTICE](./NOTICE)) |
 | Build | `dist/` 52 files |
-| Unit tests | 1217 cases / 1216 passed |
+| Unit tests | 1230 cases / 1229 passed |
 
 ---
 
@@ -300,6 +300,7 @@ The full checklist (reviewable code boundaries and opt-in-only settings) is in
 | Transport | `max_tokens` / `stream_options` / `thinking` pass through the host `llm.stream`; the host writes recognized fields to the HTTP body and ignores the rest. The plugin never talks HTTP directly |
 | Watermarks | Feedback mode depends on provider `usage`; without it (and with `streamUsage=0`) only the safety net compacts. Set `streamUsage=1` and keep `maxInputTokens > 0` |
 | Semantics | `tf-plan` acceptance items live in memory (re-declare on resume); protocol tiers freeze at construction (new session to change); no diff stats (use `tf-bash git diff --stat`) |
+| Delivery | `modeA` has no acceptance gate: a missing named deliverable triggers at most a few continuations (write-only receipt, unrun-script nudge, one delivery reminder) and the turn may still end `completed` — cost first, missed deliverables surface in evaluation/review |
 | Display | Live frames carry reasoning only; prose appears once the step is persisted |
 
 Convergence, recovery and long-session semantics:
@@ -335,3 +336,6 @@ TypeScript semantic rewrite; module-by-module list in
 The thinkflow factory preset is the direct source of this plugin's default numeric and wire-transport
 surface; dual-channel support, the control surface, feedback-driven watermarks and the added context
 governance are original to this plugin. Full attribution is in [NOTICE](./NOTICE).
+
+The 110 evaluation tasks come from **larrye135's dsh-bench**; thanks for collecting and publishing
+them. Every pass-rate and cost figure in this README was measured on that task set.

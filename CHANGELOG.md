@@ -12,6 +12,70 @@
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-10
+
+### Fixed
+
+- **modeA 纯写步不再提前收束**：任务点名了产物但产物尚未落地时，本步只有 `tf-write` 会注入
+  一条最简续接（"继续写产物或给出最终答案"），不再把写 helper 当成任务完成。真机证据：
+  `long-needle-aggr-L-0` 写完 `verify.py` 后回合 completed，答案 342 从未写入 `ANSWER.txt`；
+  `office-ssb-41-47` 写完 `analyze2.py` 后 completed，`output.xlsx` 未生成。
+- **收尾提醒不再误伤自检**：`check*/test*/verify*` 脚本不算 helper 泛滥，产物落地后写测试
+  不再触发"不要再创建 helper、直接结束"的提醒（该提醒会压制代码题的自测）。
+- **modeA 交付提醒只发一次**：写新 helper 不再重置提醒预算，避免同一句"产物未落地"重复
+  4–5 次（needle 真机）。
+- **modeA 写了脚本却没收束**：本步写入工作区脚本、本回合从未运行且产物未落地时，注入一次
+  "运行它"续接（每回合上限 1 次）。真机证据：`office-self-organize-0` 第 2 步写
+  `sort_dates.py` 后 12.7s 直接 completed，脚本从未执行。
+- **`writeReceiptReentry` 显式配置不再被 modeA 静默忽略**：配置优先于 `review` 推导。
+- **空正文覆盖报错补充恢复指引**：提示多行 JSON/DSML 参数截断，改用单行 JSON + 新 id 重发。
+- **modeA `read_required` 旁路真正生效**：此前只记 `read-required-bypassed` note，紧接着仍走
+  reject，modeA 承诺的"整文件覆盖不要求先读"从未生效（`code-lcb-abc390_f` 第 1 步先记旁路、
+  后 `w1 rejected:read_required`，随后三次重试把正文写成 `...`）。
+- **`python -c` 落盘脚本的 sys.path**：`.tf-py/inline-*.py` 前插一行把任务根放进 `sys.path`
+  （`__future__` 导入仍保持在首语句位置），消除 `import solution/pov` 一类假
+  `ModuleNotFoundError`（3733 / paasio / pov 各烧 1–2 步）。
+- **插件自造 ACK 不再当正文**：模型把 `STEP_DIGEST_ACK` 抄回时按"零正文"处理，不再需要
+  消耗 shallow 预算，也不会被当成最终交付（`long-needle-chain-L-0` 第 18 步）。
+- **占位产物识别**：点名产物整文件只有 `...` / `TODO` / `占位` 等（≤512 字节）时按"未交付"
+  发空产物提醒，而不是判定已落地。
+- **收尾提醒要求全部点名产物落地**：`#deliverableSatisfied` 是"任一落地"，用于收尾提醒会
+  把中间产物当成交付（`long-chain-12-1` 第 2 步写出 `notes/report_3.txt` 即被劝"直接结束"，
+  后 10 步全部未执行）；提醒文案也改成"验证脚本还没跑就先跑一次"。
+- **`<invoke>` 伪工具调用不再被静默丢弃**：模型改用宿主工具调用格式
+  （`<invoke name="tf-bash"><parameter …>`）时，解析器不认这些标签、命令丢失，正文却成为
+  "最终答案"（`office-ssb-50916` 第 4/6 步连丢三条命令）。现在按协议错误纠错一次，要求改用
+  `tf-*` 命令重发。
+- **只回插件 ACK 的空步不再算完成**：正文只有 `STEP_DIGEST_ACK` 且零命令零思考时注入一次
+  续接（`long-needle-chain-L-0` 第 18 步）。真正的空流仍按既有预算语义收尾，不改写
+  R9/R11/R12 的回归口径。
+- **带载荷的回执模板不再当正文**：识别 `（已执行上一步命令；<file> N 字节…）` 与
+  `（本步的写入/代码内容（原样回史…` 两类块（`office-ssb-55085` / `office-ssb-50486` 的
+  final 正文就是它们）；ACK 之后另有真实答案时不吞。
+- **伪造写回执纠错**：正文复述带字节摘要的写回执、但本步零成功写入时，提示先用
+  `tf-stat`/`tf-glob` 核实再重发（`office-ssb-55085` 第 7 步误以为 `probe4.py` 已落盘）。
+- **空正文写新建脚本/点名产物被拒**：旧守卫只拦"目标已存在且非空"，`build.py`/`ANSWER.txt`
+  的空写被 "Created file" 静默接受（`office-ssb-33722`、`long-lb2-66f599`）。
+- **modeA 命令步不得提前收束**：任务点名产物未落地时，含非写命令的步骤同样静默续接
+  （`commandStep` 不再依赖 `writeReceiptReentry`）。
+- **内联 python 的实体残留解码**：属性里残留的 `&quot;` 等实体在落盘前再解一遍。
+- **`.tf-py` 标注为插件内部目录**：临时目录提示里明确"不要删除或清理"。
+
+### Added
+
+- **只读检查脚本自动代跑默认开启**：与本步写的 check/test/verify 脚本解耦于 `review`，
+  modeA 也生效；每路径每任务一次，脚本含写/删/子进程迹象时跳过。副作用门控扩展到
+  `writeFileSync` / `createWriteStream` / `child_process` / `execSync` 等 JS 写法。
+- 配置项 `autoRunCheckScript`（默认 true）可显式关闭。
+
+### Docs
+
+- README 重写：适用范围、合适的工作面、建议的提示词写法；附 v0.6.4 / v0.6.5 全量与
+  baseline 结果。
+- v0.6.5 全量结论（一轮完整 110 题）：**88/110（80.0%）**、**¥8.8004**、单题 ¥0.0800、
+  619 请求、878,326 输出 token；baseline 为 92/110、¥12.7338。相对 baseline 成本 −30.9%、
+  请求 −51.0%、输出 −7.8%，每题解出成本 ¥0.1000（baseline ¥0.1384）。
+
 ## [0.6.4] - 2026-12-10
 
 ### Added
