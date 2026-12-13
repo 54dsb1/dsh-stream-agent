@@ -428,21 +428,51 @@ export function queryCandidates(
   return out;
 }
 
-/** 0.6.0（PE-3）：句柄的外部文件绑定——read 时登记的快照（path + mtimeMs + size）。 */
+/** 0.6.0（PE-3）：句柄的外部文件绑定——read 时登记的快照（path + mtimeMs + size + 可选 sha16）。
+ *
+ * v0.6.6 数据新鲜度：`sha16` 是登记时磁盘内容的 sha256 前 16 位（能算则算，算不到不编造）。
+ * 它不改变"是否 stale"的判定主路径（mtime+size 仍然最便宜且足够），只给 `[stale]` 行
+ * 提供**可核对的内容证据**：模型能看到"句柄登记时是哪个版本、现在磁盘是哪个版本"。
+ */
 export interface FileBinding {
   path: string;
   mtimeMs: number;
   size: number;
+  sha16?: string;
 }
 
-/** 快照与当前 stat 是否不一致（mtime 或 size 任一变化 = 文件已变）。纯函数。 */
-export function isBindingStale(binding: FileBinding, current: { mtimeMs: number; size: number }): boolean {
-  return binding.mtimeMs !== current.mtimeMs || binding.size !== current.size;
+/** 快照与当前 stat 是否不一致（mtime / size / 已知 sha16 任一变化 = 文件已变）。纯函数。 */
+export function isBindingStale(binding: FileBinding, current: { mtimeMs: number; size: number; sha16?: string | null }): boolean {
+  if (binding.mtimeMs !== current.mtimeMs || binding.size !== current.size) return true;
+  // sha16 只有两边都真实可得时才比较：拿不到哈希（过大/密钥/IO 失败）不制造结论。
+  return binding.sha16 !== undefined && current.sha16 !== undefined && current.sha16 !== null
+    && binding.sha16 !== current.sha16;
 }
 
-/** 0.6.0（PE-3）：`[stale]` 一行文案（模型必须知道"内容变了"，不许静默替换旧文）。 */
-export function staleLine(binding: FileBinding, current: { mtimeMs: number; size: number }): string {
-  return `[stale] handle 对应的文件已变更（${binding.path}）：登记时 mtime=${Math.round(binding.mtimeMs)} size=${binding.size}，当前 mtime=${Math.round(current.mtimeMs)} size=${current.size}。旧文本不代表当前内容——请重新 tf-read 该文件后再取回。`;
+/** `[stale]` 的触发来源：stat 变化 / 插件写入后 tombstone / 文件已不存在。 */
+export type StaleReason = 'stat' | 'written' | 'missing';
+
+/** 0.6.0（PE-3）：`[stale]` 一行文案（模型必须知道"内容变了"，不许静默替换旧文）。
+ *
+ * v0.6.6：带登记时 sha 与当前 sha（可得时）——模型/审核者不用只信 mtime；
+ * `written` 表示同一路径在本句柄登记后发生过写入（tombstone），即使 stat 未变也判 stale。
+ */
+export function staleLine(
+  binding: FileBinding,
+  current: { mtimeMs: number; size: number; sha16?: string | null } | null,
+  reason: StaleReason = 'stat',
+): string {
+  const reg = `登记时 mtime=${Math.round(binding.mtimeMs)} size=${binding.size}`
+    + (binding.sha16 !== undefined && binding.sha16 !== '' ? ` sha=${binding.sha16}` : '');
+  if (current === null) {
+    return `[stale] handle 对应的文件已不存在（${binding.path}）：${reg}。请重新 tf-read 或核对路径。`;
+  }
+  const cur = `当前 mtime=${Math.round(current.mtimeMs)} size=${current.size}`
+    + (current.sha16 !== undefined && current.sha16 !== null && current.sha16 !== '' ? ` sha=${current.sha16}` : '');
+  const what = reason === 'written'
+    ? `handle 对应的文件在本句柄登记后已被写入（${binding.path}）`
+    : `handle 对应的文件已变更（${binding.path}）`;
+  return `[stale] ${what}：${reg}，${cur}。旧文本不代表当前内容——请重新 tf-read 该文件后再取回。`;
 }
 
 export class ObservationLedger {
@@ -503,6 +533,22 @@ export class ObservationLedger {
    *  但内容状态块只取**本任务**登记的文件（旧任务的 path 不得进入新任务）。 */
   private taskEpoch = 0;
   private readonly fileBindingEpoch = new Map<string, number>();
+
+  // ---- v0.6.6 数据新鲜度：写后 tombstone（绑定被淘汰后仍能判 stale）----
+  /**
+   * 句柄 → 轻量登记戳（path + 登记时 stat + 登记时的路径纪元）。**独立于 512 条的
+   * fileBindings 上限**：即使绑定被淘汰，取回时仍能按 path 判"本句柄登记后该路径是否被写过"。
+   * 上限 2048（远大于单任务实际读文件数；超限淘汰最旧，且淘汰后仍有 stat 校验兜底）。
+   */
+  private readonly bindingStamps = new Map<string, FileBinding & { pathEpoch: number; globalEpoch: number }>();
+  private readonly bindingStampOrder: string[] = [];
+  static readonly BINDING_STAMPS_MAX = 2048;
+  /** path → 写入纪元（每次插件写入 +1）。读到旧纪元的句柄 = 文件在登记后被写过。 */
+  private readonly pathEpoch = new Map<string, number>();
+  private readonly pathEpochOrder: string[] = [];
+  static readonly PATH_EPOCH_MAX = 4096;
+  /** 未知路径写入（tf-code / 无路径写类工具）→ 全局纪元 +1：所有已登记句柄判 stale。 */
+  private globalEpoch = 0;
 
   constructor(options: ObsKernelOptions = {}) {
     const t = options.starvationThreshold ?? DEFAULT_STARVATION_THRESHOLD;
@@ -971,6 +1017,19 @@ export class ObservationLedger {
   registerFileBinding(handle: string, binding: FileBinding): void {
     this.fileBindings.set(handle, binding);
     this.fileBindingEpoch.set(handle, this.taskEpoch);
+    // v0.6.6：独立登记戳（不随 512 条绑定淘汰）——写后 tombstone 的判据。
+    this.bindingStamps.set(handle, {
+      ...binding,
+      pathEpoch: this.pathEpoch.get(binding.path) ?? 0,
+      globalEpoch: this.globalEpoch,
+    });
+    const stampAt = this.bindingStampOrder.indexOf(handle);
+    if (stampAt !== -1) this.bindingStampOrder.splice(stampAt, 1);
+    this.bindingStampOrder.push(handle);
+    while (this.bindingStampOrder.length > ObservationLedger.BINDING_STAMPS_MAX) {
+      const oldest = this.bindingStampOrder.shift();
+      if (oldest !== undefined) this.bindingStamps.delete(oldest);
+    }
     // P8-r2（S3-8）：登记序维护（重登记移到尾部）+ 上限淘汰最旧——绑定是加速/校验面，
     // 淘汰只影响内容状态块的来源清单，不影响任何正确性（哈希按磁盘现算）。
     const at = this.fileBindingOrder.indexOf(handle);
@@ -985,9 +1044,60 @@ export class ObservationLedger {
     }
   }
 
-  /** PE-3：读取句柄的文件绑定（无绑定 = 该句柄不是文件读取产物，peek 不做 stat 校验）。 */
+  /** PE-3：读取句柄的文件绑定（无绑定 = 该句柄不是文件读取产物，peek 不做 stat 校验）。
+   *  v0.6.6：512 条绑定被淘汰后回退到独立登记戳——取回仍能判 stat/tombstone。 */
   fileBindingOf(handle: string): FileBinding | undefined {
-    return this.fileBindings.get(this.resolveHandle(handle));
+    const resolved = this.resolveHandle(handle);
+    const binding = this.fileBindings.get(resolved);
+    if (binding !== undefined) return binding;
+    const stamp = this.bindingStamps.get(resolved);
+    if (stamp === undefined) return undefined;
+    return {
+      path: stamp.path,
+      mtimeMs: stamp.mtimeMs,
+      size: stamp.size,
+      ...(stamp.sha16 === undefined ? {} : { sha16: stamp.sha16 }),
+    };
+  }
+
+  /**
+   * v0.6.6 数据新鲜度：登记"某路径被写入"（插件写族 / 移动目标 / 回滚 / 删除）。
+   * 只推进纪元；不校验、不删除任何内容。`keepHandle` 是本次写入产生的新句柄——
+   * 它在写入前已登记绑定，必须把它的登记纪元提升到新纪元，否则新句柄会被自己这次
+   * 写入判成 stale（旧实现顺序：登记绑定在前、失效在后）。
+   */
+  invalidatePath(path: string, keepHandle?: string): void {
+    if (path === '') return;
+    const next = (this.pathEpoch.get(path) ?? 0) + 1;
+    this.pathEpoch.set(path, next);
+    const at = this.pathEpochOrder.indexOf(path);
+    if (at !== -1) this.pathEpochOrder.splice(at, 1);
+    this.pathEpochOrder.push(path);
+    while (this.pathEpochOrder.length > ObservationLedger.PATH_EPOCH_MAX) {
+      const oldest = this.pathEpochOrder.shift();
+      if (oldest !== undefined) this.pathEpoch.delete(oldest);
+    }
+    if (keepHandle !== undefined && keepHandle !== '') {
+      const stamp = this.bindingStamps.get(this.resolveHandle(keepHandle));
+      if (stamp !== undefined && stamp.path === path) stamp.pathEpoch = next;
+    }
+  }
+
+  /** v0.6.6：路径不可枚举的写入（tf-code / 无路径写类工具）→ 所有已登记句柄判 stale。 */
+  invalidateAllPaths(): void {
+    this.globalEpoch += 1;
+  }
+
+  /**
+   * v0.6.6：该句柄是否因"登记后路径被写过"而失效。返回失效的 path（无失效 = null）。
+   * 判据是纪元而非 stat：绑定被淘汰、或写入后 mtime/size 恰好未变时仍然有效。
+   */
+  invalidatedPathOf(handle: string): string | null {
+    const stamp = this.bindingStamps.get(this.resolveHandle(handle));
+    if (stamp === undefined) return null;
+    if (stamp.globalEpoch !== this.globalEpoch) return stamp.path;
+    if ((this.pathEpoch.get(stamp.path) ?? 0) !== stamp.pathEpoch) return stamp.path;
+    return null;
   }
 
   /** 0.6.0 审查 P2：进入新任务——内容状态块只看本任务登记（PE-3 的跨任务 stale 校验不受影响）。 */
@@ -1121,6 +1231,12 @@ export class ObservationLedger {
     this.fileBindings.clear();
     this.fileBindingOrder.length = 0;
     this.fileBindingEpoch.clear();
+    // v0.6.6：tombstone 戳与纪元同属每任务状态（跨任务不继承"写过"结论）。
+    this.bindingStamps.clear();
+    this.bindingStampOrder.length = 0;
+    this.pathEpoch.clear();
+    this.pathEpochOrder.length = 0;
+    this.globalEpoch = 0;
   }
 }
 

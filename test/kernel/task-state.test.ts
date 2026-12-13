@@ -34,3 +34,16 @@ test('有界：条目数与总字符都受上限约束', () => {
   assert.ok(block.length <= 500, `实际 ${block.length}`);
   assert.match(block, /状态块超过 500 字符/);
 });
+
+test('v0.6.6：stale=1 与 sha 不同时出现（不给"新 sha + 旧句柄"的错觉）', () => {
+  const block = renderTaskState({
+    files: [
+      { path: 'a.ts', version: '1', handle: 'obs:read:r1@v1', stale: true },
+      { path: 'b.ts', version: '2', sha: 'abc123', handle: 'obs:read:r2@v2' },
+    ],
+  })!;
+  const a = block.split('\n').find((l) => l.startsWith('文件:')) ?? '';
+  assert.match(a, /a\.ts @1 handle=obs:read:r1@v1 stale=1/);
+  assert.ok(!/a\.ts[^；]*sha=/.test(a), 'stale 条目不得带 sha');
+  assert.match(a, /b\.ts @2 sha=abc123 handle=obs:read:r2@v2/);
+});

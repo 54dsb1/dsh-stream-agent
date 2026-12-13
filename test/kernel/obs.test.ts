@@ -8,6 +8,8 @@ import {
   renderSkeleton,
   skeletonToText,
   UNCHANGED_TEXT,
+  isBindingStale,
+  staleLine,
   type ObservationInput,
 } from '../../src/kernel/obs.ts';
 
@@ -354,4 +356,54 @@ test('同一 callId 的过期版本号回退到最新句柄（版本漂移不再
   // 未知 callId 仍按 unknown-handle 上报（不把任何旧内容当兜底）
   assert.equal(ledger.peek('obs:glob:gl9@v1', 1, 10), null);
   assert.equal(ledger.contentOf('obs:glob:gl9@v1'), null);
+});
+
+// ---------------------------------------------------------------------------
+// v0.6.6 数据新鲜度：写后 tombstone + [stale] 双哈希
+// ---------------------------------------------------------------------------
+
+test('写后 tombstone：同路径旧句柄判 stale，新句柄（keepHandle）保持新鲜', () => {
+  const ledger = new ObservationLedger();
+  ledger.registerFileBinding('obs:read:r1@v1', { path: '/w/a.ts', mtimeMs: 1, size: 10, sha16: 'aaaaaaaaaaaaaaaa' });
+  // 读到旧句柄 → 未写过，不失效
+  assert.equal(ledger.invalidatedPathOf('obs:read:r1@v1'), null);
+
+  // 写入 a.ts，新句柄 r2 是本次写入产生的
+  ledger.registerFileBinding('obs:write:w1@v1', { path: '/w/a.ts', mtimeMs: 1, size: 10, sha16: 'bbbbbbbbbbbbbbbb' });
+  ledger.invalidatePath('/w/a.ts', 'obs:write:w1@v1');
+
+  assert.equal(ledger.invalidatedPathOf('obs:read:r1@v1'), '/w/a.ts', '旧读句柄必须判 stale（即使 mtime/size 未变）');
+  assert.equal(ledger.invalidatedPathOf('obs:write:w1@v1'), null, '本次写入的新句柄不能被自己判 stale');
+});
+
+test('绑定被 512 条上限淘汰后，仍能按 path 判 tombstone；fileBindingOf 回退到登记戳', () => {
+  const ledger = new ObservationLedger();
+  ledger.registerFileBinding('obs:read:old@v1', { path: '/w/old.ts', mtimeMs: 7, size: 70 });
+  for (let i = 0; i < 600; i += 1) {
+    ledger.registerFileBinding(`obs:read:h${i}@v1`, { path: `/w/f${i}.ts`, mtimeMs: i, size: i });
+  }
+  const binding = ledger.fileBindingOf('obs:read:old@v1');
+  assert.equal(binding?.path, '/w/old.ts', '绑定被淘汰后仍从登记戳取回 path');
+  ledger.invalidatePath('/w/old.ts');
+  assert.equal(ledger.invalidatedPathOf('obs:read:old@v1'), '/w/old.ts', '淘汰后仍能判 stale');
+});
+
+test('未知路径写入 → 全局纪元推进，所有已登记句柄判 stale', () => {
+  const ledger = new ObservationLedger();
+  ledger.registerFileBinding('obs:read:r1@v1', { path: '/w/a.ts', mtimeMs: 1, size: 1 });
+  ledger.registerFileBinding('obs:read:r2@v1', { path: '/w/b.ts', mtimeMs: 1, size: 1 });
+  ledger.invalidateAllPaths();
+  assert.equal(ledger.invalidatedPathOf('obs:read:r1@v1'), '/w/a.ts');
+  assert.equal(ledger.invalidatedPathOf('obs:read:r2@v1'), '/w/b.ts');
+});
+
+test('[stale] 行带登记 sha 与当前 sha（可得时）；sha 不一致也算 stale', () => {
+  const binding = { path: '/w/a.ts', mtimeMs: 100, size: 10, sha16: 'aaaaaaaaaaaaaaaa' };
+  assert.equal(isBindingStale(binding, { mtimeMs: 100, size: 10, sha16: 'aaaaaaaaaaaaaaaa' }), false);
+  assert.equal(isBindingStale(binding, { mtimeMs: 100, size: 10, sha16: 'bbbbbbbbbbbbbbbb' }), true, '同 mtime/size、sha 不同 → stale');
+  const line = staleLine(binding, { mtimeMs: 200, size: 12, sha16: 'bbbbbbbbbbbbbbbb' });
+  assert.match(line, /登记时 mtime=100 size=10 sha=aaaaaaaaaaaaaaaa/);
+  assert.match(line, /当前 mtime=200 size=12 sha=bbbbbbbbbbbbbbbb/);
+  const written = staleLine(binding, { mtimeMs: 100, size: 10, sha16: null }, 'written');
+  assert.match(written, /登记后已被写入/);
 });

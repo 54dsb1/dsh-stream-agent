@@ -28,6 +28,9 @@
                
                            
                   
+                                                                  
+                                                   
+                  
  
 
                                   
@@ -94,6 +97,7 @@ export function renderTaskState(input                )                {
       if (f.version !== undefined && f.version !== '') bits.push(f.version.startsWith('@') ? f.version : `@${f.version}`);
       if (f.sha !== undefined && f.sha !== '') bits.push(`sha=${f.sha}`);
       if (f.handle !== undefined && f.handle !== '') bits.push(`handle=${f.handle}`);
+      if (f.stale === true) bits.push('stale=1');
       return bits.join(' ');
     }).join('；')}`);
   }

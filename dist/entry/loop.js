@@ -1589,6 +1589,9 @@ const EXPECT_SHA_MIN_BYTES = 2048;
 const EXPECT_SHA_READ_CAP = 8 * 1024 * 1024;
 // S3-4（P8-r1）：内容状态块的单文件上限（字节）——超过的文件不进状态块（跳过并记账）。
 const CONTENT_STATE_MAX_FILE_BYTES = 1024 * 1024;
+// v0.6.6 数据新鲜度：文件绑定登记时的 sha16 计算上限（字节）。绑定是每个 tf-read 都登记的
+// 高频路径，不跟着 8MiB 的 expect_sha 上限走——超过 1MiB 只记 mtime/size，不读全文哈希。
+const BINDING_SHA_MAX_BYTES = 1024 * 1024;
 // P8-r3（S3-9）：内容状态块的**总**读取预算（字节）——64 条路径各 1MB 的同步读同样是
 // 事件循环上的秒级卡顿；累计超预算即跳过剩余路径（记账 skipped-byte-budget）。
 const CONTENT_STATE_TOTAL_BYTES = 4 * 1024 * 1024;
@@ -8659,7 +8662,17 @@ export class SingleStreamDriver {
       const abs = this.#changePath(raw);
       const info = statSync(abs);
       if (!info.isFile()) return;
-      this.#obs.registerFileBinding(handle, { path: abs, mtimeMs: info.mtimeMs, size: info.size });
+      // v0.6.6 数据新鲜度：登记时算一次 sha16（≤1MiB；走 #diskShaCache，同文件不重复读）。
+      // 拿不到（密钥/超大/IO 失败）就不写——[stale] 行降级为只报 mtime/size，不编造哈希。
+      const detailed = info.size > 0 && info.size <= BINDING_SHA_MAX_BYTES
+        ? this.#diskSha16Detailed(abs, BINDING_SHA_MAX_BYTES)
+        : { sha: null                  };
+      this.#obs.registerFileBinding(handle, {
+        path: abs,
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        ...(detailed.sha === null ? {} : { sha16: detailed.sha }),
+      });
     } catch (error) {
       this.#warn(`PE-3 文件快照登记失败（${raw}）：peek 不做 stat 校验（fail-open）`, error);
     }
@@ -9748,21 +9761,42 @@ export class SingleStreamDriver {
   }
 
   /** PE-3：取回前的 stat 校验。返回 null = 未变更（或该句柄无文件绑定）；否则返回
-   *  `[stale]` 一行——调用方必须把它当作**取回结果**，不得再返回旧文。 */
+   *  `[stale]` 一行——调用方必须把它当作**取回结果**，不得再返回旧文。
+   *
+   *  v0.6.6 数据新鲜度：先查写后 tombstone（path 纪元）——插件写过该路径就判 stale，
+   *  不依赖 mtime/size 是否变化，也不依赖绑定是否还在 512 条表内；stat 只用于补当前
+   *  mtime/size/sha 证据。stat 失败（文件已删）仍按 stale 处理。 */
   #staleGuard(handle        )                                                {
     const binding = this.#obs.fileBindingOf(handle);
-    if (binding === undefined) return null;
-    let current                                   ;
+    const invalidatedPath = this.#obs.invalidatedPathOf(handle);
+    const path = invalidatedPath ?? binding?.path;
+    if (path === undefined) return null;
+    let stat                                           = null;
     try {
-      const info = statSync(binding.path);
+      const info = statSync(path);
       if (!info.isFile()) throw new Error('not a file');
-      current = { mtimeMs: info.mtimeMs, size: info.size };
+      stat = { mtimeMs: info.mtimeMs, size: info.size };
     } catch {
-      const line = `[stale] handle 对应的文件已不存在（${binding.path}）：登记时 mtime=${Math.round(binding.mtimeMs)} size=${binding.size}。请重新 tf-read 或核对路径。`;
-      return { binding, line };
+      stat = null;
     }
-    if (!isBindingStale(binding, current)) return null;
-    return { binding, line: staleLine(binding, current) };
+    const effective              = binding ?? {
+      path,
+      mtimeMs: 0,
+      size: 0,
+    };
+    // 判定只看 tombstone / mtime / size / 缺失——正常取回不读盘算哈希。
+    const stale = invalidatedPath !== null || stat === null || isBindingStale(effective, stat);
+    if (!stale) return null;
+    // 已经 stale 才补当前 sha（≤1MiB；[stale] 行给"登记 sha vs 当前 sha"的证据）。
+    let current                                                                 = null;
+    if (stat !== null) {
+      const disk = stat.size > 0 && stat.size <= BINDING_SHA_MAX_BYTES
+        ? this.#diskSha16Detailed(path, BINDING_SHA_MAX_BYTES)
+        : { sha: null                  };
+      current = { ...stat, sha16: disk.sha };
+    }
+    const reason = invalidatedPath !== null ? 'written' : current === null ? 'missing' : 'stat';
+    return { binding: effective, line: staleLine(effective, current, reason) };
   }
 
   /** PE-3：批量候选的 stale 判定——只要还有未变更的候选就放行（同名文件多句柄场景）；
@@ -10215,12 +10249,18 @@ export class SingleStreamDriver {
     });
   }
 
-  /** 本任务登记过内容的文件：路径 + 句柄 + 磁盘 sha 前缀（缓存命中后零重读）。 */
+  /** 本任务登记过内容的文件：路径 + 句柄 + 磁盘 sha 前缀（缓存命中后零重读）。
+   *  v0.6.6 数据新鲜度：逐句柄过 staleGuard——句柄登记后路径又被写过时，**不并列**
+   *  "新磁盘 sha + 旧句柄"（旧实现只对 tf-write 覆盖了句柄，bash/python 改文件仍会出现
+   *  两套事实）。stale 条目只给路径/句柄/版本 + `stale=1`，sha 留给重新 tf-read。 */
   #taskFileVersions()                  {
     const out                  = [];
     const seen = new Set        ();
     for (const entry of this.#obs.contentIdentityEntries(12)) {
-      const detailed = this.#diskSha16Detailed(entry.path, CONTENT_STATE_MAX_FILE_BYTES);
+      const stale = this.#staleGuard(entry.handle) !== null;
+      const detailed = stale
+        ? { sha: null                  }
+        : this.#diskSha16Detailed(entry.path, CONTENT_STATE_MAX_FILE_BYTES);
       const version = /@v(\d+)$/.exec(entry.handle)?.[1];
       seen.add(entry.path);
       out.push({
@@ -10228,6 +10268,7 @@ export class SingleStreamDriver {
         ...(version === undefined ? {} : { version }),
         ...(detailed.sha === null ? {} : { sha: detailed.sha }),
         handle: entry.handle,
+        ...(stale ? { stale: true } : {}),
       });
     }
     // 0.6.2（第四轮）：本任务写过的文件也进状态块。句柄 = 写命令的观测句柄，其正文是
@@ -10239,7 +10280,11 @@ export class SingleStreamDriver {
     // 文件；模型花 ~900 字符对账并差点按旧句柄"恢复" stub）。
     for (const [path, handle] of this.#writeHandleByPath) {
       const abs = this.#changePath(path);
-      const detailed = this.#diskSha16Detailed(abs, CONTENT_STATE_MAX_FILE_BYTES);
+      // 写句柄也可能在写入后又被改（bash/python）——同样不给"新 sha + 旧句柄"。
+      const stale = this.#staleGuard(handle) !== null;
+      const detailed = stale
+        ? { sha: null                  }
+        : this.#diskSha16Detailed(abs, CONTENT_STATE_MAX_FILE_BYTES);
       const version = /@v(\d+)$/.exec(handle)?.[1];
       const rel = this.#prefetchRelPathOf(abs);
       const fresh                = {
@@ -10247,6 +10292,7 @@ export class SingleStreamDriver {
         ...(version === undefined ? {} : { version }),
         ...(detailed.sha === null ? {} : { sha: detailed.sha }),
         handle,
+        ...(stale ? { stale: true } : {}),
       };
       const at = out.findIndex((e) => e.path === rel);
       if (at >= 0) out[at] = fresh;
@@ -11112,7 +11158,12 @@ export class SingleStreamDriver {
     if (rawPath === '') return;
     this.#invalidatePrefetchForWrite(rawPath);
     try {
-      this.#diskShaCache.delete(this.#changePath(rawPath));
+      const abs = this.#changePath(rawPath);
+      this.#diskShaCache.delete(abs);
+      // v0.6.6 数据新鲜度：该路径的旧句柄全部判 stale（即使绑定被淘汰 / mtime 粒度不足）。
+      // keepHandle = 本次写入产生的新句柄（写句柄在写入前已登记绑定）——它的纪元跟到新值。
+      const keep = this.#writeHandleByPath.get(normalizeTaskPath(rawPath));
+      this.#obs.invalidatePath(abs, keep);
     } catch {
       // 路径不可解析 → 缓存键也不存在，无需处理。
     }
@@ -11142,6 +11193,9 @@ export class SingleStreamDriver {
     const hadSha = this.#diskShaCache.size > 0;
     this.#prefetchCache.clear();
     this.#diskShaCache.clear();
+    // v0.6.6 数据新鲜度：路径不可枚举的写入 → 所有已登记句柄判 stale（保守；
+    // 取回时要求重新 tf-read，不会把旧文当当前内容）。旧实现只清缓存、不标句柄。
+    this.#obs.invalidateAllPaths();
     if (hadPrefetch || hadSha) {
       this.#ledgerWrite('plugin:tf-agent/cache', { cause: 'write-invalidation', event: 'cleared-all', reason });
     }
@@ -12646,7 +12700,11 @@ export class SingleStreamDriver {
     }
     // 0.6.0（PE-3）：tf-read 成功 → 登记句柄的文件快照（path/mtimeMs/size）；
     // tf-peek 之前用它做 stat 校验——文件被外部改动后不得把旧文冒充当前内容。
-    if (cmd.name === 'tf-read' && !isError) this.#registerFileBinding(cmd, observation.handle);
+    // v0.6.6：写族成功也登记（写句柄正文 = 落盘后内容）——task-state 的写句柄同样有
+    // stat/纪元可核对；随后 #noteFileMutation 用 keepHandle 把新句柄提升到新纪元。
+    if ((cmd.name === 'tf-read' || WRITE_BODY_COMMANDS.has(cmd.name)) && !isError) {
+      this.#registerFileBinding(cmd, observation.handle);
+    }
     // 4.1：tf-read 成功 → 登记文件读观察（全文或行段），供后续 tf-edit/append 的 revision 守卫。
     if (cmd.name === 'tf-read' && !isError && this.#ports.revisionFacts !== undefined) {
       const readPath = cmd.attrs['path'] ?? '';

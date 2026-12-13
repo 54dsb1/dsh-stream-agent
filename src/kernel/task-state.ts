@@ -28,6 +28,9 @@ export interface TaskStateFile {
   sha?: string;
   /** 取回句柄（tf-peek 可读原文） */
   handle?: string;
+  /** v0.6.6：句柄登记后该路径又被写过（stat/tombstone 判定）——此时 sha 与 handle 不同源，
+   *  不得并列展示成"当前内容"；渲染为 `stale=1`，模型应重新 tf-read。 */
+  stale?: boolean;
 }
 
 export interface TaskStateChange {
@@ -94,6 +97,7 @@ export function renderTaskState(input: TaskStateInput): string | null {
       if (f.version !== undefined && f.version !== '') bits.push(f.version.startsWith('@') ? f.version : `@${f.version}`);
       if (f.sha !== undefined && f.sha !== '') bits.push(`sha=${f.sha}`);
       if (f.handle !== undefined && f.handle !== '') bits.push(`handle=${f.handle}`);
+      if (f.stale === true) bits.push('stale=1');
       return bits.join(' ');
     }).join('；')}`);
   }
