@@ -12,6 +12,69 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`streambash` v2：零依赖原生 POSIX shell（替代 pwsh 方言与 Git Bash 桥接）**
+  - 新增 `src/native/`（C11，约 8k 行）与 `bin/streambash.exe`（MinGW `-Os -s`，约 150 KB）：
+    自己完成词法/语法/展开/执行，不依赖 Git for Windows、MSYS、Node 或登录壳。
+    `ls` / `cat` / `head` / `tail` / `wc` / `grep` / `find` / `mkdir` / `rm` / `cp` / `mv` /
+    `touch` / `sed` / `sort` / `uniq` / `cut` / `tr` / `basename` / `dirname` / `tee` / `env` /
+    `which` / `sleep` / `date` / `seq` / `du` / `xargs` / `ln` / `stat` 全部内建：
+    `cat a | grep b` 这类热路径零子进程。
+  - 语法覆盖：引号与转义、`$VAR` / `${…}`（默认值、长度、前后缀裁剪、替换、大小写、切片）、
+    `$(…)` / 反引号、`$((…))`（含 `**`）、字段切分、通配、管道、重定向（`>` `>>` `2>&1`
+    `<<` `<<<` `&>`）、`&&` `||` `;` `&`、`if/while/until/for/case`、函数、`local`、
+    `source`/`eval`/`read`/`set -e`。未实现的语法（`select`/`coproc`、`>(…)` 等）
+    自动回退 Git Bash，并在 stderr 留一行说明（`--no-fallback` 可关闭）。
+  - 执行模型：每条命令一个独立进程（不保留跨会话 cd/变量），整个进程树挂在 Job Object 上，
+    超时/中止 `TerminateJobObject` 一次杀净；管道内的内建命令用 `--sub` 子 shell 执行，
+    变量/函数/位置参数通过 `__SB_*` 环境块传递，语义与 bash 子 shell 一致。
+  - 工具层：`src/entry/streambash.ts` 优先 spawn 原生二进制；找不到时才退回 Git Bash 桥接。
+    输出仍是头尾截断（默认每流 30 KB）+ `[stderr]` / `[exit code: N]` / `[timed out]`，
+    模型看到的文本不变。环境剥离 `BASH_ENV`/`SHELLOPTS` 等，默认脱敏 `DSH_*` 与密钥变量，
+    会话 `read-only` 时拒绝执行。
+  - 插件路由：工具面有 `streambash` 时 Windows 上 `tf-bash` 默认派发它；显式
+    `shellTool: bash|pwsh|cmd|streambash` 优先，首选缺席时按 streambash > pwsh > bash 回退。
+    主派发、交付构建校验（`#hostVerificationRunner`）与 run 谓词（`#executeRunPredicate`）
+    统一走 `#shellToolTarget`；工具同时接受 `cwd`（校验路径的入参）作为 `workdir` 别名。
+  - `preset/stream` 在 Windows 上直接停用 `tool-pwsh`（原生 shell 随包，不再依赖 Git Bash 探测），
+    模型只看到 POSIX shell。
+  - 构建：`npm run build:streambash` 增量编译（`-- --force` 全量、`-- --check` 只校验）；
+    `npm run bench:streambash` 对比 cmd / 原生 shell / Git Bash / PowerShell 启动。
+  - 测试：`test/native-shell.test.ts`（26 组语义用例）+ `test/streambash.test.ts`（23 例）+
+    `test/streambash-routing.test.ts`（7 例）。文档：`docs/streambash.md`。
+- **适配 DeepSeek Harness `0.3.0-alpha.1`（SessionData 架构）**：
+  - 会话创建/恢复改走 `ctx.sessionData.create/open` → `ctx.sessions.prepare(data, { mode })`；
+    进入/公告前 `data.flush()`（对齐宿主 `appendUnstoredSuffix`），dispose 关闭数据句柄。
+  - 保留 `0.2.x`（`sessionPersistence` + `prepare(id, opts)`）兼容路径，双版本同一份产物。
+  - 桌面端草稿会话 create 冲突仍按 `already exists` 回退为 resume 语义。
+- **工具面兼容 `resolve/schemas` 移除**：`ctx.tools.getAll(agent)` 成为 0.3.0 的冻结面来源
+  （`ToolSurfaceHolder` 两代 API 自动择一）；代码通道 `run_code` 探测同步支持 `getAll`。
+- **插件记录通道迁移**：`appendPluginRecord` 在 0.3.0 位于 `@deepseek-ai/dsh-session-store`
+  （0.2.x 在 `dsh-session`），两处自动探测，plugin record 台账不再降级。
+- **office_* → document_***：`document_*` 归入 office 观测族；preset 按包可解析性在
+  `dsh-tool-office`（≤0.2.x）与 `dsh-tool-document`（0.3.0）之间二选一。
+
+### Fixed
+
+- **streambash 对抗性审计（2026-12-13）**：98 例差分 **96 通过**（flash-sh 94；余下 2 例
+  flash-sh 自身也不匹配，属 `$0` 命名与交互式 `select`）。
+  - 并发：`sb_spawn` 保留进程句柄，消除短命进程按 PID 重开失败的 127
+    （`set -o pipefail; false | true` 偶发 `st=127`）；`sb_capture` 在进程退出后继续排空管道尾部。
+  - 解析：`elif` 链、未闭合引号、`$(case … esac)`、`b=()` 误判函数、`<(...)` 进程替换、
+    `((...))`、C 风格 `for ((;;))`、`;&`/`;;&`、`[[ ... ]]`、索引数组、`time`。
+  - 展开：双引号内 `$"`、`${x:-$Y}`、IFS 空字段、`"$@"`/`"$*"`、`${@:n:l}`、`${!prefix@}`、
+    `${x@Q}`、`${#@}`、`$_`、`$-`；花括号展开（嵌套/区间/补零）。
+  - 算术：`base#`、逗号、赋值运算符、前后缀 `++/--`、前导零报错、除零终止。
+  - 内建工具：`sed` 空匹配推进（`s/a*/X/g`）、`grep -o/-E/-F/-h`、`find` 表达式
+    （`-not`/`-path`/`-o`/括号/`-exec`/缺失路径 rc=1）、`printf \xHH/\0NNN`、`wc -m`、
+    `xargs`、`head/tail`、`stat -c`、`tr`、`chmod`。
+  - 执行：函数重定向、`exec` 持久重定向（含 fd>2）、pipefail、`set --`、`source` 内 return、
+    `trap … EXIT`、`cmd &` + `wait`；`HOME` 按 Git Bash 的 `/c/Users/...` 形式暴露。
+  - 性能：未闭合 `[` 不再触发目录枚举，5000 次 `[ ]` 循环 2.29s → 0.19s（flash-sh 0.17s）；
+    冷启动中位数与 flash-sh 同档（51–121ms），显著低于 Git Bash（115–192ms）。
+  - 回归：`test/native-shell.test.ts` 增至 26 组（新增 11 组覆盖上述语义与竞态）。
+
 ## [0.6.5] - 2026-12-10
 
 ### Fixed

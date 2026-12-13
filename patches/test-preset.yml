@@ -10,7 +10,6 @@
 - id: agent-loop
   name: '@deepseek-ai/dsh-agent-loop'
   config:
-    agents: []
     maxParallelToolCalls: 10
   disabled: true
 

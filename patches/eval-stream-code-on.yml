@@ -10,7 +10,6 @@
 - id: agent-loop
   name: '@deepseek-ai/dsh-agent-loop'
   config:
-    agents: []
     maxParallelToolCalls: 10
   disabled: true
 - insert:
@@ -36,6 +35,13 @@
       name: ../dist/entry/context-render.js
       inject: []
       config: {}
+    # 0.6.6：真 Git Bash（streambash）；loop 之前装载，tf-bash 优先走 POSIX。
+    - id: stream-agent-streambash
+      name: ../dist/entry/streambash.js
+      inject: [tools]
+      config:
+        announce: true
+        enabled: !!js process.platform === 'win32'
     - id: stream-agent
       name: ../dist/entry/loop.js
       inject: [llm, tools, agents, sessions, sessionProjections]

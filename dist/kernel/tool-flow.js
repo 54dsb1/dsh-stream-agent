@@ -45,7 +45,7 @@
 export const DEFAULT_TOOL_FLOW           = 'barrier';
 
 /**
- * 命令名 → flow 的唯一权威表（`tf-` 前缀的全量命令，24 条，与 parser COMMAND_NAMES 一致）。
+ * 命令名 → flow 的唯一权威表（`tf-` 前缀的全量命令，25 条，与 parser COMMAND_NAMES 一致）。
  *
  * 表驱动的原因：分类、单测、文档共用一份数据，避免"注释说 A、代码做 B"的漂移。
  * 主机工具名（宿主工具经 tf-call 透传）不在表内 → 走 `tf-` 前缀以外的未知分支（barrier）。
@@ -66,6 +66,8 @@ export const TOOL_FLOW_TABLE                                     = Object.freeze
   'tf-glob': 'blocking',
   'tf-stat': 'blocking',
   'tf-peek': 'blocking',
+  // v0.6.6（P1-3）：历史检索结果决定下一步（blocking，一次反馈）。
+  'tf-history': 'blocking',
   'tf-call': 'blocking',
   'tf-skill': 'blocking',
   'tf-changes': 'blocking',

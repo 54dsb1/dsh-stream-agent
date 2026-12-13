@@ -49,6 +49,8 @@ const EXPECTED_FLOW: Readonly<Record<string, ToolFlow>> = {
   'tf-glob': 'blocking',
   'tf-stat': 'blocking',
   'tf-peek': 'blocking',
+  // v0.6.6（P1-3）：已压缩区间回查——命中直接决定下一步（blocking）
+  'tf-history': 'blocking',
   'tf-call': 'blocking',
   'tf-skill': 'blocking',
   'tf-changes': 'blocking',
@@ -66,8 +68,8 @@ const EXPECTED_FLOW: Readonly<Record<string, ToolFlow>> = {
 };
 
 describe('A. tool-flow 纯函数（表驱动）', () => {
-  it('A1. 24 个 tf-* 命令的 flow 判定符合规格（auto；0.6.2 加文件原语与 tf-yield）', () => {
-    assert.equal(Object.keys(EXPECTED_FLOW).length, 24, '规格表必须恰好 24 条（与 parser COMMAND_NAMES 一致）');
+  it('A1. 25 个 tf-* 命令的 flow 判定符合规格（auto；0.6.2 文件原语 + v0.6.6 tf-history）', () => {
+    assert.equal(Object.keys(EXPECTED_FLOW).length, 25, '规格表必须恰好 25 条（与 parser COMMAND_NAMES 一致）');
     for (const [name, flow] of Object.entries(EXPECTED_FLOW)) {
       assert.equal(toolFlowOf(name), flow, `${name} 应判为 ${flow}`);
     }

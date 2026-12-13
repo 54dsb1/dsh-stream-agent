@@ -30,7 +30,7 @@
 | `plan-mode`（planning 组） | planMode isolate 组挂点 | 组拆散 = 装配面漂移 | 保留 |
 | `compaction-basic` / `command-compact` / `tool-result-pruner`（compaction 族） | compaction isolate 组挂点；驱动器的预算压缩由自身确定性管线完成，不依赖这些宿主行 | 若宿主在 `llm/stream` 层另挂压缩钩子可能双重改写历史；rc.3 实测挂点在 agent 层、本驱动器路径不触发 | 保留（族）+ 监控：宿主钩子若改历史，会形成前缀漂移并记缓存重置（显式 `prefixPolicy: 'fail'` 时拒发） |
 | `workflow-ptc` / `tool-workflow` / `tool-executor-ptc` / `ptc-runtime`（PTC 族，四行） | PTC 四行同进同退（升级方案强制）；K1 后默认 `enableCode=false`（协议不声明 tf-code），四行**全保留**且不动 | 只停任一行会留下悬空依赖（启动期缺服务） | 保留（族，全进全退）；`tf-code` 通道由 `enableCode` 配置控制，不由装配禁行控制 |
-| `tool-pwsh` / `tool-bash`（平台二选一） | `tf-bash` 映射目标（preset 内按平台 disabled） | 全停 = tf-bash 无映射目标 | 保留其一 |
+| `tool-pwsh` / `tool-bash`（平台二选一） | `tf-bash` 映射目标；Windows 上 streambash 注册且找到 Git Bash 时 pwsh 行停用 | 全停 = tf-bash 无映射目标 | 保留其一（streambash 在场时 Windows 用 streambash） |
 | `session-log-deepseek` / `plugin-package-inventory-deepseek` | 两项 DeepSeek 专用请求体上报（不进上下文，只省上传） | 不关只是多点上传字节，不影响正确性 | 待补停用（P1-5 余项）：本地无 dsh ≥0.2.2 装配清单可核对该两行 id，避免写死一个不存在的行 |
 | `tool-fs` / `tool-fs-search` | `tf-write/tf-read/tf-edit/tf-append` 与 `tf-grep/tf-glob` 的映射目标 | 全停 = 全部文件命令无映射 | 保留 |
 | `agent-preset-registry`（仅 web） | `preset-stream` 的注册与默认值（S4） | 停用 = preset 面不可用 | 保留 |

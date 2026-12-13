@@ -45,7 +45,7 @@ const FLOW_LEAN = SECTION_TEXTS.lean.flow!;
 const sha = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 
 /** 基线协议文本的 sha256：flow 关掉后必须与之逐字节相同（0.6.2 第五轮改 finalSummary 文案）。 */
-const HEAD_FULL_SHA = '22d05e24cf7631959c7e3832a0f7bdf7f1c73cc136fa15cb0adfbd225ca152d4';
+const HEAD_FULL_SHA = '53132d8bc7ce0a8e329dd9bde87e870ce57d8fac206398fa2098d20fa0818c76';
 const HEAD_LEAN_SHA = '553a52d5ce7724fb8f851c81ca7dd6e11c8b797170030c43e5e94f91d88a85c8';
 
 /** 段文本里的要点（`\n- ` 开头的行组）；返回去掉空白的要点数组。 */
@@ -62,7 +62,7 @@ function commandsIn(text: string): string[] {
 
 test('A1. 回退面：sections.flow=false 与 HEAD 协议逐字节一致（sha256 钉死）', () => {
   const off = composeProtocolText({ sections: { flow: false } });
-  assert.equal(off.length, 3150, '基线 full 协议字符数（0.6.3 R54：tf-bash 结果全文回灌 + cmd 可含换行/引号说明，+47 字符）');
+  assert.equal(off.length, 3245, '基线 full 协议字符数（v0.6.6：results 段补 tf-history 一句，+95 字符）');
   assert.equal(sha(off), HEAD_FULL_SHA, '关掉 flow 必须回到基线协议字节（缓存/回退面）');
   assert.ok(!off.includes(FLOW_TITLE), '关段后不得残留段标题');
 });

@@ -13,7 +13,7 @@
 //   6. preset 声明 ↔ 能力矩阵一致。
 //   7. NOTICE 依赖分栏与实际依赖一致。
 
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 
@@ -185,6 +185,18 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
   notes.push(`检查4 README 命令表/工具面/dist 数字断言：通过（dist ${distCount} 个文件，测试数 ${testNumbers.join(' / ')}）`);
 }
 
+// 检查4b：streambash 产物（dist 每次重建会清空，必须由 build.mjs 从 bin/ 拷回）。
+{
+  const entry = join(pkgRoot, 'dist', 'entry', 'streambash.js');
+  const exe = join(pkgRoot, 'dist', 'streambash', 'streambash.exe');
+  const shell = join(pkgRoot, 'dist', 'streambash', 'streambash.sh');
+  if (!existsSync(entry)) failures.push('检查4b 缺 dist/entry/streambash.js（TS 未构建）');
+  if (!existsSync(exe)) failures.push('检查4b 缺 dist/streambash/streambash.exe（build 未拷 bin/ 产物）');
+  else if (statSync(exe).size > 200 * 1024) failures.push(`检查4b streambash.exe 超过 200 KB：${statSync(exe).size} 字节`);
+  if (!existsSync(shell)) failures.push('检查4b 缺 dist/streambash/streambash.sh（POSIX 入口）');
+  notes.push('检查4b streambash 产物：entry / exe（≤200 KB）/ sh 齐备');
+}
+
 // ---- 检查 7（0.5.0 R10 对策）：NOTICE 与依赖清单一致 ----
 {
   const noticePath = join(pkgRoot, 'NOTICE');
@@ -199,7 +211,7 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
   notes.push('检查7 NOTICE 一致性：thinkflow 派生 / PTC 依赖分栏 / 两栏制条目齐备');
 }
 
-// ---- 检查 5（v0.4.0 G2；0.6.0 正式版 ADR-002；0.5.4-P8 ADR-003；0.6.2 文件原语 + tf-yield）：协议命令表 ≤ 24
+// ---- 检查 5（v0.4.0 G2；0.6.0 正式版 ADR-002；0.5.4-P8 ADR-003；0.6.2 文件原语 + tf-yield；v0.6.6 tf-history）：协议命令表 ≤ 25
 //      （14 条基线 + v1.5.0 变更回执三命令 tf-changes/tf-diff/tf-revert + 0.5.4 P6 tf-batch
 //       + 0.5.4-P8 批次二 H2-⑥ tf-verify；17 → 19 的加表流程见 docs/adr-003-tf-verify-command.md，
 //       17 的由来见 docs/adr-002-change-commands.md；规格见 plan §6.6）----
@@ -210,10 +222,10 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
     failures.push('检查5 parser.ts 缺 COMMAND_NAMES 清单（命令表唯一权威）');
   } else {
     const commands = namesBlock[1].split(',').map((s) => s.trim().replace(/'/g, '')).filter((s) => s.startsWith('tf-'));
-    if (commands.length > 24) {
-      failures.push(`检查5 协议命令表 ${commands.length} 条 > 24 硬上限（0.6.2 加 tf-mv/tf-rm/tf-mkdir/tf-stat/tf-yield；再加必须走 §8.1 + 新 ADR）`);
+    if (commands.length > 25) {
+      failures.push(`检查5 协议命令表 ${commands.length} 条 > 25 硬上限（v0.6.6 加 tf-history，见 docs/adr-004-tf-history-command.md；再加必须走 §8.1 + 新 ADR）`);
     } else {
-      notes.push(`检查5 协议命令表 ${commands.length}/24（ADR-002 + ADR-003 + P6 + H2-⑥ + 0.6.2 文件原语/yield）：${commands.join(', ')}`);
+      notes.push(`检查5 协议命令表 ${commands.length}/25（ADR-002 + ADR-003 + P6 + H2-⑥ + 0.6.2 文件原语/yield + v0.6.6 tf-history）：${commands.join(', ')}`);
     }
     const readmePath = join(pkgRoot, 'README.md');
     if (existsSync(readmePath)) {
@@ -244,7 +256,7 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
   } else {
     const preset = readFileSync(presetPath, 'utf8');
     const parity = readFileSync(parityPath, 'utf8');
-    const requiredRows = ['dsh-tool-fs', 'dsh-tool-fs-search', 'dsh-tool-jobs', 'dsh-tool-schedule', 'dsh-tool-skill', 'dsh-skill-filesystem', 'dsh-tool-goal', 'dsh-command-goal', 'dsh-tool-subagent', 'dsh-tool-ask-user', 'dsh-tool-todo', 'dsh-tool-web', 'dsh-tool-present', 'dsh-tool-office'];
+    const requiredRows = ['dsh-tool-fs', 'dsh-tool-fs-search', 'dsh-tool-jobs', 'dsh-tool-schedule', 'dsh-tool-skill', 'dsh-skill-filesystem', 'dsh-tool-goal', 'dsh-command-goal', 'dsh-tool-subagent', 'dsh-tool-ask-user', 'dsh-tool-todo', 'dsh-tool-web', 'dsh-tool-present', 'dsh-tool-office', 'dsh-tool-document'];
     for (const row of requiredRows) {
       if (!preset.includes(`name: '@deepseek-ai/${row}'`)) failures.push(`检查6 preset/stream 缺宿主包行 ${row}（矩阵声明可达，装配缺行 = 不可达，G1 漂移）`);
     }

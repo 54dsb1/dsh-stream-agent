@@ -459,6 +459,13 @@ export interface ControlStats {
   redundantPeeks?: { hits: number; total: number };
   /** 摘要段数（压缩产生的摘要块数） */
   summaries?: number;
+  /** v0.6.6（P0-1/P0-6）：上下文水位（mean/P95/地板 + 样本数）与有效窗口。 */
+  contextWater?: { mean: number; p95: number; floor: number; samples: number };
+  window?: { maxInput: number; highWaterTokens: number; source: string };
+  /** v0.6.6（P1-5）：压缩决策账（事件数 / 省下 / 重写 / 地板）。 */
+  compactionLedger?: { events: number; savedTokens: number; rewriteTokens: number; floorTokens: number };
+  /** v0.6.6（P1-4）：重读率。 */
+  reread?: { repeats: number; total: number; rate: number };
 }
 
 /** 档位数值行（控制栏区块 B）：只展示实际数值，不做定性宣传（§4.2）。
@@ -571,6 +578,26 @@ export function statsLine(stats: ControlStats | undefined, lang: Lang): string {
     `${t('redundant', lang)} ${redundant}`,
     `${t('summaries', lang)} ${s.summaries ?? 0} ${t('seg', lang)}`,
   ];
+  // v0.6.6：水位/窗口/压缩账/重读率（有数据才追加，短任务不占行）。
+  if (s.contextWater !== undefined) {
+    const cw = s.contextWater;
+    parts.push(lang === 'zh'
+      ? `水位 ${Math.round(cw.mean / 1000)}k/${Math.round(cw.p95 / 1000)}k · 地板 ${Math.round(cw.floor / 1000)}k`
+      : `water ${Math.round(cw.mean / 1000)}k/${Math.round(cw.p95 / 1000)}k · floor ${Math.round(cw.floor / 1000)}k`);
+  }
+  if (s.window !== undefined) {
+    parts.push(lang === 'zh'
+      ? `窗口 ${Math.round(s.window.maxInput / 1000)}k×${Math.round((s.window.highWaterTokens / Math.max(1, s.window.maxInput)) * 100)}%`
+      : `window ${Math.round(s.window.maxInput / 1000)}k×${Math.round((s.window.highWaterTokens / Math.max(1, s.window.maxInput)) * 100)}%`);
+  }
+  if (s.compactionLedger !== undefined && s.compactionLedger.events > 0) {
+    parts.push(lang === 'zh'
+      ? `压缩 ${s.compactionLedger.events} 次 · 净省 ${Math.round((s.compactionLedger.savedTokens - s.compactionLedger.rewriteTokens) / 1000)}k`
+      : `compactions ${s.compactionLedger.events} · net ${Math.round((s.compactionLedger.savedTokens - s.compactionLedger.rewriteTokens) / 1000)}k`);
+  }
+  if (s.reread !== undefined && s.reread.total > 0) {
+    parts.push(`${lang === 'zh' ? '重读' : 'reread'} ${(s.reread.rate * 100).toFixed(1)}%`);
+  }
   return `${t('status', lang)}：${parts.join(' · ')}`;
 }
 

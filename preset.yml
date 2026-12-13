@@ -45,6 +45,13 @@
     - id: stream-agent-ui
       name: ./ui/index.js
       inject: []
+    # 0.6.6：真 Git Bash（streambash）——必须在 loop 之前装载，loop 才能探测到并路由。
+    - id: stream-agent-streambash
+      name: ./dist/entry/streambash.js
+      inject: [tools]
+      config:
+        announce: true
+        enabled: !!js process.platform === 'win32'
     - id: stream-agent
       name: ./dist/entry/loop.js
       inject: [llm, tools, agents, sessions, sessionProjections]
@@ -121,7 +128,7 @@
         #   #              expectedReuse: 3, requestCostChars: 4000 }
         #
         # 0.6.2 第三轮：
-        # shellTool: auto | bash | pwsh | cmd   # cmd = cmd.exe /d /s /c 包装（Windows 原生语法）
+        # shellTool: auto | bash | pwsh | cmd | streambash   # streambash = 本插件真 Git Bash（默认优先）；cmd = cmd.exe /d /s /c 包装
         # shellSandbox: inherit | off           # off 或 DSH_SANDBOX=off = tf-bash 预请求 danger-full-access
         # toolsHint: auto | true | false        # 任务首请求的工具/通道提示（默认跟随 finalCheck:false）
         #

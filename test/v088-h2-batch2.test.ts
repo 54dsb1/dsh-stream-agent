@@ -91,6 +91,8 @@ function makeHarness(opts: HarnessOpts): Harness {
   const config: StreamDriverConfig = {
     provider: 'mock', model: 'mock-h2', streamIdleTimeoutMs: 30_000,
     maxSteps: 16, requireFinal: true, projectDir: sandboxDir,
+    // v0.6.6：本组钉住压缩边界/生命周期旧口径；新治理层由 v066-governance 覆盖。
+    compactionGovernance: false,
     ...opts.config,
   };
   const driver = new SingleStreamDriver(ports, config);

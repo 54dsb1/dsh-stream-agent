@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 文档性质 | 自有协议语义规范（权威来源；实现与本规范冲突时，先修实现，规范变更须走变更记录） |
-| 适用规范版本 | v1.6.0（命令表 19 条：v1.5.0 的 17 条 + tf-batch + tf-verify；v1.0 为语义基，后续为可选段与加属性；演进见 §8） |
+| 适用规范版本 | v1.7.0（命令表 25 条：v1.6.0 的 19 条 + 0.6.2 文件原语 tf-mv/tf-rm/tf-mkdir/tf-stat/tf-yield + v0.6.6 tf-history；v1.0 为语义基，后续为可选段与加属性；演进见 §8） |
 | 上游关系 | `xuxiang/thinkflow` 0.10.3（PROTOCOL 1.14）为**参考实现**；本规范不跟随上游变更，差异登记于 `docs/upstream-delta.md` |
 | 兼容承诺 | 仅对本规范承诺；`tf-*` 命令名保留以兼容既有装配与习惯 |
 | 迁移窗口 | 宽松解析仅限 §7 所述迁移形态；运行语义以本规范为准 |
@@ -18,7 +18,7 @@
 4. **失败可见**：命令失败一定以结构化错误注入下一请求（`[tf-stream:error]`）；没有错误注入即成功。
 5. **禁止原生调用格式**：`<｜｜DSML｜｜…>`、`<think>` 包裹、JSON tool_call 等原生格式不会被解析为命令——按协议违规丢弃并记账（见 §7）。
 
-## 1. 命令表（19 条；v1.5.0 起 ADR-002，v1.6.0 加 P6/P8 两命令）
+## 1. 命令表（25 条；v1.5.0 起 ADR-002，v1.6.0 加 P6/P8 两命令，v0.6.6 加 tf-history）
 
 | 命令 | 必需属性 | 可选属性 | 正文 | 语义 |
 |---|---|---|---|---|
@@ -30,6 +30,7 @@
 | `tf-glob` | `pattern` | `path` | 无 | 路径匹配回路径列表 |
 | `tf-bash` | `cmd` | — | 无 | 执行命令（Windows 宿主以 PowerShell 执行） |
 | `tf-peek` | `handle` | `from_line`, `to_line`, `symbol`, `offset`, `query` | 无 | 按句柄取回：行段（1 基闭区间）/符号窗口/字符级 `offset`+`query`（§2.3）；handle 支持 `request:N` 别名 |
+| `tf-history` | — | `queries`, `query`, `handle`, `from_line`, `to_line`, `chronological`, `limit` | 无 | 已压缩/退役区间的 BM25F 回查（v0.6.6）：`queries="a,b"` 多查询；`handle`+`from_line/to_line` 按 `[L#]` 行号读归档原文；`chronological=true` 按回合序 |
 | `tf-final` | — | `summary` | 无 | 收束：`summary` 必须携带最终答案原文（数字/行内容/路径/结论） |
 | `tf-plan` | — | — | 有 | 计划与验收：验收项 `- [id] 描述`，可尾部带机器谓词（§2.4）；`> [id]` 声明唯一活动项；修订 = 重发（整体替换） |
 | `tf-code` | — | `timeout`, `description`, `state`, `sandbox`, `release`, `format`, `sandbox_permissions`, `justification` | 有 | 程序化工具调用（可擦除 TS 的 async 函数体）；`state`=命名状态域、`sandbox`=策略名、`release=true` 只释放不执行、`format`=请求形态（实际由宿主 runtime 决定，见 §2.8）；仅在代码通道可用 |
@@ -265,7 +266,7 @@
 
 ### 8.1 加语法评审流程（v1.1 起生效）
 
-本协议命令表上限 19 条（G2/§6.4；v1.5.0 起 ADR-002：14 条基线 + 变更回执三命令；v1.6.0 加 tf-batch 与 tf-verify）；再加命令必须经 §8.1 流程 + 新 ADR，故常规能力扩展**只增属性、不增命令**。
+本协议命令表上限 25 条（G2/§6.4；v1.5.0 起 ADR-002：14 条基线 + 变更回执三命令；v1.6.0 加 tf-batch 与 tf-verify；0.6.2 文件原语与 yield；v0.6.6 加 tf-history，见 ADR-004）；再加命令必须经 §8.1 流程 + 新 ADR，故常规能力扩展**只增属性、不增命令**。
 "新增属性"按以下流程办理，任一缺项不得进 `parser.ts` 的 schema：
 
 1. **规范先行**：在 §1 命令表该行的"可选属性"列出新属性名；在 §2 对应小节写明取值域、缺省行为、错误码与状态影响。

@@ -443,5 +443,5 @@ test('S14. 命令表上限（G2）：0.6.2 加文件原语与 tf-yield 后 24 �
   const count = names![1]!.split(',').filter((s) => s.includes('tf-')).length;
   // v0.4.0 硬上限 14；v1.5.0 +3；P6 tf-batch +1；H2-⑥ tf-verify +1；
   // 0.6.2 tf-mv/tf-rm/tf-mkdir/tf-stat +4；tf-yield +1。
-  assert.equal(count, 24, '14 + 3 + 1 + 1 + 4 + 1 = 24');
+  assert.equal(count, 25, '14 + 3 + 1 + 1 + 4 + 1 + 1(tf-history) = 25');
 });

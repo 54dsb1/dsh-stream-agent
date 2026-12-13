@@ -3,13 +3,14 @@
 # 0.3.x 只列映射工具（7 个）；0.4.0（G1 可达对等）扩到 standard/ptc 同款全量行：
 #   映射工具（tf-* 直呼）：
 #     tf-write/tf-read/tf-edit/tf-append → dsh-tool-fs 的 write/read/edit（applyPatch 开启给 tf-append 的 EOF 追加）
-#     tf-bash                            → dsh-tool-pwsh（Windows）/ dsh-tool-bash（POSIX，二选一）
+#     tf-bash                            → streambash（Windows，真 Git Bash；缺 Git Bash 时回退 dsh-tool-pwsh）/ dsh-tool-bash（POSIX）
 #     tf-grep/tf-glob                    → dsh-tool-fs-search 的 grep/glob
 #   对等工具（tf-call 透传；design §6/§10 P3，矩阵见 docs/capability-parity.md）：
 #     web_search/web_fetch（dsh-tool-web）、skill（dsh-tool-skill + dsh-skill-filesystem）、
 #     job_*（dsh-tool-jobs）、schedule_*（dsh-tool-schedule）、goal 三件（dsh-tool-goal +
 #     dsh-command-goal）、ask_user_question（dsh-tool-ask-user）、todo_write（dsh-tool-todo）、
-#     present（dsh-tool-present）、office_*（dsh-tool-office）、subagent/subagent_fork
+#     present（dsh-tool-present）、office_*/document_*（dsh-tool-office ≤0.2.x /
+#     dsh-tool-document 0.3.0，按包可解析性二选一）、subagent/subagent_fork
 #     （dsh-tool-subagent + dsh-tool-subagent-control，与 ptc preset 同款 interrupt:false）。
 #   与 ptc preset 对齐（design §5.2 非目标）：workflow 引擎不启用（workflow-ptc / tool-workflow
 #   停用行不在此声明——本 bundle 只 insert，不做 modify 停用）。
@@ -41,9 +42,12 @@
           - id: tool-bash
             name: '@deepseek-ai/dsh-tool-bash'
             disabled: !!js process.platform === 'win32'
+          # 0.6.7：Windows 上 streambash 是自带原生 shell（零依赖、无登录壳），恒可用；
+          # 直接停用 pwsh，模型不会再被诱导写 PowerShell 方言。非 Windows 无 pwsh 语义（同样停用）。
+          # 原生二进制随包（dist/streambash/streambash.exe）；未实现语法自动回退 Git Bash。
           - id: tool-pwsh
             name: '@deepseek-ai/dsh-tool-pwsh'
-            disabled: !!js process.platform !== 'win32'
+            disabled: !!js process.platform === 'win32'
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
           - id: tool-schedule
@@ -96,6 +100,13 @@
             name: '@deepseek-ai/dsh-tool-present'
           - id: tool-office
             name: '@deepseek-ai/dsh-tool-office'
+            # 0.3.0 起 office_* 工具包更名为 @deepseek-ai/dsh-tool-document（document_* 前缀，
+            # 仍接受旧 office_* 会话名）。两行按“可解析性”二选一：disabled 行不解析 name，
+            # 缺失包不会炸装配，2.x/3.x 共用同一份 preset。
+            disabled: !!js (() => { try { process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-tool-office'); return false } catch { return true } })()
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
+            disabled: !!js (() => { try { process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-tool-document'); return false } catch { return true } })()
           # P1-5（对齐 dsh-flash-presets 0.3.4）：插件管理工具在任务内不可用——模型不该在
           # 干活中途装卸插件（装配面漂移、依赖消失、会话状态不可预期）。宿主未安装该包时
           # 本行按 disabled 不加载，因此不会引入悬空依赖。

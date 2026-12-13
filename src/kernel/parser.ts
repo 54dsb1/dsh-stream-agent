@@ -88,7 +88,9 @@ export type TfCommandName =
   // 0.6.2：文件系统原语（宿主不保证提供 rename/delete/mkdir/stat 工具）。
   | 'tf-mv' | 'tf-rm' | 'tf-mkdir' | 'tf-stat'
   // 0.6.2：回合让出（回合结束、任务未完成）——与 tf-final（任务收敛）分离。
-  | 'tf-yield';
+  | 'tf-yield'
+  // v0.6.6（P1-3）：已压缩区间的 BM25F 回查（queries[] / chronological / [L#] 行号读）。
+  | 'tf-history';
 
 interface CommandSchema {
   required: readonly string[];
@@ -129,6 +131,9 @@ const COMMAND_SCHEMAS: Readonly<Record<TfCommandName, CommandSchema>> = {
   // from_line/to_line/symbol 仍为行/符号定位；offset/query 为字符级，二者可共存但以 offset 优先。
   // 0.5.4（P7c）：select/head/count 投影属性（行段取回结果的形状声明；同 tf-read，见上）。
   'tf-peek': { required: ['handle'], optional: ['from_line', 'to_line', 'symbol', 'offset', 'offset_chars', 'limit', 'limit_chars', 'query', 'select', 'head', 'count', 'expect_sha', 'where', 'aggregate'], hasBody: false },
+  // v0.6.6（P1-3）：queries="a,b"（多查询）或 query（单查询）；handle + from_line/to_line
+  // 按 [L#] 行号读归档原文；chronological=true 按回合序返回。
+  'tf-history': { required: [], optional: ['queries', 'query', 'handle', 'from_line', 'to_line', 'chronological', 'limit'], hasBody: false },
   'tf-final': { required: [], optional: ['summary', 'status'], hasBody: false },
   // F5：计划与验收——body 按行声明验收项（`- [id] 描述`）；计划状态在驱动器（宿主侧）持有，
   // 请求只注差分；tf-final 在存在未验证验收项时判定为过早。
@@ -171,7 +176,7 @@ const COMMAND_SCHEMAS: Readonly<Record<TfCommandName, CommandSchema>> = {
 };
 
 const COMMAND_NAMES: readonly TfCommandName[] =
-  ['tf-write', 'tf-read', 'tf-edit', 'tf-append', 'tf-grep', 'tf-glob', 'tf-bash', 'tf-peek', 'tf-final', 'tf-code', 'tf-plan', 'tf-call', 'tf-ask', 'tf-skill', 'tf-changes', 'tf-diff', 'tf-revert', 'tf-batch', 'tf-verify', 'tf-mv', 'tf-rm', 'tf-mkdir', 'tf-stat', 'tf-yield'];
+  ['tf-write', 'tf-read', 'tf-edit', 'tf-append', 'tf-grep', 'tf-glob', 'tf-bash', 'tf-peek', 'tf-history', 'tf-final', 'tf-code', 'tf-plan', 'tf-call', 'tf-ask', 'tf-skill', 'tf-changes', 'tf-diff', 'tf-revert', 'tf-batch', 'tf-verify', 'tf-mv', 'tf-rm', 'tf-mkdir', 'tf-stat', 'tf-yield'];
 
 export interface TfCommand {
   name: TfCommandName;

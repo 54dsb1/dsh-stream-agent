@@ -27,11 +27,21 @@ export interface HostToolSchemaLike {
   deferLoading?: true;
 }
 
+/** 0.3.0 宿主 ToolDefinition 的 duck-type 子集（getAll(agent) 的返回值）。 */
+export interface HostToolDefinitionLike {
+  name: string;
+  description?: string;
+  parameters?: Record<string, unknown>;
+  deferLoading?: true;
+}
+
 export interface ToolsServiceLike {
-  /** dsh-tools resolve：准入视图（when 门控逐工具判定）。失败/不可用 → undefined（调用方降级）。 */
+  /** 0.2.x dsh-tools resolve：准入视图（when 门控逐工具判定）。0.3.0 已移除。 */
   resolve?(context: { agent: unknown; signal?: AbortSignal; modelSelection?: unknown }): Promise<unknown | undefined> | unknown | undefined;
-  /** dsh-tools schemas：(scope, toolSet) → 模型可见 schema 数组。 */
+  /** 0.2.x dsh-tools schemas：(scope, toolSet) → 模型可见 schema 数组。0.3.0 已移除。 */
   schemas?(scope: unknown, toolSet?: unknown): readonly HostToolSchemaLike[];
+  /** 0.3.0 dsh-tools：按 Agent 解析当前可见 ToolDefinition（ToolSchema：name/description/parameters）。 */
+  getAll?(scope?: unknown): readonly HostToolDefinitionLike[];
 }
 
 /** surfacePolicy（§6.3）：reserved-only 默认；profile 仅回退演练期保留（§12.4，已弃用）。 */
@@ -64,7 +74,7 @@ export function degradedLine(level: 'stale' | 'core' | 'protocol-only' | 'reserv
 export function reservedPrefixViolations(names: readonly string[]): string[] {
   const owned = new Set([
     'tf-write', 'tf-read', 'tf-edit', 'tf-append', 'tf-grep', 'tf-glob',
-    'tf-bash', 'tf-peek', 'tf-final', 'tf-code', 'tf-plan', 'tf-call', 'tf-ask', 'tf-skill',
+    'tf-bash', 'tf-peek', 'tf-history', 'tf-final', 'tf-code', 'tf-plan', 'tf-call', 'tf-ask', 'tf-skill',
   ]);
   return names.filter((n) => n.startsWith(RESERVED_TOOL_PREFIX) && !owned.has(n));
 }
@@ -135,27 +145,50 @@ export class ToolSurfaceHolder {
     this.options.callReserved = reserved;
   }
 
-  /** 是否接了宿主服务面（headless/离线 mock 没接 = 稳态 protocol-only，不注降级行）。 */
+  /** 是否接了宿主服务面（headless/离线 mock 没接 = 稳态 protocol-only，不注降级行）。
+   *  0.2.x：resolve + schemas；0.3.0：getAll(agent)（resolve/schemas 已移除）。 */
   get hasService(): boolean {
-    return this.tools !== undefined && typeof this.tools.resolve === 'function' && typeof this.tools.schemas === 'function';
+    return this.tools !== undefined && (
+      (typeof this.tools.resolve === 'function' && typeof this.tools.schemas === 'function')
+      || typeof this.tools.getAll === 'function'
+    );
   }
 
   /**
    * 每请求解析一次。agent/signal 透传宿主 resolve。
    * 任何异常都归一为"沿用旧面"（fail-open）；只有从未解析成功过才返回 undefined
    * （L2 protocol-only：驱动器回纯协议行为并注入 protocol-only 行）。
+   *
+   * 0.3.0：ToolStep 从 agent 的根注册表捕获声明面（ctx.tools.getAll(agent)），
+   * 原 resolve/schemas 两步合并为一次读取；两条路径产出同一冻结结构。
    */
   async resolve(input: { agent: unknown; signal?: AbortSignal; modelSelection?: unknown }): Promise<ToolSurface | undefined> {
     const tools = this.tools;
-    if (tools === undefined || typeof tools.resolve !== 'function' || typeof tools.schemas !== 'function') {
+    const legacy = tools !== undefined && typeof tools.resolve === 'function' && typeof tools.schemas === 'function';
+    const modern = tools !== undefined && typeof tools.getAll === 'function';
+    if (!legacy && !modern) {
       this.failures += 1;
       return this.current;
     }
     try {
-      const toolSet = await tools.resolve({ agent: input.agent, ...(input.signal === undefined ? {} : { signal: input.signal }), ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }) });
-      if (toolSet === undefined || toolSet === null) throw new Error('tools.resolve returned null');
-      const all: readonly HostToolSchemaLike[] = tools.schemas(input.agent, toolSet);
-      if (!Array.isArray(all)) throw new Error('tools.schemas returned non-array');
+      let all: readonly HostToolSchemaLike[];
+      let toolSet: unknown;
+      if (legacy) {
+        const resolved = await tools!.resolve!({ agent: input.agent, ...(input.signal === undefined ? {} : { signal: input.signal }), ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }) });
+        if (resolved === undefined || resolved === null) throw new Error('tools.resolve returned null');
+        all = tools!.schemas!(input.agent, resolved);
+        if (!Array.isArray(all)) throw new Error('tools.schemas returned non-array');
+        toolSet = resolved;
+      } else {
+        const definitions = tools!.getAll!(input.agent);
+        if (!Array.isArray(definitions)) throw new Error('tools.getAll returned non-array');
+        all = definitions.map((definition) => ({
+          name: String(definition.name),
+          description: typeof definition.description === 'string' ? definition.description : '',
+          parameters: definition.parameters ?? { type: 'object', properties: {} },
+          ...(definition.deferLoading === true ? { deferLoading: true as const } : {}),
+        }));
+      }
       // §6.3 约束 1：tf- 前缀保留给本插件——外部占用在解析面直接暴露（fail-open：
       // 工具照常透传，但降级行注入让模型与用户都知道面被污染）。
       // 修复（0.6.0 复查）：此前 violations 映射成 degraded: undefined（反向），占用事实
@@ -176,7 +209,7 @@ export class ToolSurfaceHolder {
         names,
         definitions,
         ...(violations.length > 0 ? { degraded: 'reserved' as const } : {}),
-        toolSet,
+        ...(toolSet === undefined ? {} : { toolSet }),
         frozenAt: (previous?.frozenAt ?? 0) + 1,
       };
       return this.current;

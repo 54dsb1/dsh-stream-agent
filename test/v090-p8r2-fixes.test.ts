@@ -175,6 +175,8 @@ function makeHarness(opts: HarnessOpts): Harness {
     projectDir: root,
     requireFinal: true,
     streamIdleTimeoutMs: 30_000,
+    // v0.6.6：本组钉住压缩边界/生命周期旧口径；新治理层默认路径由 v066-governance 覆盖。
+    compactionGovernance: false,
     ...opts.config,
   }, undefined, opts.obs);
   driver.attachLedger({ record: (type, data) => ledger.push({ type: type as string, data }) });
@@ -574,7 +576,8 @@ describe('S3-1 原生 tool_call 成功 → 工具 schema 不撤回', () => {
 describe('S3-2 冷行 sha 取磁盘 sha（不拿旧正文指纹冒充）', () => {
   const big = Array.from({ length: 200 }, (_, i) => `filler line ${i + 1} — padding padding padding padding padding padding`).join('\n');
   const COMPACT = {
-    maxInputTokens: 7_200,
+    // v0.6.6：协议前缀 +tf-history 后最小预算升至 ~7.6k；7.2k 会触发 task-budget-floor。
+    maxInputTokens: 8_000,
     // 0.5.4 调整批次：显式沿用旧水位（0.7/0.56）。
     compaction: { highWater: 0.7, lowWater: 0.56 },
     compactAggressiveness: 'balanced' as const,
@@ -627,7 +630,8 @@ describe('S3-3 minClearChars 连续推迟上限（超限强制清理）', () => 
       task: '推迟上限演练。',
       files: { 'a.txt': big(1), 'b.txt': big(2), 'c.txt': big(3), 'd.txt': big(4) },
       config: {
-        maxInputTokens: 7_200,
+        // v0.6.6：协议前缀 +tf-history 后最小预算升至 ~7.6k；7.2k 会触发 task-budget-floor。
+    maxInputTokens: 8_000,
         compactAggressiveness: 'balanced',
         keepRecent: 3,
         maxSummaryChars: 4_000,

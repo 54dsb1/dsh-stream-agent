@@ -72,6 +72,15 @@
     - id: stream-agent-ui
       name: ./ui/index.js
       inject: []
+    # 0.6.6：Windows 上的真 Git Bash 工具（streambash）。装载在 loop 之前，loop 的
+    # apply 探测 ctx.tools 时会看到它，tf-bash 默认路由到 POSIX 真 bash（不再赌 pwsh）。
+    # 找不到 Git Bash 时 entry 只告警不注册；preset 里 pwsh 行会按可解析性保留。
+    - id: stream-agent-streambash
+      name: ./dist/entry/streambash.js
+      inject: [tools]
+      config:
+        announce: true
+        enabled: !!js process.platform === 'win32'
     - id: stream-agent
       name: ./dist/entry/loop.js
       inject: [llm, tools, agents, sessions, sessionProjections]

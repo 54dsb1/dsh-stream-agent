@@ -35,3 +35,9 @@ Thumbs.db
 # 本地演示/工具产物（不参与发布提交）
 .trae-html-share-packages/
 /video/
+
+# 原生 shell 增量编译缓存（发布物只含 bin/streambash.exe）
+bin/.obj/
+
+# 插件本地运行产物（压缩归档 / 结果落盘；P5/P0-7 共用）
+.dsh-stream-agent/

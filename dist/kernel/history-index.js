@@ -1,0 +1,256 @@
+// kernel/history-index.ts —— P1-3：已压缩区间的 BM25F 回查（零模型、确定性）
+//
+// 目标（roadmap P1-3）：不知道句柄也能找回旧报错；支持 queries[]、chronological、
+// 按 [L#] 行号读。索引对象由调用方在压缩边界构建/增量追加，本模块只做纯计算。
+//
+// 字段加权（BM25F）：target（路径/命令）3.0、tool 2.0、正文 1.0。
+// 分词：ASCII 词（小写、[a-z0-9_]+）+ CJK 单字与相邻双字（中文检索不依赖外部分词器）。
+// 排序：score 降序；chronological=true 时按 turn/登记序升序（同分按登记序）。
+
+                             
+                                          
+                 
+                                      
+                
+                               
+                  
+                       
+               
+                                       
+                
+ 
+
+                                    
+                               
+               
+                 
+ 
+
+                               
+                              
+                                       
+                                         
+                   
+                                
+                      
+                 
+                          
+                                  
+                                       
+ 
+
+                                       
+                       
+                 
+                                 
+                          
+                                    
+              
+             
+                         
+                         
+ 
+
+                             
+                 
+                
+                  
+                
+                
+                       
+                  
+                        
+               
+ 
+
+export const HISTORY_FIELDS                               = Object.freeze([
+  { name: 'target', weight: 3 },
+  { name: 'tool', weight: 2 },
+  { name: 'text', weight: 1 },
+]);
+
+const ASCII_WORD_RE = /[a-z0-9_]+/g;
+const CJK_RE = /[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/;
+
+/** 分词：ASCII 词小写；CJK 单字 + 相邻双字（跳过空白与标点）。 */
+export function tokenizeHistory(text        )           {
+  const out           = [];
+  const lower = text.toLowerCase();
+  for (const match of lower.matchAll(ASCII_WORD_RE)) {
+    const word = match[0];
+    if (word.length >= 1) out.push(word);
+  }
+  let prevCjk                = null;
+  for (const ch of text) {
+    if (CJK_RE.test(ch)) {
+      out.push(ch);
+      if (prevCjk !== null) out.push(prevCjk + ch);
+      prevCjk = ch;
+    } else {
+      prevCjk = null;
+    }
+  }
+  return out;
+}
+
+function fieldText(doc            , name        )         {
+  if (name === 'tool') return doc.tool ?? '';
+  if (name === 'target') return doc.target ?? '';
+  return doc.text;
+}
+
+/** 构建索引（O(字段×词数)；调用方只在新文档追加时重建或增量维护）。 */
+export function buildHistoryIndex(docs                       , fields                               = HISTORY_FIELDS)               {
+  const tf                        = [];
+  const docLen           = [];
+  const df = new Map                ();
+  for (const doc of docs) {
+    const map = new Map                ();
+    let len = 0;
+    for (const field of fields) {
+      const tokens = tokenizeHistory(fieldText(doc, field.name));
+      for (const token of tokens) {
+        map.set(token, (map.get(token) ?? 0) + field.weight);
+        len += field.weight;
+      }
+    }
+    for (const term of map.keys()) df.set(term, (df.get(term) ?? 0) + 1);
+    tf.push(map);
+    docLen.push(len);
+  }
+  const total = docLen.reduce((acc, n) => acc + n, 0);
+  return {
+    docs: [...docs],
+    tf,
+    docLen,
+    avgLen: docLen.length === 0 ? 0 : total / docLen.length,
+    df,
+    fields,
+  };
+}
+
+function idf(df        , total        )         {
+  // BM25 idf 的平滑变体（恒正，避免高频词负分）。
+  return Math.log(1 + (total - df + 0.5) / (df + 0.5));
+}
+
+function scoreDoc(
+  index              ,
+  docIndex        ,
+  queryTerms                   ,
+  k1        ,
+  b        ,
+)         {
+  const map = index.tf[docIndex] ;
+  const len = index.docLen[docIndex] ;
+  const denomBase = index.avgLen > 0 ? 1 - b + b * (len / index.avgLen) : 1;
+  let score = 0;
+  for (const term of queryTerms) {
+    const freq = map.get(term) ?? 0;
+    if (freq <= 0) continue;
+    const docs = index.df.get(term) ?? 0;
+    const weight = idf(docs, index.docs.length);
+    score += weight * ((freq * (k1 + 1)) / (freq + k1 * denomBase));
+  }
+  return score;
+}
+
+function makeSnippet(text        , terms                   , radius        )                                    {
+  const lower = text.toLowerCase();
+  let at = -1;
+  for (const term of terms) {
+    const idx = lower.indexOf(term);
+    if (idx !== -1 && (at === -1 || idx < at)) at = idx;
+  }
+  const center = at === -1 ? 0 : at;
+  const start = Math.max(0, center - radius);
+  const end = Math.min(text.length, center + radius);
+  let snippet = text.slice(start, end).replace(/\s+/g, ' ').trim();
+  if (start > 0) snippet = `…${snippet}`;
+  if (end < text.length) snippet = `${snippet}…`;
+  const line = text.slice(0, center).split('\n').length;
+  return { snippet, line };
+}
+
+/** 多查询检索：任一 query 命中即入选（分数取各 query 的最大值）。 */
+export function searchHistory(
+  index              ,
+  queries                   ,
+  options                       = {},
+)               {
+  const termsPerQuery = queries
+    .map((q) => tokenizeHistory(q))
+    .filter((terms) => terms.length > 0);
+  if (termsPerQuery.length === 0 || index.docs.length === 0) return [];
+  const k1 = options.k1 ?? 1.2;
+  const b = options.b ?? 0.75;
+  const limit = Math.max(1, Math.floor(options.limit ?? 10));
+  const radius = Math.max(20, Math.floor(options.snippetRadius ?? 120));
+  const scored                                             = [];
+  for (let i = 0; i < index.docs.length; i += 1) {
+    let best = 0;
+    for (const terms of termsPerQuery) {
+      const s = scoreDoc(index, i, terms, k1, b);
+      if (s > best) best = s;
+    }
+    if (best > 0) scored.push({ docIndex: i, score: best });
+  }
+  if (options.chronological === true) {
+    scored.sort((a, b2) => {
+      const ta = index.docs[a.docIndex] .turn ?? a.docIndex;
+      const tb = index.docs[b2.docIndex] .turn ?? b2.docIndex;
+      return ta - tb || a.docIndex - b2.docIndex;
+    });
+  } else {
+    scored.sort((a, b2) => b2.score - a.score || a.docIndex - b2.docIndex);
+  }
+  return scored.slice(0, limit).map(({ docIndex, score }) => {
+    const doc = index.docs[docIndex] ;
+    const terms = termsPerQuery.flat();
+    const snippet = makeSnippet(doc.text, terms, radius);
+    return {
+      handle: doc.handle,
+      ...(doc.tool === undefined ? {} : { tool: doc.tool }),
+      ...(doc.target === undefined ? {} : { target: doc.target }),
+      ...(doc.turn === undefined ? {} : { turn: doc.turn }),
+      score: Number(score.toFixed(4)),
+      snippet: snippet.snippet,
+      line: snippet.line,
+    };
+  });
+}
+
+                                  
+                 
+               
+             
+                            
+               
+                     
+ 
+
+/** 按 [L#] 行号读取（1 基，闭区间）；from>to 自动交换；越界收敛不报错。 */
+export function readHistoryLines(doc            , from        , to        )                  {
+  const lines = doc.text.split('\n');
+  const total = lines.length;
+  let a = Math.floor(Math.min(from, to));
+  let b2 = Math.floor(Math.max(from, to));
+  if (!Number.isFinite(a) || !Number.isFinite(b2)) { a = 1; b2 = total; }
+  a = Math.min(Math.max(1, a), Math.max(1, total));
+  b2 = Math.min(Math.max(1, b2), Math.max(1, total));
+  const text = lines.slice(a - 1, b2).join('\n');
+  return { handle: doc.handle, from: a, to: b2, text, totalLines: total };
+}
+
+/** 规范的行号引用（模型可据此再发 tf-history lines=…）。 */
+export function historyLineRef(handle        , from        , to        )         {
+  return `[L${from}-${to}] handle=${handle}`;
+}
+
+/** 命中率（评测口径）：给定检索结果与期望句柄集合。 */
+export function historyHitRate(hits                       , expectedHandles                   )         {
+  if (expectedHandles.length === 0) return 1;
+  const found = new Set(hits.map((h) => h.handle));
+  const hit = expectedHandles.filter((h) => found.has(h)).length;
+  return Number((hit / expectedHandles.length).toFixed(4));
+}

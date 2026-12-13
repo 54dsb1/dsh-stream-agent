@@ -14,11 +14,11 @@
 | --- | --- |
 | 当前版本 | `0.6.5`（协议规范 v1.6.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
-| 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1` |
+| 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（含 `0.3.0-alpha.1`；SessionData 新架构已适配） |
 | 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |
 | 许可 | Apache-2.0（第三方归属见 [NOTICE](./NOTICE)） |
-| 构建产物 | `dist/` 52 个文件 |
-| 单元测试 | 1230 用例 / 1229 通过 |
+| 构建产物 | `dist/` 58 个文件 |
+| 单元测试 | 1324 用例 / 1323 通过 |
 
 ---
 
@@ -45,6 +45,7 @@
 | 宿主 | DSH `headless` / `desktop` / `stream` profile；标准通道不依赖 PTC，代码通道需要宿主 PTC preset 或 bridge |
 | 模式 | 成本敏感、产物明确 → `modeA`；复杂、需要逐步核验 → `modeB`；多步数据加工/批处理 → `modeC` |
 | 工具 | 文件读写、shell、检索、批量执行；插件不接管 GUI、浏览器或外部网络 |
+| Windows shell | `tf-bash` 默认走 `streambash`（自带原生 POSIX shell，零依赖、无登录壳；见 [docs/streambash.md](./docs/streambash.md)）；未实现语法自动回退 Git Bash |
 | 任务粒度 | 一个任务一个明确产物；不要把五个互不相关的目标塞进一轮 |
 | 上下文 | 长任务给仓库/目录边界和关键文件，不要把整库粘进提示词 |
 
@@ -159,7 +160,7 @@ cd <本包根目录>
 dsh --profile headless --patch ./patches/takeover.yml headless "在当前目录建 hello.txt，写一行 hello，再读回来确认"
 ```
 
-## 命令参考（24 条）
+## 命令参考（25 条）
 
 语法权威是 `src/kernel/parser.ts`；闭环语义见 [docs/protocol.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/protocol.md)。
 
@@ -171,8 +172,9 @@ dsh --profile headless --patch ./patches/takeover.yml headless "在当前目录�
 | `tf-append` | 只追加（可选 `anchor`） | 成功只记台账 |
 | `tf-grep` | 内容搜索，只回匹配行（带行号） | 首次/变化完整注入；超限句柄化 |
 | `tf-glob` | 文件名搜索，只回路径 | 同上 |
-| `tf-bash` | 执行命令（Windows → `pwsh`；POSIX → `bash`） | 输出完整回灌（未变化时去重一行） |
+| `tf-bash` | 执行命令（Windows → `streambash` 原生 POSIX shell；POSIX → `bash`） | 输出完整回灌（未变化时去重一行） |
 | `tf-peek` | 按句柄取回（行段 / 符号 / `offset` / `query`） | 按需注入；未命中给候选 |
+| `tf-history` | 回查已压缩/退役区间的归档原文（BM25F；`queries` 多关键词，或 `handle` + `from_line/to_line` 按 `[L#]` 行号读） | 命中注入 `[tf-history hits=N]`；零模型、确定性 |
 | `tf-plan` | 声明/修订计划与验收项 | 状态在驱动器侧，请求只注差分 |
 | `tf-final` | 收尾（`summary` 含答案原文） | 有未验证验收项时判过早；流末正文可同轮交付 |
 | `tf-code` | 程序化工具调用（标准通道默认关闭；`modeC` 主要入口） | 上限内完整注入；超限骨架 + 句柄 |

@@ -92,7 +92,9 @@ tf-write / tf-edit / tf-append 成功只记台账（回执），不回灌正文�
 tf-bash 的输出与 tf-read 一样**完整回灌**（内容未变时去重成一行，不再重发）。
 失败一律以 [tf-stream:error] 注入，没有错误注入就是成功了。
 需要回看已去重的旧输出时，用 tf-peek 按句柄取回——handle 从 [tf-stream:observation]
-与句柄目录增量中取。不要为了"确认输出是否回来了"额外 peek：输出已经回来了。`;
+与句柄目录增量中取。不要为了"确认输出是否回来了"额外 peek：输出已经回来了。
+已压缩/退役的旧输出不知道句柄时，用 tf-history queries="报错关键词,文件路径" 回查
+（BM25F、零模型；命中行带 [L#]，再按 handle + 行号读原文）。`;
 
 /** full.selfread：自写文件回验纪律（与默认 selfReadFeedback='full' 对齐）。
  *  0.6.2（第四轮）：旧文案断言"tf-read 自写路径只会得到回执、不回灌全文"——那是

@@ -459,6 +459,13 @@ export function createControlState(partial                        = {})         
                                                    
                         
                      
+                                                         
+                                                                               
+                                                                         
+                                                
+                                                                                                         
+                          
+                                                            
  
 
 /** 档位数值行（控制栏区块 B）：只展示实际数值，不做定性宣传（§4.2）。
@@ -571,6 +578,26 @@ export function statsLine(stats                          , lang      )         {
     `${t('redundant', lang)} ${redundant}`,
     `${t('summaries', lang)} ${s.summaries ?? 0} ${t('seg', lang)}`,
   ];
+  // v0.6.6：水位/窗口/压缩账/重读率（有数据才追加，短任务不占行）。
+  if (s.contextWater !== undefined) {
+    const cw = s.contextWater;
+    parts.push(lang === 'zh'
+      ? `水位 ${Math.round(cw.mean / 1000)}k/${Math.round(cw.p95 / 1000)}k · 地板 ${Math.round(cw.floor / 1000)}k`
+      : `water ${Math.round(cw.mean / 1000)}k/${Math.round(cw.p95 / 1000)}k · floor ${Math.round(cw.floor / 1000)}k`);
+  }
+  if (s.window !== undefined) {
+    parts.push(lang === 'zh'
+      ? `窗口 ${Math.round(s.window.maxInput / 1000)}k×${Math.round((s.window.highWaterTokens / Math.max(1, s.window.maxInput)) * 100)}%`
+      : `window ${Math.round(s.window.maxInput / 1000)}k×${Math.round((s.window.highWaterTokens / Math.max(1, s.window.maxInput)) * 100)}%`);
+  }
+  if (s.compactionLedger !== undefined && s.compactionLedger.events > 0) {
+    parts.push(lang === 'zh'
+      ? `压缩 ${s.compactionLedger.events} 次 · 净省 ${Math.round((s.compactionLedger.savedTokens - s.compactionLedger.rewriteTokens) / 1000)}k`
+      : `compactions ${s.compactionLedger.events} · net ${Math.round((s.compactionLedger.savedTokens - s.compactionLedger.rewriteTokens) / 1000)}k`);
+  }
+  if (s.reread !== undefined && s.reread.total > 0) {
+    parts.push(`${lang === 'zh' ? '重读' : 'reread'} ${(s.reread.rate * 100).toFixed(1)}%`);
+  }
   return `${t('status', lang)}：${parts.join(' · ')}`;
 }
 

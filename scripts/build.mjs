@@ -10,7 +10,7 @@
 // 用法：npm run build
 
 import { stripTypeScriptTypes } from 'node:module';
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -55,8 +55,32 @@ for (const file of files) {
   console.log(`[build] ${rel} -> dist/${rel.replace(/\.ts$/, '.js')}`);
 }
 
+// streambash 原生启动器：dist 每次重建都会清空，产物必须从 bin/ 再拷回来。
+// exe 是插件热路径的执行器（原生 POSIX shell，见 src/native 与 src/entry/streambash.ts）。
+{
+  const streambashDir = join(distRoot, 'streambash');
+  mkdirSync(streambashDir, { recursive: true });
+  const artifacts = ['streambash.exe', 'streambash.sh'];
+  for (const name of artifacts) {
+    const from = join(pkgRoot, 'bin', name);
+    if (!existsSync(from)) {
+      const message = `[build] 缺少 bin/${name}（streambash 产物）`;
+      if (name.endsWith('.exe') || process.platform === 'win32') {
+        console.error(message);
+        process.exit(1);
+      }
+      console.warn(message + '：POSIX 仍可用 bin/streambash.sh');
+      continue;
+    }
+    const to = join(streambashDir, name);
+    copyFileSync(from, to);
+    if (name.endsWith('.sh')) chmodSync(to, 0o755);
+    console.log(`[build] bin/${name} -> dist/streambash/${name} (${(statSync(to).size / 1024).toFixed(1)} KB)`);
+  }
+}
+
 // 冒烟：产物必须能作为 ESM 加载（kernel 零依赖；entry 动态 import 有 try/catch 包裹）
-for (const entry of ['dist/kernel/state.js', 'dist/kernel/obs.js', 'dist/kernel/parser.js', 'dist/kernel/gate.js', 'dist/kernel/render.js', 'dist/kernel/protocol.js', 'dist/entry/mock-provider.js', 'dist/entry/loop.js', 'dist/entry/adapter-kit.js', 'dist/entry/state-handle.js', 'dist/entry/obs-broker.js', 'dist/entry/action-gate.js', 'dist/entry/context-render.js', 'dist/entry/eval-probe.js', 'dist/kernel/modes.js', 'dist/kernel/control-bar.js', 'dist/entry/control-state.js', 'dist/entry/control-bar.js', 'dist/entry/control-session.js', 'dist/entry/control-bar-cli.js', 'dist/version.js']) {
+for (const entry of ['dist/entry/streambash.js', 'dist/kernel/state.js', 'dist/kernel/obs.js', 'dist/kernel/parser.js', 'dist/kernel/gate.js', 'dist/kernel/render.js', 'dist/kernel/protocol.js', 'dist/entry/mock-provider.js', 'dist/entry/loop.js', 'dist/entry/adapter-kit.js', 'dist/entry/state-handle.js', 'dist/entry/obs-broker.js', 'dist/entry/action-gate.js', 'dist/entry/context-render.js', 'dist/entry/eval-probe.js', 'dist/kernel/modes.js', 'dist/kernel/control-bar.js', 'dist/entry/control-state.js', 'dist/entry/control-bar.js', 'dist/entry/control-session.js', 'dist/entry/control-bar-cli.js', 'dist/version.js']) {
   try {
     await import(pathToFileURL(join(pkgRoot, entry)).href);
     console.log(`[build] smoke import OK: ${entry}`);

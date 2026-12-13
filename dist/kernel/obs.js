@@ -108,7 +108,8 @@ export function classifyTool(tool        )             {
   if (t === 'subagent' || t === 'subagent_fork' || t === 'workflow' || t === 'task' || t === 'agent') return 'agent';
   if (t.startsWith('job_')) return 'job';
   if (t.startsWith('schedule_')) return 'job';
-  if (t.startsWith('office_') || t === 'present') return 'office';
+  // 0.3.0：office_* 工具更名为 document_*（dsh-tool-document）；两代同名族归类一致。
+  if (t.startsWith('office_') || t.startsWith('document_') || t === 'present') return 'office';
   if (t.startsWith('goal') || t.endsWith('_goal')) return 'goal';
   if (t === 'todo_write') return 'write';
   if (t === 'exit_plan_mode') return 'ask';

@@ -18,7 +18,7 @@ stream = 本包 `preset/stream/cordis.patch.yml`（0.4.0，16 行）。
 | read_image | tool-fs | tool-fs | tf-call ／ native(standard/full) |
 | grep | tool-fs-search | tool-fs-search | tf-grep ／ tf-call ／ native(core) |
 | glob | tool-fs-search | tool-fs-search | tf-glob ／ tf-call ／ native(core) |
-| bash \| pwsh | tool-bash \| tool-pwsh | 同左 | tf-bash ／ tf-call ／ native(core) |
+| bash \| pwsh \| streambash | tool-bash \| tool-pwsh \| 本插件 streambash | 同左 | tf-bash ／ tf-call ／ native(core) |
 | job_list / job_output / job_kill | tool-jobs | tool-jobs | tf-call ／ native(standard/full) |
 | schedule_*（4 个） | tool-schedule | tool-schedule | tf-call ／ native(standard/full) |
 | skill | tool-skill | tool-skill | tf-call ／ native(standard/full) |
@@ -30,8 +30,10 @@ stream = 本包 `preset/stream/cordis.patch.yml`（0.4.0，16 行）。
 | todo_write | tool-todo | tool-todo | tf-call ／ native(standard/full) |
 | web_search / web_fetch | tool-web | tool-web | tf-call ／ native(standard/full) |
 | present | present | present | tf-call ／ native(standard/full) |
-| office_*（3 个） | tool-office | tool-office | tf-call ／ native(standard/full) |
+| office_* / document_*（3 个） | tool-office（≤0.2.x） | tool-office（≤0.2.x） | tf-call ／ native(standard/full)；0.3.0 起宿主包更名为 tool-document（document_render/convert/recalculate，旧 office_* 名仍可回放） |
 | run_code | — | tool-executor-ptc | tf-code（PTC 桥接；K1 默认关，P5 全绑定） |
+
+> Windows：本插件自带 `streambash`（真 Git Bash，非 sandbox 执行器）在 stream preset 中替代 `tool-pwsh`；找不到 Git Bash 时保留 pwsh。见 [streambash.md](./streambash.md)。
 
 **结论**：除 `workflow`（ptc 也停用）与 `exit_plan_mode`（语义由 tf-plan/收束判定承担）外，
 每个工具都有 ≥1 条通道；`tf-call` 是全量可达兜底（G2：命令表净增 1）。G1 = **有路径**，逐工具

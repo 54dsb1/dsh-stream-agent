@@ -120,6 +120,21 @@ test('缺陷 1 回归：无 ptcRuntime 时 loop entry 必须装载成功（不�
   assert.equal(factory(), null, 'disposer 必须卸载 factory');
 });
 
+test('0.3.0 回归：tools 只有 getAll 时 loop entry 照常装载（resolve/schemas 已移除）', () => {
+  const { services, factory } = makeServices();
+  services['tools'] = {
+    execute: async () => ({ results: [] }),
+    guard: () => () => {},
+    // 0.3.0 宿主：ToolRegistry.getAll(scope)，resolve/schemas/executable 均不存在
+    getAll: () => [{ name: 'read' }, { name: 'run_code', isConcurrencySafe: () => true }],
+  };
+  const ctx = strictCtx(services, ['llm', 'tools', 'agents', 'sessions']);
+  const handle = applyLoop(ctx as never, { announceTakeover: false });
+  assert.equal(typeof handle, 'function', '返回值必须是 Cordis 合法 effect');
+  assert.notEqual(factory(), null, 'setFactory 必须照常完成（工具面 API 变化不影响接管）');
+  handle();
+});
+
 test('缺陷 1 回归：ptcRuntime / sessionProjections / loader / agentDefaultModel 全部缺失也不抛错', () => {
   const { services } = makeServices();
   const ctx = strictCtx(services, ['llm', 'tools', 'agents', 'sessions']);

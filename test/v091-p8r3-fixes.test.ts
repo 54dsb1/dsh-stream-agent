@@ -142,6 +142,8 @@ function makeHarness(opts: HarnessOpts): Harness {
     projectDir: root,
     requireFinal: true,
     streamIdleTimeoutMs: 30_000,
+    // v0.6.6：本组钉住压缩边界/生命周期旧口径；新治理层默认路径由 v066-governance 覆盖。
+    compactionGovernance: false,
     ...opts.config,
   }, undefined, undefined);
   driver.attachLedger({ record: (type, data) => ledger.push({ type: type as string, data }) });
@@ -494,7 +496,8 @@ describe('结构件 A：noteLog capture / section 两轴', () => {
     say('<tf-final id="f9" summary="done"/>'),
   ];
   const COMPACT: Partial<StreamDriverConfig> = {
-    maxInputTokens: 7_500, compactAggressiveness: 'balanced', keepRecent: 3, maxSummaryChars: 4_000,
+    // v0.6.6：前缀 +noteLog 段后最大输入下限升到 ~7.6k；7500 会触发 task-budget-floor（本组目标是压缩边界）。
+    maxInputTokens: 8_000, compactAggressiveness: 'balanced', keepRecent: 3, maxSummaryChars: 4_000,
     surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0,
   };
 

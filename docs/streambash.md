@@ -1,0 +1,203 @@
+# streambash：零依赖原生 POSIX shell
+
+> 一句话：Windows 上的 `tf-bash` 不再桥接 PowerShell，也不再桥接 Git Bash——插件自带一个
+> 用 C11 写的 POSIX shell（`bin/streambash.exe`，约 150 KB），自己完成词法、展开、管道与
+> 进程管理；`ls`/`cat`/`grep`/`find`/`sed`/… 全部内建，冷启动与 `cmd` 同级。未实现的语法
+> 才回退 Git Bash（可选），工具结果格式与宿主 `tool-bash` 保持同形。
+
+## 1. 为什么需要它
+
+110 题归因的 P0 是方言错配：Windows 宿主默认只有 `pwsh`，模型按 POSIX 写 `ls -la` / `a && b`，
+PowerShell 直接报 ParserError。引入 Git Bash 能解决方言，但带来三个新成本：
+
+| 成本 | Git Bash 桥接 | streambash v2 |
+| --- | --- | --- |
+| 安装依赖 | 必须装 Git for Windows | 无（二进制随包） |
+| 启动 | 每次 spawn `bash.exe`，~230 ms（本机） | 直接 spawn 原生 shell，~1 次小进程启动 |
+| 登录壳/rc | 必须显式 `--noprofile --norc` 绕开 | 根本没有 profile 概念 |
+| 热路径命令 | `cat`/`grep`/`ls` 每条都是新进程 | 内建工具同进程执行，管道内也只在必要时开子 shell |
+
+## 2. 结构
+
+```
+src/entry/streambash.ts     DSH 工具壳：spawn、超时、头尾截断、脱敏、read-only 守卫
+src/native/
+  sb.h            共享类型（Word/quote mask、AST、Shell、IO）
+  util.c          arena、Sbuf、UTF-8/UTF-16、IO
+  lex.c           词法（引号、$()/${}/$(( ))/反引号、heredoc 登记）
+  parse.c         递归下降（list/and-or/pipeline/compound/函数/case）
+  expand.c        参数展开、命令替换、算术、字段切分、通配、heredoc 展开
+  exec.c          变量/函数、重定向、管道、子 shell、Job Object 超时
+  builtins.c      shell 内建（echo/printf/cd/export/read/test/set/…）
+  utils.c         coreutils 等价物（ls/cat/grep/find/sed/…）
+  regex.c         ERE 引擎（Thompson NFA，grep/sed 共用）
+  win.c           路径、PATH/PATHEXT、CreateProcess、Git Bash 回退
+  main.c          CLI（-c / 脚本 / stdin / REPL / 超时）
+bin/streambash.exe  构建产物（MinGW，-Os -s，无 MinGW DLL）
+```
+
+每个字节都带一个 **quote mask**（未引用 / 单引号 / 双引号 / 展开产物 / 硬字段边界），
+展开、字段切分、通配都在这一层判定，避免"先拼字符串再猜哪里被引用过"的经典错误。
+所有解析期分配走 arena，进程退出即释放，没有逐节点 free 的复杂度。
+
+## 3. 语法覆盖
+
+| 能力 | 状态 |
+| --- | --- |
+| `'…'` `"…"` `\` 转义、`$'…'` ANSI-C 引号 | ✅ |
+| `$VAR` `${VAR}` `${#V}` `${V:-w}` `${V:=w}` `${V:?w}` `${V:+w}` | ✅ |
+| `${V#pat}` `${V##pat}` `${V%pat}` `${V%%pat}` `${V/a/b}` `${V//a/b}` `${V:a:b}` `${V^^}` `${V,,}` | ✅ |
+| `$(…)` / 反引号 / `$((…))`（`+ - * / % ** << >> & | ^ && || ! ~ ?:`） | ✅ |
+| 字段切分（IFS）、通配 `* ? [a-z]`、`"$@"` | ✅ |
+| 管道（任意段）、`&&` `||` `;` `&` | ✅ |
+| 重定向：`>` `>>` `<` `2>` `2>&1` `>&2` `&>` `&>>` `<<` `<<-` `<<<` | ✅ |
+| `if/elif/else/fi`、`while/until`、`for … in`、`case`、`break/continue` | ✅ |
+| 函数、`local`、`return`、`source/.`、`eval`、`read`、`set -e/-u/-x`、`shift` | ✅ |
+| heredoc（引号定界符 = 不展开） | ✅ |
+| 数组、`[[ … ]]`、`(( … ))` 命令、进程替换 `<(…)`、花括号展开 `{a,b}` / `{1..5}`、`select`/`time`/`coproc` | ❌ → 回退 Git Bash |
+
+回退时 stderr 先打印一行 `[streambash] … delegating to Git Bash: <path>`，模型仍只看到
+`[stderr]` 块；`--no-fallback`（或 entry 配置 `fallback: false`）可完全关闭回退，此时不支持
+的语法以退出码 2 明确失败。
+
+## 4. 内建工具
+
+`ls cat head tail wc grep find mkdir rmdir rm cp mv touch sed sort uniq cut tr basename
+dirname tee env which sleep date seq du xargs ln chmod stat`
+
+- `ls`：`-a -A -l -h -1 -d -R -t -S -r`；输出到管道/重定向时自动一行一个。
+- `grep`：`-r -R -n -i -v -l -c -q -w -H -h -E -F -e`；递归搜索目录。
+- `sed`：`-n`、`-e`、`-i`、行号/`$`/`/re/` 地址与 `N,M` 区间、`s///g`、`p`、`d`、`q`。
+- `find`：`-name -iname -type -maxdepth -mindepth -print -delete -exec … {} ;`。
+
+工具全部在**当前进程**内执行，因此 `cat a | grep b | wc -l` 不产生额外进程；只有管道里的
+复合命令/函数才用 `--sub` 子 shell（语义与 bash 的管道子 shell 一致：变量改动不外泄）。
+
+## 5. 两种入口
+
+### 5.1 DSH 工具（插件热路径）
+
+`src/entry/streambash.ts` 在 `ctx.tools` 注册 `streambash`：
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `command` | 是 | POSIX 命令或多行脚本 |
+| `workdir` | 否 | 绝对路径或相对会话工作区；MSYS `/d/x`、`/tmp/x` 自动归一 |
+| `cwd` | 否 | `workdir` 别名（宿主交付校验 / run 谓词传 `cwd`） |
+| `timeoutMs` | 否 | 默认 120000，上限 600000；超时杀整棵进程树 |
+| `description` / `sandbox_permissions` / `justification` | 否 | 兼容宿主入参，不参与执行 |
+
+执行器选择：`config.binaryPath` > `STREAMBASH_BIN` > 包内 `dist/streambash/streambash.exe`
+/ `bin/streambash.exe` > PATH 里的 `streambash.exe`；都没有时才退回 Git Bash 桥接。
+
+### 5.2 本地命令行
+
+```bat
+:: 版本 / 自检
+bin\streambash.exe --version
+bin\streambash.exe --print-self
+
+:: 执行命令（POSIX 语法）
+bin\streambash.exe -c "ls -la && git status"
+
+:: 带超时（毫秒；到点杀整棵进程树，退出码 124）
+bin\streambash.exe -c "npm test" --timeout-ms 30000
+
+:: 脚本文件 / stdin / 交互式
+bin\streambash.exe script.sh arg1 arg2
+echo 'echo hi' | bin\streambash.exe
+bin\streambash.exe
+
+:: 诊断 Git Bash 回退路径
+bin\streambash.exe --print-bash
+```
+
+POSIX 机器用 `bin/streambash.sh`（`exec bash --noprofile --norc "$@"`）。
+
+## 6. 插件侧路由
+
+```
+工具面里有 streambash → tf-bash 默认派发 streambash（Windows）
+显式 shellTool      → 优先显式值；首选缺席按 streambash > pwsh > bash 回退
+```
+
+`preset/stream` 在 Windows 上直接停用 `tool-pwsh`：原生 shell 随包，不再需要"找得到 Git Bash
+才停用 pwsh"的探测。tf-code 程序体内的 shell 绑定同步改写（`tools.pwsh` → `tools.streambash`）。
+
+## 7. 路径与环境
+
+- 内部字符串是 UTF-8；Win32 调用前转 UTF-16。控制台 CP 设为 UTF-8。
+- `PATH`：内部接受 `:` 与 `;` 两种分隔（盘符冒号不误切）；导出子进程时统一成 `;`。
+- MSYS 路径：`/c/x` → `C:\x`；`/tmp/x` → `%TEMP%\x`；`/dev/null` → `NUL`；
+  相对路径按当前目录；`~` 展开到 `HOME`/`USERPROFILE`。
+- 内置默认：`NO_COLOR=1`、`TERM=dumb`、`PAGER=cat`、`LANG=en_US.UTF-8`（未设置时）。
+
+## 8. 安全边界（必须知道）
+
+- streambash 直接 spawn 子进程，不经过 DSH sandbox 执行器。会话策略明确为 `read-only` 时
+  拒绝执行；`workspace-write` 下**不**强制工作区边界。需要宿主沙箱时请显式 `shellTool: pwsh`。
+- 子进程环境默认脱敏：`DSH_*` 与名字含 `KEY`/`PASSWORD`/`PASSWD`/`SECRET`/`TOKEN`/
+  `CREDENTIAL` 的变量不传入（`scrubEnv: false` 关闭）。
+- 不向命令传 stdin（`stdio[0] = 'ignore'`）：交互式命令不会挂住工具调用。
+- 超时/中止：整个进程树挂在 Job Object（`KILL_ON_JOB_CLOSE`）上，`TerminateJobObject` 一次
+  杀净；Node 侧另有 `timeoutMs + 3 s` 的硬兜底。
+
+## 9. 性能与体积
+
+| 产物 | 大小 |
+| --- | --- |
+| `bin/streambash.exe` | ~150 KB |
+| `src/native/` | ~8k 行 C11 |
+| `dist/entry/streambash.js` | ~25 KB |
+
+本机（磁盘与安全软件都很慢）`npm run bench:streambash` 的代表性中位数：
+
+| 入口 | 中位数 |
+| --- | --- |
+| `cmd /c exit` | 55 ms |
+| `streambash -c 'exit 0'`（热路径等价） | **48 ms** |
+| `bash --noprofile --norc -c 'exit 0'` | 79 ms |
+| `streambash -c 'cat package.json \| grep name \| wc -l'` | 129 ms |
+| `bash … -c 'cat package.json \| grep name \| wc -l'` | 222 ms |
+| Windows PowerShell 5.1 `-NoProfile -Command exit` | 527 ms |
+
+本机数字随安全软件与磁盘负载波动（早先一轮慢盘上是 127 / 116 / 123 / 325 / 330 / 1075 ms）；
+关键结论始终是 **streambash 的启动与 `cmd` 同级、不慢于 Git Bash**，且内建工具管道不额外付进程创建成本。
+
+绝对值受磁盘/杀软影响很大；换机器请用同一台、同一热身次数重新跑。新编译的未签名 exe
+首次运行可能被杀软扫描数十秒，之后恢复正常。
+
+## 10. 构建与测试
+
+```bash
+npm run build:streambash          # 增量编译（有 gcc）
+npm run build:streambash -- --force   # 全量重编
+npm run build:streambash -- --check   # 只校验现有 exe（无 gcc 的 CI）
+npm run build                     # TS → dist/，并把 bin/streambash.* 拷到 dist/streambash/
+npm run bench:streambash          # 同机对比 cmd / 原生 shell / Git Bash / PowerShell
+node --test test/native-shell.test.ts test/streambash.test.ts
+```
+
+依赖：MinGW-w64 gcc（w64devkit 即可）。产物只链接 `kernel32` / `advapi32` / `shell32`，
+`-static-libgcc` 不额外带 MinGW DLL。
+
+## 11. 排障
+
+| 现象 | 处理 |
+| --- | --- |
+| 日志 `未找到原生 streambash 二进制` | 跑 `npm run build:streambash`；或设 `STREAMBASH_BIN=<...>\streambash.exe` |
+| 工具面里仍有 `pwsh` | preset 的 `disabled` 没生效；检查是否加载了 `preset/stream` |
+| 某条命令行为与 bash 不同 | 先看 stderr 是否有 `delegating to Git Bash`；再用 `--no-fallback` 暴露不支持点 |
+| `python` 找不到 | 原生 shell 不做 PATH 魔法；把 Python 目录放进 PATH，或用绝对路径 |
+| Windows 路径反斜杠被吃掉 | bash 语义：`\` 是转义；用正斜杠、单引号或 `workdir` 参数 |
+| 首次运行很慢 | 未签名 exe 被杀软首扫；后续运行正常 |
+
+## 12. 已知边界
+
+- 无数组、无关联数组、无 `[[ ]]`、无进程替换、无花括号展开；这些走 Git Bash 回退。
+- 正则引擎无反向引用（`\1`），sed 替换支持 `&` 与整段匹配；复杂 BRE 建议回退 Git Bash。
+- 无作业控制（`fg`/`bg`/`jobs` 为占位）；`wait` 只等最近一个后台任务。shell 退出时
+  仍在运行的后台任务会随 Job Object 一起结束（工具调用是一过性的，不留下孤儿进程）。
+- `set -o pipefail` 接受但不改变状态（管道取最后一段退出码，与 bash 默认一致）。
+- 管道内建命令通过 `--sub` 子 shell 执行：变量修改不回流（与 bash 一致），cwd 修改同样不回流。
+- 输出编码按字节透传；`cmd /c dir` 这类 OEM 代码页输出不会自动转 UTF-8（现代工具均为 UTF-8）。

@@ -16,11 +16,11 @@ compaction, segmentation and channel switches reset the cache explicitly and are
 | --- | --- |
 | Version | `0.6.5` (protocol spec v1.6.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
-| Host | DeepSeek Harness ≥ `0.2.2-rc.1` |
+| Host | DeepSeek Harness ≥ `0.2.2-rc.1` (includes `0.3.0-alpha.1`; SessionData architecture supported) |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
 | License | Apache-2.0 (third-party notices in [NOTICE](./NOTICE)) |
-| Build | `dist/` 52 files |
-| Unit tests | 1230 cases / 1229 passed |
+| Build | `dist/` 58 files |
+| Unit tests | 1324 cases / 1323 passed |
 
 ---
 
@@ -215,8 +215,9 @@ The syntax authority is `src/kernel/parser.ts` (`COMMAND_NAMES`); closed-loop se
 | `tf-append` | append (optional `anchor`) | ledger-only |
 | `tf-grep` | content search, matching lines only | injects on first/change; handle-ized when large |
 | `tf-glob` | file-name search, paths only | same as grep |
-| `tf-bash` | run a command (Windows → `pwsh`, POSIX → `bash`) | output is reflowed fully (deduped to one line when unchanged) |
+| `tf-bash` | run a command (Windows → `streambash`, a self-contained POSIX shell; POSIX → `bash`) | output is reflowed fully (deduped to one line when unchanged) |
 | `tf-peek` | fetch by handle (line range / symbol / `offset` / `query`) | injected on demand; candidates on miss |
+| `tf-history` | search archived/retired context (BM25F; `queries` keywords, or `handle` + `from_line/to_line` for `[L#]` ranges) | hits injected as `[tf-history hits=N]`; zero-model, deterministic |
 | `tf-plan` | declare/revise plan and acceptance items | driver-side state; requests get diffs only |
 | `tf-final` | finish (`summary` carries the answer) | premature if acceptance items are unverified |
 | `tf-code` | programmatic tool calls (off on the standard channel; main entry for `modeC`) | full value within quota; skeleton + handle beyond |
@@ -263,10 +264,14 @@ falls back to defaults without blocking load):
 
 **Explicit assembly config always wins over panel choices.**
 
-**Windows shell.** `shellTool: auto` (default) routes to `bash` only when the host `bash` tool is
-demonstrably POSIX (Git Bash, etc.); otherwise it uses `pwsh`, because hosts may map the name `bash`
-to a pwsh executor. The real dialect is detected from tool output, and a dialect error is corrected
-once per turn. `shellTool: 'bash' | 'pwsh'` forces a choice; an explicit `toolMapping` is untouched.
+**Windows shell.** This plugin ships `streambash`, a self-contained POSIX shell (see
+[docs/streambash.md](./docs/streambash.md)). It needs no Git for Windows, MSYS or Node: the shell
+parses/expands/executes in-process, ships `ls`/`cat`/`grep`/`find`/`sed`/… as builtins, and only
+delegates syntax it does not implement to Git Bash when one happens to be installed. When it is
+registered, `tf-bash` routes to it by default and the stream preset disables `tool-pwsh`, so the
+model never writes PowerShell syntax.
+`shellTool: 'bash' | 'pwsh' | 'streambash' | 'cmd'` forces a choice; an explicit `toolMapping` is
+untouched.
 
 **Security.** Sensitive files (`.env` / `*.pem` / `*.key`, etc.) are denied by default with a
 structured failure; model-visible outputs are redacted before registration (secret assignments →

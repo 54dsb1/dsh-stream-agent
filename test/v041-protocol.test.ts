@@ -89,7 +89,7 @@ test('C8. 字符数回归护栏：full/lean/minimal 实测值钉死（改文本�
   // 0.6.2（第五轮）：finalSummary 改为正面说明（问答类/文件类）+ 去掉禁词列表 → full 4718 / lean 3577。
   // 0.6.3（R54）：结果获取段改为如实（tf-bash 输出与 tf-read 一样完整回灌，不再谎称"不回灌"）
   //   + tf-bash 段补属性转义契约（cmd 可含换行/内嵌双引号）→ full 4765 / lean 3748 / minimal 1886（R54：一次性聚合给 python -c 出路，外层单引号）。
-  assert.equal(composeProtocolText().length, 4765);
+  assert.equal(composeProtocolText().length, 4860);
   assert.equal(composeProtocolText({ level: 'lean' }).length, 3748);
   assert.equal(composeProtocolText({ level: 'minimal' }).length, 1886);
   assert.ok(!composeProtocolText().includes('PowerShell'), '协议不得硬编码 Windows/PowerShell 平台提示');
@@ -113,8 +113,8 @@ test('C9. asProtocolLevel：未知值归一 full（fail-open）；lean/minimal �
 test('C10. protocolPreview：逐段统计与来源如实标注（同文段标 full）', () => {
   const preview = protocolPreview({ level: 'minimal' });
   assert.equal(preview.chars, 1886);
-  assert.equal(preview.fullChars, 4765);
-  assert.equal(preview.savedChars, 2879);
+  assert.equal(preview.fullChars, 4860);
+  assert.equal(preview.savedChars, 2974);
   assert.equal(preview.sections.length, PROTOCOL_SECTION_IDS.length);
   const plan = preview.sections.find((s) => s.id === 'plan');
   assert.equal(plan!.source, 'full', 'minimal 的 plan 与 full 同文 → 如实标 full');
@@ -313,9 +313,9 @@ test('E2. protocolCommand：stats 与 --json；--stats-only 不含组装全文',
   const zh = protocolCommand(['--level', 'minimal', '--stats-only'], 'zh');
   assert.equal(zh.code, 0);
   // 0.6.3（R54）：results 段与 tf-bash 示例补"输出完整回灌 + 属性转义契约"后，
-  // minimal 基座+call 段合计 2421，对 full 基准 5226 省 2805 / 53.7%。
+  // minimal 基座+call 段合计 2421，对 full 基准 5321 省 2900 / 54.5%。
   assert.ok(zh.lines.some((l) => l.includes('合计 2421 字符')), 'minimal 基座 + call 段（含连接符）');
-  assert.ok(zh.lines.some((l) => l.includes('省 2805 / 53.7%')), '对 full 缺省装配基准（5226，含 call 段）的节省实测');
+  assert.ok(zh.lines.some((l) => l.includes('省 2900 / 54.5%')), '对 full 缺省装配基准（5321，含 call 段）的节省实测');
   assert.ok(!zh.lines.some((l) => l.includes('—— 组装全文 ——')), 'stats-only 不出全文');
 
   const noPlan = protocolCommand(['--level', 'minimal', '--no-plan', '--stats-only'], 'zh');
