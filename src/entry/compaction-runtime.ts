@@ -7,9 +7,9 @@
 // fail-open（roadmap §2.5）：归档/检查点写失败 → 返回 ok:false，调用方保留原历史、
 // 不做本次压缩；绝不"压了但没备份"。
 
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import {
   CompactionLedger,
@@ -17,6 +17,7 @@ import {
   advanceCheckpoint,
   decodeCompactionCheckpoint,
   encodeCompactionCheckpoint,
+  parseObservationHead,
   resolveEffectiveWindow,
   type CompactionCheckpointRecord,
   type CompactionEvent,
@@ -26,6 +27,8 @@ import {
   type WindowResolution,
   summarizeContextWater,
 } from '../kernel/compaction-governance.ts';
+import { summarizeCompactItems, type CompactItem, type CompactOptions } from '../kernel/compaction.ts';
+import type { HistoryDoc } from '../kernel/history-index.ts';
 
 export interface CompactionGovernanceOptions {
   /** 总开关（默认 true；false = v0.6.5 行为，回退点）。 */
@@ -237,7 +240,7 @@ export class GovernanceState {
   private readonly floorSamples: number[] = [];
   private readonly reread = new RereadTracker();
   private readonly ledger = new CompactionLedger();
-  private readonly prewarmCache = new Map<string, string>();
+  private prewarmCache: { items: readonly CompactItem[]; lines: readonly string[] } | null = null;
   private prewarmHits = 0;
   private prewarmGenerated = 0;
   private lastFloor = 0;
@@ -254,6 +257,7 @@ export class GovernanceState {
   }
 
   recordCompaction(event: CompactionEvent): void {
+    this.prewarmCache = null;
     this.ledger.record(event);
     if (event.estimatedAfter >= 0) {
       this.lastFloor = event.floorTokens;
@@ -267,19 +271,25 @@ export class GovernanceState {
     return this.reread.record(key);
   }
 
-  recordPrewarm(key: string, summary: string): void {
-    this.prewarmCache.set(key, summary);
+  prewarm(items: readonly CompactItem[], options: CompactOptions): void {
+    if (this.prewarmCache !== null || items.length === 0) return;
+    this.prewarmCache = { items, lines: summarizeCompactItems(items, options) };
     this.prewarmGenerated += 1;
   }
 
-  takePrewarm(key: string): string | undefined {
-    const value = this.prewarmCache.get(key);
-    if (value !== undefined) this.prewarmHits += 1;
-    return value;
-  }
-
-  hasPrewarm(key: string): boolean {
-    return this.prewarmCache.has(key);
+  summaryLines(items: readonly CompactItem[], options: CompactOptions): string[] | undefined {
+    if (this.prewarmCache === null) return undefined;
+    const warmed = this.prewarmCache;
+    let matched = 0;
+    while (matched < items.length && matched < warmed.items.length) {
+      const current = items[matched]!;
+      const previous = warmed.items[matched]!;
+      if (current.role !== previous.role || current.content !== previous.content) break;
+      matched += 1;
+    }
+    if (matched === 0) return undefined;
+    this.prewarmHits += 1;
+    return [...warmed.lines.slice(0, matched), ...summarizeCompactItems(items.slice(matched), options)];
   }
 
   snapshot(window: WindowResolution): GovernanceMetrics {
@@ -344,10 +354,48 @@ function safeArchiveDir(projectDir: string, dir: string): string {
   const root = resolve(projectDir);
   const abs = resolve(root, dir);
   const rel = relative(root, abs);
-  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error(`归档目录越界：${dir}`);
   }
+  let existing = abs;
+  while (existing !== root && !existsSync(existing)) existing = dirname(existing);
+  const physical = relative(realpathSync(root), realpathSync(existing));
+  if (physical === '..' || physical.startsWith(`..${sep}`) || isAbsolute(physical)) {
+    throw new Error(`归档目录的实际位置越界：${dir}`);
+  }
   return abs;
+}
+
+function atomicWrite(path: string, writer: (fd: number) => void): void {
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  try {
+    const fd = openSync(tmp, 'wx', 0o600);
+    try {
+      writer(fd);
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    try {
+      renameSync(tmp, path);
+    } catch (error) {
+      if (process.platform !== 'win32' || existsSync(path)) throw error;
+      // Some Windows volumes reject rename even for a fresh destination. A same-volume
+      // hard link publishes the already flushed file without exposing a partial write.
+      linkSync(tmp, path);
+    }
+  } finally {
+    try { unlinkSync(tmp); } catch { /* No temporary file to clean up. */ }
+  }
+}
+
+function writeAll(fd: number, body: string): number {
+  const data = Buffer.from(body, 'utf8');
+  let written = 0;
+  while (written < data.length) {
+    const count = writeSync(fd, data, written, data.length - written);
+    if (count === 0) throw new Error('归档写入未取得进展');
+    written += count;
+  }
+  return written;
 }
 
 /**
@@ -362,13 +410,20 @@ export function archiveCompactionBlocks(input: {
   entries: readonly ArchiveEntryInput[];
   summaryHash: string;
   pageSize?: number;
+  resumable?: boolean;
   /** 文件名标签（同一回合多次归档时区分，如 retire）。 */
   label?: string;
 }): ArchiveResult {
   const relDir = input.dir.replace(/\\/g, '/').replace(/\/+$/, '');
   const suffix = input.label === undefined || input.label === '' ? '' : `-${safeName(input.label)}`;
-  const relPath = `${relDir}/${safeName(input.sessionId)}-t${input.turn}${suffix}.jsonl`;
-  const relCheckpoint = `${relDir}/${safeName(input.sessionId)}-t${input.turn}${suffix}.checkpoint.json`;
+  const namespace = archiveNamespace(input.sessionId);
+  const hashes = input.entries.map((entry) => sha256Text(entry.content));
+  const fingerprint = input.resumable === true
+    ? sha256Text(JSON.stringify([input.summaryHash, input.entries.map((entry, index) => [entry.role, hashes[index]])])).slice(0, 32)
+    : randomUUID();
+  const stem = `${namespace}-t${input.turn}-${fingerprint}${suffix}`;
+  const relPath = `${relDir}/${stem}.jsonl`;
+  const relCheckpoint = `${relDir}/${stem}.checkpoint.json`;
   try {
     const absDir = safeArchiveDir(input.projectDir, relDir);
     mkdirSync(absDir, { recursive: true });
@@ -376,43 +431,60 @@ export function archiveCompactionBlocks(input: {
     const ignore = join(absDir, '.gitignore');
     if (!existsSync(ignore)) writeFileSync(ignore, '*\n', 'utf8');
     const pageSize = Math.max(1, Math.floor(input.pageSize ?? 200));
-    const lines: string[] = [];
-    const hashes: string[] = [];
     const now = new Date().toISOString();
-    for (let offset = 0; offset < input.entries.length; offset += pageSize) {
-      const page = input.entries.slice(offset, offset + pageSize);
-      for (let i = 0; i < page.length; i += 1) {
-        const entry = page[i]!;
-        const hash = sha256Text(entry.content);
-        hashes.push(hash);
-        lines.push(JSON.stringify({
-          v: 1,
-          turn: input.turn,
-          index: offset + i,
-          role: entry.role,
-          bytes: entry.content.length,
-          sha256: hash,
-          content: entry.content,
-        }));
+    let bytes = 0;
+    const absArchive = join(absDir, `${stem}.jsonl`);
+    if (input.resumable === true && existsSync(absArchive)) {
+      const recovered = recoverArchive(input.projectDir, relPath);
+      const intact = !recovered.error && recovered.skipped === 0 && recovered.entries.length === input.entries.length
+        && recovered.entries.every((entry, index) => entry.index === index
+          && entry.role === input.entries[index]!.role && entry.content === input.entries[index]!.content);
+      if (intact) {
+        bytes = statSync(absArchive).size;
+        const { record } = readCompactionCheckpointFile(input.projectDir, relCheckpoint);
+        if (record?.archiveNamespace === namespace && record.archivePath === relPath && record.offset === bytes
+          && record.total === input.entries.length && record.processed === record.total && record.summaryHash === input.summaryHash) {
+          return { ok: true, path: relPath, checkpointPath: relCheckpoint, bytes, hashes };
+        }
       }
     }
-    const body = `${lines.join('\n')}${lines.length > 0 ? '\n' : ''}`;
-    const absPath = join(absDir, `${safeName(input.sessionId)}-t${input.turn}${suffix}.jsonl`);
-    const tmpPath = `${absPath}.tmp`;
-    writeFileSync(tmpPath, body, 'utf8');
-    renameSync(tmpPath, absPath);
+    if (bytes === 0) atomicWrite(absArchive, (fd) => {
+      const page: string[] = [];
+      let chars = 0;
+      for (const [index, entry] of input.entries.entries()) {
+        const line = JSON.stringify({
+          v: 1,
+          turn: input.turn,
+          index,
+          role: entry.role,
+          bytes: Buffer.byteLength(entry.content),
+          sha256: hashes[index],
+          content: entry.content,
+        }) + '\n';
+        page.push(line);
+        chars += line.length;
+        if (page.length >= pageSize || chars >= 256 * 1024) {
+          bytes += writeAll(fd, page.join(''));
+          page.length = 0;
+          chars = 0;
+        }
+      }
+      bytes += writeAll(fd, page.join(''));
+    });
     const checkpoint: CompactionCheckpointRecord = {
       version: 1,
       turn: input.turn,
       processed: input.entries.length,
       total: input.entries.length,
-      offset: body.length,
+      offset: bytes,
       summaryHash: input.summaryHash,
       archivePath: relPath,
+      archiveNamespace: namespace,
       updatedAt: now,
     };
-    writeCompactionCheckpointFile(input.projectDir, relCheckpoint, checkpoint);
-    return { ok: true, path: relPath, checkpointPath: relCheckpoint, bytes: body.length, hashes };
+    const written = writeCompactionCheckpointFile(input.projectDir, relCheckpoint, checkpoint);
+    if (!written.ok) throw new Error(written.error ?? '检查点写入失败');
+    return { ok: true, path: relPath, checkpointPath: relCheckpoint, bytes, hashes };
   } catch (error) {
     return {
       ok: false,
@@ -430,17 +502,28 @@ function safeName(value: string | undefined | null): string {
   return cleaned === '' ? 'session' : cleaned.slice(0, 80);
 }
 
+function archiveNamespace(sessionId: string | undefined): string {
+  return `${safeName(sessionId).slice(0, 40)}-${sha256Text(sessionId ?? '').slice(0, 24)}`;
+}
+
+function checkpointNameMatches(name: string, sessionId: string): boolean {
+  const accepts = (namespace: string): boolean => {
+    const prefix = `${namespace}-t`;
+    return name.startsWith(prefix) && /^\d+(?:-[\w.-]+)?\.checkpoint\.json$/.test(name.slice(prefix.length));
+  };
+  if (accepts(archiveNamespace(sessionId))) return true;
+  return sessionId !== '' && sessionId === safeName(sessionId) && accepts(sessionId);
+}
+
 export function writeCompactionCheckpointFile(
   projectDir: string,
   relPath: string,
   record: CompactionCheckpointRecord,
 ): { ok: boolean; error?: string } {
   try {
-    const abs = resolve(projectDir, relPath);
+    const abs = safeArchiveDir(projectDir, relPath);
     mkdirSync(dirname(abs), { recursive: true });
-    const tmp = `${abs}.tmp`;
-    writeFileSync(tmp, encodeCompactionCheckpoint(record), 'utf8');
-    renameSync(tmp, abs);
+    atomicWrite(abs, (fd) => { writeAll(fd, encodeCompactionCheckpoint(record)); });
     return { ok: true };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -452,7 +535,7 @@ export function readCompactionCheckpointFile(
   relPath: string,
 ): { record: CompactionCheckpointRecord | null; error?: string } {
   try {
-    const abs = resolve(projectDir, relPath);
+    const abs = safeArchiveDir(projectDir, relPath);
     if (!existsSync(abs)) return { record: null, error: '检查点不存在' };
     return decodeCompactionCheckpoint(readFileSync(abs, 'utf8'));
   } catch (error) {
@@ -479,7 +562,7 @@ export function recoverArchive(
   relPath: string,
 ): { entries: Array<{ index: number; role: string; content: string }>; skipped: number; error?: string } {
   try {
-    const abs = resolve(projectDir, relPath);
+    const abs = safeArchiveDir(projectDir, relPath);
     if (!existsSync(abs)) return { entries: [], skipped: 0, error: '归档不存在' };
     const entries: Array<{ index: number; role: string; content: string }> = [];
     let skipped = 0;
@@ -487,11 +570,12 @@ export function recoverArchive(
       if (line.trim() === '') continue;
       try {
         const parsed = JSON.parse(line) as { index?: unknown; role?: unknown; content?: unknown; sha256?: unknown };
-        if (typeof parsed.content !== 'string' || typeof parsed.role !== 'string' || typeof parsed.index !== 'number') {
+        if (typeof parsed.content !== 'string' || typeof parsed.role !== 'string'
+          || typeof parsed.index !== 'number' || !Number.isSafeInteger(parsed.index) || parsed.index < 0) {
           skipped += 1;
           continue;
         }
-        if (typeof parsed.sha256 === 'string' && sha256Text(parsed.content) !== parsed.sha256) {
+        if (typeof parsed.sha256 !== 'string' || sha256Text(parsed.content) !== parsed.sha256) {
           skipped += 1;
           continue;
         }
@@ -504,4 +588,84 @@ export function recoverArchive(
   } catch (error) {
     return { entries: [], skipped: 0, error: error instanceof Error ? error.message : String(error) };
   }
+}
+
+export function archiveHistoryDocument(
+  content: string, turn: number, archivePath: string, index: number, fallbackHandle?: string | null,
+): HistoryDoc | null {
+  const parsed = parseObservationHead(content);
+  const fileHandle = archivePath === '' ? undefined : `archive:${basename(archivePath, '.jsonl')}:${index}`;
+  const handle = parsed?.handle || fileHandle || fallbackHandle;
+  if (!handle) return null;
+  const family = parsed?.handle.split(':')[1];
+  return { handle, tool: family ? `tf-${family}` : 'archive', target: parsed?.key ?? '', text: content, turn };
+}
+
+/** Load only completed, intact checkpoints in the current session's archive namespace. */
+export function recoverSessionHistory(projectDir: string, dir: string, sessionId: string): HistoryDoc[] {
+  try {
+    const docs = new Map<string, HistoryDoc>();
+    for (const checkpoint of completedArchives(projectDir, dir, sessionId)) {
+      const entries = completedArchiveEntries(projectDir, checkpoint);
+      for (const entry of entries.reverse()) {
+        const doc = archiveHistoryDocument(entry.content, checkpoint.turn, checkpoint.archivePath, entry.index);
+        if (doc !== null && !docs.has(doc.handle)) docs.set(doc.handle, doc);
+        if (docs.size >= 512) break;
+      }
+      if (docs.size >= 512) break;
+    }
+    return [...docs.values()].reverse();
+  } catch {
+    return [];
+  }
+}
+
+function completedArchives(projectDir: string, dir: string, sessionId: string): CompactionCheckpointRecord[] {
+  const root = safeArchiveDir(projectDir, dir);
+  return readdirSync(root).flatMap((name) => {
+    const record = completedArchive(projectDir, dir, sessionId, name);
+    return record === null ? [] : [record];
+  }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.archivePath.localeCompare(a.archivePath));
+}
+
+function completedArchive(projectDir: string, dir: string, sessionId: string, name: string): CompactionCheckpointRecord | null {
+  if (!checkpointNameMatches(name, sessionId)) return null;
+  const { record } = readCompactionCheckpointFile(projectDir, join(dir, name));
+  if (record === null || record.processed !== record.total) return null;
+  if (record.archiveNamespace !== undefined && record.archiveNamespace !== archiveNamespace(sessionId)) return null;
+  const expectedPath = resolve(projectDir, dir, name.replace(/\.checkpoint\.json$/, '.jsonl'));
+  if (resolve(projectDir, record.archivePath) !== expectedPath) return null;
+  try {
+    if (name.startsWith(`${archiveNamespace(sessionId)}-t`) && statSync(expectedPath).size !== record.offset) return null;
+  } catch { return null; }
+  return record;
+}
+
+function completedArchiveEntries(projectDir: string, checkpoint: CompactionCheckpointRecord): ReturnType<typeof recoverArchive>['entries'] {
+  const recovered = recoverArchive(projectDir, checkpoint.archivePath);
+  const complete = !recovered.error && recovered.skipped === 0 && recovered.entries.length === checkpoint.total
+    && recovered.entries.every((entry, index) => entry.index === index);
+  return complete ? recovered.entries : [];
+}
+
+/** Recover an exact archive handle even after it has left the in-memory search index. */
+export function recoverHistoryDocument(projectDir: string, dir: string, sessionId: string, handle: string): HistoryDoc | null {
+  const match = /^archive:([A-Za-z0-9._-]+):(\d+)$/.exec(handle);
+  if (match !== null) {
+    const index = Number(match[2]);
+    if (!Number.isSafeInteger(index)) return null;
+    const checkpoint = completedArchive(projectDir, dir, sessionId, `${match[1]}.checkpoint.json`);
+    if (checkpoint === null) return null;
+    const entry = completedArchiveEntries(projectDir, checkpoint)[index];
+    return entry === undefined ? null : { handle, text: entry.content, turn: checkpoint.turn, tool: 'archive' };
+  }
+  if (!handle.startsWith('obs:')) return null;
+  try {
+    for (const checkpoint of completedArchives(projectDir, dir, sessionId)) {
+      const entry = completedArchiveEntries(projectDir, checkpoint)
+        .findLast((item) => parseObservationHead(item.content)?.handle === handle);
+      if (entry !== undefined) return archiveHistoryDocument(entry.content, checkpoint.turn, checkpoint.archivePath, entry.index);
+    }
+  } catch { /* Missing or inaccessible archive directory. */ }
+  return null;
 }

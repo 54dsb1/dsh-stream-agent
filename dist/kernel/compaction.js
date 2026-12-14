@@ -32,6 +32,8 @@
                      
                                    
                       
+              
+                    
                                        
                   
  
@@ -40,6 +42,8 @@
                                       
                   
                          
+                            
+                                     
  
 
                                  
@@ -70,14 +74,127 @@ export const DEFAULT_MAX_ITEM_CHARS = 900;
 /** 失败条目保留的 stderr 头部字符数。 */
 export const DEFAULT_STDERR_HEAD_CHARS = 200;
 
+const EMPTY_SUMMARY_BODY = '（全部条目超出摘要上限；原文按句柄取回）';
+
+function summaryHeader(count        )         {
+  return `[tf-stream:summary] 已压缩 ${count} 条旧消息（原文已句柄化，可 tf-peek 取回；只做提取截断拼接，无语义归纳）：`;
+}
+
+export function summarizeCompactItems(items                        , opts                )           {
+  const maxItemChars = Math.max(80, opts.maxItemChars ?? DEFAULT_MAX_ITEM_CHARS);
+  const stderrHead = Math.max(0, opts.stderrHeadChars ?? DEFAULT_STDERR_HEAD_CHARS);
+  const tailRatio = opts.aggressiveness === 'aggressive' ? 0.1 : opts.aggressiveness === 'balanced' ? 0.2 : 0.3;
+  return items.map((item) => item.extractedLines === undefined
+    ? summaryLineFor(item, { maxItemChars, tailRatio, stderrHead })
+    : item.extractedLines.map((line) => clampHeadTail(line, maxItemChars, tailRatio)).join('\n'));
+}
+
+/** Scan bounded summaries and choose the smallest cut meeting the target, or the largest actual gain. */
+export function planCompactionPrefix(input   
+                                
+                                         
+                                       
+                          
+                      
+                      
+                 
+                                    
+                            
+                                 
+ )                                                                {
+  const lines = input.lines ?? summarizeCompactItems(input.items, input.options);
+  const weights = lines.map((line) => line === '' ? 0 : input.measure(`\n${line}`));
+  const sizes = lines.map((line) => line === '' ? 0 : line.length + 1);
+  let first = 0;
+  let count = 0;
+  let remaining = input.totalTokens;
+  let chars = 0;
+  let summaryTokens = 0;
+  let best = { dropCount: 0, projected: Number.POSITIVE_INFINITY, first: 0, count: 0 };
+  for (const [index, block] of input.blocks.entries()) {
+    if (input.preserveIndices.has(index)) continue;
+    remaining -= input.measure(block.content);
+    const header = summaryHeader(count + 1);
+    chars += sizes[count] ;
+    summaryTokens += weights[count] ;
+    count += 1;
+    while (input.options.maxSummaryChars > 0 && first < count && header.length + chars > input.options.maxSummaryChars) {
+      chars -= sizes[first] ;
+      summaryTokens -= weights[first++] ;
+    }
+    const suffix = chars === 0 ? input.measure(EMPTY_SUMMARY_BODY) : summaryTokens;
+    const projected = Math.ceil(remaining + input.measure(header) + suffix - 1e-8) + input.extraTokens;
+    const candidate = { dropCount: index + 1, projected, first, count };
+    if (projected <= input.target) {
+      best = candidate;
+      break;
+    }
+    if (projected < best.projected) best = candidate;
+  }
+  const recent = lines.slice(best.first, best.count);
+  const summaryText = best.count === 0 ? '' : formatSummary(best.count, recent);
+  if (best.first === 0 || !input.focusTerms?.length) {
+    return { dropCount: best.dropCount, projected: best.projected, summaryText };
+  }
+  const focused = retainFocusedEvidence(lines.slice(0, best.first), recent, input.focusTerms, input.measure);
+  if (focused === null) return { dropCount: best.dropCount, projected: best.projected, summaryText };
+  const focusedSummary = formatSummary(best.count, focused);
+  return {
+    dropCount: best.dropCount,
+    projected: best.projected + Math.ceil(input.measure(focusedSummary) - input.measure(summaryText)),
+    summaryText: focusedSummary,
+  };
+}
+
+/** Use part of the selected summary budget for older evidence that names an active lookup key. */
+function retainFocusedEvidence(
+  older                   , recent                   , terms                   , measure                          ,
+)                  {
+  const body = recent.filter(Boolean).join('\n');
+  if (body === '') return null;
+  const size = body.length;
+  const tokens = measure(body);
+  const keys = terms.map((term) => term.toLowerCase());
+  const candidates = older.flatMap((group) => group.split('\n'));
+  const retained = new Set(body.split('\n'));
+  const evidence           = [];
+  let reserve = Math.min(540, Math.floor(size / 3));
+  for (let index = candidates.length - 1; index >= 0 && evidence.length < 2; index -= 1) {
+    const line = candidates[index] ;
+    if (!/^- (?:tool|assistant)\b/.test(line) || line.length + 1 > reserve || retained.has(line)) continue;
+    if (!keys.some((key) => line.toLowerCase().includes(key))) continue;
+    evidence.unshift(line);
+    retained.add(line);
+    reserve -= line.length + 1;
+  }
+  if (evidence.length === 0) return null;
+  const newest = body.split('\n');
+  const selected = [...evidence];
+  let chars = evidence.join('\n').length;
+  let weight = measure(evidence.join('\n'));
+  for (let index = newest.length - 1; index >= 0; index -= 1) {
+    const line = newest[index] ;
+    const added = measure(`\n${line}`);
+    if (chars + line.length + 1 > size || weight + added > tokens) break;
+    selected.splice(evidence.length, 0, line);
+    chars += line.length + 1;
+    weight += added;
+  }
+  return selected.length > evidence.length && measure(selected.join('\n')) <= tokens ? selected : null;
+}
+
+function formatSummary(count        , lines                   )         {
+  const header = summaryHeader(count);
+  const body = lines.filter((line) => line !== '').join('\n');
+  return body === '' ? `${header}${EMPTY_SUMMARY_BODY}` : `${header}\n${body}`;
+}
+
 /**
  * 压缩一批消息：前 (n − keepRecent) 条折叠为确定性摘要，最近 keepRecent 条原样保留。
  * 输入不足 keepRecent + 1 时不压缩（summaryText=''，compactedCount=0）。
  */
 export function compactItems(items                        , opts                )                {
   const keepRecent = Math.max(0, Math.floor(opts.keepRecent));
-  const maxItemChars = Math.max(80, opts.maxItemChars ?? DEFAULT_MAX_ITEM_CHARS);
-  const stderrHead = Math.max(0, opts.stderrHeadChars ?? DEFAULT_STDERR_HEAD_CHARS);
   const compactableCount = items.length - keepRecent;
   if (compactableCount <= 0) {
     return { summaryText: '', kept: [...items], compactedCount: 0, summaryChars: 0 };
@@ -85,27 +202,19 @@ export function compactItems(items                        , opts                
   const toCompact = items.slice(0, compactableCount);
   const kept = items.slice(compactableCount);
 
-  // aggressiveness 只影响条目行内"尾保留"比例：aggressive 尾部 10%，
-  // balanced 20%，conservative 30%（头部恒 70% 基线内按剩余分配）。
-  const tailRatio = opts.aggressiveness === 'aggressive' ? 0.1 : opts.aggressiveness === 'balanced' ? 0.2 : 0.3;
-
-  const lines           = [];
-  for (const item of toCompact) {
-    lines.push(summaryLineFor(item, { maxItemChars, tailRatio, stderrHead }));
-  }
+  const lines = summarizeCompactItems(toCompact, opts);
 
   // 摘要总长收敛（§7.6）：超 maxSummaryChars 按"最旧先丢"删行，直到 ≤ 上限
   //（或只剩头部标记行）。被丢行的事实仍在句柄/台账里，摘要不承载全部历史。
   // 0.5.2：maxSummaryChars = 0 → **不设上限**（用户未定义，插件不替用户决定摘要长度）。
-  const header = `[tf-stream:summary] 已压缩 ${toCompact.length} 条旧消息（原文已句柄化，可 tf-peek 取回；只做提取截断拼接，无语义归纳）：`;
-  let body = lines;
-  const fits = (ls                   )         => (ls.length === 0 ? header.length : header.length + 1 + ls.join('\n').length);
-  while (opts.maxSummaryChars > 0 && body.length > 0 && fits(body) > opts.maxSummaryChars) {
-    body = body.slice(1); // 最旧先丢
+  const header = summaryHeader(toCompact.length);
+  let first = 0;
+  const sizes = lines.map((line) => line === '' ? 0 : line.length + 1);
+  let size = header.length + sizes.reduce((sum, count) => sum + count, 0);
+  while (opts.maxSummaryChars > 0 && first < lines.length && size > opts.maxSummaryChars) {
+    size -= sizes[first++] ;
   }
-  const summaryText = body.length === 0
-    ? `${header}（全部条目超出摘要上限；原文按句柄取回）`
-    : `${header}\n${body.join('\n')}`;
+  const summaryText = formatSummary(toCompact.length, lines.slice(first));
   return {
     summaryText,
     kept,
@@ -136,7 +245,8 @@ function summaryLineFor(
     const head = meta.stderrHead !== undefined && meta.stderrHead !== ''
       ? ` stderr=${oneLine(meta.stderrHead, ctx.stderrHead)}`
       : '';
-    return `${parts.join(' ')}${head}`;
+    const evidence = meta.evidence ? ` ${oneLine(meta.evidence, 256)}` : '';
+    return `${parts.join(' ')}${head}${evidence}`;
   }
   // 其余：一行化 + 头尾保留（超出 maxItemChars 按 head 70% / tail ratio 切）
   return `- ${roleTag}${handle} ${clampHeadTail(oneLine(item.content, Number.POSITIVE_INFINITY), ctx.maxItemChars, ctx.tailRatio)}`;

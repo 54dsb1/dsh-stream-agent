@@ -340,7 +340,8 @@ test('RA-4. 50 组超限注入：超限发送 0 次；每次拒绝都有 [budget
         [text('读大文件。\n'), text(`<tf-read path="big-${n}.txt" id="r1"/>\n`), stop()],
         finishTurn,
       ],
-      { assemblyPolicy: 'plan', maxInputTokens: limit, keepRecent: 0 },
+      // 本用例单独钉住装配器收到超限输入后的硬拦截。治理层的提前预览由 v066 用例覆盖。
+      { assemblyPolicy: 'plan', maxInputTokens: limit, keepRecent: 0, compactionGovernance: false },
       undefined,
       // 每次注入不同体积的大载荷（46k + n*300 字符 ≈ 11.5k+ tokens）→ 第 2 个请求必然超限
       () => `BIG-${n}\n${'v'.repeat(46000 + n * 300)}`,

@@ -125,7 +125,7 @@ test('P1-1/4. 非 read 的工具结果（骨架）确实被 8192 上限截断（
 
   const obs = texts.find((t) => t.startsWith('[tf-stream:observation') && t.includes('line 0:'));
   assert.ok(obs !== undefined, '前置条件：观测块已注入');
-  assert.match(obs!, /中段省略 \d+ 字符/, '骨架必须被截断并写明省略量');
+  assert.match(obs!, /…（省略 \d+ 行）…/, '骨架必须被截断并写明省略行数');
   assert.ok(obs!.length < 12_000, `注入块必须受限（实际 ${obs!.length} 字符 / 原文 ${noisy.length}）`);
 });
 

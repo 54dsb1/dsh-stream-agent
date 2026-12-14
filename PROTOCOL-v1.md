@@ -30,7 +30,7 @@
 | `tf-glob` | `pattern` | `path` | 无 | 路径匹配回路径列表 |
 | `tf-bash` | `cmd` | — | 无 | 执行命令（Windows 宿主以 PowerShell 执行） |
 | `tf-peek` | `handle` | `from_line`, `to_line`, `symbol`, `offset`, `query` | 无 | 按句柄取回：行段（1 基闭区间）/符号窗口/字符级 `offset`+`query`（§2.3）；handle 支持 `request:N` 别名 |
-| `tf-history` | — | `queries`, `query`, `handle`, `from_line`, `to_line`, `chronological`, `limit` | 无 | 已压缩/退役区间的 BM25F 回查（v0.6.6）：`queries="a,b"` 多查询；`handle`+`from_line/to_line` 按 `[L#]` 行号读归档原文；`chronological=true` 按回合序 |
+| `tf-history` | — | `queries`, `query`, `handle`, `from_line`, `to_line`, `from_col`, `chronological`, `limit` | 无 | 回查压缩、退役和段边界归档。多查询先按相关性选中结果，`chronological=true` 再按回合排序。按句柄分页读取时，可使用响应给出的续读坐标。`from_col` 为从 1 开始的 UTF-16 列号。 |
 | `tf-final` | — | `summary` | 无 | 收束：`summary` 必须携带最终答案原文（数字/行内容/路径/结论） |
 | `tf-plan` | — | — | 有 | 计划与验收：验收项 `- [id] 描述`，可尾部带机器谓词（§2.4）；`> [id]` 声明唯一活动项；修订 = 重发（整体替换） |
 | `tf-code` | — | `timeout`, `description`, `state`, `sandbox`, `release`, `format`, `sandbox_permissions`, `justification` | 有 | 程序化工具调用（可擦除 TS 的 async 函数体）；`state`=命名状态域、`sandbox`=策略名、`release=true` 只释放不执行、`format`=请求形态（实际由宿主 runtime 决定，见 §2.8）；仅在代码通道可用 |

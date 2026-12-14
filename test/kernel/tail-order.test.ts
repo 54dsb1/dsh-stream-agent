@@ -122,8 +122,11 @@ describe('orderTailBlocksForCache：稳定 → 易变排序', () => {
 });
 
 describe('durableTierPrefixes：与 loop.ts DURABLE_TAIL_PREFIXES 的漂移闸输入', () => {
-  it('层 0/1 前缀集合 = 6 条 durable 前缀（与 loop.ts 逐一对应；等价断言在 v081 驱动测试）', () => {
+  it('压缩观测与原观测都属于可转正的事实块', () => {
     assert.deepEqual([...durableTierPrefixes()].sort(), [
+      '[masked tool-result',
+      '[retired tool-result',
+      '[tf-stream:history ',
       '[tf-stream:observation',
       '[tf-stream:peek',
       '[tf-stream:plan',

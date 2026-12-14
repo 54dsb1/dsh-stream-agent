@@ -335,8 +335,8 @@ export function feedbackEffectiveWatermarks(
   options                      ,
 )                                          {
   // high 至少 0.1：否则 high/low 挤在 0.05，迟滞判据恒真、压缩可每装配重跑。
-  const high = clamp(state.highWater ?? options.highWater, 0.1, 1);
-  const lowRaw = state.lowWater ?? options.lowWater;
+  const high = clamp(Math.min(options.highWater, state.highWater ?? 1), 0.1, 1);
+  const lowRaw = Math.min(options.lowWater, state.lowWater ?? options.lowWater, high * .48);
   const low = clamp(lowRaw, 0.05, Math.max(0.05, high - 0.05));
   return { highWater: round3(high), lowWater: round3(low) };
 }

@@ -9,8 +9,40 @@
 > **0.5 线编号说明**：`0.5.0 … 0.5.4` 与 `0.6.0-beta*` 是研发过程的内部编号，保留在下方
 > 作为过程记录。stable 线实际发布顺序为 `0.4.0` → `0.6.0`（2026-12-05）→ `0.6.1`；
 > `0.6.2` 是 2026-12-07 的支线本地 tag（未推送 GitHub、未发布 npm）。
+>
+> **0.7 线编号说明**：`0.7.1 … 0.7.4` 是 2026-12-13 至 2026-12-15 的研发过程内部编号
+> （未推送 GitHub、未发布 npm）；对外统一发布为 **`0.7.0`**（本条目）。
 
 ## [Unreleased]
+
+## [0.7.0] - 2026-12-15
+
+- **适配 DeepSeek Harness `0.3.0-rc.2`（Cordis 4.2 + SessionData + scope 路由）**：
+  - 控制页路由改用宿主演证后的 `peer` 第三参（旧 `connection.admit` 经 `ctx.get` 调用会触发 Cordis 4.2 inject 守卫 401）；旧宿主回退回环地址判定。
+  - 状态/暂存 KvUnit 名改为宿主 `UNIT_NAME_RE` 合法的全小写下划线名（`tf_agent_state` / `tf_agent_staging`），宿主 json backend 真正接驳；本地兜底保留并迁移旧 `tfAgentState.json`。
+  - agent 作用域改由 loop ctx 铸造，并经 `agent.ctx.sessions.enter/announce` 进入会话，使 session 事件 carrier key 绑定到 agent 作用域（修复 headless 结果折叠、桌面 session controller/审批/agent 级投影收不到 `session/event`）。
+  - 评测账号 patch 改用 `@deepseek-ai/dsh-deepseek-account`（旧 `*-account-platform` 已移除）；state-handle dispose 幂等化并容忍宿主退出时的并发 close。
+
+- 交付路径识别：约定名兜底（ANSWER/OUTPUT/RESULT/SUMMARY/REPORT/SOLUTION）+ 强产出动词门槛，只读/对话题不再误挂交付闸；题面要求删除或改名的文件不再算最终产物（long-chain 家族 exit1 清零）。
+- mode A：零正文写步续接（上限 4）；写完交付物脚本却未运行 → 催跑一次；无点名产物的文件操作类任务保留命令步续接（上限 8）。
+- 脚本回执去掉「否则直接完成任务」的逃跑口；check/test 输出含 FAIL/Traceback 时效果账记 `unverified`。
+- 自动运行自检脚本：只跑工作区根目录、走宿主 shell、`ImportError`/`ModuleNotFoundError` 归为环境错误并照常催跑。
+- 协议纠错：`bad-attribute` 与孤立闭合改队列（互不覆盖），置空延迟到请求 commit（S3-D）；`</tf-stream>` 的孤立闭合不再注入 9 行协议教科书。
+- 原生 streambash：`uniq -c` 不再累加上一行；`grep` 支持 `--include` / `--exclude` / `--`。
+- 兼容性：保留 v0.6.6 的空/占位交付提醒、辅助脚本过载文案、重复观测去重指针与跨任务延迟纠错；看门狗超时统一记 `stream-error`。
+- lean/minimal 协议提示改为「单行 `python -c` / 多行 `.py` + depends_on」，不再宣传 `tf-bash` 的 cmd 可含换行。
+
+- 下一请求触及硬预算时，先压缩尚未发出的可回查观测，保留诊断、首尾和句柄，已发送的缓存前缀继续沿用。供应商报告溢出后，只有重新装配的请求体估算变小才重试。
+- 明确引用旧文件或诊断的用户请求可在首个模型调用携带相关归档摘录。选择有字面证据的命中，限两条，保留句柄和行号，同一会话内可按旧观测句柄回读已离开检索索引的原文。
+- 反馈校准与请求装配共用有效输入窗口。主动压缩在相同摘要预算内保留与当前查找目标匹配的旧证据，语义检查点每个压缩序号最多尝试一次。
+
+- 触发式压缩使用当前请求的工具面和易变尾估算输入。保留用户追加指令，比较尾部掩码与整块摘要的实测投影，并从大输出保留中段诊断。若单次读取本身即占用绝大部分输入预算，先投诊断和可回查预览。
+- WAL 分批写入，按会话隔离。归档已写完而检查点缺失时，重试可校验并复用原归档。`tf-history` 支持段边界归档、按相关性选证据和有界续读。
+- Streambash 使用有界输出缓冲区。修复原生计时回绕、命令替换遗漏短命子进程末尾输出的问题。
+
+- 上下文压缩按完整请求估算收益，计入保留块、待投递尾部和工具 schema。当前用户任务原文保留在请求中，过长工具观测优先缩成可回查的占位。
+- 归档按压缩事件独立提交，检查点记录 UTF-8 字节偏移。`tf-history` 支持重启后按会话回查已完成的归档。
+- Streambash 2.0.1 修复 UTF-8 输出、取消与超时归因、管道阶段退出码和子 Shell 回退设置。
 
 ### Added
 
@@ -20,7 +52,7 @@
     `ls` / `cat` / `head` / `tail` / `wc` / `grep` / `find` / `mkdir` / `rm` / `cp` / `mv` /
     `touch` / `sed` / `sort` / `uniq` / `cut` / `tr` / `basename` / `dirname` / `tee` / `env` /
     `which` / `sleep` / `date` / `seq` / `du` / `xargs` / `ln` / `stat` 全部内建：
-    `cat a | grep b` 这类热路径零子进程。
+    `cat a | grep b` 的各管道阶段由原生子进程执行，无需外部命令解释器。
   - 语法覆盖：引号与转义、`$VAR` / `${…}`（默认值、长度、前后缀裁剪、替换、大小写、切片）、
     `$(…)` / 反引号、`$((…))`（含 `**`）、字段切分、通配、管道、重定向（`>` `>>` `2>&1`
     `<<` `<<<` `&>`）、`&&` `||` `;` `&`、`if/while/until/for/case`、函数、`local`、
@@ -74,6 +106,28 @@
   - 性能：未闭合 `[` 不再触发目录枚举，5000 次 `[ ]` 循环 2.29s → 0.19s（flash-sh 0.17s）；
     冷启动中位数与 flash-sh 同档（51–121ms），显著低于 Git Bash（115–192ms）。
   - 回归：`test/native-shell.test.ts` 增至 26 组（新增 11 组覆盖上述语义与竞态）。
+
+- **未闭合 DSML invoke 提前止损（v0.6.6 冒烟归因）**：模型滑回原生 DSML/tool_call 形态且
+  不写闭合标签时，旧策略等到 max-tokens 再做截断续写——`office-ssb-41-47` 实测单请求白烧
+  65,536 output（≈¥0.52），其中绝大部分既不是可用命令也不是交付正文。
+  - `TfStreamParser.pendingDsmlChars()` / `pendingDsmlKnownCommand()`：暴露未闭合 DSML 块
+    的缓冲体积与命令名识别状态（已知 `tf-write` 大正文不在此列，不得腰斩）。
+  - 流内超过 `DSML_RUNAWAY_ABORT_CHARS`（8000 字符）仍无闭合 → 立即中止本请求，记一次
+    `dsml-runaway-abort`；不再重复记 `truncated-command` / `output-truncated` / `stream-aborted`。
+  - 中止后用一条格式纠正（`<tf-bash …/>` 等标签写法，每回合一次）驱动重入，替代盲续写。
+  - 回归：`test/v066-dsml-runaway.test.ts` 3 例（中止/一次记账/下一请求带纠正；
+    已知命令长正文不中止；未超阈值走原路径）。
+
+- **单引号属性值可解析（v0.6.6 冒烟归因）**：模型收到"python -c 用外层单引号"的纠正后，
+  会把属性本身写成单引号（`cmd='python -c "…"'`）；旧 `parseHeader` 只认 `key="..."`，
+  整条命令判 `bad-attribute-syntax`（41-47 首跑 6 次、约 10 个请求白跑）。
+  现接受单/双引号两种属性值，闭引号判定口径不变。
+  回归：`test/kernel/parser.test.ts` 两例（含多行 python -c）。
+
+- **modeA 零命令零正文收尾也发第 2 次交付提醒（v0.6.6 冒烟归因）**：41-47 复测的第 6 步
+  只剩 reasoning、零命令零正文，点名产物仍未落地；旧判据只识别 digest 收尾，于是直接
+  `completed`。现把"零命令 + 零正文"与 digest 收尾一并放宽到第 2 次
+  `delivery-file-reminder`。回归：`test/v065-modea-script.test.ts` V065-14。
 
 ## [0.6.5] - 2026-12-10
 

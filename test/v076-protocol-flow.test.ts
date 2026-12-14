@@ -46,7 +46,8 @@ const sha = (text: string): string => createHash('sha256').update(text, 'utf8').
 
 /** 基线协议文本的 sha256：flow 关掉后必须与之逐字节相同（0.6.2 第五轮改 finalSummary 文案）。 */
 const HEAD_FULL_SHA = '53132d8bc7ce0a8e329dd9bde87e870ce57d8fac206398fa2098d20fa0818c76';
-const HEAD_LEAN_SHA = '553a52d5ce7724fb8f851c81ca7dd6e11c8b797170030c43e5e94f91d88a85c8';
+// 0.7.3：lean 的 tf-bash 提示改为「单行 python -c / 多行 .py + depends_on」→ 基线 lean 变为 2719 字符。
+const HEAD_LEAN_SHA = '7d3cd15fe0cdd6ecdb801af33b5956760bc8fed090f5e1d01ddb993a5b530798';
 
 /** 段文本里的要点（`\n- ` 开头的行组）；返回去掉空白的要点数组。 */
 function bullets(section: string): string[] {
@@ -69,7 +70,7 @@ test('A1. 回退面：sections.flow=false 与 HEAD 协议逐字节一致（sha25
 
 test('A2. 回退面（lean）：sections.flow=false 与 HEAD lean 协议逐字节一致', () => {
   const off = composeProtocolText({ level: 'lean', sections: { flow: false } });
-  assert.equal(off.length, 2779);
+  assert.equal(off.length, 2719);
   assert.equal(sha(off), HEAD_LEAN_SHA);
 });
 

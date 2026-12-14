@@ -20,7 +20,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 
-#define SB_VERSION L"2.0.0"
+#define SB_VERSION L"2.0.1"
 #define SB_MAX_ARGS 8192
 #define SB_READ_CHUNK 65536
 
@@ -213,7 +213,7 @@ struct Shell {
   char *last_arg;          /* $_：上一条命令的最后一个参数 */
   char *trap_exit;         /* trap '...' EXIT */
   HANDLE job;
-  DWORD deadline;
+  ULONGLONG deadline;
   DWORD last_bg;
   int timed_out;
   int interactive;

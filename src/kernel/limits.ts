@@ -333,7 +333,7 @@ const LIMIT_NOTES: Partial<Record<LimitKey, { zh: string; en: string }>> = {
   maxRebasesPerTurn: { zh: '未设 = 不限制；0 = 本回合禁止换基', en: 'unset = unlimited; 0 = no rebase this turn' },
   maxRebasesPerSession: { zh: '未设 = 不限制；0 = 本会话禁止换基', en: 'unset = unlimited; 0 = no rebase this session' },
   maxSteps: { zh: '未设/0 = 不限制', en: 'unset/0 = unlimited' },
-  maxInputTokens: { zh: '未设/0 = 不压缩（仅观测）', en: 'unset/0 = no compaction (observe only)' },
+  maxInputTokens: { zh: '默认 48000，0 = 不压缩', en: 'default 48000, 0 = observe only' },
 };
 
 export function defaultLimitValue(key: LimitKey): number | undefined {
@@ -394,15 +394,14 @@ export function publicLimitCatalog(
 // 两个刻意的"不对齐"：
 //   · **没有 maxSteps**——轮数上限一律不预设（0 = 不限制）；thinkflow 的
 //     max_run_turns=40 只作用于一次性 run 命令，不进本插件默认面。
-//   · **没有 maxInputTokens**——thinkflow 的 compaction.max_input_tokens=0（token
-//     口径压缩关闭），本插件的压缩由 keepRecent/maxSummaryChars 字符口径承担。
-//
+//   · maxInputTokens 默认采用 48k 工作预算。显式 0 仍关闭压缩。
 // 层级：THINKFLOW_ALIGNED_LIMITS（本层）→ control.json 的 limits → 环境变量 →
 // 装配 config.limits（后层覆盖前层）。用户显式写 0 = 主动选择"不限制"，同样压过本层。
 // 传输五键随时可在控制面板 / `limits --set` / 装配里改——thinkflow 预设只是默认，不是锁。
 // ---------------------------------------------------------------------------
 
 export const THINKFLOW_ALIGNED_LIMITS: LimitValues = {
+  maxInputTokens: 48_000,
   keepRecent: 30,
   // P1-1（对齐 dsh-flash-presets 0.3.4 tool-result-pruner 8192/4096/1024）：非文件读取类工具
   // 结果（tf-bash / tf-grep / tf-glob / tf-call …）的注入上限。之前这类结果全量进上下文，

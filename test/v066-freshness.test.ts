@@ -35,6 +35,7 @@ function makeHarness(
   responses: ReadonlyArray<readonly Chunk[]>,
   config: Partial<StreamDriverConfig>,
   onToolSettled?: () => void,
+  execute?: (input: ToolBatchInputLike) => Promise<ToolBatchResultLike>,
 ): Harness {
   const prompts: string[] = [];
   let call = 0;
@@ -45,7 +46,7 @@ function makeHarness(
       call += 1;
       return normalizeStreamShim(scripted(chunks) as never) as AsyncIterable<Chunk>;
     },
-    executeTools: async (input: ToolBatchInputLike): Promise<ToolBatchResultLike> => {
+    executeTools: execute ?? (async (input: ToolBatchInputLike): Promise<ToolBatchResultLike> => {
       const results = [];
       for (const c of input.calls) {
         const args = JSON.parse(c.arguments || '{}') as { path?: string; file_path?: string };
@@ -61,7 +62,7 @@ function makeHarness(
         results.push({ callId: c.id, result: { content: [{ type: 'text', text: body }], isError } });
       }
       return { results };
-    },
+    }),
     ...(onToolSettled === undefined ? {} : { onToolSettled }),
     events: {
       turnStart: () => {}, stepStart: () => {}, stepEnd: () => {}, turnEnd: () => {},
@@ -148,3 +149,30 @@ test('写句柄在写入后保持新鲜（keepHandle 不被自己的写入判 st
     h.cleanup();
   }
 });
+
+test('Windows python3 缺失（exit 9009）→ 本步观测附改用 python 的纠正（每回合一次）', async () => {
+  if (process.platform !== 'win32') return;
+  const root = mkdtempSync(join(tmpdir(), 'tf-v066-py-'));
+  const h = makeHarness(root, [
+    [text('跑脚本。\n'), text('<tf-bash cmd="python3 a.py" id="b1"/>\n'), stop()],
+    [text('改用 python。\n'), text('<tf-bash cmd="python a.py" id="b2"/>\n'), stop()],
+    [text('收尾。\n'), text('<tf-final id="f1" summary="已改用它法执行脚本，无未完成项。"/>\n'), stop()],
+  ], { taskState: false }, undefined, async (input) => ({
+    results: input.calls.map((c) => ({
+      callId: c.id,
+      result: { content: [{ type: 'text', text: '(no output)\n[exit code: 9009]' }], isError: false },
+    })),
+  }));
+  try {
+    h.driver.pushUserTask('运行 a.py。');
+    await h.driver.runTurn();
+    const first = h.prompts[1] ?? '';
+    assert.ok(first.includes('本机没有 python3'), `第一步观测必须带纠正：${first.slice(-300)}`);
+    const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault' && r.fault === 'shell-python3-alias');
+    assert.equal(faults.length, 1, '每回合只记一次 python3 纠正');
+  } finally {
+    h.cleanup();
+  }
+});
+
+

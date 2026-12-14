@@ -702,7 +702,17 @@ typedef struct {
   int status;
   int error;
   int files_seen;
+   const char *filters[256];
+   int include[256], count, default_accept;
 } GrepCtx;
+
+/* Last matching rule wins. An initial include makes unmatched files opt-in. */
+static int grep_accept(GrepCtx *g, const char *path) {
+   const char *base = sb_base_name(path);
+   for (int i = g->count - 1; i >= 0; --i)
+      if (sb_glob_match(g->filters[i], base, 0)) return g->include[i];
+   return g->default_accept;
+}
 
 /* 把 BRE 翻译成现有 ERE 引擎可执行的模式（grep 默认 BRE）。 */
 static char *bre_to_ere(const char *p) {
@@ -856,7 +866,8 @@ static void grep_walk(GrepCtx *g, const char *path, int depth) {
   DWORD a = 0;
   if (!attrs_of(path, &a)) return;
   if ((a & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-    g->files_seen++;
+      if (!grep_accept(g, path)) return;
+      g->files_seen++;
     grep_file(g, path, path);
     return;
   }
@@ -872,7 +883,7 @@ static void grep_walk(GrepCtx *g, const char *path, int depth) {
     char *name = sb_utf8(fd.cFileName);
     char *child = sb_strfmt("%s/%s", path, name);
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) grep_walk(g, child, depth + 1);
-    else { g->files_seen++; grep_file(g, child, child); }
+      else if (grep_accept(g, name)) { g->files_seen++; grep_file(g, child, child); }
   } while (FindNextFileW(h, &fd));
   FindClose(h);
 }
@@ -887,9 +898,28 @@ static int u_grep(Shell *sh, char **argv, int argc, IO *io) {
   const char *pat = NULL;
   const char *files[256];
   int nfiles = 0;
+   int options = 1;
+   g.default_accept = 1;
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
-    if (a[0] == '-' && a[1] != 0) {
+      if (options && !strcmp(a, "--")) { options = 0; continue; }
+      if (options && !strncmp(a, "--", 2)) {
+         int include = !strncmp(a, "--include", 9);
+         if ((!include && strncmp(a, "--exclude", 9)) || (a[9] && a[9] != '=')) {
+            io_eprintf(io, "grep: unsupported option: %s\n", a);
+            return 2;
+         }
+         const char *glob = a[9] ? a + 10 : (++i < argc ? argv[i] : NULL);
+         if (!glob || !*glob || g.count >= 256) {
+            io_ewrites(io, "grep: missing glob or too many filters\n");
+            return 2;
+         }
+         if (!g.count) g.default_accept = !include;
+         g.filters[g.count] = glob;
+         g.include[g.count++] = include;
+         continue;
+      }
+      if (options && a[0] == '-' && a[1] != 0) {
       if (strcmp(a, "-e") == 0 && i + 1 < argc) { pat = argv[++i]; continue; }
       for (const char *p = a + 1; *p != 0; p++) {
         switch (*p) {
@@ -934,7 +964,7 @@ static int u_grep(Shell *sh, char **argv, int argc, IO *io) {
     DWORD a = 0;
     if (attrs_of(files[i], &a)) {
       if ((a & FILE_ATTRIBUTE_DIRECTORY) && g.recurse) grep_walk(&g, files[i], 0);
-      else grep_file(&g, files[i], files[i]);
+         else if (grep_accept(&g, files[i])) grep_file(&g, files[i], files[i]);
     } else {
       io_eprintf(io, "grep: %s: no such file\n", files[i]);
       g.error = 1;
@@ -1731,19 +1761,24 @@ static int u_uniq(Shell *sh, char **argv, int argc, IO *io) {
     if (have && strcmp(prev.p == NULL ? "" : prev.p, line.p == NULL ? "" : line.p) == 0) { n++; continue; }
     if (have) {
       if (!(only_dup && n < 2) && !(only_uniq && n > 1)) {
-        if (count) io_printf(io, "%7d %s\n", n, prev.p);
-        else io_printf(io, "%s\n", prev.p);
+        if (count) io_printf(io, "%7d %s\n", n, prev.p == NULL ? "" : prev.p);
+        else io_printf(io, "%s\n", prev.p == NULL ? "" : prev.p);
       }
     }
-    sbuf_add(&prev, line.p == NULL ? "" : line.p, line.len);
-    prev.p[prev.len] = 0;
+    /* 0.7.0：prev 必须先清空再写入。旧实现直接 sbuf_add 累加，于是每换一行 new content
+     * 就变成「上一行+本行」（`False` → `FalseTrue` → `FalseTrueTrue`…），真机
+     * long-needle-aggr-L-0 的 `grep|awk|sort|uniq -c` 因此输出 21,614 字符的阶梯，
+     * 模型以为统计坏了，白烧 6.6k 字思考 + 一整步校验脚本。 */
+    prev.len = 0;
+    if (line.len > 0) { sbuf_add(&prev, line.p, line.len); prev.p[prev.len] = 0; }
+    else if (prev.p != NULL) prev.p[0] = 0;
     n = 1;
     have = 1;
   }
   if (have) {
     if (!(only_dup && n < 2) && !(only_uniq && n > 1)) {
-      if (count) io_printf(io, "%7d %s\n", n, prev.p);
-      else io_printf(io, "%s\n", prev.p);
+      if (count) io_printf(io, "%7d %s\n", n, prev.p == NULL ? "" : prev.p);
+      else io_printf(io, "%s\n", prev.p == NULL ? "" : prev.p);
     }
   }
   lr_close(&r);

@@ -26,7 +26,8 @@ import type { HostCtxLike, StorageLike, KvUnitLike } from './adapter-kit.ts';
 export interface ActionGateConfig {
   /** 工作区根（workspaceHash 探针与 diff 基线；默认 process.cwd()） */
   workspaceRoot?: string;
-  /** staging KvUnit 名（默认 'tfAgentStaging'；后端固定 'json'，与 state-handle 同款接驳） */
+  /** staging KvUnit 名（默认 'tf_agent_staging'，须满足宿主 UNIT_NAME_RE=/^[a-z][a-z0-9_]*$/；
+   *  后端固定 'json'，与 state-handle 同款接驳） */
   unit?: string;
   /** 凭据有效期 ms（默认 300_000，透传内核） */
   credentialTtlMs?: number;
@@ -121,7 +122,9 @@ export default function apply(ctx: HostCtxLike, config: ActionGateConfig = {}): 
   // staging unit 异步接驳（失败降级为纯内存暂存区，内核泄漏探测仍生效）
   let unit: KvUnitLike | undefined;
   const storage = getService<StorageLike>(ctx, 'storage');
-  openKvUnit(storage, config.unit ?? 'tfAgentStaging', ['staged'])
+  // 0.3.0-rc.2：宿主 json backend 要求 unit 名全小写（旧默认 tfAgentStaging 必被拒 → 暂存区
+  // 永远只能放内存、每次启动报 staging-degraded）；改用合法默认名 tf_agent_staging。
+  openKvUnit(storage, config.unit ?? 'tf_agent_staging', ['staged'])
     .then((opened) => {
       unit = opened;
       faults.push('staging-attached', { attached: unit !== undefined });

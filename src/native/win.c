@@ -343,32 +343,40 @@ int sb_spawn(Shell *sh, char **argv, int argc, IO *io, const char *cwd, DWORD *p
 
   Sbuf cmd;
   sbuf_init(&cmd);
+  const char *application = winpath;
   int is_bat = sb_is_bat(winpath);
   if (is_bat) {
     const char *comspec = sb_getenv("COMSPEC");
     if (comspec == NULL || comspec[0] == 0) comspec = "C:\\Windows\\System32\\cmd.exe";
+    application = comspec;
+    for (int i = 0; i < argc; i++) {
+      const char *arg = i == 0 ? winpath : argv[i];
+      if (strpbrk(arg, "\"%!\r\n") != NULL) {
+        io_eprintf(io, "streambash: unsupported characters in Windows batch arguments\n");
+        return 1;
+      }
+    }
     append_arg(&cmd, comspec);
     append_arg(&cmd, "/d");
+    append_arg(&cmd, "/v:off");
     append_arg(&cmd, "/s");
     append_arg(&cmd, "/c");
-    Sbuf inner;
-    sbuf_init(&inner);
-    append_arg(&inner, winpath);
-    for (int i = 1; i < argc; i++) append_arg(&inner, argv[i]);
-    /* cmd /d /s /c ""<path>" args" —— 最外层引号必须原样保留，不能交给
-     * append_arg 再转义一次，否则 cmd 会把 \" 当成路径的一部分。 */
     sbuf_addc(&cmd, ' ');
     sbuf_addc(&cmd, '"');
-    sbuf_adds(&cmd, inner.p == NULL ? "" : inner.p);
+    for (int i = 0; i < argc; i++) {
+      if (i > 0) sbuf_addc(&cmd, ' ');
+      sbuf_addc(&cmd, '"');
+      sbuf_adds(&cmd, i == 0 ? winpath : argv[i]);
+      sbuf_addc(&cmd, '"');
+    }
     sbuf_addc(&cmd, '"');
-    free(inner.p);
   } else {
     append_arg(&cmd, winpath);
     for (int i = 1; i < argc; i++) append_arg(&cmd, argv[i]);
   }
 
   wchar_t *wcmd = sb_wide(cmd.p == NULL ? "" : cmd.p);
-  wchar_t *wapp = sb_wide(winpath);
+  wchar_t *wapp = sb_wide(application);
   free(cmd.p);
 
   Sbuf env;
@@ -455,12 +463,12 @@ int sb_spawn(Shell *sh, char **argv, int argc, IO *io, const char *cwd, DWORD *p
 /* ------------------------------------------------------------------ wait */
 
 void sb_set_deadline(Shell *sh, DWORD ms) {
-  sh->deadline = ms == 0 ? 0 : (DWORD)(GetTickCount64() + ms);
+  sh->deadline = ms == 0 ? 0 : GetTickCount64() + ms;
 }
 
 int sb_expired(Shell *sh) {
   if (sh->deadline == 0) return 0;
-  return (DWORD)GetTickCount64() >= sh->deadline;
+  return GetTickCount64() >= sh->deadline;
 }
 
 void sb_kill_job(Shell *sh, int code) {
@@ -667,6 +675,8 @@ int sb_run_git_bash(Shell *sh, const char *script, size_t len, IO *io, int *stat
   if (sb_spawn(sh, argv, 5, io, NULL, &pid) != 0) return 0;
   int st = 127;
   if (sb_wait(sh, pid, &st) != 0) st = 124;
+  /* Windows loader failures are not a Bash exit status. */
+  if (st >= 0x40000000) return 0;
   if (status != NULL) *status = st;
   return 1;
 }

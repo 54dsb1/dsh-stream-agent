@@ -828,8 +828,10 @@ static int spawn_subshell(Shell *sh, const char *src, size_t len, IO *io, DWORD 
   argv[1] = "--sub";
   argv[2] = "-c";
   argv[3] = text;
-  argv[4] = NULL;
-  int rc = sb_spawn(sh, argv, 4, io, NULL, pid);
+  int argc = 4;
+  if (sh->no_fallback) argv[argc++] = "--no-fallback";
+  argv[argc] = NULL;
+  int rc = sb_spawn(sh, argv, argc, io, NULL, pid);
   drop_meta(sh);
   sb_var_unset(sh, "__SB_DEPTH");
   return rc;
@@ -877,19 +879,19 @@ static int exec_pipeline(Shell *sh, Node *n, IO *io) {
     io_eprintf(io, "streambash: pipeline too long\n");
     return 2;
   }
-  HANDLE rd[32], wr[32];
+  HANDLE rd[32] = {0}, wr[32] = {0};
   for (int i = 0; i < count - 1; i++) {
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     if (!CreatePipe(&rd[i], &wr[i], &sa, 0)) {
       io_eprintf(io, "streambash: cannot create pipe\n");
+      for (int j = 0; j < i; j++) { CloseHandle(rd[j]); CloseHandle(wr[j]); }
       return 1;
     }
     SetHandleInformation(rd[i], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
     SetHandleInformation(wr[i], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
   }
-  DWORD pids[32];
-  int spawned = 0;
-  int last_status = 0;
+  DWORD pids[32] = {0};
+  int status[32] = {0};
   if (sb_getenv("STREAMBASH_DEBUG") != NULL) io_eprintf(io, "[sb] pipeline stages=%d\n", count);
   for (int i = 0; i < count; i++) {
     IO sio;
@@ -905,7 +907,11 @@ static int exec_pipeline(Shell *sh, Node *n, IO *io) {
 
     Cmd c;
     memset(&c, 0, sizeof(c));
-    if (st->kind == N_SIMPLE) build_cmd(sh, st, &c);
+    /* Expanding substitutions here could execute them again in a native child. */
+    if (st->kind == N_SIMPLE && st->src != NULL &&
+        memchr(st->src, '$', st->src_len) == NULL && memchr(st->src, '`', st->src_len) == NULL) {
+      build_cmd(sh, st, &c);
+    }
 
     int external = 0;
     if (st->kind == N_SIMPLE && c.argc > 0) {
@@ -916,37 +922,23 @@ static int exec_pipeline(Shell *sh, Node *n, IO *io) {
     if (external) {
       RedirState rs;
       if (!apply_redirs(sh, st->redirs, &sio, &rs)) {
-        last_status = 1;
-        for (int k = i; k < count - 1; k++) { CloseHandle(rd[k]); CloseHandle(wr[k]); }
-        break;
+        status[i] = 1;
+      } else {
+        SavedVar *sv = save_assigns(sh, &c);
+        int rc = sb_spawn(sh, c.argv, c.argc, &rs.io, NULL, &pid);
+        restore_assigns(sh, &c, sv);
+        rs_close(&rs);
+        if (rc != 0) status[i] = 127;
       }
-      SavedVar *sv = save_assigns(sh, &c);
-      int rc = sb_spawn(sh, c.argv, c.argc, &rs.io, NULL, &pid);
-      restore_assigns(sh, &c, sv);
-      rs_close(&rs);
-      if (rc != 0) { last_status = 127; if (i > 0) { CloseHandle(rd[i - 1]); rd[i - 1] = NULL; } if (i < count - 1) { CloseHandle(wr[i]); wr[i] = NULL; } continue; }
-      pids[spawned++] = pid;
-      last_status = 0;
-    } else {
-      if (st->src == NULL || st->src_len == 0) {
-        if (st->kind == N_SIMPLE && c.argc > 0) {
-          io_eprintf(io, "streambash: %s: command not found\n", c.argv[0]);
-          last_status = 127;
-          if (i > 0) { CloseHandle(rd[i - 1]); rd[i - 1] = NULL; } if (i < count - 1) { CloseHandle(wr[i]); wr[i] = NULL; } continue;
-        }
-        last_status = 0;
-        if (i > 0) { CloseHandle(rd[i - 1]); rd[i - 1] = NULL; } if (i < count - 1) { CloseHandle(wr[i]); wr[i] = NULL; } continue;
-      }
+    } else if (st->src != NULL && st->src_len > 0) {
       size_t sub_len = 0;
       char *sub_src = stage_src(st, &sub_len);
-      int src_rc = (sub_src == NULL || sub_len == 0) ? 1 : spawn_subshell(sh, sub_src, sub_len, &sio, &pid);
-      if (src_rc != 0) {
-        last_status = 127;
-        if (i > 0) { CloseHandle(rd[i - 1]); rd[i - 1] = NULL; } if (i < count - 1) { CloseHandle(wr[i]); wr[i] = NULL; } continue;
-      }
-      pids[spawned++] = pid;
-      last_status = 0;
+      if (sub_src == NULL || sub_len == 0 || spawn_subshell(sh, sub_src, sub_len, &sio, &pid) != 0) status[i] = 127;
+    } else {
+      io_eprintf(io, "streambash: pipeline stage has no source\n");
+      status[i] = 2;
     }
+    pids[i] = pid;
     /* Close our copies of the pipe ends used by this stage. */
     if (i > 0) { CloseHandle(rd[i - 1]); rd[i - 1] = NULL; }
     if (i < count - 1) { CloseHandle(wr[i]); wr[i] = NULL; }
@@ -955,16 +947,12 @@ static int exec_pipeline(Shell *sh, Node *n, IO *io) {
     if (rd[i] != NULL) CloseHandle(rd[i]);
     if (wr[i] != NULL) CloseHandle(wr[i]);
   }
-  int final = 0, pf = 0;
-  for (int i = 0; i < spawned; i++) {
-    int st = 127;
-    if (sb_wait(sh, pids[i], &st) != 0) { final = 124; break; }
-    if (st != 0) pf = st; /* pipefail：取最右侧非零状态 */
-    if (i == spawned - 1) final = st;
+  int pipefail_status = 0;
+  for (int i = 0; i < count; i++) {
+    if (pids[i] != 0 && sb_wait(sh, pids[i], &status[i]) != 0) return 124;
+    if (status[i] != 0) pipefail_status = status[i];
   }
-  if (spawned == 0) final = last_status;
-  if (sh->opt_pipefail && pf != 0) final = pf;
-  return final;
+  return sh->opt_pipefail ? pipefail_status : status[count - 1];
 }
 
 /* ------------------------------------------------------------------ [[ ]] */
@@ -1482,6 +1470,7 @@ char *sb_capture(Shell *sh, const char *src, size_t len) {
   if (spawn_subshell(sh, src, len, &io, &pid) != 0) {
     CloseHandle(rd);
     CloseHandle(wr);
+    sh->cmdsub_status = 127;
     return sb_strdup("");
   }
   CloseHandle(wr);
@@ -1491,6 +1480,15 @@ char *sb_capture(Shell *sh, const char *src, size_t len) {
   sbuf_init(&b);
   char buf[65536];
   for (;;) {
+    if (sb_expired(sh)) {
+      sh->timed_out = 1;
+      sb_kill_job(sh, 124);
+      io_eprintf(&SB_IO_STD, "streambash: timed out; process tree killed\n");
+      break;
+    }
+    /* Sample child state before the pipe. An empty pipe sampled before child exit
+     * can still gain the child's last bytes before WaitForSingleObject returns. */
+    int exited = ph != NULL && WaitForSingleObject(ph, 0) == WAIT_OBJECT_0;
     DWORD avail = 0;
     if (!PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL)) break;
     if (avail > 0) {
@@ -1501,24 +1499,8 @@ char *sb_capture(Shell *sh, const char *src, size_t len) {
       if (b.len > (size_t)64 * 1024 * 1024) break;
       continue;
     }
-    if (ph != NULL && WaitForSingleObject(ph, 0) == WAIT_OBJECT_0) break;
-    if (sb_expired(sh)) {
-      sh->timed_out = 1;
-      sb_kill_job(sh, 124);
-      io_eprintf(&SB_IO_STD, "streambash: timed out; process tree killed\n");
-      break;
-    }
+    if (exited) break;
     Sleep(2);
-  }
-  /* 进程退出后写端可能还留有缓冲数据（上面的循环在检测到进程退出时就直接
-   * break，会漏读尾部）。这里把管道读到 EOF 为止。 */
-  if (!sh->timed_out) {
-    for (;;) {
-      DWORD got = 0;
-      if (!ReadFile(rd, buf, sizeof(buf), &got, NULL) || got == 0) break;
-      sbuf_add(&b, buf, got);
-      if (b.len > (size_t)64 * 1024 * 1024) break;
-    }
   }
   CloseHandle(rd);
   int st = 0;

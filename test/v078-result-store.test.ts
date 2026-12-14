@@ -317,8 +317,8 @@ describe('S3. resultStore.enabled=false → 回退到头尾裁剪', () => {
       const reason = await h.driver.runTurn();
       assert.equal(reason.kind, 'completed', JSON.stringify(reason));
       const req2 = h.prompts[1]!;
-      assert.match(req2, /中段省略 \d+ 字符/, '关闭落盘必须回到头尾裁剪形态');
-      assert.match(req2, /tf-peek 取回/);
+      assert.match(req2, /…（省略 \d+ 行）…/, '关闭落盘必须回到头尾裁剪形态');
+      assert.match(req2, /tf-peek handle=/);
       assert.equal(countOf(req2, 'store='), 0);
       assert.ok(!existsSync(join(h.root, '.dsh-stream')), '关闭后不得创建落盘目录');
     } finally {
@@ -345,7 +345,7 @@ describe('S4. 落盘失败 → 降级 + 台账', () => {
       const reason = await h.driver.runTurn();
       assert.equal(reason.kind, 'completed', `落盘失败不得毁掉任务：${JSON.stringify(reason)}`);
       const req2 = h.prompts[1]!;
-      assert.match(req2, /中段省略 \d+ 字符/, '写失败必须降级为头尾裁剪（结果仍可见）');
+      assert.match(req2, /…（省略 \d+ 行）…/, '写失败必须降级为头尾裁剪（结果仍可见）');
       assert.equal(countOf(req2, 'store='), 0, '写失败时不得注入指向不存在文件的指针');
 
       const failed = faults(h, 'result-store-failed');
@@ -370,7 +370,7 @@ describe('S4. 落盘失败 → 降级 + 台账', () => {
       const reason = await h.driver.runTurn();
       assert.equal(reason.kind, 'completed', JSON.stringify(reason));
       const req2 = h.prompts[1]!;
-      assert.match(req2, /中段省略 \d+ 字符/);
+      assert.match(req2, /…（省略 \d+ 行）…/);
       assert.equal(countOf(req2, 'store='), 0);
       const skipped = notes(h, 'result-store-skipped');
       assert.equal(skipped.length, 1, '无工作区必须如实记一次 skipped note（不静默跳过，但不计 fault）');

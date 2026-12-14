@@ -182,6 +182,37 @@ test('error handling and exit codes', { skip }, () => {
   assert.equal(syn.status, 2);
 });
 
+test('pipeline preserves stage status and closes pipes when output redirection fails', { skip }, () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'streambash-pipeline-'));
+  try {
+    const missing = 'node --version > absent-folder/out.txt';
+    assert.equal(run(`printf data | ${missing}`, { cwd }).status, 1);
+    assert.equal(run(`${missing} | wc -l`, { cwd }).status, 0);
+    assert.equal(run(`set -o pipefail; ${missing} | wc -l`, { cwd }).status, 1);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('Windows batch files receive quoted arguments through cmd.exe', { skip }, () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'streambash-batch-'));
+  try {
+    writeFileSync(join(cwd, 'args demo.cmd'), '@echo off\r\necho %1\r\n', 'utf8');
+    const result = run('"./args demo.cmd" "two words"', { cwd, args: ['--no-fallback'] });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), '"two words"');
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('command substitution preserves the last bytes of short-lived child processes', { skip }, () => {
+  const result = run('for i in 1 2 3 4 5 6 7 8; do v=$(printf "value-%s-tail" "$i"); echo "$v"; done',
+    { args: ['--no-fallback', '--timeout-ms', '15000'] });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, Array.from({ length: 8 }, (_, index) => `value-${index + 1}-tail\n`).join(''));
+});
+
 test('timeout kills the process tree', { skip }, () => {
   const started = Date.now();
   const r = run('sleep 5', { args: ['--timeout-ms', '300'] });

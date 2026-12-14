@@ -272,7 +272,8 @@ describe('0.6.0 模型反馈驱动水位（feedback）', () => {
     });
     assert.equal(learned.awaitingPostCompaction, false);
     assert.equal(learned.lowWater, 0.3, '低水位 = 压缩后实际占用率（模型反馈）');
-    assert.equal(feedbackEffectiveWatermarks(learned, limits.compaction).lowWater, 0.3);
+    // 生效低水位受配置上限（0.25）封顶：学习值 0.3 不越过用户配置下限语义。
+    assert.equal(feedbackEffectiveWatermarks(learned, limits.compaction).lowWater, 0.25);
   });
 
   it('F5. E2E 供应商报告溢出 → 下一次装配立即压缩，台账 basedOn=overflow', async () => {

@@ -121,7 +121,7 @@ function makeF7Harness(opts: { config?: Partial<StreamDriverConfig> }): F7Harnes
     }),
     onToolSettled: () => model.notifyToolResult(),
   };
-  const config: StreamDriverConfig = { provider: 'mock', model: 'mock-scenario', streamIdleTimeoutMs: 30_000, ...opts.config };
+  const config: StreamDriverConfig = { provider: 'mock', model: 'mock-scenario', projectDir: dir, streamIdleTimeoutMs: 30_000, ...opts.config };
   const driver = new SingleStreamDriver(ports, config);
   return { driver, wireRequests, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }

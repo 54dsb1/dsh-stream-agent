@@ -9,6 +9,7 @@
 // fail-open（红线 5）：storage 不可用 → 内存实现降级 + 告警（durable=false），服务照常提供。
 
 import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { StateStore, parseHandle, formatHandle } from '../kernel/state.js';
                                                  
@@ -51,7 +52,8 @@ import { JsonFileKvUnit, resolveStateDir, safeFileName } from './json-persistenc
  
 
                                     
-                                                                           
+                                                                          
+                                                
                 
                                                     
                      
@@ -203,13 +205,30 @@ export default function apply(ctx             , config                    = {}) 
   // storage 异步接驳（open → 水合 → attach）；宿主 backend 缺位 → 本地文件 KvUnit 兜底
   // （修复限制 3，durable 不再是易失内存）；连本地兜底也失败才降级内存（fail-open，不静默）
   const storage = getService             (ctx, 'storage');
-  const unitName = config.unit ?? 'tfAgentState';
+  // 0.3.0-rc.2（dsh-storage UNIT_NAME_RE=/^[a-z][a-z0-9_]*$/）：旧默认名 tfAgentState 含大写，
+  // 宿主 json backend 拒开（malformed-medium: invalid unit name）→ 每次都静默降级本地文件。
+  // 新默认名合法，宿主 storage 真正接驳；本地兜底仍保留给无 storage-json 的极简 profile。
+  const unitName = config.unit ?? 'tf_agent_state';
   openKvUnit(storage, unitName, ['blobs', 'handles'])
     .catch(() => undefined) // 宿主 storage 异常 → 走本地兜底，最终降级由下级 catch 统一记账
     .then(async (opened) => {
       if (opened === undefined && config.localFallback !== false) {
         // 修复限制 3：本地 JSON 文件 KvUnit（JsonFileKvUnit 构造即做可写性探针，失败抛错）
-        const local = new JsonFileKvUnit(join(resolveStateDir(config.stateDir), 'storage'), unitName, warn);
+        const localDir = join(resolveStateDir(config.stateDir), 'storage');
+        // 旧默认名的本地兜底文件（tfAgentState.json）迁入新名文件，避免升级后丢句柄目录。
+        if (unitName === 'tf_agent_state') {
+          const legacy = join(localDir, 'tfAgentState.json');
+          const current = join(localDir, 'tf_agent_state.json');
+          if (!existsSync(current) && existsSync(legacy)) {
+            try {
+              copyFileSync(legacy, current);
+              warn(`已迁入旧版本地 KvUnit（${legacy} → ${current}）`);
+            } catch (error) {
+              warn('旧版本地 KvUnit 迁移失败（按新文件打开）', error);
+            }
+          }
+        }
+        const local = new JsonFileKvUnit(localDir, unitName, warn);
         await local.putRecord('blobs', '__open_probe__', { at: Date.now() });
         sink.attach(local, await hydrateFromUnit(local));
         unit = local;
@@ -231,13 +250,29 @@ export default function apply(ctx             , config                    = {}) 
   ctx.provide('state', service);
   if (config.announce === true) console.error('[state-handle] mounted: provide(state)（storage 异步接驳中，降级与否见后续告警）');
 
-  const dispose = async ()                => {
+  // 0.3.0-rc.2：本 entry 同时登记 ctx.effect(dispose) 并返回 asPluginEffect({dispose})；
+  // Cordis 注销时两条路径各调一次 → 第二次 persist 撞上已 close 的 unit（启动日志噪音级别
+  // 的误报）。dispose 幂等化：同一次卸载只执行一遍。
+  let disposing                           ;
+  const dispose = ()                => disposing ??= (async () => {
     // 0.6.1：dispose 必须可等待——旧实现 fire-and-forget，调用方 await 后立刻启动新会话
     // 时，第二次 persist 会与 load 竞争（混合代 → resume 不可得）。宿主可忽略返回值。
-    await service.persist().catch((error) => warn('句柄目录落盘失败（内存事实不丢）', error));
+    await service.persist().catch((error) => {
+      // 0.3.0-rc.2 宿主退出顺序：storage backend 可能与本 entry 并发 close；写了一半的
+      // 新代因缺 __gen__ 哨兵不会被 load 采纳（旧代仍完整），按预期关闭不再报"落盘失败"。
+      const detail = error instanceof Error ? error.message : String(error);
+      if (/is closed/i.test(detail)) {
+        ledger.push('persist-skipped-closed', { unit: unitName });
+        return;
+      }
+      warn('句柄目录落盘失败（内存事实不丢）', error);
+    });
     await sink.flush().catch(() => {});
-    await unit?.close().catch((error) => warn('storage unit 关闭失败', error));
-  };
+    await unit?.close().catch((error) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (!/is closed/i.test(detail)) warn('storage unit 关闭失败', error);
+    });
+  })();
   ctx.effect?.(() => dispose, 'stateHandle.provide(state)');
   return asPluginEffect({ service, dispose });
 }

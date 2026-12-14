@@ -45,6 +45,8 @@ test('L1. 档位不再预设任何行为上限：生效值全为 0（不限制�
   // 且刻意不含 maxSteps——轮数上限一律不预设；传输五键 = thinkflow wire 出厂值。
   assert.deepEqual(THINKFLOW_ALIGNED_LIMITS, {
     keepRecent: 30,
+    // 0.7.0：默认工作预算 48k 输入 token；显式 0 关闭压缩。
+    maxInputTokens: 48_000,
     maxSummaryChars: 16_000,
     // P1-1：非读取类工具结果的注入上限（对齐 flash 0.3.4 tool-result-pruner 8192/4096/1024）。
     // 属于"省 token 的注入口径"，不是轮数/预算类行为上限，因此与 maxReadChars 同列。
@@ -261,5 +263,5 @@ test('L14. 运行期状态面暴露用户上限（控制页/CLI 同源）', () =
   const status = driver.runtimeStatus();
   assert.equal(status.limits.maxSteps, 12);
   assert.equal(status.limits.peekBudgetChars, 5000);
-  assert.equal(status.effective.maxInputTokens, 0, '未设上下文上限 = 不限制');
+  assert.equal(status.effective.maxInputTokens, 48_000, '默认工作预算 48000（thinkflow 对齐默认层）');
 });

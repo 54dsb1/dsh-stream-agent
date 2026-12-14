@@ -138,7 +138,7 @@ export const OBSERVATION_MASK_DEFAULTS: Readonly<Required<ObservationMaskRules>>
   retireTokens: 4_096,
   retireAfterBlocks: 8,
   keepLines: 2,
-  maxLineChars: 1_200,
+  maxLineChars: 320,
 });
 
 const OBS_HEADER_RE = /^\[tf-stream:observation([^\n]*)\]/;
@@ -169,9 +169,47 @@ export function parseObservationHead(content: string): { handle: string; key: st
 
 /** 已是退役/冷指针块（幂等：不再二次改写）。 */
 export function isRetiredObservation(content: string): boolean {
+  const head = OBS_HEADER_RE.exec(content)?.[1];
   return content.startsWith(RETIRED_MARKER) || content.startsWith('[cleared tool-result')
-    || (content.startsWith('[tf-stream:observation') && content.includes(' cold=1]'))
-    || (content.startsWith('[tf-stream:observation') && content.includes(' retired=1'));
+    || (head !== undefined && /(?:^|\s)(?:cold|retired|masked)=1(?:\s|$)/.test(head));
+}
+
+const DIAGNOSTIC_LINE = /\b(?:error|failed|failure|exception|fatal|traceback|timeout|timed out|panic|assertion)\b|报错|异常|超时|失败|错误/i;
+
+function clipEvidence(line: string, limit: number): string {
+  if (line.length <= limit) return line;
+  if (limit <= 0) return '';
+  const end = /[\uDC00-\uDFFF]/.test(line[limit - 1] ?? '') ? limit - 2 : limit - 1;
+  return `${line.slice(0, Math.max(0, end))}…`;
+}
+
+/** Record the first and last distinct diagnostics inside the omitted span. */
+function observationDiagnostics(lines: readonly string[], from: number, to: number, maxChars: number): string[] {
+  let first = '';
+  let last = '';
+  let firstBody = '';
+  for (let i = from; i < to; i += 1) {
+    const body = lines[i]!.trim();
+    if (!DIAGNOSTIC_LINE.test(body)) continue;
+    const evidence = `L${i + 1} ${clipEvidence(body, maxChars)}`;
+    if (first === '') {
+      first = evidence;
+      firstBody = body;
+    } else if (body !== firstBody) last = evidence;
+  }
+  return [first, last].filter((line) => line !== '');
+}
+
+/** Useful evidence for the summary of an actual observation, with the original handle kept by the caller. */
+export function compactObservationEvidence(content: string): string {
+  const start = content.indexOf('\n');
+  if (start < 0) return '';
+  const lines = content.slice(start + 1).trimEnd().split('\n');
+  const diagnostics = observationDiagnostics(lines, 0, lines.length, 120);
+  if (diagnostics.length > 0) return diagnostics.join(' · ');
+  const first = lines.find((line) => line.trim() !== '') ?? '';
+  const last = lines.findLast((line) => line.trim() !== '') ?? '';
+  return first === last ? clipEvidence(first, 240) : `${clipEvidence(first, 120)} … ${clipEvidence(last, 120)}`;
 }
 
 /**
@@ -204,7 +242,7 @@ export function planObservationMasking(
     const body = content.slice((OBS_HEADER_RE.exec(content)?.[0].length ?? 0)).replace(/^\n/, '');
     const tokens = estimateCharsToTokens(body);
     const old = block.blocksAgo >= 1;
-    const retire = tokens >= cfg.retireTokens
+    const retire = cfg.retireTokens > 0 && tokens >= cfg.retireTokens
       && (block.referenced === true || block.blocksAgo >= cfg.retireAfterBlocks);
     const mask = old && tokens >= cfg.maskMinTokens;
     if (!retire && !mask) {
@@ -238,20 +276,19 @@ function renderObservationPlaceholder(
   const lines = body.split('\n').filter((line, index, all) => !(index === all.length - 1 && line === ''));
   const keep = Math.max(0, Math.floor(opts.keepLines));
   const head = lines.slice(0, keep);
-  const tail = lines.length > keep * 2 ? lines.slice(lines.length - keep) : lines.slice(keep);
-  const clip = (s: string): string => (s.length <= opts.maxLineChars ? s : `${s.slice(0, opts.maxLineChars)}…`);
+  const tail = keep === 0 ? [] : lines.length > keep * 2 ? lines.slice(-keep) : lines.slice(keep);
   const preview: string[] = [];
-  for (const line of head) preview.push(clip(line));
-  if (lines.length > head.length + tail.length) preview.push('…');
-  for (const line of tail) preview.push(clip(line));
+  for (const line of head) preview.push(clipEvidence(line, opts.maxLineChars));
+  if (lines.length > head.length + tail.length) {
+    preview.push('…', ...observationDiagnostics(lines, head.length, lines.length - tail.length, opts.maxLineChars));
+  }
+  for (const line of tail) preview.push(clipEvidence(line, opts.maxLineChars));
   const attrs = [`handle=${parsed.handle}`];
-  if (parsed.key !== '') attrs.push(`key=${parsed.key}`);
+  if (parsed.key !== '') attrs.push(`key=${clipEvidence(parsed.key, 160)}`);
   if (parsed.bytes > 0) attrs.push(`bytes=${parsed.bytes}`);
   const marker = opts.retired ? '[retired tool-result' : '[masked tool-result';
   const state = opts.retired ? 'retired=1' : 'masked=1';
-  const note = opts.retired
-    ? `（大观测已退役：只留句柄/状态/字节/首尾 ${keep} 行；原文用 tf-peek 取回）`
-    : `（旧观测已掩码：只留首尾 ${keep} 行；原文用 tf-peek 取回）`;
+  const note = `（首尾各 ${keep} 行及诊断摘录；原文用 tf-peek 取回）`;
   return `${marker} ${attrs.join(' ')} ${state}]${note}\n${preview.join('\n')}`;
 }
 
@@ -774,6 +811,8 @@ export interface CompactionCheckpointRecord {
   /** WAL 归档路径（相对或绝对）。 */
   archivePath: string;
   updatedAt: string;
+  /** 非空时用于校验归档命名空间，旧检查点可以缺省。 */
+  archiveNamespace?: string;
 }
 
 export function encodeCompactionCheckpoint(record: CompactionCheckpointRecord): string {
@@ -786,6 +825,7 @@ export function encodeCompactionCheckpoint(record: CompactionCheckpointRecord): 
     summaryHash: record.summaryHash,
     archivePath: record.archivePath,
     updatedAt: record.updatedAt,
+    ...(record.archiveNamespace === undefined ? {} : { archiveNamespace: record.archiveNamespace }),
   });
 }
 
@@ -798,13 +838,16 @@ export function decodeCompactionCheckpoint(raw: string): { record: CompactionChe
   }
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return { record: null, error: '检查点必须是对象' };
   const obj = value as Record<string, unknown>;
-  const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  const num = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
   if (obj['version'] !== 1) return { record: null, error: '检查点版本不匹配' };
   if (!num(obj['turn']) || !num(obj['processed']) || !num(obj['total']) || !num(obj['offset'])) {
     return { record: null, error: '检查点数值字段非法' };
   }
   if (typeof obj['summaryHash'] !== 'string' || typeof obj['archivePath'] !== 'string' || typeof obj['updatedAt'] !== 'string') {
     return { record: null, error: '检查点字符串字段非法' };
+  }
+  if (obj['archiveNamespace'] !== undefined && typeof obj['archiveNamespace'] !== 'string') {
+    return { record: null, error: '归档命名空间非法' };
   }
   return {
     record: {
@@ -816,6 +859,7 @@ export function decodeCompactionCheckpoint(raw: string): { record: CompactionChe
       summaryHash: obj['summaryHash'],
       archivePath: obj['archivePath'],
       updatedAt: obj['updatedAt'],
+      ...(obj['archiveNamespace'] === undefined ? {} : { archiveNamespace: obj['archiveNamespace'] }),
     },
   };
 }

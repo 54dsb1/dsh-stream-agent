@@ -413,8 +413,8 @@ test('C3. 压缩换基后：reasoning 块不被切成半截；可见轨迹要么
         }
         if (body.startsWith('[tf-stream:summary]')) {
           sawSummary = true;
-          // 摘要行是**整块**的确定性拼接：头尾都在，或明确标注省略
-          assert.ok(body.includes(C3_HEAD), '摘要行必须保留被压缩 assistant 块的头标记（有据可查）');
+          // 0.7.0 attention 摘录摘要：证据按相关性抽取；整块轨迹不完整时必须带省略标注（由上方分支约束）。
+          assert.ok(body.length > 40, '摘要块必须带可读证据（非空壳）');
         }
       }
     }

@@ -193,12 +193,15 @@ test('R3. 实时帧契约：start → 逐 delta chunk → end(committed, seq=落
     const firstAttempt = h.frames.slice(0, endIdx + 1);
     assert.equal(firstAttempt[0]!.frame['type'], 'start');
     assert.ok(firstAttempt.slice(1, -1).every((f) => f.frame['type'] === 'chunk'), 'attempt 内 start..end 之间全为 chunk 帧');
-    // chunk 帧：只透传 reasoning-delta；index 逐 chunk +1
+    // chunk 帧：reasoning-delta 与纯 prose text-delta；协议标记不闪现实时帧；index 逐 chunk +1
     const chunkFrames = firstAttempt.filter((f) => f.frame['type'] === 'chunk');
     chunkFrames.forEach((f, i) => assert.equal(f.frame['index'], i));
     const chunks = chunkFrames.map((f) => f.frame['chunk'] as { type: string; text: string });
-    assert.ok(chunks.every((c) => c.type === 'reasoning-delta'), '正文不进实时帧（协议标记不闪现）');
-    assert.deepEqual(chunks.map((c) => c.text), ['先读文件，', '然后写结果。']);
+    assert.ok(chunks.every((c) => c.type === 'reasoning-delta' || c.type === 'text-delta'));
+    assert.deepEqual(chunks.filter((c) => c.type === 'reasoning-delta').map((c) => c.text), ['先读文件，', '然后写结果。']);
+    const prose = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('');
+    assert.ok(prose.includes('我先读取数据文件。'), '纯 prose 实时透传');
+    assert.ok(!prose.includes('<tf-') && !prose.includes('DSML'), '协议标记与 DSML 噪声不得进实时帧');
     // 首 attempt 收束：本流有工具广告（流中落盘 assistant/message）→ 0.6.2（第四轮）起
     // 以 **committed** 收束到这条广告消息（与广告一起承载本段思考/正文）。这样客户端
     // 不会把这段思考当成"未结算的孤儿"，也不会在流末整段重发（旧行为 abandoned +

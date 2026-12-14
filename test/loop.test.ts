@@ -356,6 +356,7 @@ describe('B. O6 preflight 前缀断言', () => {
         setTail: (t: Array<{ role?: 'user' | 'assistant' | 'tool' | 'system'; content: string }>) => base.setTail(t),
         stableHash: () => base.stableHash(),
         stableMessages: () => base.stableMessages(),
+        pendingMessages: () => base.pendingMessages(),
         render: () => {
           renders += 1;
           if (renders >= 2) throw new PrefixBrokenError(0, 'old', 'mutated', '模拟装配被改写');
@@ -427,7 +428,7 @@ describe('C. 流故障与重入护栏', () => {
   let harness: Harness | undefined;
   beforeEach(() => { harness?.cleanup(); harness = undefined; });
 
-  it('C1. 流空闲超时 → 看门狗 abort → aborted finish 记录 → nudge 重入收敛', async () => {
+  it('C1. 流空闲超时 → 看门狗 abort → timeout error 记录 → nudge 重入收敛', async () => {
     harness = makeHarness({
       task: '故障注入：流超时演练。',
       scenarios: loadScenarios('recover-final.json', 'fault-timeout.json'),
@@ -441,7 +442,10 @@ describe('C. 流故障与重入护栏', () => {
       assert.ok(elapsed < 15_000, `看门狗应在 200ms 掐断流，实际 ${elapsed}ms`);
       const snap = harness.driver.snapshot();
       assert.equal(snap.requestCount, 2);
-      assert.ok(faultsOf(snap).some((f) => f.fault === 'stream-aborted'), '应有 stream-aborted fault');
+      // 0.7.3：看门狗超时统一归为 STREAM_TIMEOUT error（可重试/可诊断），
+      // 不再是 v0.6.6 的 aborted；恢复路径仍是 missing-final-nudge 重入。
+      assert.ok(faultsOf(snap).some((f) => f.fault === 'stream-error' && String(f.detail).includes('idle')),
+        '应有 stream-error（idle）fault');
       assert.ok(faultsOf(snap).some((f) => f.fault === 'missing-final-nudge'), '应有 nudge fault');
     } finally {
       harness.cleanup();

@@ -36,6 +36,8 @@ export interface HistoryIndex {
   avgLen: number;
   /** 文档频率（term → 文档数）。 */
   df: ReadonlyMap<string, number>;
+  /** 倒排表。查询只访问出现过检索词的文档。 */
+  postings: ReadonlyMap<string, readonly number[]>;
   fields: readonly HistoryIndexField[];
 }
 
@@ -49,6 +51,8 @@ export interface HistorySearchOptions {
   b?: number;
   /** 片段前后字符数（缺省 120）。 */
   snippetRadius?: number;
+  /** Require a literal match in the archived body or target and center the excerpt on it. */
+  exact?: boolean;
 }
 
 export interface HistoryHit {
@@ -104,7 +108,8 @@ export function buildHistoryIndex(docs: readonly HistoryDoc[], fields: readonly 
   const tf: Map<string, number>[] = [];
   const docLen: number[] = [];
   const df = new Map<string, number>();
-  for (const doc of docs) {
+  const postings = new Map<string, number[]>();
+  for (const [index, doc] of docs.entries()) {
     const map = new Map<string, number>();
     let len = 0;
     for (const field of fields) {
@@ -114,7 +119,12 @@ export function buildHistoryIndex(docs: readonly HistoryDoc[], fields: readonly 
         len += field.weight;
       }
     }
-    for (const term of map.keys()) df.set(term, (df.get(term) ?? 0) + 1);
+    for (const term of map.keys()) {
+      df.set(term, (df.get(term) ?? 0) + 1);
+      const current = postings.get(term);
+      if (current === undefined) postings.set(term, [index]);
+      else current.push(index);
+    }
     tf.push(map);
     docLen.push(len);
   }
@@ -125,6 +135,7 @@ export function buildHistoryIndex(docs: readonly HistoryDoc[], fields: readonly 
     docLen,
     avgLen: docLen.length === 0 ? 0 : total / docLen.length,
     df,
+    postings,
     fields,
   };
 }
@@ -155,16 +166,20 @@ function scoreDoc(
   return score;
 }
 
-function makeSnippet(text: string, terms: readonly string[], radius: number): { snippet: string; line: number } {
-  const lower = text.toLowerCase();
-  let at = -1;
+function makeSnippet(text: string, terms: readonly string[], radius: number, exact?: number): { snippet: string; line: number } {
+  let center = exact ?? 0;
   for (const term of terms) {
-    const idx = lower.indexOf(term);
-    if (idx !== -1 && (at === -1 || idx < at)) at = idx;
+    if (exact !== undefined) break;
+    const pattern = /^[a-z0-9_]+$/.test(term) ? '\\b' + term + '\\b' : term;
+    const matched = new RegExp(pattern, 'iu').exec(text);
+    if (matched === null) continue;
+    center = matched.index;
+    break;
   }
-  const center = at === -1 ? 0 : at;
-  const start = Math.max(0, center - radius);
-  const end = Math.min(text.length, center + radius);
+  let start = Math.max(0, center - radius);
+  let end = Math.min(text.length, center + radius);
+  if (start > 0 && /[\uDC00-\uDFFF]/.test(text[start]!)) start += 1;
+  if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end]!)) end -= 1;
   let snippet = text.slice(start, end).replace(/\s+/g, ' ').trim();
   if (start > 0) snippet = `…${snippet}`;
   if (end < text.length) snippet = `${snippet}…`;
@@ -178,36 +193,46 @@ export function searchHistory(
   queries: readonly string[],
   options: HistorySearchOptions = {},
 ): HistoryHit[] {
-  const termsPerQuery = queries
-    .map((q) => tokenizeHistory(q))
-    .filter((terms) => terms.length > 0);
+  const termsPerQuery = queries.map((query) => ({
+    literal: query.toLowerCase(), terms: [...new Set(tokenizeHistory(query))],
+  })).filter(({ terms }) => terms.length > 0);
   if (termsPerQuery.length === 0 || index.docs.length === 0) return [];
   const k1 = options.k1 ?? 1.2;
   const b = options.b ?? 0.75;
   const limit = Math.max(1, Math.floor(options.limit ?? 10));
   const radius = Math.max(20, Math.floor(options.snippetRadius ?? 120));
-  const scored: Array<{ docIndex: number; score: number }> = [];
-  for (let i = 0; i < index.docs.length; i += 1) {
-    let best = 0;
-    for (const terms of termsPerQuery) {
-      const s = scoreDoc(index, i, terms, k1, b);
-      if (s > best) best = s;
+  const matches = new Map<number, { docIndex: number; score: number; terms: readonly string[]; exact?: number }>();
+  for (const { literal, terms } of termsPerQuery) {
+    const candidates = new Set<number>();
+    for (const term of terms) {
+      for (const docIndex of index.postings.get(term) ?? []) candidates.add(docIndex);
     }
-    if (best > 0) scored.push({ docIndex: i, score: best });
+    const snippetTerms = [...terms].sort((a, b) => (index.df.get(a) ?? 0) - (index.df.get(b) ?? 0) || b.length - a.length);
+    for (const docIndex of candidates) {
+      let exact: number | undefined;
+      if (options.exact === true) {
+        const doc = index.docs[docIndex]!;
+        const found = doc.text.toLowerCase().indexOf(literal);
+        if (found < 0 && !doc.target?.toLowerCase().includes(literal)) continue;
+        if (found >= 0) exact = found;
+      }
+      const score = scoreDoc(index, docIndex, terms, k1, b);
+      if (score > (matches.get(docIndex)?.score ?? 0)) matches.set(docIndex, { docIndex, score, terms: snippetTerms, exact });
+    }
   }
+  const scored = [...matches.values()]
+    .sort((a, b2) => b2.score - a.score || a.docIndex - b2.docIndex)
+    .slice(0, limit);
   if (options.chronological === true) {
     scored.sort((a, b2) => {
       const ta = index.docs[a.docIndex]!.turn ?? a.docIndex;
       const tb = index.docs[b2.docIndex]!.turn ?? b2.docIndex;
       return ta - tb || a.docIndex - b2.docIndex;
     });
-  } else {
-    scored.sort((a, b2) => b2.score - a.score || a.docIndex - b2.docIndex);
   }
-  return scored.slice(0, limit).map(({ docIndex, score }) => {
+  return scored.map(({ docIndex, score, terms, exact }) => {
     const doc = index.docs[docIndex]!;
-    const terms = termsPerQuery.flat();
-    const snippet = makeSnippet(doc.text, terms, radius);
+    const snippet = makeSnippet(doc.text, terms, radius, exact);
     return {
       handle: doc.handle,
       ...(doc.tool === undefined ? {} : { tool: doc.tool }),
@@ -220,6 +245,22 @@ export function searchHistory(
   });
 }
 
+/** Limit automatic recall to explicit references to earlier work with a concrete lookup key. */
+export function historyRecallQueries(request: string | null): string[] {
+  if (request === null) return [];
+  const text = request.slice(0, 8_000);
+  if (!/上次|此前|之前|先前|刚才|历史|归档|早先|前一轮|继续|\b(?:previous|earlier|last time|historical|archived|resume|again)\b/i.test(text)) return [];
+  const lookup = /`([^`\r\n]{4,80})`|([\w@.-]+(?:[\\/][\w@.-]+)+|\b[A-Z][A-Z_]{2,}[A-Z_0-9]*\b|(?:^|\s)[\w-]+\.(?:[cm]?[jt]sx?|py|ya?ml|toml|json|md|log|txt|csv|sql)\b)/g;
+  const queries = new Set<string>();
+  for (const match of text.matchAll(lookup)) {
+    const term = (match[1] ?? match[2] ?? '').trim();
+    if (term.length < 4 || term.length > 80 || /^(?:JSON|HTTP|UTF|API|URL|TODO)$/i.test(term)) continue;
+    queries.add(term);
+    if (queries.size === 4) break;
+  }
+  return [...queries];
+}
+
 export interface HistoryLineRead {
   handle: string;
   from: number;
@@ -227,10 +268,14 @@ export interface HistoryLineRead {
   /** 选中行原文（保留换行；越界自动收敛）。 */
   text: string;
   totalLines: number;
+  nextLine?: number;
+  nextColumn?: number;
 }
 
 /** 按 [L#] 行号读取（1 基，闭区间）；from>to 自动交换；越界收敛不报错。 */
-export function readHistoryLines(doc: HistoryDoc, from: number, to: number): HistoryLineRead {
+export function readHistoryLines(
+  doc: HistoryDoc, from: number, to: number, budget?: { maxLines: number; maxChars: number; fromColumn?: number },
+): HistoryLineRead {
   const lines = doc.text.split('\n');
   const total = lines.length;
   let a = Math.floor(Math.min(from, to));
@@ -238,8 +283,35 @@ export function readHistoryLines(doc: HistoryDoc, from: number, to: number): His
   if (!Number.isFinite(a) || !Number.isFinite(b2)) { a = 1; b2 = total; }
   a = Math.min(Math.max(1, a), Math.max(1, total));
   b2 = Math.min(Math.max(1, b2), Math.max(1, total));
-  const text = lines.slice(a - 1, b2).join('\n');
-  return { handle: doc.handle, from: a, to: b2, text, totalLines: total };
+  if (budget === undefined) {
+    return { handle: doc.handle, from: a, to: b2, text: lines.slice(a - 1, b2).join('\n'), totalLines: total };
+  }
+  const page: string[] = [];
+  const maxLines = Math.max(1, budget.maxLines);
+  const maxChars = Math.max(2, budget.maxChars);
+  let used = 0;
+  let nextColumn: number | undefined;
+  for (let i = a - 1; i < b2 && page.length < maxLines; i += 1) {
+    const raw = lines[i]!;
+    let start = i === a - 1 ? Math.min(raw.length, Math.max(0, (budget.fromColumn ?? 1) - 1)) : 0;
+    if (/[\uDC00-\uDFFF]/.test(raw[start] ?? '')) start -= 1;
+    const line = raw.slice(start);
+    if (used + line.length + Number(page.length > 0) > maxChars) {
+      if (page.length > 0) break;
+      let end = maxChars;
+      if (/[\uDC00-\uDFFF]/.test(line[end] ?? '')) end -= 1;
+      page.push(line.slice(0, end));
+      nextColumn = start + end + 1;
+      break;
+    }
+    used += line.length + Number(page.length > 0);
+    page.push(line);
+  }
+  const last = a + page.length - 1;
+  return {
+    handle: doc.handle, from: a, to: last, text: page.join('\n'), totalLines: total,
+    ...(nextColumn !== undefined ? { nextLine: last, nextColumn } : last < b2 ? { nextLine: last + 1 } : {}),
+  };
 }
 
 /** 规范的行号引用（模型可据此再发 tf-history lines=…）。 */

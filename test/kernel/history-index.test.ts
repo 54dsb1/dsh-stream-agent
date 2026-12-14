@@ -109,3 +109,24 @@ test('historyHitRate：命中率口径', () => {
   assert.equal(historyHitRate(hits, ['obs:read:c1@v1', 'obs:read:c3@v1']), 0.5);
   assert.equal(historyHitRate([], []), 1);
 });
+
+test('chronological selects by relevance first and cites the strongest evidence line', () => {
+  const index = buildHistoryIndex([
+    { handle: 'old', turn: 1, text: 'error on startup' },
+    { handle: 'specific', turn: 2, text: `error on startup\n${'progress line\n'.repeat(20)}İ ERROR_991` },
+  ]);
+  const [hit] = searchHistory(index, ['error ERROR_991'], { chronological: true, limit: 1 });
+  assert.equal(hit?.handle, 'specific');
+  assert.equal(hit?.line, 22);
+  assert.match(hit!.snippet, /ERROR_991/);
+});
+
+test('history paging continues an oversized line at a UTF-16 boundary', () => {
+  const doc = { handle: 'long', text: 'abc🙂xyz\nsecond\nthird' };
+  const first = readHistoryLines(doc, 1, 3, { maxLines: 2, maxChars: 4 });
+  assert.equal(first.text, 'abc');
+  assert.deepEqual([first.nextLine, first.nextColumn], [1, 4]);
+  const second = readHistoryLines(doc, first.nextLine!, 3, { maxLines: 1, maxChars: 6, fromColumn: first.nextColumn });
+  assert.equal(second.text, '🙂xyz');
+  assert.deepEqual([second.nextLine, second.nextColumn], [2, undefined]);
+});

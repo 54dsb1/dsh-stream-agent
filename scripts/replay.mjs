@@ -1,0 +1,38 @@
+import fs from 'node:fs';
+import {resolve,join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {tmpdir} from 'node:os';
+const source=resolve(process.argv[2]||'.');
+const {SingleStreamDriver,estimatePromptTokens}=await import(pathToFileURL(join(source,'dist/entry/loop.js')));
+const cwd=process.cwd(),work=fs.mkdtempSync(join(tmpdir(),'dsh-bench-'));
+process.chdir(work);
+async function run(kind,n,limit){
+ const steps=[],events=[],requests=[];
+ let calls=0,tool=0,final='';
+ const driver=new SingleStreamDriver({
+   async *stream(o){
+     const ms=o.messages.map(m=>({content:typeof m.content==='string'?m.content:m.content.map(b=>b.text||'').join('')}));
+     const t=estimatePromptTokens(ms);
+     final=ms.map(m=>m.content).join('\n');
+     requests.push(t);calls++;
+     yield {type:'text-delta',index:0,text:calls<=n?'<tf-bash cmd="echo '+calls+'" id="b'+calls+'"/>':'Here are my findings.'};
+     yield {type:'usage',usage:{inputTokens:t,outputTokens:24}};
+     yield {type:'finish',reason:{kind:'stop'}};
+   },
+   async executeTools({calls:[c]}) {
+     ++tool;
+     const clue=tool===1?'ALPHA_QUOTA = 7319 (locked)':tool===4?'BETA_PATH = assets/blue.db':'stage '+tool;
+     const fill=kind==='varied'?Array.from({length:110},(_,i)=>'event '+tool+'.'+i+' metric='+((i*37+tool)%991)+' status=normal\n').join(''):kind==='large'?'line log payload 0123456789\n'.repeat(280):kind==='mixed'?'条目 观察 0123456789\n'.repeat(70+tool%7*22):'count=0\n'.repeat(210);
+     return {results:[{callId:c.id,result:{isError:false,content:'data-'+tool+'\n'+fill+clue+'\n'+fill+'latest-'+tool}}]};
+   }
+ },{mode:'a',provider:'mock',model:'test',maxSteps:n+5,maxInputTokens:limit,stallReentries:0,toolResultChars:0,observationMaxChars:0});
+ driver.setIdentity('bench-'+kind,'bench');
+ driver.attachLedger({record:(k,v)=>{if(v.event==='stage1-mask'||v.cause==='compaction'&&v.droppedBlocks)events.push([calls,v.estimatedBefore,v.estimatedAfter]);}});
+ driver.pushUserTask('Compare ALPHA_QUOTA and BETA_PATH. Never change the primary store. Keep TASK-837.');
+ const result=await driver.runTurn();
+ const sorted=requests.slice().sort((a,b)=>a-b);
+ console.log(JSON.stringify({kind,n,limit,status:result.kind,calls,input:requests.reduce((a,b)=>a+b,0),p95:sorted[Math.ceil(sorted.length*.95)-1],max:sorted.at(-1),compactions:events.length,immediate:events.filter(([i],j)=>j>0&&i===events[j-1][0]+1).length,compact:events.slice(0,4),retained:['TASK-837','7319','assets/blue.db','latest-'+n].map(k=>final.includes(k))}));
+ await driver.dispose();
+}
+try{for(const scenario of [['small',80,16000],['mixed',80,32000],['large',60,48000],['varied',55,24000]])await run(...scenario)}
+finally{process.chdir(cwd);fs.rmSync(work,{force:true,recursive:true})}

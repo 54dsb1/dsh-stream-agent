@@ -21,8 +21,8 @@
 
 # headless 出厂把本地凭据库与账号服务禁用（dump-config 实证：两行 disabled: true），
 # 不解禁则 resolveToken 拿不到 grant → ACCOUNT_SIGN_IN_REQUIRED
-# （dsh-llm-deepseek-account/lib/index.js:82-83；dsh-deepseek-account-platform
-# /lib/index.js:804-822 经 KEY=deepseek-account-platform/default 读 ~/.dsh/.credentials.yaml）。
+# （dsh-llm-deepseek-account 与 dsh-deepseek-account 经 ~/.dsh/.credentials.yaml 读凭据；
+# 0.3.0 起宿主包名是 @deepseek-ai/dsh-deepseek-account，旧的 *-account-platform 已移除）。
 # authorization 是 deepseek-account 的注入依赖（static inject = ["credentials","authorization"]，
 # headless 同样 disabled），须一并解禁（实测 pending "waiting for service: authorization"）。
 - id: credentials
@@ -32,5 +32,5 @@
   name: '@deepseek-ai/dsh-authorization'
   disabled: false
 - id: deepseek-account
-  name: '@deepseek-ai/dsh-deepseek-account-platform'
+  name: '@deepseek-ai/dsh-deepseek-account'
   disabled: false

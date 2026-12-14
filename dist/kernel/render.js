@@ -477,6 +477,11 @@ export class ContextRenderer {
     ];
   }
 
+  /** 尚未进入稳定段、但会随下一请求发送的内容。 */
+  pendingMessages()                  {
+    return this.renderTail();
+  }
+
   /** 稳定段哈希（O4/O6 单调性证明与 08 号 prefix_hash 序列都用它）。 */
   stableHash()         {
     return renderHash(this.stableMessages());
@@ -578,10 +583,13 @@ export class ContextRenderer {
    * 因此本方法重置前缀基线（#lastStable = null）并写入 policyLog——未记录的前缀
    * 不一致仍会被 render() preflight fail-closed 拦下，这条通道是唯一合法入口。
    */
-  dropAppendHead(dropCount        , opts                    )                                                       {
-    const n = Math.max(0, Math.min(dropCount, this.#appendBlocks.length));
-    const dropped = this.#appendBlocks.slice(0, n).map((b) => b.content);
-    this.#appendBlocks = this.#appendBlocks.slice(n);
+  dropAppendHead(dropCount        , opts                                                           )                                                       {
+    const end = Math.max(0, Math.min(dropCount, this.#appendBlocks.length));
+    const prefix = this.#appendBlocks.slice(0, end);
+    const preserved = prefix.filter((_block, index) => opts.preserveIndices?.has(index) === true);
+    const dropped = prefix.filter((_block, index) => opts.preserveIndices?.has(index) !== true).map((block) => block.content);
+    const n = dropped.length;
+    this.#appendBlocks = [...preserved, ...this.#appendBlocks.slice(end)];
     this.#lastStable = null;
     const record                        = {
       at: this.#clock.now(),

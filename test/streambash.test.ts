@@ -143,6 +143,16 @@ test('runBash（原生）：stdout/stderr 分离与非零退出码', async (t) =
   assert.equal(ok.timedOut, false);
 });
 
+test('runBash 保留完整 UTF-8，并区分手动退出 124 与超时', async (t) => {
+  const bin = requireNative(t);
+  if (bin === undefined) return;
+  const r = await runBash({ binaryPath: bin.path, command: "printf 'a🙂中'; exit 124", cwd: pkgRoot, timeoutMs: 30_000, maxOutputBytes: 8 });
+  assert.equal(r.stdout, 'a🙂中');
+  assert.equal(r.truncated, false);
+  assert.equal(r.exitCode, 124);
+  assert.equal(r.timedOut, false);
+});
+
 test('runBash（原生）：内建工具无需外部程序（ls/grep/wc/sed）', async (t) => {
   const bin = requireNative(t);
   const r = await runBash({
@@ -199,6 +209,7 @@ test('runBash（原生）：输出按头尾截断（每流上限）', async (t) 
   assert.equal(r.truncated, true);
   assert.ok(r.stdout.includes('line-0-'), 'head kept');
   assert.ok(r.stdout.includes('line-3999-'), 'tail kept');
+  assert.match(r.stdout, /\n\[…\]\n/);
 });
 
 test('runBash（原生）：spawn 失败返回结构化 127，不抛错', async () => {
@@ -217,6 +228,10 @@ test('runBash（Git Bash 回退）：仍可执行', async (t) => {
     timeoutMs: 30_000,
     maxOutputBytes: 30_000,
   });
+  if (process.platform === 'win32' && r.exitCode === 0xc0000142 && /NtCreateDirectoryObject/.test(r.stderr)) {
+    t.skip('Git Bash 的 MSYS 运行时无法在当前 Windows 沙箱中初始化');
+    return;
+  }
   assert.equal(r.exitCode, 0);
   assert.equal(r.stdout.trim(), 'fallback');
 });

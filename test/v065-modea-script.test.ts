@@ -190,7 +190,9 @@ test('V065-5 点名产物只有占位 `...` → 空/占位交付提醒', async (
   try {
     h.driver.pushUserTask('把最终答案写入 ANSWER.txt');
     const reason = await h.driver.runTurn();
-    assert.ok(reason.kind === 'completed', JSON.stringify(reason));
+    // v0.7.3：空占位不再算「已交付」——提醒一次后仍为空则按未交付收束（blocked），
+    // 不再像 v0.6.6 那样 fail-open 到 completed（空答案不应被判成功）。
+    assert.ok(reason.kind === 'blocked', JSON.stringify(reason));
     const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
     assert.equal(faults.filter((r) => r.fault === 'delivery-empty-reminder').length, 1, '占位产物必须被识别');
     assert.ok(h.requests.length >= 2, '应注入提醒并续跑');
@@ -272,8 +274,34 @@ test('V065-10 只回插件 ACK 的空步 → 续接一次，不得当完成', as
     h.driver.pushUserTask('把当前目录的文件整理成一份清单，输出到 ANSWER.txt');
     await h.driver.runTurn();
     const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
-    assert.equal(faults.filter((r) => r.fault === 'empty-step-continue').length, 1, '零输出步必须续接');
+    // v0.7.3：modeA 只保留一次交付提醒（命令步由静默续接推进，不再重复提醒）；
+    // 第二次仍无命令且产物未落地 → 按未交付收束（blocked），不会静默 completed。
+    assert.equal(faults.filter((r) => r.fault === 'delivery-file-reminder').length, 1, '交付提醒必须发出');
+    assert.equal(faults.filter((r) => r.fault === 'empty-step-continue').length, 0, '不重复注入通用续接');
     assert.ok(h.requests.length >= 3, `应多续一次（实际 ${h.requests.length} 请求）`);
+  } finally { h.cleanup(); }
+});
+
+test('V065-14 modeA：零命令零正文（只剩 reasoning）收尾 + 产物未落地 → 交付提醒后不得直接完成', async () => {
+  const h = harness({
+    config: { mode: 'a' },
+    steps: [
+      // 第 1 步：写了辅助脚本（工作区文件），点名产物未落地 → 第 1 次交付提醒。
+      [text('<tf-write path="build.py" id="w1">print(1)</tf-write>\n'), stop()],
+      // 第 2 步：只有思考、零命令零正文——v0.6.6 复测里 41-47 的第 6 步就是这一形态。
+      [{ type: 'reasoning-delta', index: 0, text: '我已经想清楚了，就这样结束。' } as Chunk, stop()],
+      // 第 3 步：模型被提醒后给出正文。
+      [text('无法生成产物，如实说明未完成项。'), stop()],
+    ],
+  });
+  try {
+    h.driver.pushUserTask('把当前目录的文件整理成一份清单，输出到 ANSWER.txt');
+    await h.driver.runTurn();
+    const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
+    assert.equal(faults.filter((r) => r.fault === 'delivery-file-reminder').length, 1,
+      `reasoning-only 收尾也必须发交付提醒：${JSON.stringify(faults.map((r) => r.fault))}`);
+    assert.ok(h.requests.length >= 3, `不得在第 2 步直接完成（实际 ${h.requests.length} 请求）`);
+    assert.ok(requestText(h.requests[2]!).includes('ANSWER.txt'), '提醒必须点名产物路径');
   } finally { h.cleanup(); }
 });
 

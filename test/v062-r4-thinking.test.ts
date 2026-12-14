@@ -197,7 +197,7 @@ test('B1. 流中两次工具派发：每次 committed 收束到广告消息，�
       arr.push(f.chunk?.text ?? '');
       chunksByAttempt.set(f.attemptId, arr);
     }
-    assert.deepEqual([...chunksByAttempt.values()].map((a) => a.join('')), ['T1-HEAD 先读。', 'T2-HEAD 再写。', 'T3-HEAD 收尾。']);
+    assert.deepEqual([...chunksByAttempt.values()].map((a) => a.join('')), ['T1-HEAD 先读。先说一句。\n', '\nT2-HEAD 再写。', '\nT3-HEAD 收尾。']);
     // 会话日志：思考各出现且仅出现一次（旧实现流末整段重发 → 重复）
     const all = JSON.stringify(h.logged().map((m) => m.data?.message?.content));
     for (const tag of ['T1-HEAD', 'T2-HEAD', 'T3-HEAD']) {

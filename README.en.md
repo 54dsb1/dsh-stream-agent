@@ -14,13 +14,13 @@ compaction, segmentation and channel switches reset the cache explicitly and are
 
 | Item | Value |
 | --- | --- |
-| Version | `0.6.5` (protocol spec v1.6.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
+| Version | `0.7.0` (protocol spec v1.7.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
-| Host | DeepSeek Harness ≥ `0.2.2-rc.1` (includes `0.3.0-alpha.1`; SessionData architecture supported) |
+| Host | DeepSeek Harness ≥ `0.2.2-rc.1` (includes `0.3.0-alpha.1` / `0.3.0-rc.2`; SessionData architecture and Cordis 4.2 supported) |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
 | License | Apache-2.0 (third-party notices in [NOTICE](./NOTICE)) |
-| Build | `dist/` 58 files |
-| Unit tests | 1331 cases / 1330 passed |
+| Build | `dist/` 59 files |
+| Unit tests | 1385 cases / 1384 passed (1 environment-dependent skip: HC8 needs DSH_HOST_MODULES) |
 
 ---
 
@@ -324,6 +324,7 @@ Convergence, recovery and long-session semantics:
 | [docs/channel-matrix.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/channel-matrix.md) | Channel × tier capability matrix |
 | [docs/intelligence-neutrality.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/intelligence-neutrality.md) | Design boundary: why the plugin does not change model intelligence |
 | [docs/limitations.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/limitations.md) | Long-form limitations |
+| [docs/testing-playbook.md](./docs/testing-playbook.md) | Test playbook and handoff guide (local tests / bench / accounting / red lines / SOP) |
 | [profiles/stream/README.md](./profiles/stream/README.md) | Dedicated profile install / uninstall / rollback |
 | [CONTRIBUTING.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/CONTRIBUTING.md) | Contribution rules |
 

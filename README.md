@@ -1,5 +1,7 @@
 # dsh-stream-agent
 
+**v0.7.0** 默认工作预算为 48,000 输入 token。显式设置 `maxInputTokens: 0` 可关闭预算压缩。工具投影使用 `resultProjection`，原样档关闭投影。保留最近结果、任务原文和可回查的证据摘录。避免与独立压缩插件同时接管一个会话。安装包自带编译产物。Node 22.18+ 可用 `npm run build` 重建本次修改的模块，`npm test` 运行离线回归，`npm run replay` 运行合成请求回放。
+
 ![ci](https://github.com/54dsb1/dsh-stream-agent/actions/workflows/ci.yml/badge.svg)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 [![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/54dsb1/dsh-stream-agent)
@@ -12,17 +14,19 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `0.6.5`（协议规范 v1.6.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
+| 当前版本 | `0.7.0`（协议规范 v1.7.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
-| 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（含 `0.3.0-alpha.1`；SessionData 新架构已适配） |
+| 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（含 `0.3.0-alpha.1` / `0.3.0-rc.2`；SessionData 架构与 Cordis 4.2 已适配） |
 | 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |
 | 许可 | Apache-2.0（第三方归属见 [NOTICE](./NOTICE)） |
-| 构建产物 | `dist/` 58 个文件 |
-| 单元测试 | 1331 用例 / 1330 通过 |
+| 构建产物 | `dist/` 59 个文件 |
+| 单元测试 | 1385 用例 / 1384 通过（1 项环境依赖测试跳过：HC8 需 DSH_HOST_MODULES） |
 
 ---
 
 ## 这个插件适合什么
+
+上下文治理优先使用本地处理。超预算时先压缩尚未发出的观测，保留诊断和可回读的句柄。明确引用之前文件或诊断的请求可自动附上少量同会话归档证据。可使用 `tf-history` 按句柄和行号继续查看。
 
 **适合**：任务需要“看文件 → 改文件 → 跑命令 → 验证 → 交付”的闭环，而且产物和验收标准
 可以说清楚——
@@ -241,6 +245,7 @@ dsh-stream-agent limits --reset
 | [docs/channel-matrix.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/channel-matrix.md) | 通道 × 档位能力矩阵 |
 | [docs/intelligence-neutrality.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/intelligence-neutrality.md) | 设计边界：不改变模型智力 |
 | [docs/limitations.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/limitations.md) | 已知限制长清单 |
+| [docs/testing-playbook.md](./docs/testing-playbook.md) | 测试规范与接手手册（本地用例 / Bench / 口径 / 红线 / SOP） |
 
 ## License
 

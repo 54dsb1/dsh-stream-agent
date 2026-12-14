@@ -26,7 +26,8 @@ import { asPluginEffect, getService } from './cordis-compat.js';
                                    
                                                          
                          
-                                                                              
+                                                                                    
+                                         
                 
                                   
                            
@@ -121,7 +122,9 @@ export default function apply(ctx             , config                   = {})  
   // staging unit 异步接驳（失败降级为纯内存暂存区，内核泄漏探测仍生效）
   let unit                        ;
   const storage = getService             (ctx, 'storage');
-  openKvUnit(storage, config.unit ?? 'tfAgentStaging', ['staged'])
+  // 0.3.0-rc.2：宿主 json backend 要求 unit 名全小写（旧默认 tfAgentStaging 必被拒 → 暂存区
+  // 永远只能放内存、每次启动报 staging-degraded）；改用合法默认名 tf_agent_staging。
+  openKvUnit(storage, config.unit ?? 'tf_agent_staging', ['staged'])
     .then((opened) => {
       unit = opened;
       faults.push('staging-attached', { attached: unit !== undefined });

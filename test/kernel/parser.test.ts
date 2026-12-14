@@ -460,3 +460,25 @@ test('普通 HTML 闭合标签仍按正文透传（不过度拦截）', () => {
   assert.ok(text.includes('</div>'), 'HTML 闭合标签属于正常正文');
   assert.equal(events.filter((e) => e.type === 'malformed').length, 0);
 });
+
+// v0.6.6（41-47 冒烟归因）：模型把 cmd 写成**单引号属性**（cmd='python -c "…"'）。
+// 旧实现只认 key="..."，整条命令判 bad-attribute-syntax（该题 6 次、约 10 个请求白跑）。
+test('单引号属性值（cmd 单引号包裹）正常解析', () => {
+  const p = new TfStreamParser();
+  const events = p.feed("<tf-bash cmd='python -c \"print(1)\"' id='b1'/>");
+  const cmds = commandsOf(events);
+  assert.equal(cmds.length, 1);
+  assert.equal(cmds[0].name, 'tf-bash');
+  assert.equal(cmds[0].id, 'b1');
+  assert.equal(cmds[0].attrs['cmd'], 'python -c "print(1)"');
+  assert.equal(events.filter((e) => e.type === 'malformed').length, 0);
+});
+
+test('单引号属性值含换行（多行 python -c）不判 malformed', () => {
+  const p = new TfStreamParser();
+  const line = "<tf-bash cmd='python -c \"\nimport openpyxl\nprint(openpyxl)\n\"' id='b2'/>";
+  const events = feedAll(p, [line]);
+  const cmds = commandsOf(events);
+  assert.equal(cmds.length, 1, JSON.stringify(events.map((e) => e.type)));
+  assert.ok(cmds[0].attrs['cmd']!.includes('import openpyxl'));
+});

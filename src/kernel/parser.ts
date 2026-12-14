@@ -133,7 +133,7 @@ const COMMAND_SCHEMAS: Readonly<Record<TfCommandName, CommandSchema>> = {
   'tf-peek': { required: ['handle'], optional: ['from_line', 'to_line', 'symbol', 'offset', 'offset_chars', 'limit', 'limit_chars', 'query', 'select', 'head', 'count', 'expect_sha', 'where', 'aggregate'], hasBody: false },
   // v0.6.6（P1-3）：queries="a,b"（多查询）或 query（单查询）；handle + from_line/to_line
   // 按 [L#] 行号读归档原文；chronological=true 按回合序返回。
-  'tf-history': { required: [], optional: ['queries', 'query', 'handle', 'from_line', 'to_line', 'chronological', 'limit'], hasBody: false },
+  'tf-history': { required: [], optional: ['queries', 'query', 'handle', 'from_line', 'to_line', 'from_col', 'chronological', 'limit'], hasBody: false },
   'tf-final': { required: [], optional: ['summary', 'status'], hasBody: false },
   // F5：计划与验收——body 按行声明验收项（`- [id] 描述`）；计划状态在驱动器（宿主侧）持有，
   // 请求只注差分；tf-final 在存在未验证验收项时判定为过早。
@@ -287,6 +287,24 @@ export class TfStreamParser {
       if (!this.step(events)) break;
     }
     return events;
+  }
+
+  /**
+   * v0.6.6：当前未闭合 DSML 参数式块已缓冲的字符数（0 = 不在 DSML 块内）。
+   * 驱动器用它做流中 runaway 检测——原生 DSML invoke 未闭合时模型会一路输出到 max-tokens
+   *（41-47 实测单请求 65,536 output），提前中止远便宜于等流自然结束。
+   */
+  pendingDsmlChars(): number {
+    return this.mode === 'dsml' ? this.dsmlBuf.length + this.buf.length : 0;
+  }
+
+  /**
+   * v0.6.6：未闭合 DSML 块是否已识别出具体 tf-* 命令名。
+   * true = 已知命令的长正文（如 tf-write 的大文件），**不是** runaway——不得中止，
+   * 否则会把合法的大写入腰斩。只有 `dsmlName === null`（未知 invoke 包装）才按 runaway 处理。
+   */
+  pendingDsmlKnownCommand(): boolean {
+    return this.mode === 'dsml' && this.dsmlName !== null;
   }
 
   /** 流终止：冲刷剩余文本；未闭合产出 truncated；最后必发 done。 */
@@ -1853,11 +1871,16 @@ function parseHeader(raw: string): HeaderParse {
     // v0.4.2：属性值容忍内嵌引号。简单正则 `([^"]*)` 在值含 `"` 时撑破
     // （真机 session-ec100f8a seq 134：PowerShell cmd 内嵌引号 → 整条命令丢失）。
     // 闭引号判定：`"` 后面跟（下一段 `key="` 模式 | 标签结尾 `>`/`/>` | inner 末尾）。
-    const attr = rest.match(/^([a-zA-Z][a-zA-Z0-9_-]*)\s*=\s*"/);
+    // v0.6.6（41-47 冒烟归因）：同时接受单引号属性值（`cmd='python -c "…"'`）。模型在
+    // 收到"python -c 用外层单引号"的纠正后，会把**属性本身**写成单引号——旧实现只认
+    // `key="..."`，整条命令被判 bad-attribute-syntax（该题 6 次、约 10 个请求白跑）。
+    // 闭引号判定与双引号同口径：闭合引号后必须是下一段属性 / 标签结尾 / 串末。
+    const attr = rest.match(/^([a-zA-Z][a-zA-Z0-9_-]*)\s*=\s*(["'])/);
     if (!attr) return { error: `bad-attribute-syntax:${rest.slice(0, 20)}` };
+    const quote = attr[2]!;
     const valueStart = attr[0].length;
     let scanned: { value: string; next: number } | null = null;
-    for (let q = rest.indexOf('"', valueStart); q !== -1; q = rest.indexOf('"', q + 1)) {
+    for (let q = rest.indexOf(quote, valueStart); q !== -1; q = rest.indexOf(quote, q + 1)) {
       const after = rest.slice(q + 1);
       if (/^\s+[a-zA-Z][a-zA-Z0-9_-]*\s*=/.test(after) || /^\/?>/.test(after) || after.trim() === '') {
         scanned = { value: rest.slice(valueStart, q), next: q + 1 };

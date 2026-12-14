@@ -169,7 +169,7 @@ const LEAN_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 <tf-peek handle="obs:read:c3@v1" from_line="10" to_line="20" id="p1"/>
 <tf-final id="f1" summary="一句话完成说明"/>
 
-（tf-bash 的 cmd 是协议属性值：**可以含换行、可以内嵌双引号**（也可写 &quot; / &apos; / &amp;）；多行脚本直接写。一次性聚合直接用 python -c '...'（外层单引号，Python 代码里的双引号写 &quot;）；需要反复修改/复用的脚本才 tf-write 成 .py。）
+（单行用 python -c 'print(&quot;ok&quot;)'；多行写 .py 并同流用 depends_on 运行。独立查询并发，证据充分就交付，避免重复验证；关键词未命中时查同义表达。）
 （改既有文件用 tf-edit/tf-append，不整文件重写；找内容用 tf-grep/tf-glob，不要用 tf-bash 调 shell 搜索，也不要把搜索当"读文件"——grep 结果超长会截断并提示 tf-peek。）
 （tf-read 可选 offset/limit，大文件按行段取，省 token。收尾纪律：命令全部闭合后，本流必须以 tf-final 结束。）`;
 
@@ -221,7 +221,7 @@ const MINIMAL_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 <tf-peek handle="obs:read:c3@v1" from_line="10" to_line="20" id="p1"/>
 <tf-final id="f1" summary="一句话完成说明"/>
 
-（tf-bash 的 cmd 可含换行、可内嵌双引号（或写 &quot;）。一次性聚合直接用 python -c '...'（外层单引号，Python 代码里的双引号写 &quot;）；需要反复修改的脚本才 tf-write。）
+（单行用 python -c 'print(&quot;ok&quot;)'；多行写 .py 并同流用 depends_on 运行。独立查询并发，证据充分就交付，避免重复验证；关键词未命中时查同义表达。）
 （改既有文件用 tf-edit/tf-append，不整文件重写；找内容用 tf-grep/tf-glob，不要用 tf-bash 搜。）
 （收尾纪律：命令全部闭合后，本流必须以 tf-final 结束。）`;
 

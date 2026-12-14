@@ -126,15 +126,22 @@ function currentStatus(ctx) {
 /**
  * 复用宿主的连接鉴权：桌面端由 preload 注入 cookie，Web 端是同一套会话 cookie。
  * connection 缺席时只允许回环地址（测试/极简宿主）。
+ *
+ * 0.3.0-rc.2（Cordis 4.2）起，路由处理器第三个参数 `peer` 是 webServer 已经完成的
+ * 鉴权结果；此时直接放行。旧宿主不传 peer 时才退回 connection.admit（经 ctx.get
+ * 调用会触发 Cordis 的 inject 守卫——`connection.admit` 内部读 connection.authentication，
+ * 入口未 inject 服务族；捕获后按回环地址兜底，不再把本地控制页打成 401）。
  */
-function admitted(ctx, req) {
-  const connection = ctx.get?.('connection');
+function admitted(ctx, req, peer) {
+  if (peer !== undefined) return true;
+  const connection = typeof ctx.get === 'function' ? ctx.get('connection') : undefined;
   if (connection !== undefined && typeof connection.admit === 'function') {
     try {
       const admission = connection.admit(req);
       return admission === undefined || admission === null || !('rejection' in admission);
     } catch {
-      return false;
+      const address = req.socket?.remoteAddress ?? '';
+      return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
     }
   }
   const address = req.socket?.remoteAddress ?? '';
@@ -195,8 +202,8 @@ function conflict(res, status) {
 }
 
 /** 路由处理函数（导出供测试直接调用，不经过 http 服务器）。 */
-export async function handleControlRequest(ctx, req, res) {
-  if (!admitted(ctx, req)) {
+export async function handleControlRequest(ctx, req, res, peer) {
+  if (!admitted(ctx, req, peer)) {
     sendJson(res, 401, { ok: false, error: { code: 'unauthorized', message: 'unauthorized' } });
     return;
   }
@@ -494,7 +501,7 @@ export function apply(ctx) {
       () => webCtx.webServer.register({
         kind: 'exact',
         path: CONTROL_ROUTE,
-        handler: (req, res) => { void handleControlRequest(ctx, req, res); },
+        handler: (req, res, peer) => { void handleControlRequest(ctx, req, res, peer); },
       }),
       'stream-agent-ui: control route',
     );

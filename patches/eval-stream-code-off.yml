@@ -21,7 +21,7 @@
       name: ../dist/entry/state-handle.js
       inject: [storage]
       config:
-        unit: tfAgentState
+        unit: tf_agent_state
     - id: stream-agent-obs-broker
       name: ../dist/entry/obs-broker.js
       inject: [tools, state]

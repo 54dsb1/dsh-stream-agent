@@ -2,8 +2,7 @@
 //
 // 内核层纪律（与 tool-flow.ts / tool-batch.ts 同级）：零框架依赖、无 IO、无副作用。
 // 排序的接线点在 loop.ts 重入路径的尾块组装处（setTail 之前）；转正判定
-// （DURABLE_TAIL_PREFIXES / isDurableBlock）仍在 loop.ts——两者的一致性由
-// test/v081-cache-assembly.test.ts 的漂移闸挡住。
+// 使用本模块同一组前缀。
 //
 // ## 目标（plan §3-P7d）
 //
@@ -32,10 +31,13 @@ export const TAIL_TIER_VOLATILE = 2;
 const TIER0_PREFIXES                    = [
   '[tf-stream:observation',
   '[tf-stream:receipt',
+  '[masked tool-result',
+  '[retired tool-result',
 ];
 
 /** 层 1：取回与结果面（同为 durable 事实块）。 */
 const TIER1_PREFIXES                    = [
+  '[tf-stream:history ',
   '[tf-stream:peek',
   '[tf-stream:tool-result',
   '[tf-stream:replay',
