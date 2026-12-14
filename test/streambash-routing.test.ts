@@ -215,6 +215,7 @@ test('端到端：注册 streambash 后 tf-bash 的入参被接受并真的执�
 });
 
 test('streambash 的 POSIX 方言事实进入 no-final 稳定前缀', async () => {
+  if (process.platform !== 'win32') return; // 方言前缀只在 Windows 注入（源码 shellHintOn 平台闸）
   const harness = makeHarness(
     [[text('已经完成。\n'), stop()]],
     { shellTool: 'streambash', finalCheck: false },

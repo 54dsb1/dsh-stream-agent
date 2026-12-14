@@ -107,7 +107,7 @@ test('buildBashEnv：剥离 profile 钩子，NO_COLOR，默认脱敏；原生模
 
 test('buildBashEnv：Git Bash 回退前置 usr/bin + mingw64/bin', () => {
   const env = buildBashEnv({ PATH: 'C:\\x' }, 'C:\\Git', false);
-  assert.match(env['PATH']!, /Git\\usr\\bin;.*Git\\mingw64\\bin;.*Git\\cmd;C:\\x/);
+  assert.equal(env['PATH']!, [join('C:\\Git', 'usr', 'bin'), join('C:\\Git', 'mingw64', 'bin'), join('C:\\Git', 'cmd'), 'C:\\x'].join(';'));
 });
 
 test('normalizeWorkdir：MSYS 盘符、/tmp、相对路径与绝对路径', () => {
