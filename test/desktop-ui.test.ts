@@ -438,8 +438,8 @@ test('降级视图的生效参数来自用户 limits（0 = 不限），不拿档
     // ① 用户设过的键如实回报
     assert.equal(body.status.effective.maxSteps, 9);
     // ② 未设过的键 = thinkflow 对齐默认层（0.6.1：keepRecent 30 / maxSummaryChars 16k）；
-    //    token 默认层 = 48k 工作预算（0.7.0）；取回无默认层 → 0（不限制）
-    assert.equal(body.status.effective.maxInputTokens, 48_000, '默认工作预算 48000（thinkflow 对齐默认层）');
+    //    token 默认层 = 1M 上下文窗口（0.7.1）；取回无默认层 → 0（不限制）
+    assert.equal(body.status.effective.maxInputTokens, 1_000_000, '默认上下文窗口 1M（thinkflow 对齐默认层）');
     assert.equal(body.status.effective.peekBudgetChars, 0);
     assert.equal(body.status.effective.keepRecent, 30);
     assert.equal(body.status.effective.maxSummaryChars, 16_000);

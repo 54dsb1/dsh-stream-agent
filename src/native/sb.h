@@ -75,7 +75,7 @@ typedef struct { char *s; unsigned char *q; size_t len; int quoted; } Word;
 
 typedef enum {
   R_IN, R_OUT, R_APPEND, R_DUP_IN, R_DUP_OUT, R_HEREDOC, R_HERESTR, R_BOTH, R_BOTH_APPEND, R_RDWR,
-  R_PROCFD   /* <(cmd)：同步捕获输出后作为输入文件 */
+  R_PROCFD   /* dup_fd: 0 = captured input, 1 = piped output */
 } RedirKind;
 
 typedef struct Redir {
@@ -93,12 +93,14 @@ typedef struct CaseClause { Word **pats; int npats; Node *body; int fall; } Case
 
 typedef enum {
   N_SIMPLE, N_PIPE, N_AND, N_OR, N_SEQ, N_IF, N_WHILE, N_FOR, N_CFOR, N_ARITH, N_COND, N_ARR, N_TIME, N_CASE,
-  N_SUBSHELL, N_GROUP, N_FUNC, N_NOT, N_BG
+  N_SUBSHELL, N_GROUP, N_FUNC, N_NOT, N_BG, N_SELECT, N_COPROC
 } NodeKind;
 
 struct Node {
   NodeKind kind;
   Redir *redirs;
+  char *stage; size_t stage_len; /* complete command, including outer delimiters */
+  int pipe_err;
   int aux;                     /* while -> until, for -> no `in` list, etc. */
   char *src; size_t src_len;   /* raw source slice, used to re-exec subshells */
   union {
@@ -215,6 +217,8 @@ struct Shell {
   HANDLE job;
   ULONGLONG deadline;
   DWORD last_bg;
+  DWORD jobs[128]; /* waitable background jobs, separate from pipeline stages */
+  int njobs;
   int timed_out;
   int interactive;
   int no_fallback;

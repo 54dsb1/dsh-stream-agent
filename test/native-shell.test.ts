@@ -349,3 +349,50 @@ test('pipefail status is stable across repeated runs', { skip }, () => {
     assert.equal(run('set -o pipefail; false | true; echo st=$?', noFallback).stdout, 'st=1\n');
   }
 });
+
+// Native syntax only. Keep redirection fixtures outside the project.
+test('|& merges after explicit redirections, including intermediate stages', { skip }, () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'sb-pipe-'));
+  try {
+    const x = run('{ echo out; echo err >&2; } 2>log |& cat |& cat', { ...noFallback, cwd });
+    assert.equal(x.status, 0);
+    assert.equal(x.stdout, 'out\nerr\n');
+    assert.equal(readFileSync(join(cwd, 'log'), 'utf8'), '');
+    assert.equal(x.stderr, '');
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('select uses PS3, REPLY, blank, invalid and valid choices', { skip }, () => {
+  const x = run('PS3="choose "; select v in a "b c"; do echo "$REPLY:$v"; [[ -n $v ]] && break; done <<< "bad\n\n2"', noFallback);
+  assert.equal(x.stdout, 'bad:\n2:b c\n');
+  assert.match(x.stderr, /choose /);
+  const eof = run('select v in a; do break; done < /dev/null', noFallback);
+  assert.equal(eof.status, 1);
+  assert.match(eof.stderr, /1\) a/);
+  assert.equal(run('f() { select v in a; do return 6; done <<< 1; }; f', noFallback).status, 6);
+});
+
+test('named and anonymous coprocess pipes, dynamic descriptors and wait', { skip }, () => {
+  const opts = { args: ['--no-fallback','--timeout-ms','4000'] };
+  const x = run('coproc X { read v; echo "got:$v"; exit 7; }; echo test >&"${X[1]}"; read -u "${X[0]}" t; echo "$t"; wait "$X_PID"', opts);
+  assert.equal(x.stdout, 'got:test\n');
+  assert.equal(x.status, 7);
+  assert.equal(run('coproc echo ok; cat <&"${COPROC[0]}"; wait', opts).stdout,'ok\n');
+  assert.equal(run('n=14; echo bad >&"$n"', opts).status, 1);
+});
+
+test('process substitution redirects both ways and preserves pipeline syntax', { skip }, () => {
+  const opts = { args: ['--no-fallback','--timeout-ms','4000'] };
+  assert.equal(run('cat < <(echo ok) | cat', opts).stdout, 'ok\n');
+  assert.equal(run('echo ok > >(cat)', opts).stdout, 'ok\n');
+  assert.equal(run('set -o pipefail; [[ x == x ]] | cat', opts).status, 0);
+  assert.equal(run('set -o pipefail; (( 1 )) | cat', opts).status, 0);
+  assert.equal(run('true && false & wait $!', opts).status, 1);
+});
+
+test('wait keeps completed children until the requested PID is collected', { skip }, () => {
+  const x = run('exit 7 & a=$!; exit 9 & b=$!; true | cat; wait "$a"; echo $?; wait "$b"; echo $?; wait "$a"', noFallback);
+  assert.equal(x.stdout, '7\n9\n');
+  assert.equal(x.status, 127);
+  assert.equal(run('false & wait', noFallback).status, 0);
+});

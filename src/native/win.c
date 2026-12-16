@@ -495,14 +495,7 @@ static void kill_process(DWORD pid, int code) {
 static struct { DWORD pid; HANDLE h; } g_procs[SB_MAX_PROCS];
 
 static void proc_store(DWORD pid, HANDLE h) {
-  /* 先回收已退出且从未被 wait 的条目（后台任务），避免表被占满。 */
-  for (int i = 0; i < SB_MAX_PROCS; i++) {
-    if (g_procs[i].h != NULL && WaitForSingleObject(g_procs[i].h, 0) == WAIT_OBJECT_0) {
-      CloseHandle(g_procs[i].h);
-      g_procs[i].h = NULL;
-      g_procs[i].pid = 0;
-    }
-  }
+  /* An exited child remains waitable. Only its waiter may release it. */
   for (int i = 0; i < SB_MAX_PROCS; i++) {
     if (g_procs[i].h == NULL) { g_procs[i].pid = pid; g_procs[i].h = h; return; }
   }

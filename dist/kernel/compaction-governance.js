@@ -379,7 +379,7 @@ export const MODEL_CONTEXT_WINDOWS                                   = Object.fr
   'gpt-4o': 128_000,
   'o3': 200_000,
   'o4': 200_000,
-  'deepseek': 128_000,
+  'deepseek': 1_000_000,
   'gemini': 1_000_000,
   'qwen': 131_072,
   'glm': 128_000,

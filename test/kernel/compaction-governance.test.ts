@@ -120,14 +120,14 @@ test('auditRequirementRetention：文本/id 命中，缺失原样 Pin', () => {
 });
 
 test('resolveEffectiveWindow：模型窗口收敛配置并告警，回退与未知模型', () => {
-  assert.equal(inferModelWindow('deepseek-v4.1-flash'), 128_000);
+  assert.equal(inferModelWindow('deepseek-v4.1-flash'), 1_000_000);
   assert.equal(inferModelWindow('claude-sonnet-4'), 200_000);
   assert.equal(inferModelWindow('unknown-model'), 0);
 
-  const clamped = resolveEffectiveWindow({ model: 'deepseek-v4', configuredMaxInput: 200_000, highWater: 0.9 });
-  assert.equal(clamped.window, 128_000);
-  assert.equal(clamped.maxInput, 128_000);
-  assert.equal(clamped.highWaterTokens, Math.floor(128_000 * 0.9));
+  const clamped = resolveEffectiveWindow({ model: 'deepseek-v4', configuredMaxInput: 2_000_000, highWater: 0.9 });
+  assert.equal(clamped.window, 1_000_000);
+  assert.equal(clamped.maxInput, 1_000_000);
+  assert.equal(clamped.highWaterTokens, Math.floor(1_000_000 * 0.9));
   assert.match(clamped.warning!, /高于模型窗口/);
 
   const fallback = resolveEffectiveWindow({ model: 'mystery', configuredMaxInput: 50_000, highWater: 0.8, fallbackWindow: 64_000 });
@@ -268,14 +268,14 @@ test('composeGovernanceSnapshot：窗口/地板/水位一次取数', () => {
     samples: [50_000, 80_000, 60_000],
     floorSamples: [50_000],
     model: 'deepseek-v4',
-    configuredMaxInput: 200_000,
+    configuredMaxInput: 2_000_000,
     highWater: 0.9,
     lowWater: 0.25,
     keepRecentMessages: 30,
     messageTokens: [1_000, 1_000, 1_000],
   });
-  assert.equal(snap.window.maxInput, 128_000);
-  assert.equal(snap.window.highWaterTokens, Math.floor(128_000 * 0.9));
-  assert.equal(snap.floor.budgetTokens, 16_000);
+  assert.equal(snap.window.maxInput, 1_000_000);
+  assert.equal(snap.window.highWaterTokens, Math.floor(1_000_000 * 0.9));
+  assert.equal(snap.floor.budgetTokens, 32_768);
   assert.equal(snap.water.floor, 50_000);
 });

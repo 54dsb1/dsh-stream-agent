@@ -277,13 +277,13 @@ describe('v0.6.6 P0：窗口 / 地板 / 掩码 / WAL', () => {
     const h = makeHarness({
       task: '窗口收敛演练。',
       streams: [finalStream()],
-      config: { ...BASE_COMPACT, model: 'deepseek-v4.1-flash', maxInputTokens: 200_000, surfaceCompaction: true },
+      config: { ...BASE_COMPACT, model: 'deepseek-v4.1-flash', maxInputTokens: 2_000_000, surfaceCompaction: true },
     });
     try {
       await h.driver.runTurn();
       const status = h.driver.runtimeStatus();
-      assert.equal(status.governance.window.window, 128_000);
-      assert.equal(status.governance.window.maxInput, 128_000);
+      assert.equal(status.governance.window.window, 1_000_000);
+      assert.equal(status.governance.window.maxInput, 1_000_000);
       const faults = ledgerOf(h, 'plugin:tf-agent/fault').filter((d) => d['fault'] === 'compaction-window-clamped');
       assert.equal(faults.length, 1, '窗口收敛告警一次');
     } finally { h.cleanup(); }

@@ -2,7 +2,7 @@
 
 本插件**不预设任何"会截断/终止工作"的轮数上限**（`maxSteps` 一律不预设，无论默认层还是
 参考值）。其余数值的默认面 = **thinkflow 对齐层**（映射自 xuxiang-thinkflow 出厂预设：
-`keepRecent=30` / `maxSummaryChars=16000` / `maxReadChars=200000` / `maxReentries=8`，加传输五键）；
+`maxInputTokens=1000000` / `keepRecent=30` / `maxSummaryChars=16000` / `maxReadChars=200000` / `maxReentries=8`，加传输五键）；
 用户显式定义的键逐项覆盖默认层，未定义的键跟随默认层，显式写 `0` = 该项不限制。
 
 **0.6.0 面板显式化**：`dsh-stream-agent limits`、桌面控制页与 `status --json` 的

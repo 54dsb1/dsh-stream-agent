@@ -45,7 +45,7 @@ typedef struct Parser {
   int failed;
 } Parser;
 
-typedef struct { LexSnapshot ls; Token tok; int has; } PSnap;
+typedef struct { LexSnapshot ls; Token tok; int has; size_t last_end; } PSnap;
 
 static Token *cur(Parser *p) {
   if (!p->has) {
@@ -71,12 +71,14 @@ static void p_snap(Parser *p, PSnap *s) {
   lex_snapshot(&p->lx, &s->ls);
   s->tok = p->cur;
   s->has = p->has;
+  s->last_end = p->last_end;
 }
 
 static void p_restore(Parser *p, PSnap *s) {
   lex_restore(&p->lx, &s->ls);
   p->cur = s->tok;
   p->has = s->has;
+  p->last_end = s->last_end;
 }
 
 static int tok_is_op(Token *t, const char *op) {
@@ -211,12 +213,27 @@ static int parse_redir(Parser *p, Redir **list, int explicit_fd) {
   int line = t->line;
   advance(p);
 
+  if (explicit_fd > 15) {
+    sb_parse_set_unsupported(line, "file descriptor > 15 redirection");
+    p->failed = 1;
+    return 0;
+  }
   Token *tw = cur(p);
+  /* Accept both redirection targets (< <(...), > >(...)) and direct forms. */
+  if ((!strcmp(op,"<") || !strcmp(op,">")) && tok_is_op(tw, op)) {
+    advance(p);
+    tw = cur(p);
+    if (!tok_is_op(tw, "(") || tw->spaced) {
+      sb_parse_seterr(line, "expected process substitution");
+      p->failed = 1;
+      return 0;
+    }
+  }
   if (tw->kind != TK_WORD) {
     if (tw->kind == TK_OP && strcmp(tw->op, "(") == 0) {
       /* <(cmd)：把命令输出同步捕获到临时文件，再作为 stdin。
        * Windows 没有 /dev/fd，这是语义最接近的可移植实现。 */
-      if (strcmp(op, "<") != 0) {
+      if (strcmp(op, "<") != 0 && strcmp(op, ">") != 0) {
         sb_parse_set_unsupported(line, "process substitution");
         p->failed = 1;
         return 0;
@@ -260,7 +277,8 @@ static int parse_redir(Parser *p, Redir **list, int explicit_fd) {
       }
       Redir *pr = (Redir *)sb_alloc(sizeof(Redir));
       pr->kind = R_PROCFD;
-      pr->fd = explicit_fd >= 0 ? explicit_fd : 0;
+      pr->dup_fd = op[0] == '>';
+      pr->fd = explicit_fd >= 0 ? explicit_fd : pr->dup_fd;
       pr->hd = sb_strndup(p->src + inner_start, eend - inner_start);
       parser_jump(p, eend + 1);
       pr->next = *list;
@@ -277,11 +295,6 @@ static int parse_redir(Parser *p, Redir **list, int explicit_fd) {
   r->target = word_copy(&tw->word);
   /* Windows 原生句柄 0..15 由 shell 自己维护：0/1/2 是标准流，3..15 只在
    * 本 shell 内部（`exec 3>f` + `echo >&3`）有意义，不会传给外部进程。 */
-  if (r->fd > 15) {
-    sb_parse_set_unsupported(line, "file descriptor > 15 redirection");
-    p->failed = 1;
-    return 0;
-  }
 
   if (strcmp(op, "<") == 0) r->kind = R_IN;
   else if (strcmp(op, "<>") == 0) r->kind = R_RDWR;
@@ -296,24 +309,24 @@ static int parse_redir(Parser *p, Redir **list, int explicit_fd) {
   else if (strcmp(op, ">&") == 0) {
     if (word_all_digits(&tw->word)) {
       r->kind = R_DUP_OUT;
-      r->dup_fd = atoi(tw->word.s);
+      r->dup_fd = strtol(tw->word.s, NULL, 10);
     } else if (tw->word.len == 1 && tw->word.s[0] == '-' && tw->word.q[0] == Q_NONE) {
       r->kind = R_DUP_OUT;
       r->dup_fd = -1;
     } else {
-      r->kind = R_BOTH;
+      r->kind = R_DUP_OUT;
+      r->dup_fd = -2; /* expanded at execution time */
     }
   } else if (strcmp(op, "<&") == 0) {
     if (word_all_digits(&tw->word)) {
       r->kind = R_DUP_IN;
-      r->dup_fd = atoi(tw->word.s);
+      r->dup_fd = strtol(tw->word.s, NULL, 10);
     } else if (tw->word.len == 1 && tw->word.s[0] == '-') {
       r->kind = R_DUP_IN;
       r->dup_fd = -1;
     } else {
-      sb_parse_seterr(line, "'<&' needs a file descriptor or '-'");
-      p->failed = 1;
-      return 0;
+      r->kind = R_DUP_IN;
+      r->dup_fd = -2;
     }
   } else {
     sb_parse_seterr(line, "unknown redirection '%s'", op);
@@ -342,7 +355,7 @@ static int io_number_ahead(Parser *p, int *fd) {
   int hit = nt->kind == TK_OP && nt->spaced == 0 && is_redir_op(nt->op);
   p_restore(p, &snap);
   if (!hit) return 0;
-  *fd = atoi(t->word.s);
+  *fd = strtol(t->word.s, NULL, 10);
   return 1;
 }
 
@@ -548,6 +561,7 @@ static void parser_jump(Parser *p, size_t pos) {
   }
   p->lx.pos = pos > p->len ? p->len : pos;
   p->has = 0;
+  p->last_end = p->lx.pos;
   p->lx.at_line_start = 0;
 }
 
@@ -584,12 +598,12 @@ static void split_cfor(const char *s, size_t n, char **out3) {
   while (part < 3) out3[part++] = sb_strdup("");
 }
 
-static Node *parse_for(Parser *p) {
+static Node *parse_for(Parser *p, int menu) {
   Token *t = cur(p);
   int line = t->line;
   advance(p);
   /* C 风格：for ((init; cond; step)) — 没有循环变量名。 */
-  if (peek_op(p, "(")) {
+  if (!menu && peek_op(p, "(")) {
     advance(p);
     if (!peek_op(p, "(")) {
       sb_parse_seterr(line, "for: expected '(('");
@@ -628,7 +642,7 @@ static Node *parse_for(Parser *p) {
   }
   char *var = sb_strndup(name->word.s, name->word.len);
   advance(p);
-  Node *n = node_new(N_FOR);
+  Node *n = node_new(menu ? N_SELECT : N_FOR);
   n->u.forc.var = var;
   Word **words = (Word **)sb_alloc(sizeof(Word *) * 64);
   int nwords = 0, cap = 64;
@@ -783,7 +797,8 @@ static Node *parse_compound(Parser *p) {
   if (tok_is_word(t, "if")) return parse_if(p);
   if (tok_is_word(t, "while")) return parse_loop(p, 0);
   if (tok_is_word(t, "until")) return parse_loop(p, 1);
-  if (tok_is_word(t, "for")) return parse_for(p);
+  if (tok_is_word(t, "for")) return parse_for(p, 0);
+  if (tok_is_word(t, "select")) return parse_for(p, 1);
   if (tok_is_word(t, "case")) return parse_case(p);
   if (tok_is_word(t, "{")) return parse_group(p);
   if (tok_is_op(t, "(")) return parse_subshell(p);
@@ -841,7 +856,7 @@ static Node *parse_compound(Parser *p) {
     tn->u.grp.body = inner;
     return tn;
   }
-  if (tok_is_word(t, "select") || tok_is_word(t, "coproc")) {
+  if (tok_is_word(t, "coproc")) {
     sb_parse_set_unsupported(t->line, "'%s' reserved word", t->word.s);
     p->failed = 1;
     return NULL;
@@ -966,6 +981,8 @@ static Node *parse_command(Parser *p) {
   parse_redirs_loop(p, n);
   if (p->failed) return NULL;
 
+  n->stage = (char *)p->src + start;
+  n->stage_len = p->last_end > start ? p->last_end - start : 0;
   if (n->src == NULL) {
     n->src = (char *)p->src + start;
     n->src_len = p->last_end > start ? p->last_end - start : 0;
@@ -974,6 +991,22 @@ static Node *parse_command(Parser *p) {
 }
 
 static Node *parse_pipeline(Parser *p) {
+  char *coproc = NULL;
+  if (peek_word(p, "coproc")) {
+    advance(p);
+    coproc = "COPROC";
+    if (cur(p)->kind == TK_WORD && sb_var_is_name(cur(p)->word.s, cur(p)->word.len)) {
+      PSnap snap;
+      p_snap(p, &snap);
+      char *name = sb_strndup(cur(p)->word.s, cur(p)->word.len);
+      advance(p);
+      if (peek_word(p, "{") || peek_op(p, "(") || peek_word(p,"while") ||
+          peek_word(p,"for") || peek_word(p,"if") || peek_word(p,"until") ||
+          peek_word(p,"case") || peek_word(p,"select")) coproc = name;
+      else p_restore(p, &snap);
+    }
+  }
+  size_t start = cur(p)->start;
   int negate = 0;
   if (peek_word(p, "!")) { negate = 1; advance(p); skip_nl(p); }
   Node *left = parse_command(p);
@@ -988,9 +1021,9 @@ static Node *parse_pipeline(Parser *p) {
     Token *pipe = cur(p);
     advance(p);
     if (peek_op(p, "&") && cur(p)->spaced == 0) {
-      sb_parse_set_unsupported(pipe->line, "'|&' pipeline");
-      p->failed = 1;
-      return NULL;
+      advance(p);
+      Node *stage = left->kind == N_PIPE ? left->u.bin.right : left;
+      stage->pipe_err = 1;
     }
     skip_nl(p);
     Node *right = parse_command(p);
@@ -1010,10 +1043,21 @@ static Node *parse_pipeline(Parser *p) {
     n->u.grp.body = left;
     left = n;
   }
+  if (left->kind == N_NOT || left->kind == N_PIPE) {
+    left->src = (char *)p->src + start;
+    left->src_len = p->last_end - start;
+  }
+  if (coproc) {
+    Node *c = node_new(N_COPROC);
+    c->u.func.name = coproc;
+    c->u.func.body = left;
+    return c;
+  }
   return left;
 }
 
 static Node *parse_and_or(Parser *p) {
+  size_t start = cur(p)->start;
   Node *left = parse_pipeline(p);
   if (p->failed) return NULL;
   if (left == NULL) return NULL;
@@ -1032,6 +1076,8 @@ static Node *parse_and_or(Parser *p) {
       return NULL;
     }
     Node *n = node_new(is_and ? N_AND : N_OR);
+    n->src = (char *)p->src + start;
+    n->src_len = p->last_end - start;
     n->u.bin.left = left;
     n->u.bin.right = right;
     left = n;

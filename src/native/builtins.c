@@ -94,13 +94,35 @@ static int bi_true(Shell *sh, char **argv, int argc, IO *io) {
 }
 
 /* wait [pid]：只跟踪最近一个后台任务（作业控制不是目标，够 `cmd & wait` 用）。 */
-static int bi_wait(Shell *sh, char **argv, int argc, IO *io) {
-  (void)argv; (void)argc; (void)io;
-  if (sh->last_bg == 0) return 0;
-  DWORD pid = sh->last_bg;
-  sh->last_bg = 0;
+static int wait_job(Shell *sh, int index) {
+  DWORD pid = sh->jobs[index];
+  sh->jobs[index] = sh->jobs[--sh->njobs];
   int st = 0;
-  if (sb_wait(sh, pid, &st) != 0) return 124;
+  return sb_wait(sh, pid, &st) == 0 ? st : 124;
+}
+
+static int bi_wait(Shell *sh, char **argv, int argc, IO *io) {
+  int st = 0;
+  if (argc == 1) {
+    while (sh->njobs) {
+      wait_job(sh, sh->njobs - 1);
+      if (sh->timed_out) return 124;
+    }
+    return 0;
+  }
+  for (int i = 1; i < argc; ++i) {
+    if (!*argv[i] || strspn(argv[i], "0123456789") != strlen(argv[i])) {
+      io_eprintf(io, "wait: invalid process id: %s\n", argv[i]);
+      return 2;
+    }
+    DWORD pid = strtoul(argv[i], NULL, 10);
+    int j = 0;
+    while (j < sh->njobs && sh->jobs[j] != pid) j++;
+    if (j == sh->njobs) {
+      io_eprintf(io, "wait: %s is not a child of this shell\n", argv[i]);
+      st = 127;
+    } else st = wait_job(sh, j);
+  }
   return st;
 }
 
@@ -440,6 +462,7 @@ static int bi_continue(Shell *sh, char **argv, int argc, IO *io) {
 }
 
 static int bi_read(Shell *sh, char **argv, int argc, IO *io) {
+  IO selected = *io;
   int raw = 0;
   int i = 1;
   const char *prompt = NULL;
@@ -447,6 +470,17 @@ static int bi_read(Shell *sh, char **argv, int argc, IO *io) {
     if (strcmp(argv[i], "-r") == 0) { raw = 1; i++; continue; }
     if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) { prompt = argv[i + 1]; i += 2; continue; }
     if (strcmp(argv[i], "-s") == 0) { i++; continue; }
+    if (!strncmp(argv[i], "-u", 2)) {
+      char *arg = argv[i] + 2;
+      if (!*arg && ++i < argc) arg = argv[i];
+      if (!*arg || strspn(arg,"0123456789") != strlen(arg)) return 2;
+      long fd = strtol(arg, NULL, 10);
+      if (fd > 15) return 1;
+      selected.in = fd == 0 ? io->in : fd == 1 ? io->out : fd == 2 ? io->err : sh->pfd[fd];
+      if (!selected.in) return 1;
+      io = &selected;
+      i++; continue;
+    }
     break;
   }
   if (prompt != NULL && sh->interactive) io_writes(io, prompt);

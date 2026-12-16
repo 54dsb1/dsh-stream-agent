@@ -57,6 +57,11 @@ const STACK_LINE_RE = /(?:^\s*at\s+|^\s*File\s+"|^\s*#\d+\s+0x|^\s+\.\.\.\s+\d+\
 /** 搜索类输出：path:line: text / path:line:text */
 const SEARCH_LINE_RE = /^[^\s:][^:]*:\d+(?::\d+)?:/;
 
+/** Strong line signals shared with StreamBash's bounded capture. */
+export function isDiagnosticLine(line        )          {
+  return /(?:^|\s)(?:FAIL(?:ED)?\b|ERROR\b|fatal:|panic:|Traceback \(most recent|[\w.$]{1,80}Error:|error [A-Z]{1,8}\d+:|E\s{2,}\S|✗|×)/i.test(line);
+}
+
 function isTestLike(text        )          {
   return /(?:AssertionError|Traceback \(most recent call last\)|--- FAIL|FAILED\s*\(|panic:|expected .* actual|✗|×)/i.test(text);
 }
@@ -89,8 +94,8 @@ function buildBody(input                       )                                
   const lines = input.text.split(/\r?\n/);
   const max = Math.max(4, input.policy.maxLines);
 
-  if (isTestLike(input.text)) {
-    const failures = lines.filter((l) => FAILURE_LINE_RE.test(l));
+  if (isTestLike(input.text) || (!input.ok && lines.some(isDiagnosticLine))) {
+    const failures = lines.filter((l) => FAILURE_LINE_RE.test(l) || isDiagnosticLine(l));
     const stacks = lines.filter((l) => STACK_LINE_RE.test(l)).slice(0, Math.max(4, Math.floor(max / 3)));
     const picked = dedupPreserve([...failures, ...stacks]);
     const body = picked.length > 0

@@ -1,6 +1,6 @@
 # dsh-stream-agent
 
-**v0.7.0** 默认工作预算为 48,000 输入 token。显式设置 `maxInputTokens: 0` 可关闭预算压缩。工具投影使用 `resultProjection`，原样档关闭投影。保留最近结果、任务原文和可回查的证据摘录。避免与独立压缩插件同时接管一个会话。安装包自带编译产物。Node 22.18+ 可用 `npm run build` 重建本次修改的模块，`npm test` 运行离线回归，`npm run replay` 运行合成请求回放。
+**v0.7.1** 默认上下文窗口为 1,000,000 输入 token。显式设置 `maxInputTokens: 0` 可关闭预算压缩。工具投影使用 `resultProjection`，原样档关闭投影。保留最近结果、任务原文和可回查的证据摘录。避免与独立压缩插件同时接管一个会话。安装包自带编译产物。Node 22.18+ 可用 `npm run build` 重建本次修改的模块，`npm test` 运行离线回归，`npm run replay` 运行合成请求回放。
 
 ![ci](https://github.com/54dsb1/dsh-stream-agent/actions/workflows/ci.yml/badge.svg)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
@@ -14,13 +14,13 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `0.7.0`（协议规范 v1.7.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
+| 当前版本 | `0.7.1`（协议规范 v1.7.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（含 `0.3.0-alpha.1` / `0.3.0-rc.2`；SessionData 架构与 Cordis 4.2 已适配） |
 | 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |
 | 许可 | Apache-2.0（第三方归属见 [NOTICE](./NOTICE)） |
 | 构建产物 | `dist/` 59 个文件 |
-| 单元测试 | 1385 用例 / 1384 通过（1 项环境依赖测试跳过：HC8 需 DSH_HOST_MODULES） |
+| 单元测试 | 1399 用例 / 1398 通过（1 项环境依赖测试跳过） |
 
 ---
 
@@ -107,6 +107,12 @@
   把真实输出注入下一请求；脚本含写/删/子进程迹象则跳过（默认开启，`autoRunCheckScript`）。
 - **交付守卫**：`modeA` 在“点名产物尚未落地、本步只有写入”时保留一条最简续接，不要求
   `tf-final`；产物落地后写测试不再被“赶紧结束”的提醒打断。
+
+### 失败诊断与成本
+
+- StreamBash 命令失败且输出过长时，可从被裁掉的中段保留完整诊断行。编辑多处匹配时，仅从校验一致的已读快照提示候选行号。
+- Mode A 使用 deepseek-v4.1-flash 时默认单次输出上限为 24,576 tokens。显式上限优先，limits.maxTokens 设为 0 可委托供应商。设有正 thinkingBudget 时不加这层默认值。
+- 请求台账新增首段内容延时、流耗时和请求用量。回合台账另列任务级用量。仅推理触顶时提示下一步行动，后续正常响应无需重复续写。
 
 ## 控制面
 
@@ -225,7 +231,7 @@ dsh-stream-agent limits --reset
 | 传输面 | `max_tokens` / `stream_options` / `thinking` 经宿主 `llm.stream` 透传；插件不直连 HTTP |
 | 水位面 | feedback 模式依赖模型侧 `usage`；适配器不上报且 `streamUsage=0` 时只有安全网压缩 |
 | 语义面 | `tf-plan` 验收项只存内存（resume 要重新声明）；协议档位构造期冻结 |
-| 交付面 | `modeA` 不做验收闸：点名产物未落地时最多提醒/续接（写后续接、脚本催跑、一次交付提醒），仍可收束为 `completed`——成本优先，未交付由评测/人工发现 |
+| 交付面 | Mode A 对缺少点名产物的任务提醒一次，遇到仅推理停止时可再利用一次任务级恢复。仍缺失时可进入 blocked。 |
 | 显示面 | 实时帧只送思考过程，正文在该步落盘后一次性出现 |
 
 ## 设计边界：不改变模型智力

@@ -366,6 +366,9 @@ static void register_func(Shell *sh, const char *name, Node *body, Redir *redirs
 
 typedef struct {
   IO io;
+  DWORD consumers[32];
+  int nconsumers;
+  Shell *shell;
   HANDLE owned[32];
   int nowned;
   HANDLE fd[16];
@@ -375,6 +378,10 @@ typedef struct {
 static void rs_close(RedirState *rs) {
   for (int i = 0; i < rs->nowned; i++) CloseHandle(rs->owned[i]);
   rs->nowned = 0;
+  while (rs->nconsumers) {
+    int status;
+    sb_wait(rs->shell, rs->consumers[--rs->nconsumers], &status);
+  }
 }
 
 /* 把句柄的所有权从 rs 拿走：持久化 exec 重定向时，句柄交给 Shell 的 pfd 表。 */
@@ -394,6 +401,9 @@ static void rs_own(RedirState *rs, HANDLE h) {
 }
 
 static HANDLE open_read(const char *posix, IO *io) {
+  if (strcmp(posix, "/dev/null") == 0) {
+    return CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+  }
   if (strcmp(posix, "/dev/stdin") == 0) return io->in;
   if (strcmp(posix, "/dev/stderr") == 0) return io->err;
   if (strcmp(posix, "/dev/stdout") == 0) return io->out;
@@ -461,9 +471,12 @@ static int redir_collect(Redir *r, Redir **arr, int cap) {
   return n;
 }
 
+static int spawn_subshell(Shell *, const char *, size_t, IO *, DWORD *);
+
 static int apply_redirs(Shell *sh, Redir *list, IO *base, RedirState *rs) {
   memset(rs, 0, sizeof(*rs));
   sb_expand_ambiguous = 0; /* 每次重定向独立判断，旧实现是全局粘滞 */
+  rs->shell = sh;
   rs->io = *base;
   HANDLE fd[16];
   memset(fd, 0, sizeof(fd));
@@ -475,21 +488,42 @@ static int apply_redirs(Shell *sh, Redir *list, IO *base, RedirState *rs) {
   }
   Redir *arr[32];
   int n = redir_collect(list, arr, 32);
+  if (n == 32 && arr[0]->next) {
+    io_ewrites(base, "streambash: too many redirections\n");
+    return 0;
+  }
   for (int i = 0; i < n; i++) {
     Redir *r = arr[i];
-    if (r->kind == R_DUP_OUT || r->kind == R_DUP_IN) {
-      if (r->fd < 0 || r->fd > 15) continue;
-      if (r->dup_fd < 0) { fd[r->fd] = NULL; rs->fd[r->fd] = NULL; rs->fdset[r->fd] = 1; continue; }
-      if (r->dup_fd > 15) continue;
-      fd[r->fd] = fd[r->dup_fd];
-      rs->fd[r->fd] = fd[r->fd];
-      rs->fdset[r->fd] = 1;
-      continue;
-    }
     char *path = NULL;
+    Redir expanded;
+    if (r->kind == R_DUP_OUT || r->kind == R_DUP_IN) {
+      int src = r->dup_fd;
+      if (src == -2) {
+        path = sb_expand_plain(sh, r->target);
+        if (!path || !*path || sb_expand_ambiguous) goto bad_fd;
+        if (strcmp(path, "-") == 0) src = -1;
+        else if (strspn(path, "0123456789") == strlen(path)) src = strtol(path, NULL, 10);
+        else if (r->kind == R_DUP_OUT && r->fd == 1) {
+          expanded = *r;
+          expanded.kind = R_BOTH;
+          r = &expanded;
+        } else goto bad_fd;
+      }
+      if (src != -2) {
+        if (src > 15 || (src >= 0 && !fd[src])) {
+bad_fd:
+          io_eprintf(base, "streambash: bad file descriptor\n");
+          rs_close(rs);
+          return 0;
+        }
+        rs->fd[r->fd] = fd[r->fd] = src < 0 ? NULL : fd[src];
+        rs->fdset[r->fd] = 1;
+        continue;
+      }
+    }
     if (r->kind == R_IN || r->kind == R_OUT || r->kind == R_APPEND ||
         r->kind == R_BOTH || r->kind == R_BOTH_APPEND || r->kind == R_RDWR) {
-      path = sb_expand_plain(sh, r->target);
+      if (!path) path = sb_expand_plain(sh, r->target);
       if (sb_expand_ambiguous) {
         io_eprintf(&SB_IO_STD, "streambash: %s: ambiguous redirect\n", path);
         rs_close(rs);
@@ -518,7 +552,6 @@ static int apply_redirs(Shell *sh, Redir *list, IO *base, RedirState *rs) {
     } else if (r->kind == R_HEREDOC) {
       char *body = r->hd_expand ? sb_expand_heredoc(sh, r->hd) : r->hd;
       h = temp_with_data(sh, body, strlen(body));
-      fd[0] = h;
     } else if (r->kind == R_HERESTR) {
       /* here-string 只展开，不切分/不 glob：`cat <<< *` 输出字面 *。 */
       char *body = sb_expand_assign(sh, r->target);
@@ -527,15 +560,22 @@ static int apply_redirs(Shell *sh, Redir *list, IO *base, RedirState *rs) {
       sbuf_adds(&b, body);
       sbuf_addc(&b, '\n');
       h = temp_with_data(sh, b.p, b.len);
-      fd[0] = h;
-      rs->fd[0] = h;
-      rs->fdset[0] = 1;
+
     } else if (r->kind == R_PROCFD) {
-      char *cap = sb_capture(sh, r->hd != NULL ? r->hd : "", strlen(r->hd != NULL ? r->hd : ""));
-      h = temp_with_data(sh, cap, strlen(cap));
-      fd[0] = h;
-      rs->fd[0] = h;
-      rs->fdset[0] = 1;
+      if (r->dup_fd) {
+        IO sink = *base;
+        if (CreatePipe(&sink.in, &h, NULL, 0)) {
+          DWORD pid;
+          if (spawn_subshell(sh, r->hd, strlen(r->hd), &sink, &pid)) {
+            CloseHandle(h);
+            h = INVALID_HANDLE_VALUE;
+          } else rs->consumers[rs->nconsumers++] = pid;
+          CloseHandle(sink.in);
+        } else h = INVALID_HANDLE_VALUE;
+      } else {
+        char *cap = sb_capture(sh, r->hd, strlen(r->hd));
+        h = temp_with_data(sh, cap, strlen(cap));
+      }
     }
     if (h == INVALID_HANDLE_VALUE) {
       io_eprintf(&SB_IO_STD, "streambash: %s: cannot open for redirection\n",
@@ -551,6 +591,8 @@ static int apply_redirs(Shell *sh, Redir *list, IO *base, RedirState *rs) {
       }
       rs_own(rs, h);
     } else if (r->kind == R_HEREDOC || r->kind == R_HERESTR || r->kind == R_PROCFD) {
+      fd[r->fd] = rs->fd[r->fd] = h;
+      rs->fdset[r->fd] = 1;
       rs_own(rs, h);
     } else if (r->kind == R_BOTH || r->kind == R_BOTH_APPEND) {
       rs_own(rs, h);
@@ -841,19 +883,22 @@ static int spawn_subshell(Shell *sh, const char *src, size_t len, IO *io, DWORD 
  * （它挂在 Redir 上）。因此重建源码时必须把正文与定界符按源码顺序补回去，
  * 否则 `cat <<EOF | wc -l` 在子进程里会拿到空输入。 */
 static char *stage_src(const Node *n, size_t *len_out) {
-  if (n->src == NULL || n->src_len == 0) { *len_out = 0; return NULL; }
+  if (!n->stage && (n->src == NULL || n->src_len == 0)) { *len_out = 0; return NULL; }
   Redir *hd[32];
   int n_hd = 0;
   for (Redir *r = n->redirs; r != NULL && n_hd < 32; r = r->next) {
     if (r->kind == R_HEREDOC) hd[n_hd++] = r;
   }
-  if (n_hd == 0) {
-    *len_out = n->src_len;
-    return sb_strndup(n->src, n->src_len);
+  const char *src = n->stage ? n->stage : n->src;
+  size_t len = n->stage ? n->stage_len : n->src_len;
+  if (!n_hd && !n->pipe_err) {
+    *len_out = len;
+    return sb_strndup(src, len);
   }
   Sbuf b;
   sbuf_init(&b);
-  sbuf_add(&b, n->src, n->src_len);
+  sbuf_add(&b, src, len);
+  if (n->pipe_err) sbuf_adds(&b, " 2>&1");
   for (int i = n_hd - 1; i >= 0; i--) { /* 重定向链表是倒序 */
     Redir *r = hd[i];
     sbuf_addc(&b, '\n');
@@ -919,18 +964,20 @@ static int exec_pipeline(Shell *sh, Node *n, IO *io) {
           sb_resolve_command(sh, c.argv[0]) != NULL) external = 1;
     }
 
+    for (Redir *r = st->redirs; r; r = r->next) if (r->kind == R_PROCFD) external = 0;
     if (external) {
       RedirState rs;
       if (!apply_redirs(sh, st->redirs, &sio, &rs)) {
         status[i] = 1;
       } else {
+        if (st->pipe_err) rs.io.err = rs.io.out;
         SavedVar *sv = save_assigns(sh, &c);
         int rc = sb_spawn(sh, c.argv, c.argc, &rs.io, NULL, &pid);
         restore_assigns(sh, &c, sv);
         rs_close(&rs);
         if (rc != 0) status[i] = 127;
       }
-    } else if (st->src != NULL && st->src_len > 0) {
+    } else if (st->stage || (st->src != NULL && st->src_len > 0)) {
       size_t sub_len = 0;
       char *sub_src = stage_src(st, &sub_len);
       if (sub_src == NULL || sub_len == 0 || spawn_subshell(sh, sub_src, sub_len, &sio, &pid) != 0) status[i] = 127;
@@ -1183,6 +1230,10 @@ static int node_is_exec_only(Node *n) {
 /* `exec >log 2>&1` / `exec 3>f`：把重定向结果装进 Shell 的持久 fd 表。
  * 不带命令的 exec 是唯一会改变后续命令标准流的语法。 */
 static int exec_persist(Shell *sh, Redir *list, IO *io) {
+  for (Redir *r = list; r; r = r->next) if (r->kind == R_PROCFD && r->dup_fd) {
+    io_ewrites(io, "exec: persistent output process substitution unsupported\n");
+    return 2;
+  }
   IO base = sh_base_io(sh, io);
   RedirState rs;
   if (!apply_redirs(sh, list, &base, &rs)) return 1;
@@ -1278,11 +1329,12 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
         sh->loop_depth--;
         if (sh->loop_break > 0) { sh->loop_break--; break; }
         if (sh->loop_break < 0) { sh->loop_break++; continue; }
-        if (sh->exit_requested) break;
+        if (sh->exit_requested || sh->has_return) break;
         if (sh->opt_e && st != 0) { sh->exit_requested = 1; sh->exit_code = st; break; }
       }
       return st;
     }
+    case N_SELECT:
     case N_FOR: {
       int st = 0;
       FieldList fl;
@@ -1297,21 +1349,35 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
           for (int k = 0; k < one.n; k++) field_push(&fl, one.v[k].v, NULL, one.v[k].len, 1);
         }
       }
-      Var *old = find_var(sh, n->u.forc.var);
-      char *old_val = old != NULL ? old->value : NULL;
-      int had = old != NULL;
-      for (int i = 0; i < fl.n; i++) {
-        sb_var_set(sh, n->u.forc.var, fl.v[i].v, -1);
+      int menu = n->kind == N_SELECT, show = 1;
+      for (int i = 0; menu ? fl.n > 0 : i < fl.n; ) {
+        const char *value;
+        if (menu) {
+          if (show) for (int k = 0; k < fl.n; k++) io_eprintf(io, "%d) %s\n", k+1, fl.v[k].v);
+          const char *prompt = sb_var_get(sh, "PS3");
+          io_ewrites(io, prompt ? prompt : "#? ");
+          Sbuf line;
+          sbuf_init(&line);
+          if (!sb_read_line(io, &line)) { free(line.p); return 1; }
+          show = line.len == 0;
+          if (show) { free(line.p); continue; }
+          sb_var_set(sh, "REPLY", line.p, -1);
+          char *end;
+          long choice = strtol(line.p, &end, 10);
+          value = !*end && choice > 0 && choice <= fl.n ? fl.v[choice-1].v : "";
+          free(line.p);
+        } else value = fl.v[i++].v;
+        sb_var_set(sh, n->u.forc.var, value, -1);
         sh->loop_depth++;
         st = exec_n(sh, n->u.forc.body, io);
         sh->loop_depth--;
         if (sh->loop_break > 0) { sh->loop_break--; break; }
         if (sh->loop_break < 0) { sh->loop_break++; continue; }
-        if (sh->exit_requested) break;
+        if (sh->exit_requested || sh->has_return) break;
         if (sh->opt_e && st != 0) { sh->exit_requested = 1; sh->exit_code = st; break; }
       }
       /* bash：循环变量保留最后一次迭代的值；空列表才保持原值。 */
-      (void)old_val; (void)had;
+
       return st;
     }
     case N_CFOR: {
@@ -1340,7 +1406,7 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
         sh->loop_depth--;
         if (sh->loop_break > 0) { sh->loop_break--; break; }
         if (sh->loop_break < 0) sh->loop_break++;
-        if (sh->exit_requested) break;
+        if (sh->exit_requested || sh->has_return) break;
         if (sh->opt_e && st != 0) { sh->exit_requested = 1; sh->exit_code = st; break; }
         if (step != NULL && step[0] != 0) {
           char *r = sb_eval_arith_text(sh, step);
@@ -1414,15 +1480,48 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
       register_func(sh, n->u.func.name, n->u.func.body, n->redirs, n->src, n->src_len);
       return 0;
     }
+    case N_COPROC: {
+      if (sh->njobs >= 128) { io_ewrites(io, "coproc: too many jobs\n"); return 1; }
+      int rd = -1, wr = -1;
+      for (int k = 15; k >= 3; --k) if (!sh->pfd[k]) {
+        if (rd < 0) rd = k;
+        else { wr = k; break; }
+      }
+      if (wr < 0) { io_ewrites(io, "coproc: no free descriptors\n"); return 1; }
+      HANDLE in, out;
+      IO child = {NULL, NULL, io->err};
+      if (!CreatePipe(&child.in, &out, NULL, 0)) return 1;
+      if (!CreatePipe(&in, &child.out, NULL, 0)) {
+        CloseHandle(child.in); CloseHandle(out); return 1;
+      }
+      DWORD pid = 0;
+      size_t len;
+      char *src = stage_src(n->u.func.body, &len);
+      int rc = !src || !len || spawn_subshell(sh, src, len, &child, &pid);
+      CloseHandle(child.in); CloseHandle(child.out);
+      if (rc) { CloseHandle(in); CloseHandle(out); return 127; }
+      sh->pfd[rd] = in; sh->pfd[wr] = out;
+      sh->pfd_set[rd] = sh->pfd_set[wr] = 1;
+      sh->pfd_owned[rd] = sh->pfd_owned[wr] = 1;
+      char *name = n->u.func.name;
+      sb_array_clear(sh, name);
+      sb_array_set(sh, name, 0, sb_strfmt("%d", rd));
+      sb_array_set(sh, name, 1, sb_strfmt("%d", wr));
+      sb_var_set(sh, sb_strfmt("%s_PID", name), sb_strfmt("%lu", (unsigned long)pid), -1);
+      sh->jobs[sh->njobs++] = sh->last_bg = pid;
+      return 0;
+    }
     case N_BG: {
-      if (n->u.grp.body->src == NULL) return 0;
+      if (sh->njobs >= 128) { io_ewrites(io, "too many jobs\n"); return 1; }
+      if (n->u.grp.body->src == NULL) return 2;
       DWORD pid = 0;
       size_t sub_len = 0;
       char *sub_src = stage_src(n->u.grp.body, &sub_len);
       if (sub_src != NULL && sub_len > 0 && spawn_subshell(sh, sub_src, sub_len, io, &pid) == 0) {
-        sh->last_bg = pid;
+        sh->jobs[sh->njobs++] = sh->last_bg = pid;
+        return 0;
       }
-      return 0;
+      return 127;
     }
   }
   return 0;
@@ -1434,7 +1533,7 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
  * 不生效（bash 同样在调用时应用），因此这里只包复合执行节点。 */
 static int exec_n(Shell *sh, Node *n, IO *io) {
   int compound = n->kind == N_GROUP || n->kind == N_SUBSHELL || n->kind == N_IF
-    || n->kind == N_WHILE || n->kind == N_FOR || n->kind == N_CFOR || n->kind == N_COND
+    || n->kind == N_WHILE || n->kind == N_SELECT || n->kind == N_FOR || n->kind == N_CFOR || n->kind == N_COND
     || n->kind == N_CASE;
   if (!compound || n->redirs == NULL) return exec_n_inner(sh, n, io);
   RedirState rs;

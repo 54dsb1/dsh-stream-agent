@@ -25,6 +25,7 @@ import { fileURLToPath } from 'node:url';
 import { asPluginEffect, getService } from './cordis-compat.ts';
 import { makeWarn, type HostCtxLike } from './adapter-kit.ts';
 
+import { isDiagnosticLine } from '../kernel/projection.ts';
 import { stripVTControlCharacters } from 'node:util';
 export function terminalPresentation(defaultCwd: string) {
   return {
@@ -365,7 +366,65 @@ function trimContinuationHead(buf: Buffer): string {
 const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
 const MAX_TIMEOUT_MS = 2_147_483_647 - 10_000;
 
-class HeadTail {
+// Scan only bytes evicted from the capture ring. Ignore partial boundary lines,
+// binary data and oversized records. Never retain a view of a child's large buffer.
+class OmittedErrors {
+  #partial = Buffer.allocUnsafe(1024);
+  #used = 0;
+  #skip = true;
+  #lines: string[] = [];
+
+  push(bytes: Buffer): void {
+    if (!bytes.length || this.#lines.length >= 8) return;
+    // Skip ordinary complete lines in bulk. Always feed the boundary pieces so
+    // a diagnostic split between chunks remains detectable (including ANSI).
+    if (bytes.length >= 512) {
+      const first = bytes.indexOf(10);
+      const last = bytes.lastIndexOf(10);
+      if (first >= 0 && last - first > 256 &&
+          !/fail|error|fatal|panic|traceback|E\s\s|[\x1b\x9b\xe2\xc3]/i.test(bytes.toString('latin1', first + 1, last))) {
+        this.#scan(bytes.subarray(0, first + 1));
+        this.#scan(bytes.subarray(last + 1));
+        return;
+      }
+    }
+    this.#scan(bytes);
+  }
+
+  #scan(bytes: Buffer): void {
+    for (let at = 0; at < bytes.length && this.#lines.length < 8;) {
+      const nl = bytes.indexOf(10, at);
+      const end = nl === -1 ? bytes.length : nl;
+      if (end - at > this.#partial.length - this.#used) this.#skip = true;
+      if (!this.#skip) {
+        bytes.copy(this.#partial, this.#used, at, end);
+        this.#used += end - at;
+      }
+      if (nl < 0) break;
+      if (!this.#skip && this.#used) {
+        const line = stripVTControlCharacters(this.#partial.toString('utf8', 0, this.#used)).trimEnd();
+        if (!/[\0\uFFFD]/.test(line) && isDiagnosticLine(line) && !this.#lines.includes(line)) {
+          this.#lines.push(line);
+        }
+      }
+      this.#skip = false;
+      this.#used = 0;
+      at = nl + 1;
+    }
+  }
+
+  excerpt(limit: number): string {
+    let result = '';
+    for (const line of this.#lines) {
+      const candidate = result ? result + '\n' + line : line;
+      if (Buffer.byteLength(candidate) <= limit) result = candidate;
+    }
+    return result;
+  }
+}
+
+export class HeadTail {
+  #errors?: OmittedErrors;
   readonly #cap: number;
   readonly #headCap: number;
   readonly #tailCap: number;
@@ -390,6 +449,19 @@ class HeadTail {
       chunk.copy(this.#head, this.#headLen, 0, take);
       this.#headLen += take;
     }
+    // Evictions consist of the oldest ring bytes, then any oversized incoming prefix.
+    const evicted = this.#tailLen + chunk.length - take - this.#tailCap;
+    if (evicted > 0 && this.#cap >= 256) {
+      const errors = this.#errors ??= new OmittedErrors();
+      const old = Math.min(evicted, this.#tailLen);
+      if (this.#tail && old) {
+        const start = this.#tailLen === this.#tailCap ? this.#tailPos : 0;
+        const first = Math.min(old, this.#tailCap - start);
+        errors.push(this.#tail.subarray(start, start + first));
+        if (old > first) errors.push(this.#tail.subarray(0, old - first));
+      }
+      if (evicted > old) errors.push(chunk.subarray(take, take + evicted - old));
+    }
     const rest = chunk.subarray(Math.max(take, chunk.length - this.#tailCap));
     if (rest.length === 0) return;
     this.#tail ??= Buffer.allocUnsafe(this.#tailCap);
@@ -400,12 +472,19 @@ class HeadTail {
     this.#tailLen = Math.min(this.#tailCap, this.#tailLen + rest.length);
   }
 
-  text(): string {
+  text(failed = false): string {
     const pieces: Buffer[] = [];
     if (this.#head !== undefined) pieces.push(this.#head.subarray(0, this.#headLen));
     if (!this.truncated) {
       if (this.#tail !== undefined) pieces.push(this.#tail.subarray(0, this.#tailLen));
       return Buffer.concat(pieces).toString('utf8');
+    }
+    const middle = failed ? this.#errors?.excerpt(Math.min(2048, Math.floor(this.#cap / 4))) : '';
+    if (middle && this.#head && this.#tail) {
+      const gap = '\n[…]\n' + middle + '\n[…]\n';
+      const headSize = this.#headLen - Buffer.byteLength(gap);
+      const end = Buffer.concat([this.#tail.subarray(this.#tailPos), this.#tail.subarray(0, this.#tailPos)]);
+      return trimIncompleteTail(this.#head.subarray(0, headSize)) + gap + trimContinuationHead(end);
     }
     const head = this.#head === undefined ? '' : trimIncompleteTail(this.#head.subarray(0, this.#headLen));
     const tail = this.#tail === undefined ? ''
@@ -510,8 +589,8 @@ export function runBash(options: RunOptions): Promise<BashResult> {
       try { child.unref(); } catch { /* 已退出 */ }
       const result: BashResult = {
         exitCode,
-        stdout: out.text(),
-        stderr: err.text(),
+        stdout: out.text(exitCode !== 0),
+        stderr: err.text(exitCode !== 0),
         timedOut,
         truncated: out.truncated || err.truncated,
       };

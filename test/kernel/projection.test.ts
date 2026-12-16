@@ -63,3 +63,10 @@ test('用户算例：8000 字符、预计再发 4 次、投影 500 字符、一�
   assert.equal(out.projected, true, out.reason);
   assert.ok(out.savedChars > 0);
 });
+
+test('a compiler failure in the middle survives result projection',()=>{
+ const text='info\n'.repeat(1500)+'main.ts(37,8): error TS2322: mismatch\n'+'noise\n'.repeat(1500);
+ const out=projectToolResult({tool:'tf-bash',ok:false,text,handle:'h',policy});
+ assert.match(out.text,/kind=test-failures/);
+ assert.match(out.text,/main.ts\(37,8\): error TS2322/);
+});

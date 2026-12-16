@@ -2354,6 +2354,14 @@ export class SingleStreamDriver {
    * 装配层保留。构造期与 `#limitLayers.global` 的合并结果一致（assembly ⊆ global）。
    */
   #globalAssembly              = {};
+  #outputDefaults              = {};
+
+  // Keep the provider default outside the measured route. Explicit limits
+  // (including zero) take precedence at every layer.
+  #refreshOutputDefaults(mode        , model        )       {
+    this.#outputDefaults = mode === 'a' && /(?:^|\/)deepseek-v4\.1-flash$/i.test(model)
+      ? { maxTokens: 24576 } : {};
+  }
   /** 运行期 `setLimits` 补丁（不落盘；落盘由 control-state 的 CLI/控制页负责）。 */
   #sessionLimits              = {};
   /** 本任务预算下限检查结果（runTurn 启动时判定一次）。 */
@@ -3074,6 +3082,7 @@ export class SingleStreamDriver {
         ...(config.limitsByTier?.deep === undefined ? {} : { deep: mergeLimits(config.limitsByTier.deep) }),
       },
     };
+    this.#refreshOutputDefaults(agentMode, config.model);
     const activeLimits = this.#limitsFor(requestedChannel, config.tier ?? DEFAULT_TIER);
     // 显式字段（config.maxSteps 等）压过 limits 层；两者都没定义 = 0（不限制）。
     const pickLimit = (explicit                    , key                               )         =>
@@ -3448,7 +3457,11 @@ export class SingleStreamDriver {
   /** 运行时模型路由切换（Agent.model.select 的落点）。 */
   applySelection(selection                                                                 )       {
     if (selection.provider !== undefined) this.#cfg.provider = selection.provider;
-    if (selection.model !== undefined) this.#cfg.model = selection.model;
+    if (selection.model !== undefined) {
+      this.#cfg.model = selection.model;
+      this.#refreshOutputDefaults(this.#cfg.mode, selection.model);
+      this.#cfg.limits = this.#limitsFor(this.#cfg.channel, this.#cfg.tier);
+    }
     if (selection.reasoningEffort !== undefined) this.#cfg.reasoningEffort = selection.reasoningEffort;
   }
 
@@ -3596,13 +3609,15 @@ export class SingleStreamDriver {
    * 用户/装配层显式写 0 = 主动"不限制"，同样压过默认层。
    */
   #limitsFor(channel           , tier        )              {
-    return mergeLimits(
-      THINKFLOW_ALIGNED_LIMITS,
+    const overrides = mergeLimits(
       this.#limitLayers.global,
       this.#limitLayers.byTier[tier],
       this.#limitLayers.byChannel[channel],
       this.#sessionLimits,
     );
+    // An explicit thinking budget needs headroom for the answer.
+    const defaults = limitOf(overrides, 'thinkingBudget') > 0 ? undefined : this.#outputDefaults;
+    return mergeLimits(THINKFLOW_ALIGNED_LIMITS, defaults, overrides);
   }
 
   /** 运行期生效上限（控制栏/状态面/`limits` 子命令读取同一份投影）。 */
@@ -6343,9 +6358,18 @@ export class SingleStreamDriver {
       // 回合级上限 MAX_TRUNCATION_RETRIES，超限如实 blocked，不无限烧请求。
       if (this.#truncation !== null && level !== 'final-only' && this.#truncationRetries < MAX_TRUNCATION_RETRIES) {
         this.#truncationRetries += 1;
-        injections.blocks.push({ role: 'user', content: truncationNudge(this.#truncation) });
+        const pending = this.#truncation;
+        if (pending.reason === 'reasoning-limit') {
+          // No partial command to replay. Consume this reminder once, even on a read-only task.
+          const paths = this.#taskOutputPaths.slice(0, 3).join(', ');
+          injections.blocks.push({ role: 'user', content:
+            '[tf-stream:truncated reason=max-tokens] 上一步推理触及输出上限，没有发出命令或正文。'
+            + '请沿用已有结果，直接执行一个可验证的下一步，或给出已有证据支持的答案。'
+            + (paths ? '任务指定路径：' + paths : '') });
+        } else injections.blocks.push({ role: 'user', content: truncationNudge(pending) });
         this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'output-truncated', detail: `${this.#truncation.reason}（第 ${this.#truncationRetries} 次续写）` });
         this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'output-truncated', reason: this.#truncation.reason, retry: this.#truncationRetries, turn });
+        if (pending.reason === 'reasoning-limit') this.#truncation = null;
       }
       // v0.4.0（自 0.3.3 回流）：畸形/孤立闭合标签的定向纠错注入（一次性；final-only 档
       // 不注入——预算已枯竭）。挂块即成为重入事由（injections.blocks.length > 0）——真机
@@ -7120,7 +7144,13 @@ export class SingleStreamDriver {
         this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'delivery-wrapup-reminder', detail: 'artifact done, helper written' });
         this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'delivery-wrapup-reminder', turn });
       }
-      const deliveryExhausted = missingTarget
+      // Mode A: a second thinking-only stop may use the existing once-per-task
+      // reasoning recovery. Never grant another file reminder or bypass a hard wall.
+      const recoverSilentDelivery = modeA && missingTarget && !deliveryFileReminder
+        && !progressExhausted && level !== 'final-only' && !otherReentry && !protocolEcho
+        && !finalSeen && this.#reasoningOnlyNudges === 0 && stepCommandCount === 0
+        && rawProse === '' && streamOutcome.reasoningChars > 0;
+      const deliveryExhausted = missingTarget && !recoverSilentDelivery
         && (this.#deliveryFileNudges >= deliveryReminderCap || progressExhausted || level === 'final-only')
         && (modeA || (!finalSeen && level !== 'final-only'));
       // ---- v0.6.3（A 组）：空/占位交付守卫 ----
@@ -7760,6 +7790,13 @@ export class SingleStreamDriver {
     const cacheHitRatio = billedInput > 0 ? Math.round((this.#usage.cacheReadTokens / billedInput) * 100) / 100 : undefined;
     this.#ledgerWrite('plugin:tf-agent/step', {
       turn, steps: step, requests: this.#requestCount,
+      taskRequests: this.#taskRequestCount,
+      taskUsage: {
+        inputTokens: this.#usage.inputTokens - this.#usageBase.inputTokens,
+        outputTokens: this.#usage.outputTokens - this.#usageBase.outputTokens,
+        cacheReadTokens: this.#usage.cacheReadTokens - this.#usageBase.cacheReadTokens,
+        cacheWriteTokens: this.#usage.cacheWriteTokens - this.#usageBase.cacheWriteTokens,
+      },
       usage: { ...this.#usage },
       ...(cacheHitRatio === undefined ? {} : { cacheHitRatio }),
       reason: reason.kind,
@@ -7838,7 +7875,11 @@ export class SingleStreamDriver {
     let finish                          = null;
     // v0.6.6（41-47 归因）：本流是否因未闭合 DSML invoke 提前中止（>= 阈值的未知 invoke 包装）。
     let dsmlRunaway                           = null;
-    let usageSeen                                                           ;
+    const streamStart = performance.now();
+    let firstContentMs                    ;
+    let requestedMaxTokens = 0;
+    let usageChunks = 0;
+    let cacheReadReported = false, cacheWriteReported = false;
     // v0.4.3（P0-7①）：本请求的 usage 累计（多条 usage chunk 相加；适配器未上报 → 保持 null）
     let requestUsage                                                                                                          = null;
 
@@ -7889,6 +7930,7 @@ export class SingleStreamDriver {
       //   （xuxiang：None/0 委托给 provider）。
       const effLimits = this.#limitsFor(this.#cfg.channel, this.#cfg.tier);
       const wireMaxTokens = limitOf(effLimits, 'maxTokens');
+      requestedMaxTokens = wireMaxTokens;
       const wireThinkingBudget = limitOf(effLimits, 'thinkingBudget');
       const wireStreamUsage = limitOf(effLimits, 'streamUsage');
       const wireMaxRetries = limitOf(effLimits, 'maxRetries');
@@ -7964,6 +8006,7 @@ export class SingleStreamDriver {
       for await (const chunk of stream) {
         if (((chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') && chunk.text.length)
           || chunk.type === 'tool-call-delta' || chunk.type === 'block-end') {
+          firstContentMs ??= Math.round(performance.now() - streamStart);
           armWatchdog('idle', this.#cfg.streamIdleTimeoutMs);
         }
         switch (chunk.type) {
@@ -8053,7 +8096,9 @@ export class SingleStreamDriver {
             }
             break;
           case 'usage':
-            usageSeen = chunk.usage;
+            usageChunks += 1;
+            cacheReadReported ||= chunk.usage.cacheReadTokens !== undefined;
+            cacheWriteReported ||= chunk.usage.cacheWriteTokens !== undefined;
             this.#usage.inputTokens += chunk.usage.inputTokens;
             this.#usage.outputTokens += chunk.usage.outputTokens;
             // v0.4.2：缓存口径（缺省 0——mock/旧适配器不上报时零漂移）。
@@ -8118,6 +8163,7 @@ export class SingleStreamDriver {
       finish = { kind: 'error', message: 'stream ended without a finish chunk', code: 'NO_FINISH' };
       this.#warn('流未以 finish chunk 终止（按契约这是异常，已归一为 error）');
     }
+    const streamMs = Math.round(performance.now() - streamStart);
     debugTrace('stream.finish', finish);
 
     // 流终止：冲刷 parser（truncated / done）。
@@ -8130,7 +8176,9 @@ export class SingleStreamDriver {
     // v0.3.2：finish=max-tokens 本身就是"输出被截断"的硬信号（即使命令恰好闭合，
     // 正文也可能停在半句）。与 parser 的 truncated 事件合并成一次续写事由。
     if (finish.kind === 'max-tokens' && this.#truncation === null) {
-      this.#truncation = { reason: 'max-tokens', raw: this.#streamProse };
+      const onlyThought = reasoningChars > 0 && !this.#streamProse.trim()
+        && !this.#stepCommandIds.length && !natives.size;
+      this.#truncation = { reason: onlyThought ? 'reasoning-limit' : 'max-tokens', raw: this.#streamProse };
     }
     // v0.6.6：runaway 早退不用"盲续写"——清掉截断事由（续写只会让模型把同一段原生
     // DSML 再写一遍），改为一次格式纠正（每回合一次）驱动重入。
@@ -8174,7 +8222,11 @@ export class SingleStreamDriver {
       // 空气泡，桌面端过程区看起来就是"被截断的空白"。
       settlement = this.#ports.events?.assistantMessage(turn, step, proseTail, {
         finish,
-        usage: usageSeen,
+        usage: requestUsage === null ? undefined : {
+          inputTokens: requestUsage.inputTokens, outputTokens: requestUsage.outputTokens,
+          ...(cacheReadReported ? { cacheReadTokens: requestUsage.cacheReadTokens } : {}),
+          ...(cacheWriteReported ? { cacheWriteTokens: requestUsage.cacheWriteTokens } : {}),
+        },
         toolCalls: nativeAds,
         ...(reasoningText !== '' ? { reasoning: reasoningText } : {}),
       });
@@ -8185,6 +8237,10 @@ export class SingleStreamDriver {
     this.#ledgerWrite('plugin:tf-agent/step', {
       turn, step, reasoningChars, request: this.#requestCount,
       finish: finish.kind, usageReported: requestUsage !== null,
+      streamMs, firstContentMs, usageChunks, requestedMaxTokens,
+      ...(requestUsage === null ? {} : { requestUsage: { ...requestUsage } }),
+      commandCount: this.#stepCommandIds.length, nativeCalls: natives.size,
+      proseChars: this.#streamProse.length,
     });
     // 0.5.4-P8 批次二（H2-⑨）：捕获正文尾部的 [note: ...] 行（每次回复末尾；不进命令流、
     // 不算命令，只入会话级 L2 清单 + 台账）。noteLog.enabled=false 时零路径（逐字节现状）。
@@ -9075,6 +9131,40 @@ export class SingleStreamDriver {
   }
 
   // --------------------------------------------------- 0.6.0 TF-PEEK（PE-1/PE-3）
+
+  // Derive candidate line numbers only from an already observed, exact file snapshot.
+  // Never perform an edit, broaden replacement scope, or copy source into the fault log.
+  #editConflictHint(cmd           , count        )         {
+    const hint = '请把目标位置独有的上下文同时保留在 OLD 和 NEW 中，只替换目标位置。';
+    const old = splitEditBody(cmd.body ?? '')?.old;
+    const raw = cmd.attrs['path'];
+    if (!raw || !old || count < 2 || count > 64) return hint;
+    const path = this.#changePath(raw);
+    for (const id of [...this.#turnCommandIds].reverse()) {
+      const prior = this.#commands.get(id);
+      if (prior?.status !== 'ok' || !prior.handle || prior.cmd.name !== 'tf-read') continue;
+      const binding = this.#obs.fileBindingOf(prior.handle);
+      if (!binding || binding.path !== path) continue;
+      if (!binding.sha16 || this.#staleGuard(prior.handle)) break;
+      const text = this.#obs.contentOf(prior.handle);
+      if (!text || Buffer.byteLength(text) !== binding.size ||
+          createHash('sha256').update(text).digest('hex').slice(0, 16) !== binding.sha16) break;
+      const lines           = [];
+      let line = 1, start = 0;
+      while (lines.length <= count) {
+        const pos = text.indexOf(old, start);
+        if (pos < 0) break;
+        for (; start < pos; start++) if (text[start] === '\n') line++;
+        lines.push(line);
+        const end = pos + old.length;
+        for (; start < end; start++) if (text[start] === '\n') line++;
+      }
+      if (lines.length !== count) break;
+      return '最近读取快照中的候选起始行：' + lines.slice(0, 6).join(', ')
+        + (lines.length > 6 ? ' 等' : '') + '。' + hint;
+    }
+    return hint;
+  }
 
   /** PE-3：登记 tf-read 句柄的文件快照。stat 失败（宿主沙箱/虚拟路径）不登记——
    *  peek 端只在有快照时校验（fail-open：不因为拿不到 stat 就拒绝取回）。 */
@@ -11222,7 +11312,7 @@ export class SingleStreamDriver {
     }
     const lastBash = bashes[bashes.length - 1];
     if (lastBash !== undefined) {
-      const output = this.#obs.peek(lastBash.handle ?? '', 1, Number.MAX_SAFE_INTEGER);
+      const output = this.#obs.contentOf(lastBash.handle ?? '');
       if (output !== null && output.trim() !== '') {
         const tail = output.length <= 700 ? output : `…${output.slice(output.length - 700)}`;
         lines.push(`最近一次命令输出（尾部 ≤700 字符）：\n${tail}`);
@@ -13196,6 +13286,12 @@ export class SingleStreamDriver {
     }
     let contentText = blockTextOf(first?.result?.content);
     let isError = first?.result?.isError === true || shellFailed(mapped.name, first?.result);
+    if (isError && cmd.name === 'tf-edit' && mapped.name === 'edit' && cmd.attrs['replace_all'] !== 'true') {
+      const multiple = /old_string matched (\d+) times\b/i.exec(contentText);
+      if (multiple && Number(multiple[1]) > 1) {
+        contentText += '\n' + this.#editConflictHint(cmd, Number(multiple[1]));
+      }
+    }
     // v0.6.3（成本轮）：宿主 read 对 UTF-16 文本（PowerShell `>` 重定向的产物）只回
     // "binary file"——模型随后重写脚本、换文件名、再读回，55085/585 各烧 2-5 步。
     // 读失败且是 binary 时，插件自己按 BOM/null 字节嗅探解码（只认 UTF-16 文本，
@@ -18567,7 +18663,11 @@ export default function apply(ctx
         channel: live.channel,
         tier: live.tier,
         mode: live.mode,
-        limits: live.limits,
+        limits: mergeLimits(
+          Number.isSafeInteger(agentOptions.maxTokens) && agentOptions.maxTokens  >= 0
+            ? { maxTokens: agentOptions.maxTokens } : undefined,
+          live.limits,
+        ),
         limitsByChannel: live.limitsByChannel,
         limitsByTier: live.limitsByTier,
         maxSteps: config.maxSteps,

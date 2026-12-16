@@ -15,7 +15,7 @@ import {SingleStreamDriver as Driver} from '../dist/entry/loop.js';
 async function run(task,steps,config={},tool=()=>({content:'ok'})){
  let calls=[],events=[];
  let d=new Driver({async *stream(o){
- calls.push(o);let t=steps[calls.length-1]??'done';
+ calls.push(o);let t=calls.length<=steps.length?steps[calls.length-1]:'done';
  if(typeof t==='function')t=await t(o);
  if(o.signal.aborted){yield {type:'finish',reason:{kind:'aborted'}};return}
  if(Array.isArray(t)){yield {type:'reasoning-delta',text:'thinking',index:0};t=await t[0](o)}
@@ -30,19 +30,19 @@ const task='根据 input.xlsx 生成 output.xlsx';
 const write=(p='output.xlsx')=>'<tf-write path="'+p+'" id="w1">ok</tf-write>';
 const bash=(i,cmd='echo '+i)=>'<tf-bash cmd="'+cmd+'" id="b'+i+'"/>';
 const done='已完成全部要求。';
-test('reasoning-only stop: a single recovery, then blocked',async()=>{
- const x=await run(task,[null,null]);
- assert.equal(x.calls.length,2);
+test('thinking-only stops: one reminder and one recovery, then blocked',async()=>{
+ const x=await run(task,[null,null,null]);
+ assert.equal(x.calls.length,3);
  assert.equal(x.result.kind,'blocked');
- assert.deepEqual(x.faults.slice(0,2),['delivery-file-reminder','delivery-missing']);
+ assert.deepEqual(x.faults.slice(0,3),['delivery-file-reminder','reasoning-only-continue','delivery-missing']);
 });
 test('explicit final cannot bypass missing delivery',async()=>{
  const x=await run(task,['<tf-final id="f" summary="done"/>','done']);
  assert.equal(x.result.kind,'blocked');
 });
 test('helper receipt does not compete with delivery reminder',async()=>{
- const x=await run(task,[write('helper.py'),null,null]);
- assert.equal(x.calls.length,3);
+ const x=await run(task,[write('helper.py'),null,null,done]);
+ assert.equal(x.calls.length,4);
  assert.equal(x.result.kind,'blocked');
  assert.doesNotMatch(JSON.stringify(x.calls[1]),/tf-stream:delivery-check/);
  assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,1);
@@ -269,4 +269,83 @@ test('mode-A file-operation task without named deliverable keeps going',async()=
  // 无点名产物、但明显是文件操作类（整理/清理）：不能第一条命令跑完就 completed。
  const x=await run('请把当前目录里过期的文件清理掉，并整理子目录。',[bash(1),bash(2),done],{},()=>({content:'ok'}));
  assert.equal(x.calls.length,3,JSON.stringify(x.result));
+});
+
+test('two silent stops after inspection still allow a real delivery',async()=>{
+ const x=await run('在当前目录新建 ANSWER.txt',[bash(1),null,null,write('ANSWER.txt')],{},i=>{
+   if(JSON.stringify(i).includes('ANSWER.txt')) fs.writeFileSync('ANSWER.txt','B');
+   return {content:'ok'};
+ });
+ assert.equal(x.result.kind,'completed');
+ assert.equal(x.calls.length,4);
+ assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,1);
+ assert.ok(x.faults.includes('reasoning-only-continue'));
+});
+
+test('mode A output defaults respect explicit caps, delegation and model switches',async()=>{
+ for(const [limits,expected] of [[{},24576],[{thinkingBudget:30000},undefined],[{maxTokens:0},undefined],[{maxTokens:8200},8200]]){
+   const x=await run('compare',[done],{model:'deepseek-v4.1-flash',reasoningEffort:'high',limits});
+   assert.equal(x.calls[0].maxTokens,expected);
+   assert.equal(x.calls[0].reasoningEffort,'high');
+   x.d.applySelection({model:'other'});
+   assert.equal(x.d.limitsSnapshot().maxTokens,limits.maxTokens??0);
+ }
+});
+
+test('a reasoning limit on a read-only task gives one targeted recovery, no stale replay', async()=>{
+ const calls=[],events=[],messages=[];
+ const d=new Driver({
+   async *stream(o){
+     calls.push(o);
+     if(calls.length===1){
+       yield {type:'reasoning-delta',index:0,text:'private-thought'};
+       yield {type:'usage',usage:{inputTokens:11,outputTokens:20,cacheReadTokens:50}};
+       yield {type:'usage',usage:{inputTokens:2,outputTokens:3,cacheWriteTokens:4}};
+       yield {type:'finish',reason:{kind:'max-tokens'}};
+     }else{
+       yield {type:'text-delta',index:0,text:done};
+       yield {type:'finish',reason:{kind:'stop'}};
+     }
+   },
+   events:{turnStart(){},turnEnd(){},stepStart(){},stepEnd(){},assistantMessage(t,s,text,info){messages.push(info)}}
+ },{provider:'mock',model:'test',mode:'a',maxSteps:7,review:false,finalCheck:false});
+ d.attachLedger({record:(k,v)=>events.push([k,v])});
+ d.pushUserTask('解释一下排序的稳定性');
+ assert.equal((await d.runTurn()).kind,'completed');
+ assert.equal(calls.length,2);
+ assert.match(JSON.stringify(calls[1].messages),/没有发出命令或正文/);
+ const usage={inputTokens:13,outputTokens:23,cacheReadTokens:50,cacheWriteTokens:4};
+ assert.deepEqual(messages[0].usage,usage);
+ const steps=events.filter(([k])=>k==='plugin:tf-agent/step').map(([,v])=>v);
+ assert.equal(steps[0].usageChunks,2);
+ assert.deepEqual(steps[0].requestUsage,usage);
+ assert.deepEqual(steps.at(-1).taskUsage,usage);
+ assert.ok(steps[0].streamMs>=steps[0].firstContentMs);
+ assert.doesNotMatch(JSON.stringify(steps),/private-thought/);
+ d.pushUserTask('再举个例子');
+ await d.runTurn();
+ assert.equal(events.filter(([k])=>k==='plugin:tf-agent/step').at(-1)[1].taskUsage.outputTokens,0);
+});
+
+test('ambiguous edits suggest exact line numbers only on a fresh matching read',async()=>{
+ const data='function f() {\n  return 7;\n}\nfunction g() {\n  return 7;\n}\n';
+ for(const stale of [false,true]){
+   fs.writeFileSync('duplicate.js',data);
+   const actions=[];
+   const x=await run('修改指定函数',[
+     '<tf-read id="r1" path="duplicate.js"/>',
+     '<tf-edit id="e1" path="duplicate.js"><old>return 7;</old><new>return 8;</new></tf-edit>',done
+   ],{projectDir:root},i=>{
+     const id=i.calls[0].id;
+     actions.push(id);
+     if(id==='r1')return {content:data};
+     if(stale)fs.appendFileSync('duplicate.js','// changed\n');
+     return {isError:true,content:'old_string matched 2 times in duplicate.js'};
+   });
+   const err=x.snap.records.find(r=>r.kind==='command'&&r.id==='e1'&&r.status==='failed');
+   assert.match(err?.detail??'',/目标位置独有/,JSON.stringify(actions));
+   assert.equal(err.detail.includes('候选起始行：2, 5'),!stale,err.detail);
+   assert.doesNotMatch(err.detail,/return 7/);
+   assert.deepEqual(actions,['r1','e1']);
+ }
 });

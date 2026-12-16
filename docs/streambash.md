@@ -49,12 +49,13 @@ bin/streambash.exe  构建产物（MinGW，-Os -s，无 MinGW DLL）
 | `${V#pat}` `${V##pat}` `${V%pat}` `${V%%pat}` `${V/a/b}` `${V//a/b}` `${V:a:b}` `${V^^}` `${V,,}` | ✅ |
 | `$(…)` / 反引号 / `$((…))`（`+ - * / % ** << >> & | ^ && || ! ~ ?:`） | ✅ |
 | 字段切分（IFS）、通配 `* ? [a-z]`、`"$@"` | ✅ |
-| 管道（任意段）、`&&` `||` `;` `&` | ✅ |
+| 管道（最多 32 段，支持合并 stderr）、`&&` `||` `;` `&` | ✅ |
 | 重定向：`>` `>>` `<` `2>` `2>&1` `>&2` `&>` `&>>` `<<` `<<-` `<<<` | ✅ |
 | `if/elif/else/fi`、`while/until`、`for … in`、`case`、`break/continue` | ✅ |
 | 函数、`local`、`return`、`source/.`、`eval`、`read`、`set -e/-u/-x`、`shift` | ✅ |
 | heredoc（引号定界符 = 不展开） | ✅ |
-| 数组、`[[ … ]]`、`(( … ))` 命令、进程替换 `<(…)`、花括号展开 `{a,b}` / `{1..5}`、`select`/`time`/`coproc` | ❌ → 回退 Git Bash |
+| 索引数组、[[ … ]]、(( … ))、算术 for、花括号展开、time | 原生 |
+| select、coproc、read -u、wait PID、管道合并 stderr、进程替换重定向 | 原生，见下方边界 |
 
 回退时 stderr 先打印一行 `[streambash] … delegating to Git Bash: <path>`，模型仍只看到
 `[stderr]` 块；`--no-fallback`（或 entry 配置 `fallback: false`）可完全关闭回退，此时不支持
@@ -192,12 +193,21 @@ node --test test/native-shell.test.ts test/streambash.test.ts
 | Windows 路径反斜杠被吃掉 | bash 语义：`\` 是转义；用正斜杠、单引号或 `workdir` 参数 |
 | 首次运行很慢 | 未签名 exe 被杀软首扫；后续运行正常 |
 
-## 12. 已知边界
+## 12. 失败日志
 
-- 无数组、无关联数组、无 `[[ ]]`、无进程替换、无花括号展开；这些走 Git Bash 回退。
+非零退出且单流上限至少 256 字节时，插件会检查被截断的中段。最多记录 8 条不同的诊断行，单行最多 1024 字节。摘录最多占上限的四分之一且不超过 2048 字节，标记和摘录从头部空间扣除，尾部不变。遇到二进制、超长行或不完整行时可能无法提取。成功命令仍按首尾展示。
+
+## 13. 已知边界
+
+- 支持索引数组，关联数组未实现。select 从标准输入按行读取，菜单及 PS3 写到标准错误。
+- 管道 `|&` 在显式重定向后合并 stderr。描述符范围 0–15，3–15 仅供壳内使用。coproc 使用两个空闲描述符，支持命名复合命令与匿名命令。
+
+  `coproc X { read v; echo "got:$v"; }; echo test >&"${X[1]}"; read -u "${X[0]}" reply; echo "$reply"; wait "$X_PID"`
+
+- `cat < <(echo ok)` 先捕获输入，`echo ok > >(cat)` 用管道输出并等待读取方。不能把任意替换当作 /dev/fd 路径传给程序，未实现 exec 持久输出进程替换。协进程读取至 EOF 前需要关闭写端。
 - 正则引擎无反向引用（`\1`），sed 替换支持 `&` 与整段匹配；复杂 BRE 建议回退 Git Bash。
-- 无作业控制（`fg`/`bg`/`jobs` 为占位）；`wait` 只等最近一个后台任务。shell 退出时
+- 无作业控制（`fg`/`bg`/`jobs` 为占位）；`wait` 等待全部后台任务，wait PID 收集指定子进程状态，最多登记 128 个待回收任务。shell 退出时
   仍在运行的后台任务会随 Job Object 一起结束（工具调用是一过性的，不留下孤儿进程）。
-- `set -o pipefail` 接受但不改变状态（管道取最后一段退出码，与 bash 默认一致）。
+- `set -o pipefail` 返回最右侧非零状态，默认取最后一段退出码。
 - 管道内建命令通过 `--sub` 子 shell 执行：变量修改不回流（与 bash 一致），cwd 修改同样不回流。
 - 输出编码按字节透传；`cmd /c dir` 这类 OEM 代码页输出不会自动转 UTF-8（现代工具均为 UTF-8）。

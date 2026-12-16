@@ -358,3 +358,52 @@ test('streambash 产物随包：bin/streambash.exe 与 bin/streambash.sh 至少�
   const sh = join(pkgRoot, 'bin', 'streambash.sh');
   assert.ok(existsSync(exe) || existsSync(sh));
 });
+
+test('evicted diagnostics survive UTF-8 splits and wraparound within the byte budget', async () => {
+  const { HeadTail } = await import('../src/entry/streambash.ts');
+  const data = Buffer.from('首行\n' + '正常行\n'.repeat(100) +
+    '\x1b[31mAssertionError: 数值不符🙂\x1b[0m\n'.repeat(2) + '完成\n'.repeat(130) + '末行');
+  const outputs = new Set<string>();
+  for (const width of [1, 7, 91, 255, 512, 677, data.length]) {
+    const cap = new HeadTail(512);
+    for(let i=0; i<data.length; i+=width) cap.push(data.subarray(i,i+width));
+    const text = cap.text(true);
+    assert.ok(text.startsWith('首行') && text.endsWith('末行'));
+    assert.equal(text.match(/AssertionError: 数值不符🙂/g)?.length,1);
+    assert.ok(Buffer.byteLength(text) <= 512);
+    assert.doesNotMatch(text, /\uFFFD|\x1b/);
+    assert.doesNotMatch(cap.text(), /AssertionError/);
+    outputs.add(text);
+  }
+  assert.equal(outputs.size,1);
+});
+
+test('binary and giant lines cannot crowd out a later diagnostic', async () => {
+  const { HeadTail } = await import('../src/entry/streambash.ts');
+  const cap = new HeadTail(512);
+  cap.push(Buffer.from('a'.repeat(700)+'\nERROR: secret\0binary\nERROR: '+ 'w'.repeat(200000)+'\nfatal: missing path\n'+'z'.repeat(800)));
+  assert.match(cap.text(true),/fatal: missing path/);
+  assert.doesNotMatch(cap.text(true),/ERROR:/);
+});
+
+test('failed native shell exposes omitted diagnostic via runBash',async t=>{
+  const bin=requireNative(t);
+  const x=await runBash({ binaryPath:bin.path, cwd:pkgRoot,timeoutMs:10000,maxOutputBytes:400,
+    command:"echo " + 'a'.repeat(500) + "; echo 'error TS2322: mismatch'; echo " + 'z'.repeat(500) + "; exit 2" });
+  assert.equal(x.exitCode,2);
+  assert.match(x.stdout,/TS2322: mismatch/);
+});
+
+test('bulk scanner skips ordinary complete lines without losing split error markers',async()=>{
+  const { HeadTail }=await import('../src/entry/streambash.ts');
+  for(const n of [1,3,5,8]){
+    const cap=new HeadTail(512);
+    const plain='ok\n'.repeat(800);
+    const marker='TypeError: marker';
+    // Tail length is 205. Align the eviction boundary inside the error.
+    const all=Buffer.from(plain+marker+'\n'+plain);
+    const cut=plain.length+n+205;
+    cap.push(all.subarray(0,cut)); cap.push(all.subarray(cut));
+    assert.match(cap.text(true),/TypeError: marker/);
+  }
+});
