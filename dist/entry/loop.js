@@ -486,6 +486,8 @@ export const DEFAULT_TOOL_MAPPING              = {
                                                                         
                              
                              
+                                               
+                       
                    
                 
                            
@@ -3118,6 +3120,9 @@ export class SingleStreamDriver {
     }
     this.#ports = ports;
     this.#configRef = config;
+    this.#turnCounter = typeof config.initialTurn === 'number' && Number.isSafeInteger(config.initialTurn) && config.initialTurn > 0
+      ? config.initialTurn
+      : 0;
     // 0.5.2（审计 M17）：PTC 运行时描述符（装配层构造执行器时取得）——进协议段与状态面。
     this.#ptcDescriptor = ports.ptcDescriptor;
     // 0.6.1：惰性探针透传（setChannel('code') 与构造期补判用）。
@@ -5860,10 +5865,16 @@ export class SingleStreamDriver {
     // F6：resume 停机核对——"有意图无回执"时不发任何请求（零注入），直接 blocked，
     // 由用户核对意图日志（CLI `dsh-stream-agent intents`）后决定继续或放弃。
     if (this.#resumeHalt !== null) {
+      const turn = ++this.#turnCounter;
       const reason                = { kind: 'blocked', detail: `resume 停机核对（F6）：${this.#resumeHalt}——存在写前意图无回执，不自动重放；请人工核对后重试（CLI: dsh-stream-agent intents）。` };
       this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'resume-halt-pending-intents', detail: reason.kind === 'blocked' ? reason.detail : undefined });
-      this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'resume-halt-pending-intents', turn: this.#turnCounter + 1 });
-      this.#ports.events?.turnEnd(this.#turnCounter + 1, reason);
+      this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'resume-halt-pending-intents', turn });
+      try {
+        this.#ports.events?.turnStart(turn);
+        this.#ports.events?.turnEnd(turn, reason);
+      } catch (eventError) {
+        this.#warn('turn/start/end 事件写入失败', eventError);
+      }
       return reason;
     }
     // 0.6.1 审计 P2：上一回合若以不可重试流错误收束，正常路径的 #resolveDeferredPeeks
@@ -16879,6 +16890,33 @@ export function normalizeStreamShim(inner                                )      
  * 缺省（离线/无模型路由信息）时 provider/model 落 'unknown'，保证日志形状仍可通过
  * 宿主校验（空字符串同样会被 hasProviderModel 拒绝）。
  */
+/**
+ * 读取既有会话事件中已出现的最大 turn（turn/start 或 turn/end）。
+ * 续写会话时驱动器必须从该值+1 继续写 turn/start/end；否则在已结束的 turn 后再写
+ * turn=1 会被宿主 v4 校验判 corrupt：`turn/start does not open the expected turn`。
+ */
+export function lastRecordedTurn(session         )         {
+  const s = session     
+                                                           
+                                
+               ;
+  let events                     = [];
+  if (typeof s?.snapshotEvents === 'function') {
+    try { events = s.snapshotEvents(0) ?? []; } catch { events = []; }
+  } else if (Array.isArray(s?.events)) {
+    events = s.events;
+  }
+  let last = 0;
+  for (const event of events) {
+    if (event === null || typeof event !== 'object') continue;
+    const e = event                                                 ;
+    if (e.type !== 'turn/start' && e.type !== 'turn/end') continue;
+    const turn = e.data?.turn;
+    if (typeof turn === 'number' && Number.isSafeInteger(turn) && turn > last) last = turn;
+  }
+  return last;
+}
+
 export function createSessionEventWriter(session         , modelInfo                        )                              {
   const s = session                                                                                     ;
   if (s === undefined || typeof s.append !== 'function') return undefined;
@@ -17417,6 +17455,8 @@ function normalizePreparation(raw         )                                     
                                    
                                                           
     
+                                                                                           
+                                                   
                                                                            
                                                                                                                                
                                                       
@@ -17692,12 +17732,13 @@ export function createStreamAgentFactory(deps                        )
       await attachSessionLedger(driver, driverSession, warning, deps.ctx, args.fallbackLedger);
       debugTrace('ledger.attached');
 
+      const authorizedScopeCtx = deps.resolveScopeCtx === undefined ? undefined : await deps.resolveScopeCtx();
       const agent = new StreamLoopAgent({
         id: args.sessionId,
         session: driverSession,
         driver,
         ctx: ownerCtx,
-        scopeCtx: deps.ctx,
+        scopeCtx: authorizedScopeCtx ?? deps.ctx,
         scopeModule: dshScope,
         storedHandle: stored?.handle ?? (dataPath ? args.data : undefined),
         modelSelection: {
@@ -18526,7 +18567,7 @@ export function resolveProtocolLevel(value                    , warn            
  * loader 等这些服务就绪后才调 apply，避免加载期 ctx.llm/ctx.tools 尚未挂载的时序问题）。
  */
 export const name = 'stream-agent';
-export const inject = ['llm', 'tools', 'agents', 'sessions'];
+export const inject = ['llm', 'tools', 'agents', 'sessions', 'systemPrompt', 'sessionProjections'];
 
 /**
  * 函数插件入口：
@@ -18647,10 +18688,79 @@ function hasRegisteredTool(tools         , name        )          {
   }
 }
 
+                              
+                                                                                         
+                                 
+  
+
+/**
+ * issue #2：0.3.0+ 宿主内建 agent-loop 的 inject 含 sessionData；agent 作用域访问该服务时
+ * Cordis 会沿父 fiber 校验 inject 授权。0.2.x 没有 sessionData，静态写进 patch inject
+ * 会挂起 entry。这里仅在服务已存在时建立带 sessionData 的子 fiber，并把其 ctx 作为
+ * dsh-scope 的父上下文；缺失时回退父 ctx（0.2.x 兼容）。
+ */
+export function authorizeSessionDataScope(
+  ctx                       ,
+  warning                                              ,
+)                                     {
+  // Cordis 4.x 的 ctx 是 Proxy：未 inject 的裸属性读取会抛 "without inject"。
+  // 用 try/catch 探测 ctx.inject（测试桩可能与真实 Cordis 形状不同）。
+  let rawInject         ;
+  try {
+    rawInject = ctx.inject;
+  } catch {
+    rawInject = undefined;
+  }
+  if (typeof rawInject !== 'function' || getService(ctx, 'sessionData') === undefined) {
+    return () => Promise.resolve(undefined);
+  }
+  const inject = rawInject                                                                                     ;
+  let authorizedCtx         ;
+  let done = false;
+  let settle                                       = () => {};
+  const ready = new Promise                     ((resolve) => { settle = resolve; });
+  try {
+    inject.call(ctx, ['sessionData'], (scopeCtx) => {
+      authorizedCtx = scopeCtx;
+      if (!done) {
+        done = true;
+        settle(scopeCtx);
+      }
+      return () => {
+        if (authorizedCtx === scopeCtx) authorizedCtx = undefined;
+      };
+    });
+  } catch (error) {
+    warning?.('sessionData 作用域授权挂载失败：回退父上下文', error);
+    done = true;
+    settle(undefined);
+  }
+  return async () => {
+    if (!done) {
+      await Promise.race([
+        ready,
+        new Promise           ((resolve) => {
+          setTimeout(() => {
+            if (done) {
+              resolve(undefined);
+              return;
+            }
+            warning?.('sessionData 作用域授权未就绪：回退父上下文');
+            done = true;
+            settle(undefined);
+          }, 0);
+        }),
+      ]);
+    }
+    return authorizedCtx;
+  };
+}
+
 export default function apply(ctx   
                                                                               
                                                                                   
                                                                                
+                                                                                         
                                  
                                                         
  , config                  = {})                                                                                {
@@ -18661,6 +18771,8 @@ export default function apply(ctx
     if (logger?.warn !== undefined) logger.warn(text);
     else console.error(text);
   };
+
+  const resolveScopeCtx = authorizeSessionDataScope(ctx, warning);
 
   // v0.2.1：全部服务读取走 getService —— Cordis 对未 inject 的属性裸读会抛
   // "cannot get property ... without inject"，v0.2.0 因此整层接管未激活（见 cordis-compat.ts）。
@@ -18915,6 +19027,7 @@ export default function apply(ctx
     : undefined;
   const factory = createStreamAgentFactory({
     ctx: ctx                                            ,
+    resolveScopeCtx,
     createFallbackPersistence: persistFallbackEnabled
       ? (sessionId) => createJsonlPersistence(join(stateRoot, 'sessions'), sessionId, warning)
       : undefined,
@@ -18933,6 +19046,7 @@ export default function apply(ctx
       }
       const toolFlow               = toolFlowRaw === 'barrier-all' ? 'barrier-all' : 'auto';
       const cfg                     = {
+        initialTurn: lastRecordedTurn(session),
         provider: agentOptions.provider || config.provider || defaultSelection.provider || '',
         model: agentOptions.model || config.model || defaultSelection.model || '',
         adaptiveProgress: config.adaptiveProgress,

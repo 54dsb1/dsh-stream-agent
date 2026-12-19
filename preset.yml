@@ -54,7 +54,7 @@
         enabled: !!js process.platform === 'win32'
     - id: stream-agent
       name: ./dist/entry/loop.js
-      inject: [llm, tools, agents, sessions, sessionProjections]
+      inject: [llm, tools, agents, sessions, systemPrompt, sessionProjections]
       config:
         # **行为上限一律由用户定义**（插件不预设任何会截断工作的轮数）。
         # 未写 limits = 跟随 thinkflow 对齐默认层；想覆盖就在这里写，或用

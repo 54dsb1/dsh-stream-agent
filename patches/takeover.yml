@@ -38,9 +38,12 @@
       name: ../dist/entry/loop.js
       # inject 在 patch 行必须显式声明（loader 读 entry.options.inject，
       # cordis-plugin-loader/lib/index.js:768——模块导出的 inject 不进 patch 行）
-      # 可选服务（ptcRuntime / loader / sessionProjections）不进 inject 数组：
+      # 必需服务与内建 agent-loop 对齐：systemPrompt / sessionProjections 必须进 inject，
+      # 否则 agent 作用域经父 fiber 校验会抛 "without inject"（issue #2）。
+      # 可选服务（ptcRuntime / loader / agentDefaultModel）不进 inject 数组：
       # 数组在 Cordis 里是"必需"，缺席会把 entry 挂起（v0.2.1 修复）。
-      inject: [llm, tools, agents, sessions, sessionProjections]
+      # sessionData 仅 0.3.0+ 存在，由 loop 内 ctx.inject 条件授权，不写死在这里。
+      inject: [llm, tools, agents, sessions, systemPrompt, sessionProjections]
       config:
         announceTakeover: true
         maxParallelToolCalls: 3

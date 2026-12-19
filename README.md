@@ -1,6 +1,6 @@
 # dsh-stream-agent
 
-**v0.7.2** 默认工作预算为 1,000,000 输入 token（1M 上下文窗口）。显式设置 `maxInputTokens: 0` 可关闭预算压缩。工具投影使用 `resultProjection`，原样档关闭投影。保留最近结果、任务原文和可回查的证据摘录。避免与独立压缩插件同时接管一个会话。安装包自带编译产物。Node 22.18+ 可用 `npm run build` 重建本次修改的模块，`npm test` 运行离线回归，`node scripts/replay.mjs` 运行合成请求回放。
+**v0.7.3** 修复桌面端接管后 agent 作用域缺少 `systemPrompt` 授权（issue #2），并修复续写既有会话时 turn 编号未接续导致的会话日志损坏。默认工作预算为 1,000,000 输入 token（1M 上下文窗口）。显式设置 `maxInputTokens: 0` 可关闭预算压缩。工具投影使用 `resultProjection`，原样档关闭投影。保留最近结果、任务原文和可回查的证据摘录。避免与独立压缩插件同时接管一个会话。安装包自带编译产物。Node 22.18+ 可用 `npm run build` 重建本次修改的模块，`npm test` 运行离线回归，`node scripts/replay.mjs` 运行合成请求回放。
 
 **本版新增**　模式 A 按证据、验证、停滞和修复阶段分配下一次请求的预算。任务首次生成和失败修复保留完整额度。明确的通过摘要只用于提示收尾，工具仍照常执行。可用 `adaptiveProgress: false` 关闭。压缩摘要可附带最多五条已观察文件之间的引用线索，使用 `dependencyRecall: false` 关闭。Windows 自带 [Streambash 2.1.0](./docs/streambash.md)。
 
@@ -16,13 +16,13 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `0.7.2`（协议规范 v1.7.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
+| 当前版本 | `0.7.3`（协议规范 v1.7.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（含 `0.3.0-alpha.1` / `0.3.0-rc.2`；SessionData 架构与 Cordis 4.2 已适配） |
 | 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |
 | 许可 | Apache-2.0（第三方归属见 [NOTICE](./NOTICE)） |
 | 构建产物 | `dist/` 60 个文件 |
-| 单元测试 | 1440 用例 / 1438 通过（2 项环境跳过，宿主校验和 Git Bash MSYS） |
+| 单元测试 | 1444 用例 / 1443 通过（1 项环境跳过：宿主校验） |
 
 ---
 
@@ -165,6 +165,10 @@ dsh-stream-agent bar
 
 仓库内还提供 `profiles/stream`（含 preset bundle）与 `profiles/stream-headless` 模板；
 开发机可按 [profiles/stream/README.md](./profiles/stream/README.md) 用 `file:` 方式引入。
+
+接管说明：`stream-agent` entry 的 `inject` 与宿主内建 `agent-loop` 的必需服务对齐（含
+`systemPrompt` / `sessionProjections`）；0.3.0+ 的 `sessionData` 由 loop 内部在服务可用时通过
+`ctx.inject(['sessionData'], …)` 建授权子作用域，0.2.x 缺失该服务时不阻塞加载。
 
 零安装试跑（`--patch` 临时叠加，不改 profile）：
 

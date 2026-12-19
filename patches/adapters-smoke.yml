@@ -20,7 +20,7 @@
         enabled: !!js process.platform === 'win32'
     - id: stream-agent
       name: ../dist/entry/loop.js
-      inject: [llm, tools, agents, sessions]
+      inject: [llm, tools, agents, sessions, systemPrompt, sessionProjections]
       config:
         announceTakeover: true
         streamIdleTimeoutMs: 30000

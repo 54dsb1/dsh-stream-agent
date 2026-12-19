@@ -20,7 +20,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import applyLoop from '../src/entry/loop.ts';
+import applyLoop, { authorizeSessionDataScope } from '../src/entry/loop.ts';
 import applyStateHandle from '../src/entry/state-handle.ts';
 import applyObsBroker from '../src/entry/obs-broker.ts';
 import applyActionGate from '../src/entry/action-gate.ts';
@@ -192,6 +192,79 @@ test('loop entry 兼容老式测试桩（服务直接挂在 ctx 上）', () => {
   const handle = applyLoop(plain as never, {});
   assert.equal(typeof handle, 'function');
   assert.notEqual(factory(), null);
+});
+
+test('issue #2 回归：全部装配模板的 stream-agent inject 含 systemPrompt/sessionProjections 且不静态要求 sessionData', () => {
+  const files = [
+    'cordis.patch.yml',
+    'preset.yml',
+    'patches/takeover.yml',
+    'patches/adapters-smoke.yml',
+    'patches/eval-stream.yml',
+    'patches/eval-stream-code-on.yml',
+    'patches/eval-stream-code-off.yml',
+    'patches/eval-stream-ptc.yml',
+  ];
+  for (const file of files) {
+    const text = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+    const lines = text.split(/\r?\n/);
+    const start = lines.findIndex((line) => /^\s*-\s+id:\s*stream-agent\s*$/.test(line));
+    assert.notEqual(start, -1, `${file} 缺 stream-agent 行`);
+    let inject: string[] | undefined;
+    for (let i = start + 1; i < lines.length; i += 1) {
+      const line = lines[i]!;
+      if (/^\s*-\s+id:/.test(line)) break;
+      const match = /^\s*inject:\s*\[([^\]]*)\]\s*$/.exec(line);
+      if (match !== null) {
+        inject = match[1]!.split(',').map((s) => s.trim()).filter(Boolean);
+        break;
+      }
+    }
+    assert.ok(inject !== undefined, `${file} stream-agent 缺 inject`);
+    for (const key of ['llm', 'tools', 'agents', 'sessions', 'systemPrompt', 'sessionProjections']) {
+      assert.ok(inject!.includes(key), `${file} stream-agent inject 缺 ${key}`);
+    }
+    assert.ok(!inject!.includes('sessionData'), `${file} 不得静态 inject sessionData（0.2.x 无该服务）`);
+  }
+});
+
+test('issue #2 回归：sessionData 授权子作用域仅在服务存在时创建，缺失/失败时回退父上下文', async () => {
+  const childCtx = { label: 'sessionData-child' };
+  let called = 0;
+  let requested: string[] = [];
+  let disposeChild: void | (() => void);
+  const withSession = {
+    get(name: string) { return name === 'sessionData' ? {} : undefined; },
+    inject(deps: string[], callback: (scopeCtx: unknown) => void | (() => void)) {
+      called += 1;
+      requested = deps;
+      disposeChild = callback(childCtx);
+      return disposeChild;
+    },
+  };
+  const resolve = authorizeSessionDataScope(withSession, () => {});
+  assert.equal(called, 1);
+  assert.deepEqual(requested, ['sessionData']);
+  assert.equal(await resolve(), childCtx);
+  assert.equal(typeof disposeChild, 'function');
+  disposeChild!();
+  assert.equal(await resolve(), undefined, '子作用域卸载后必须回退父上下文');
+
+  let absentInjectCalls = 0;
+  const withoutSession = {
+    get() { return undefined; },
+    inject() { absentInjectCalls += 1; },
+  };
+  assert.equal(await authorizeSessionDataScope(withoutSession)(), undefined);
+  assert.equal(absentInjectCalls, 0, '0.2.x 无 sessionData 时不得创建等待中的子 fiber');
+
+  const warnings: string[] = [];
+  const failing = {
+    get(name: string) { return name === 'sessionData' ? {} : undefined; },
+    inject() { throw new Error('inject failed'); },
+  };
+  assert.equal(await authorizeSessionDataScope(failing, (message) => warnings.push(message))(), undefined);
+  assert.ok(warnings.some((w) => w.includes('sessionData')), '授权失败必须告警且回退');
 });
 
 test('版本常量与 package.json 一致（发版口径唯一）', () => {

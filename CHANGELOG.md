@@ -11,9 +11,14 @@
 > `0.6.2` 是 2026-12-07 的支线本地 tag（未推送 GitHub、未发布 npm）。
 >
 > **0.7 线编号说明**：`0.7.3` / `0.7.4` 为内部候选编号；对外发布依次为
-> `0.7.0` → `0.7.1` → `0.7.2`（本条目汇总当前发布内容）。
+> `0.7.0` → `0.7.1` → `0.7.2` → `0.7.3`（各条目汇总对应发布内容）。
 
 ## [Unreleased]
+
+## [0.7.3] - 2026-12-19
+
+- 修复 issue #2：默认 patch 的 `stream-agent` 行补齐宿主内建 `agent-loop` 必需的 `systemPrompt` / `sessionProjections` inject 授权；0.3.0+ 的 `sessionData` 改为 loop 内条件 `ctx.inject` 子作用域授权，0.2.x 无该服务时不阻塞。同步更新全部 patch 模板、`preset.yml` 与一致性检查。
+- 修复续写既有会话/导入会话时驱动器 turn 编号从 0 重新开始导致的 `SessionFormatError: turn/start does not open the expected turn`（会话日志损坏 / 历史加载失败）：`createDriver` 从既有会话事件最大 turn 接续，`resumeHalt` 停机分支改为成对写入 `turn/start → turn/end`。新增 `session-format` / `activation` 回归用例。
 
 ## [0.7.2] - 2026-12-19
 

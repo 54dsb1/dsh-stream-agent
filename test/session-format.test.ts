@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { SingleStreamDriver, normalizeStreamShim, createSessionEventWriter } from '../src/entry/loop.ts';
+import { SingleStreamDriver, normalizeStreamShim, createSessionEventWriter, lastRecordedTurn } from '../src/entry/loop.ts';
 import type { ToolBatchInputLike, ToolBatchResultLike } from '../src/entry/loop.ts';
 import { createMockModel } from '../src/entry/mock-provider.ts';
 import type { MockModel, Scenario } from '../src/entry/mock-provider.ts';
@@ -95,7 +95,7 @@ function createHostLikeTools(session: FakeSession, options: { throwBeforeDispatc
   };
 }
 
-function createDriver(session: FakeSession, model: MockModel, tools: (input: ToolBatchInputLike) => Promise<ToolBatchResultLike>) {
+function createDriver(session: FakeSession, model: MockModel, tools: (input: ToolBatchInputLike) => Promise<ToolBatchResultLike>, options: { initialTurn?: number } = {}) {
   return new SingleStreamDriver({
     stream: (options) => normalizeStreamShim(model.adapter.stream({
       provider: options.provider,
@@ -106,7 +106,12 @@ function createDriver(session: FakeSession, model: MockModel, tools: (input: Too
     executeTools: tools,
     events: createSessionEventWriter(session),
     onToolSettled: () => model.notifyToolResult(),
-  }, { provider: 'mock', model: 'mock-scenario', streamIdleTimeoutMs: 30_000 });
+  }, {
+    provider: 'mock',
+    model: 'mock-scenario',
+    streamIdleTimeoutMs: 30_000,
+    ...(options.initialTurn === undefined ? {} : { initialTurn: options.initialTurn }),
+  });
 }
 
 /**
@@ -230,5 +235,43 @@ describe('S. 会话日志 v4 工具生命周期（v0.3.0 回归）', () => {
     const lastAssistant = session.events.filter((e) => e.type === 'assistant/message').at(-1)!;
     const lastStepEnd = session.events.filter((e) => e.type === 'step/end').at(-1)!;
     assert.ok(lastAssistant.seq < lastStepEnd.seq, 'final answer 必须落在最后一个 step/end 之前');
+  });
+
+  it('S4. 续写既有会话：初始 turn 接续 stored log 的最大 turn，不重复 turn/start', async () => {
+    const session = createFakeSession();
+    for (const turn of [1, 2]) {
+      session.append('turn/start', { turn });
+      session.append('step/start', { turn, step: 1 });
+      session.append('step/end', { turn, step: 1 });
+      session.append('turn/end', { turn, reason: { kind: 'completed' } });
+    }
+    assert.equal(lastRecordedTurn(session), 2, '必须读取既有日志的最大 turn');
+    const model = createMockModel({ scenarios: [loadScenario('5-file-basic.json')], provider: 'mock' });
+    const driver = createDriver(session, model, createHostLikeTools(session), { initialTurn: lastRecordedTurn(session) });
+    driver.pushUserTask('请写五个文件：f1 到 f5。');
+    const reason = await driver.runTurn();
+    assert.equal(reason.kind, 'completed');
+    assertToolLifecycle(session.events);
+    const boundaries = session.events
+      .filter((e) => e.type === 'turn/start' || e.type === 'turn/end')
+      .map((e) => `${e.type}:${String((e.data as { turn?: unknown }).turn)}`);
+    assert.deepEqual(boundaries, [
+      'turn/start:1', 'turn/end:1',
+      'turn/start:2', 'turn/end:2',
+      'turn/start:3', 'turn/end:3',
+    ], '新回合必须从既有最大 turn + 1 继续，且每个 turn/start 都有配对 turn/end');
+  });
+
+  it('S5. resumeHalt blocked 写合法 turn/start→turn/end 对，不留孤立 turn/end', async () => {
+    const session = createFakeSession();
+    const model = createMockModel({ scenarios: [{ name: 'never-used', steps: [{ type: 'finish' }] }], provider: 'mock' });
+    const driver = createDriver(session, model, createHostLikeTools(session));
+    driver.setResumeHalt('1 条写前意图无回执');
+    const reason = await driver.runTurn();
+    assert.equal(reason.kind, 'blocked');
+    const boundaries = session.events
+      .filter((e) => e.type === 'turn/start' || e.type === 'turn/end')
+      .map((e) => `${e.type}:${String((e.data as { turn?: unknown }).turn)}`);
+    assert.deepEqual(boundaries, ['turn/start:1', 'turn/end:1'], '停机核对也必须保持 turn 事件成对');
   });
 });

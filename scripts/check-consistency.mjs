@@ -99,9 +99,11 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
   }
 }
 
-// ---- 检查 2：inject 一致 + 可选服务不进 inject ----
+// ---- 检查 2：inject 一致 + 必须镜像内建 agent-loop + 可选服务不进 inject ----
 // sessionProjections 不在禁列表：宿主（dsh >= 0.2.2-rc.1）在 web/headless 两个入口都常挂
-// 该服务，0.2.1 真机验证过的装配形态就含它（modelSelection 投影依赖）；其余四个是真可选。
+// 该服务，0.2.1 真机验证过的装配形态就含它（modelSelection 投影依赖）；systemPrompt 同样是
+// 内建 agent-loop 必需项（issue #2：agent 作用域沿父 fiber 校验 inject 授权）。sessionData
+// 仅 0.3.0+ 存在，由 loop 内 ctx.inject 条件授权，禁止静态写进 inject（会挂起 0.2.x）。
 {
   const OPTIONAL_SERVICES = new Set(['ptcRuntime', 'loader', 'agentDefaultModel', 'logger']);
   for (const row of [...patchRows, ...presetRows]) {
@@ -115,7 +117,25 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
       failures.push(`检查2 inject 不一致：${id} patch=${JSON.stringify(a.inject)} preset=${JSON.stringify(b.inject)}`);
     }
   }
-  notes.push('检查2 inject：逐 entry 对比一致；可选服务不在 inject');
+  const REQUIRED_LOOP_INJECT = ['llm', 'tools', 'agents', 'sessions', 'systemPrompt', 'sessionProjections'];
+  const patchFiles = readdirSync(join(pkgRoot, 'patches')).filter((f) => f.endsWith('.yml')).sort().map((f) => [`patches/${f}`, readRows(join(pkgRoot, 'patches', f))]);
+  for (const [file, rows] of [['cordis.patch.yml', patchRows], ['preset.yml', presetRows], ...patchFiles]) {
+    const loopRow = rows.find((r) => r.id === 'stream-agent' && r.disabled !== true);
+    if (loopRow === undefined) continue;
+    const missing = REQUIRED_LOOP_INJECT.filter((s) => !loopRow.inject.includes(s));
+    if (missing.length > 0) failures.push(`检查2 ${file} stream-agent inject 缺必需服务（issue #2 父 fiber 授权）：${missing.join(', ')}`);
+    if (loopRow.inject.includes('sessionData')) failures.push(`检查2 ${file} stream-agent 不得静态 inject sessionData（0.2.x 无该服务会挂起；由 loop 内条件授权）`);
+  }
+  const loopSrc = readFileSync(join(pkgRoot, 'src', 'entry', 'loop.ts'), 'utf8');
+  const exportInject = /export const inject = \[([^\]]*)\]/.exec(loopSrc);
+  if (exportInject === null) {
+    failures.push('检查2 src/entry/loop.ts 缺 export const inject');
+  } else {
+    const exported = exportInject[1].split(',').map((s) => s.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+    const missing = REQUIRED_LOOP_INJECT.filter((s) => !exported.includes(s));
+    if (missing.length > 0) failures.push(`检查2 src/entry/loop.ts export inject 缺必需服务：${missing.join(', ')}`);
+  }
+  notes.push('检查2 inject：逐 entry 对比一致；内建必需服务与可选服务约束通过');
 }
 
 // ---- 检查 3：装载顺序一致 ----

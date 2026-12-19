@@ -37,8 +37,11 @@
     # loop 接管后单流若快速终止，进程退出会截断尚未挂载 entry 的激活。
     # inject 必须逐行显式声明（loader 只读 entry.options.inject，模块导出不进 patch 行——
     # cordis-plugin-loader/lib/index.js:768，06 号 §4 实测）。
-    # 可选服务（ptcRuntime / loader / sessionProjections / agentDefaultModel）一律不进 inject：
+    # 可选服务（ptcRuntime / loader / agentDefaultModel / logger）一律不进 inject：
     # 数组形式在 Cordis 里是"必需"，服务缺席会把 entry 挂起（v0.2.1 修复，见 dist/entry/cordis-compat.js）。
+    # systemPrompt / sessionProjections 是内建 agent-loop 的必需项（agent 作用域沿父 fiber
+    # 校验 inject 授权，issue #2），必须跟随宿主声明；sessionData 仅 0.3.0+ 存在，由 loop 内部
+    # 经 ctx.inject(['sessionData'], …) 建授权子作用域，不静态写进本行（避免 0.2.x 挂起）。
     - id: stream-agent-state
       name: ./dist/entry/state-handle.js
       inject: [storage]
@@ -83,7 +86,7 @@
         enabled: !!js process.platform === 'win32'
     - id: stream-agent
       name: ./dist/entry/loop.js
-      inject: [llm, tools, agents, sessions, sessionProjections]
+      inject: [llm, tools, agents, sessions, systemPrompt, sessionProjections]
       config:
         announceTakeover: true
         # 0.5.0 两轴（§4.2）：channel（执行通道 standard|code）× tier（上下文档位

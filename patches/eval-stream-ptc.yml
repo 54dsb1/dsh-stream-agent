@@ -36,7 +36,7 @@
         enabled: !!js process.platform === 'win32'
     - id: stream-agent
       name: ../dist/entry/loop.js
-      inject: [llm, tools, agents, sessions, sessionProjections]
+      inject: [llm, tools, agents, sessions, systemPrompt, sessionProjections]
       config:
         announceTakeover: true
         maxParallelToolCalls: 3
