@@ -134,7 +134,7 @@ test('F7. 控制栏"生效参数"如实报账：thinkflow 对齐默认层 + 用�
   for (const key of ['maxSteps', 'peekBudgetChars']) {
     assert.equal(bareEffective[key], 0, `未设 limits 时 ${key} 必须是 0（不限制）`);
   }
-  assert.equal(bareEffective.maxInputTokens, 1_000_000, '默认上下文窗口 1M（thinkflow 对齐默认层）');
+  assert.equal(bareEffective.maxInputTokens, 1_000_000, '默认工作预算 1000000（thinkflow 对齐默认层）');
   assert.equal(bareEffective.keepRecent, 30, 'keepRecent 来自 thinkflow 对齐默认层');
   assert.equal(bareEffective.maxSummaryChars, 16_000, 'maxSummaryChars 来自 thinkflow 对齐默认层');
   assert.equal(typeof bareEffective.compactAggressiveness, 'string', '压缩强度来自档位，不是 limits');

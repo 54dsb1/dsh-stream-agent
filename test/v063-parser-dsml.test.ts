@@ -140,3 +140,43 @@ test('R54-F：命令名认不出的 invoke 整块吞掉，parameter 值不得泄
   assert.ok(!text.includes('should-not-leak'), `参数值不得作为正文泄漏：${JSON.stringify(text)}`);
   assert.ok(reasonsOf(events).length >= 1, '整块丢弃要记账（不静默）');
 });
+
+test('full110: recover exactly one complete bash body including heredoc and dependencies',()=>{
+  const shell="python - <<'PY'\nprint(2 < 3)\nPY";
+  for(const close of ['</｜DSML｜ invoke>','</tf-bash>']){
+    const t='<｜DSML｜ invoke name="tf-bash cmd" id="b6" depends_on="w1,w2">\n'+shell+'\n'+close;
+    for(const parts of [[t],Array.from(t)]){
+      const events=feedAll(new TfStreamParser(),parts);
+      const cmds=commandsOf(events);
+      assert.equal(cmds.length,1); assert.equal(cmds[0].attrs.cmd,shell);
+      assert.deepEqual(cmds[0].depends_on,['w1','w2']);
+      assert.deepEqual(reasonsOf(events),[]);
+    }
+  }
+});
+test('full110: ambiguous, truncated and nested raw shell aliases are never dispatched',()=>{
+  const start='<｜DSML｜ invoke name="tf-bash cmd" id="b1">';
+  const end='</｜DSML｜ invoke>';
+  for (const raw of [start+'echo a',start+end,start+'<parameter name="cmd">echo a</parameter>'+end,
+    start+'echo a<tf-write path="x">z</tf-write>'+end,start+'echo a</｜｜DSML｜｜ invoke>',
+    start.replace(' id="b1"','')+'echo a'+end,start.replace(' id="b1"',' id="b1" cmd="echo b"')+'echo a'+end]){
+    assert.equal(commandsOf(feedAll(new TfStreamParser(),Array.from(raw))).length,0,raw);
+  }
+});
+test('full110: malformed DSML opening name must not turn a redirection fd into an argument',()=>{
+  const cmd='which python python3 py 2>/dev/null; python -V 2>&1';
+  const src='<｜DSML｜ invoke name="tf-bash cmd="'+cmd+'" id="b6"/>';
+  for(const parts of [[src],Array.from(src)]){
+    const c=commandsOf(feedAll(new TfStreamParser(),parts));assert.equal(c.length,1);
+    assert.equal(c[0].attrs.cmd,cmd); assert.equal(c[0].id,'b6');
+  }
+  assert.equal(commandsOf(feedAll(new TfStreamParser(),[src.slice(0,src.indexOf('>')+1)])).length,0);
+});
+test('full110: parser leaves assignments inside python payload and quoted redirections intact',()=>{
+  const cmd="python -c \\\"import sys;d=open('ab');print(d)\\\"";
+  for(const raw of ['<｜DSML｜ invoke name="tf-bash" id="b1" cmd="'+cmd+'"/>','<tf-bash id="b1" cmd="'+cmd+'"/>']){
+    const c=commandsOf(feedAll(new TfStreamParser(),Array.from(raw)));assert.equal(c[0].attrs.cmd,cmd);
+  }
+  const c=commandsOf(feedAll(new TfStreamParser(),Array.from("<tf-bash cmd='echo x > out' id='b1'/>")));
+  assert.equal(c[0].attrs.cmd,'echo x > out');
+});

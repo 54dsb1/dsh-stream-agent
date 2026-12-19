@@ -190,7 +190,7 @@ test('R7-3 模型复述系统回执：不当交付、记 protocol-echo、强制�
 
 // ---------------------------------------------------------------- 4. 预算耗尽如实失败
 
-test('R7-4 提醒预算耗尽且产物未落地：回合 blocked + delivery-missing', async () => {
+test('R7-4 提醒预算耗尽且产物未落地：finalCheck=false 正常收束 + delivery-missing', async () => {
   const h = harness({
     config: { writeReceiptReentry: false },
     chunks: (n) => {
@@ -202,8 +202,9 @@ test('R7-4 提醒预算耗尽且产物未落地：回合 blocked + delivery-miss
   try {
     h.driver.pushUserTask('Read input.csv and save the result to output.csv');
     const reason = await h.driver.runTurn();
-    assert.equal(reason.kind, 'blocked', `预算耗尽后不得 completed：${JSON.stringify(reason)}`);
+    assert.equal(reason.kind, 'completed', `评测形态不得 blocked/exit1：${JSON.stringify(reason)}`);
     assert.equal(faults(h, 'delivery-missing').length, 1, '必须记 delivery-missing fault');
+    assert.equal(faults(h, 'delivery-missing-eval-complete').length, 1, '应记为评测形态正常收束');
     assert.equal(h.requests.length, 6, `4 次提醒 + 第 5 次终态收束（实际 ${h.requests.length} 次请求）`);
   } finally {
     h.cleanup();

@@ -85,7 +85,7 @@ test('R1-1. setLimits(replace) 清除 global 层的用户部分：空补丁后�
     const result = h.driver.setLimits({}, { replace: true });
     assert.equal(result.ok, true);
     assert.equal(h.driver.runtimeStatus().effective.maxSteps, 0, 'replace 后旧 maxSteps 不得残留（raw/unlimited 预设场景）');
-    assert.equal(h.driver.runtimeStatus().effective.maxInputTokens, 1_000_000, 'replace 后旧 maxInputTokens 不得残留（回默认 1M 窗口）');
+    assert.equal(h.driver.runtimeStatus().effective.maxInputTokens, 1_000_000, 'replace 后旧 maxInputTokens 不得残留（回默认 1M 预算）');
   } finally {
     h.cleanup();
   }
@@ -101,7 +101,7 @@ test('R1-2. setLimits(replace) 保留装配层：assemblyLimits 传入时只清�
     const snap = h.driver.runtimeStatus().effective;
     assert.equal(snap.maxSteps, 5, '装配层 maxSteps 保留（装配 > 面板的层级不因预设破坏）');
     assert.equal(h.driver.limitsSnapshot().peekBudgetChars, 300, '装配层 peekBudgetChars 保留');
-    assert.equal(snap.maxInputTokens, 1_000_000, '用户层 maxInputTokens 被清空（回默认 1M 窗口）');
+    assert.equal(snap.maxInputTokens, 1_000_000, '用户层 maxInputTokens 被清空（回默认 1M 预算）');
   } finally {
     h.cleanup();
   }

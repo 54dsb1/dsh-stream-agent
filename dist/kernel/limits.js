@@ -401,7 +401,6 @@ export function publicLimitCatalog(
 // ---------------------------------------------------------------------------
 
 export const THINKFLOW_ALIGNED_LIMITS              = {
-  // v0.7.1：默认上下文窗口 1M。
   maxInputTokens: 1_000_000,
   keepRecent: 30,
   // P1-1（对齐 dsh-flash-presets 0.3.4 tool-result-pruner 8192/4096/1024）：非文件读取类工具

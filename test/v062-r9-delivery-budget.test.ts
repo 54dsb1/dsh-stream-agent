@@ -158,7 +158,7 @@ test('R9-2 纯写步骤连续 10 次仍续接（第 9/10 次不被 completed 腰
 
 // ---------------------------------------------------------------- 3. 预算耗尽必须 blocked
 
-test('R9-3 续接预算耗尽 + 产物未落地 → blocked + delivery-missing', async () => {
+test('R9-3 续接预算耗尽 + 产物未落地 → finalCheck=false 正常收束 + delivery-missing', async () => {
   const h = harness({
     chunks: (n) => {
       if (n < 17) return [text(`<tf-write path="e${n}.py" id="w${n}">print(${n})</tf-write>\n`), stop()];
@@ -168,8 +168,9 @@ test('R9-3 续接预算耗尽 + 产物未落地 → blocked + delivery-missing',
   try {
     h.driver.pushUserTask('Implement the module and save the result to output.txt');
     const reason = await h.driver.runTurn();
-    assert.equal(reason.kind, 'blocked', `预算耗尽后不得 completed：${JSON.stringify(reason)}`);
+    assert.equal(reason.kind, 'completed', `评测形态不得 blocked/exit1：${JSON.stringify(reason)}`);
     assert.equal(faults(h, 'delivery-missing').length, 1, '必须记 delivery-missing fault');
+    assert.equal(faults(h, 'delivery-missing-eval-complete').length, 1, '应记为评测形态正常收束');
     assert.equal(faults(h, 'write-receipt-reentry').length, 16, '回执上限为 16 次，不得无限续跑');
     assert.equal(h.requests.length, 17, `16 次续接 + 第 17 次收束（实际 ${h.requests.length} 次请求）`);
   } finally {

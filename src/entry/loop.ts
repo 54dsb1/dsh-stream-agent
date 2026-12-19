@@ -235,6 +235,7 @@ import { ToolSurfaceHolder, degradedLine } from './tool-surface.ts';
 import type { SurfacePolicy, SurfaceProfile, ToolSurface, ToolsServiceLike } from './tool-surface.ts';
 import { composeProtocolText, asProtocolLevel, PROTOCOL_SECTION_IDS, enhancedSectionTexts } from '../kernel/protocol.ts';
 import type { ProtocolLevel, ProtocolSectionId } from '../kernel/protocol.ts';
+import { TaskProgress, repetitiveReasoning, type StepEvidence, type OutputPlan, failedSuite, passedSuite, suiteReceipt, dependencyHints, type ObservedSource } from '../kernel/progress.ts';
 import { VERSION } from '../version.ts';
 
 // ---------------------------------------------------------------------------
@@ -482,6 +483,9 @@ export const DEFAULT_TOOL_MAPPING: ToolMapping = {
 };
 
 export interface StreamDriverConfig {
+  /** Enable progress-based request budgeting and verification hints. */
+  adaptiveProgress?: boolean;
+  dependencyRecall?: boolean;
   provider: string;
   model: string;
   reasoningEffort?: string;
@@ -716,6 +720,8 @@ export interface StreamDriverConfig {
   /** 0.6.5：本步写了 check/test/verify 一类只读脚本却没运行时，插件代跑一次并把真实输出
    *  注入下一请求。默认 true（与 review 解耦：modeA 也生效）；脚本含写/删/子进程迹象时跳过。 */
   autoRunCheckScript?: boolean;
+  /** v0.7.2：交付提醒次数上限（1..8；未设 = mode A 3 / 其他 4）。 */
+  deliveryFileReminderCap?: number;
   /** 0.6.4：压缩水位可调（标量，宿主配置合并不会丢；优先于 compaction 对象）。 */
   compactionHighWater?: number;
   compactionLowWater?: number;
@@ -1243,6 +1249,31 @@ const MODE_A_FILEOP_CONTINUATIONS = 8;
  *  否则每步写一个脚本都会把计数打回"第 1 次"，4 次预算形同虚设。 */
 const MAX_DELIVERY_FILE_REMINDERS = 4;
 
+/** v0.7.2 回归：mode A 默认交付提醒 3 次（旧值 1 次会在模型刚算完/刚要收尾时直接硬 blocked）。
+ *  显式 config.deliveryFileReminderCap 可覆盖（1..8）。 */
+const MODE_A_DELIVERY_FILE_REMINDERS = 3;
+
+/** v0.7.2 回归：临时 Python 脚本与标准库同名时会遮蔽 import（实测 .tf-tmp/inspect.py →
+ *  import openpyxl 失败）。只在 .tf-tmp 下的辅助脚本提醒，不误伤工作区正式模块。 */
+const PY_STDLIB_SHADOW_MODULES: ReadonlySet<string> = new Set([
+  'abc', 'argparse', 'array', 'ast', 'asyncio', 'base64', 'bisect', 'calendar', 'collections',
+  'concurrent', 'contextlib', 'copy', 'csv', 'ctypes', 'datetime', 'decimal', 'difflib', 'dis',
+  'email', 'enum', 'fnmatch', 'fractions', 'functools', 'gc', 'glob', 'gzip', 'hashlib', 'heapq',
+  'hmac', 'html', 'http', 'importlib', 'inspect', 'io', 'itertools', 'json', 'linecache', 'locale',
+  'logging', 'lzma', 'math', 'multiprocessing', 'numbers', 'operator', 'os', 'pathlib', 'pickle',
+  'platform', 'pprint', 'queue', 'random', 're', 'secrets', 'select', 'selectors', 'shutil',
+  'signal', 'socket', 'sqlite3', 'ssl', 'stat', 'statistics', 'string', 'struct', 'subprocess',
+  'sys', 'tempfile', 'test', 'textwrap', 'threading', 'time', 'timeit', 'tokenize', 'traceback',
+  'types', 'typing', 'unittest', 'urllib', 'uuid', 'warnings', 'weakref', 'xml', 'xmlrpc',
+  'zipfile', 'zlib',
+]);
+
+/** config.deliveryFileReminderCap 归一：合法正整数钳制到 1..8；非法值返回 undefined（走默认）。 */
+function normalizeDeliveryFileReminderCap(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  return Math.max(1, Math.min(8, Math.floor(value)));
+}
+
 /** 0.6.2（第九轮）：辅助/探查脚本过载阈值。`#writtenPaths.size` 达到它而点名产物仍未
  *  落地时，即使本步有命令也发一次硬提醒（停止写探查脚本，先落产物）。第 1 步不可能触发。 */
 const SCRIPT_OVERLOAD_FILES = 4;
@@ -1299,7 +1330,8 @@ export function isPluginDigestProse(text: string): boolean {
   }
   const accept = (line: string): boolean => line === STEP_DIGEST_ACK
     || line === '（已执行上一步命令）'
-    || line === '（已执行上一步命令，结果见随后的工具回执）';
+    || line === '（已执行上一步命令，结果见随后的工具回执）'
+    || line === '（已执行上一步命令，结果见随后的工具回执。）';
   return trimmed.split('\n').map((line) => line.trim()).filter((line) => line !== '').every(accept);
 }
 
@@ -1363,6 +1395,23 @@ const MAX_NEWLINE_NUDGES = 2;
 /** 0.6.2（第十二轮）：任务原文里"文本文件以换行符结尾"约束的保守识别（只认明确写出的
  *  结尾换行要求："以换行符结尾"/"行尾换行"/trailing newline/end with a newline）。
  *  "以换行分隔""每行…"等无关表述不误伤。 */
+// Some generated XML contains JSON-escaped delimiters. Only unwrap the single
+// argv of a recognizable Python invocation, never an arbitrary shell string.
+export function repairPythonArg(command: string): string | null {
+  const match = /^([ \t]*(?:(?:ls(?: -[al]+)?|cd [\w./-]+)[ \t]*&&[ \t]*)?(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?[ \t]+-c[ \t]+)\\"([^"\\$\x60\0]+)\\"[ \t]*$/i.exec(command);
+  if (!match || !/^\s*(?:import\s+|from\s+\w|print\s*\()/.test(match[2]!) ||
+      /&&|\|\||<\/?tf-|[<>]\s*[/\\]/.test(match[2]!)) return null;
+  return match[1] + '"' + match[2] + '"';
+}
+
+// Require an explicit, global line ending instruction. Quoted examples, scoped
+// rules, conflicting instructions and exact-output tasks keep the original bytes.
+function requiredTextLf(task: string): boolean {
+  if (/(?:除外|例外|除非.{0,12}换行|不(?:得|要|需|允许|以).{0,10}换行|无尾换行|禁止.{0,10}换行|逐字节|字节完全|原样写入|except\b|without (?:a )?(?:trailing )?newline|no (?:trailing )?newline|CRLF)/i.test(task)) return false;
+  return /(?:^|\n)[ \t]*(?:(?:规矩|规则|要求|约束)?\s*\d+[.、:：)]\s*|[-*] )?(?:所有|全部)(?:的)?文本文件(?:均|一律|都)?(?:必须|应)?以换行符?结尾(?:[。；;.]|[ \t]*$)/m.test(task)
+    || /(?:^|\n)\s*all text files (?:must |should )?end with a (?:trailing )?newline[.!]?\s*$/im.test(task);
+}
+
 const NEWLINE_REQUIREMENT_RE = /换行符?结尾|以换行符?结尾|行尾换行|trailing\s+newline|end(?:s|ing)?\s+with\s+(?:a\s+)?newline/i;
 
 /** 0.6.2（第八轮）：视为"可执行脚本"的扩展名（写这类文件即须运行/自测）。 */
@@ -1423,7 +1472,7 @@ export const SHELL_DIALECT_PWSH_NOTE = '宿主 shell 是 PowerShell 5.1：命令
 const POSIX_PYTHON_HINT = process.platform === 'win32'
   ? '`python`（Windows 上通常没有 `python3`）'
   : '`python3`';
-export const SHELL_DIALECT_POSIX_NOTE = `宿主 shell 事实（来自运行环境）：tf-bash 由 POSIX shell（bash）执行。可用 \`&&\` / \`||\` / \`ls -la\` / ${POSIX_PYTHON_HINT}；Windows 路径请按 bash 规则引用（必要时用正斜杠或单引号）。`;
+export const SHELL_DIALECT_POSIX_NOTE = `宿主 shell 事实（来自运行环境）：tf-bash 由 POSIX shell（bash）执行。可用 \`&&\` / \`||\` / \`ls -la\` / ${POSIX_PYTHON_HINT}；路径可用正斜杠。Python 多行脚本写 .tf-tmp/tf_job_01.py 等未占用文件，勿用 inspect.py 等标准库名。`;
 
 /** 0.6.2：显式 `shellTool: "cmd"` 的方言提示（Windows 原生 cmd.exe /c 包装）。 */
 export const SHELL_DIALECT_CMD_NOTE = '宿主 shell 事实：tf-bash 由 cmd.exe /c 执行。可用 `&` / `&&` / `|` / `>` 重定向 / `%VAR%`；不要用 PowerShell 的 `;` 连接命令或 `$env:NAME`，需要 PowerShell 时显式调用 `powershell -NoProfile -Command "..."`。';
@@ -2242,6 +2291,8 @@ export class SingleStreamDriver {
   writeReceiptReentry: boolean;
   /** 0.6.5：modeA 也代跑只读检查脚本（与 review 解耦）。 */
   autoRunCheckScript: boolean;
+  /** v0.7.2：交付提醒次数上限（undefined = 按 mode 默认）。 */
+  deliveryFileReminderCap?: number;
   /** 0.6.1（110 题归因 P0）：Windows 上 tf-bash 的宿主 shell 选择（custom = 不改写）。 */
   shellTool: 'auto' | 'bash' | 'pwsh' | 'cmd' | 'streambash' | 'custom';
   /** 0.6.2：tf-bash 沙箱策略（inherit = 跟随宿主；off = 预请求 danger-full-access）。 */
@@ -2355,6 +2406,53 @@ export class SingleStreamDriver {
    */
   #globalAssembly: LimitValues = {};
   #outputDefaults: LimitValues = {};
+  readonly #progress = new TaskProgress();
+  #wrapHintSent = false;
+
+  #progressRoute(): string {
+    return JSON.stringify([this.#cfg.provider, this.#cfg.model, this.#cfg.mode, this.#cfg.reasoningEffort]);
+  }
+
+  #adaptiveEnabled(): boolean {
+    return this.#configRef.adaptiveProgress !== false && this.#cfg.mode === 'a' && !this.#cfg.contextRaw;
+  }
+
+  #budgetGuard(level: BudgetLevel, limits: LimitValues): string {
+    if (!this.#adaptiveEnabled()) return 'off';
+    if (this.#userLimitDefined('maxTokens') !== undefined) return 'explicit-output';
+    if (this.#userLimitDefined('thinkingBudget') !== undefined || limitOf(limits, 'thinkingBudget')) return 'explicit-thinking';
+    if (this.#outputDefaults.maxTokens !== limitOf(limits, 'maxTokens')) return 'route';
+    if (this.#truncation || this.#truncationRetries > 0) return 'recovery';
+    if (level !== 'normal' || this.#askPending || this.#pendingSteers.length || this.#plan) return 'pending';
+    return '';
+  }
+
+  #stepEvidence(failed: boolean, canWrap: boolean, silent: boolean): StepEvidence {
+    const evidence: StepEvidence = { failed, silent, truncated: this.#truncation !== null };
+    if (this.#stepNatives.length || this.#stepCommandIds.length !== 1) return evidence;
+    const rec = this.#commands.get(this.#stepCommandIds[0]!);
+    if (!rec || rec.cancelled) return evidence;
+    const { name, attrs } = rec.cmd;
+    const read = name === 'tf-read' || name === 'tf-grep' || name === 'tf-glob' || name === 'tf-stat';
+    if (!read && name !== 'tf-bash') return evidence;
+    const body = (rec.handle ? this.#obs.contentOf(rec.handle) : undefined) ?? rec.output ?? '';
+    // IDs and captions change across attempts. Compare the operation and its
+    // observed output, never a path alone. No command or result enters metrics.
+    const key = Object.keys(attrs).sort().filter(k => k !== 'id' && k !== 'description').map(k => [k, attrs[k]]);
+    const fingerprint = (result: string) => contentFingerprint(JSON.stringify([name, key, result]));
+    if (rec.status === 'failed' && (rec.detail || body)) {
+      evidence.failure = fingerprint((rec.detail ?? '') + '\n' + body);
+    } else if (!failed && rec.status === 'ok' && body && body.length <= 65536) {
+      if (read && rec.observation?.info_gain === 'full') evidence.read = fingerprint(body);
+      if (name === 'tf-bash' && failedSuite(attrs['cmd'] ?? '', body)) {
+        evidence.failed = true;
+        evidence.failure = fingerprint(suiteReceipt(body));
+      } else if (name === 'tf-bash' && canWrap && passedSuite(attrs['cmd'] ?? '', body)) {
+        evidence.pass = fingerprint(suiteReceipt(body));
+      }
+    }
+    return evidence;
+  }
 
   // Keep the provider default outside the measured route. Explicit limits
   // (including zero) take precedence at every layer.
@@ -2406,6 +2504,8 @@ export class SingleStreamDriver {
   #receiptSeq = 0;
   /** 本任务内 tf-write 已成功写过的路径（规范化分隔符；修复限制 1 的自写回验判定） */
   readonly #writtenPaths = new Set<string>();
+  /** v0.7.2：本任务已提示过的 .tf-tmp 标准库同名脚本路径（写时提示一次）。 */
+  readonly #stdlibShadowWarned = new Set<string>();
   /** 0.7.0：本任务被 tf-mv 改名/移走的路径（点名产物改名后仍算已交付）。 */
   readonly #movedAwayPaths = new Set<string>();
   /** 0.6.2（第四轮）：本任务写过的路径 → 写命令的观测句柄。
@@ -2496,6 +2596,7 @@ export class SingleStreamDriver {
   #yieldSummary = '';
   /** 0.6.2（ISSUE-3）：最近一次用户任务原文（只用于「任务是否点名产物文件」的通用判定）。 */
   #taskText = '';
+  #requireTextLf = false;
   /** 0.6.2（第七轮）：交付文件提醒已注入次数（每任务预算；本步有新写入落地即重置）。 */
   #deliveryFileNudges = 0;
   /** 0.6.2：文件原语/执行通道提示只在每个任务的首请求注入一次。 */
@@ -2788,7 +2889,7 @@ export class SingleStreamDriver {
   /** 探针（faultPrefixDrift）已注入的回合集（oncePerTurn 语义）。 */
   readonly #faultDriftTurns = new Set<number>();
   /** 本步被截断的事实（parser truncated 事件 / finish=max-tokens）；非空即强制续写一次。 */
-  #truncation: { reason: string; raw: string } | null = null;
+  #truncation: { reason: string; raw: string; verification?: boolean } | null = null;
   /** v0.4.0（自 0.3.3 回流）：畸形闭合标签（stray-close-tag）的定向纠错注入（一次性；
    *  见 malformedCloserNudge）。每任务只注入一次。 */
   #strayCloseNudge: string | null = null;
@@ -3369,6 +3470,7 @@ export class SingleStreamDriver {
       // writeReceiptReentry:true 也会被 modeA 静默忽略（子代理归因时无法解释的"配置不生效"）。
       writeReceiptReentry: config.writeReceiptReentry ?? ((config.review !== false) && (config.finalCheck === false)),
       autoRunCheckScript: config.autoRunCheckScript !== false,
+      deliveryFileReminderCap: normalizeDeliveryFileReminderCap(config.deliveryFileReminderCap),
       // shellTool / toolMapping 由装配层（createDriver 的 cfg）显式传入——此前只在
       // StreamDriverConfig 里声明、装配处从未接线，用户写的 shellTool/toolMapping 实际不生效。
       shellTool: config.shellTool ?? 'auto',
@@ -3456,6 +3558,7 @@ export class SingleStreamDriver {
 
   /** 运行时模型路由切换（Agent.model.select 的落点）。 */
   applySelection(selection: { provider?: string; model?: string; reasoningEffort?: string }): void {
+    const oldRoute = this.#progressRoute();
     if (selection.provider !== undefined) this.#cfg.provider = selection.provider;
     if (selection.model !== undefined) {
       this.#cfg.model = selection.model;
@@ -3463,6 +3566,7 @@ export class SingleStreamDriver {
       this.#cfg.limits = this.#limitsFor(this.#cfg.channel, this.#cfg.tier);
     }
     if (selection.reasoningEffort !== undefined) this.#cfg.reasoningEffort = selection.reasoningEffort;
+    if (oldRoute !== this.#progressRoute()) this.#progress.start(this.#progressRoute(), this.#taskText);
   }
 
   /** v0.4.2：assistant 消息宿主来源的实时值（写入时取，不缓存；applySelection 后随动）。
@@ -4267,7 +4371,12 @@ export class SingleStreamDriver {
       ...fixedMessages, ...retainedMessages,
       { role: 'user', content: summary },
     ], toolsChars);
+    const dependencyIndex = governance.enabled && this.#configRef.dependencyRecall !== false && !this.#cfg.contextRaw
+      ? this.#dependencyIndex() : '';
     const auditedSummary = (summary: string): string => {
+      if (summary && dependencyIndex && projectSummary(summary + '\n' + dependencyIndex) <= targetEstimateTokens) {
+        summary += '\n' + dependencyIndex;
+      }
       if (!governance.enabled || !governance.requirementAudit || summary === '') return summary;
       const pinnedText = [...preserveIndices].map((index) => appendMessages[index]!.content);
       const audit = auditRequirementRetention([summary, ...pinnedText].join('\n'), this.#retentionRequirements());
@@ -4664,6 +4773,27 @@ export class SingleStreamDriver {
     if (evidence === '') return;
     this.#renderer.appendHistory({ role: 'user', content: header + evidence });
     this.#ledgerWrite('plugin:tf-agent/context', { event: 'history-evidence', turn, hits: count, estimatedTokens: Math.ceil(contentTokenWeight(header + evidence)) });
+  }
+
+  #dependencyIndex(): string {
+    const files = new Map<string, ObservedSource>();
+    // Cap failed lookups too. Partial or stale reads must not turn a compaction
+    // into an unbounded walk over every earlier file observation.
+    let inspected = 0;
+    for (const id of [...this.#taskCommandIds].reverse()) {
+      if (files.size >= 24 || inspected >= 48) break;
+      const rec = this.#commands.get(id);
+      if (rec?.status !== 'ok' || !rec.handle || (rec.cmd.name !== 'tf-read' && !WRITE_BODY_COMMANDS.has(rec.cmd.name))) continue;
+      const binding = this.#obs.fileBindingOf(rec.handle);
+      if (!binding?.sha16 || binding.size > 262144) continue;
+      inspected++;
+      const path = relative(this.#fileRoot, binding.path).replaceAll('\\','/');
+      if (files.has(path) || !/\.(?:[cm]?[jt]sx?|py)$/.test(path) || this.#staleGuard(rec.handle)) continue;
+      const text = this.#obs.contentOf(rec.handle);
+      if (!text || createHash('sha256').update(text).digest('hex').slice(0,16) !== binding.sha16) continue;
+      files.set(path, {path, text, handle: rec.handle});
+    }
+    return dependencyHints([...files.values()].reverse());
   }
 
   /** P0-5：要求保留审计的输入（约束 / 计划项 / 验收项 / 点名产物）。 */
@@ -5465,6 +5595,7 @@ export class SingleStreamDriver {
     // 0.5.3r3：自写路径是**任务级**事实（回执文案明写"你本任务的 tf-write"）。
     // 不清会让下一个任务读上文产物时只拿回执、没有正文，且被误判为"无产出"。
     this.#writtenPaths.clear();
+    this.#stdlibShadowWarned.clear();
     this.#movedAwayPaths.clear();
     this.#writeHandleByPath.clear();
     this.#writeDiskById.clear();
@@ -5606,6 +5737,9 @@ export class SingleStreamDriver {
     // 0.6.2（ISSUE-3 / 第二轮）：记录任务原文、点名产物路径与硬约束。
     // 任务文本只用于通用启发式（是否点名产物文件、约束抽取），不参与答案判定，也不进稳定前缀。
     this.#taskText = parsed.text;
+    this.#requireTextLf = this.#cfg.mode === 'a' && !this.#cfg.review && requiredTextLf(parsed.text);
+    this.#progress.start(this.#progressRoute(), parsed.text);
+    this.#wrapHintSent = false;
     this.#deliveryFileNudges = 0;
     this.#yieldSeen = false;
     this.#yieldSummary = '';
@@ -6057,6 +6191,7 @@ export class SingleStreamDriver {
       // ---- steer 注入（修复限制 2）：运行中到达的 steer 在下一请求（内建的"下一步"）生效
       // ——进追加区（只追加，前缀单调不破）；流内不打断：当前流早已跑完才会走到这里。
       if (this.#pendingSteers.length > 0) {
+        this.#progress.resetStep();
         const steers = this.#pendingSteers.splice(0);
         for (const s of steers) {
           const content = `[tf-stream:steer]\n${s.text}\n（用户在回合进行中插入的指令；与本回合后续工作冲突时，以本指令为准）`;
@@ -6364,7 +6499,9 @@ export class SingleStreamDriver {
           const paths = this.#taskOutputPaths.slice(0, 3).join(', ');
           injections.blocks.push({ role: 'user', content:
             '[tf-stream:truncated reason=max-tokens] 上一步推理触及输出上限，没有发出命令或正文。'
-            + '请沿用已有结果，直接执行一个可验证的下一步，或给出已有证据支持的答案。'
+            + (pending.verification
+              ? '已恢复完整输出额度。先运行现有测试或最小断言，收到结果后按失败项修复。'
+              : '请沿用已有结果，直接执行一个可验证的下一步，或给出已有证据支持的答案。')
             + (paths ? '任务指定路径：' + paths : '') });
         } else injections.blocks.push({ role: 'user', content: truncationNudge(pending) });
         this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'output-truncated', detail: `${this.#truncation.reason}（第 ${this.#truncationRetries} 次续写）` });
@@ -6727,6 +6864,23 @@ export class SingleStreamDriver {
       const allPresent = modeA && this.#deliverablesAllSatisfied();
       const emptyPath = allPresent ? this.#emptyDeliverable() : null;
       const deliverableDone = modeA ? allPresent && !emptyPath : this.#deliverableSatisfied();
+      if (this.#adaptiveEnabled()) {
+        const records = this.#stepCommandIds.map(id => this.#commands.get(id));
+        const progress = this.#stepNatives.length > 0 || records.some(rec =>
+          rec?.status === 'ok' && (this.#isMutationOk(rec) || this.#isProductiveOk(rec)));
+        const failed = issues.length > 0 || records.some(rec => rec?.status !== 'ok' || rec.cancelled);
+        const canWrap = deliverableDone && this.#taskOutputPaths.length > 0 && !pendingSteerCount
+          && !this.#askPending && !this.#plan && !finalSeen && !this.#truncation && level === 'normal'
+          && !/(?:(?:重复|多次|反复)(?:运行|测试|执行|验证)|稳定性|压力测试|\b(?:repeat(?:ed(?:ly)?)?|flaky|stress|soak|twice)\b)/i.test(this.#taskText);
+        const silent = !progress && !failed && streamOutcome.reasoningChars > 0 && !stepCommandCount
+          && !finalSeen && (rawProse === '' || protocolEcho);
+        const evidence = this.#stepEvidence(failed, canWrap, silent);
+        evidence.reasoningChars = streamOutcome.reasoningChars;
+        evidence.repetitive = streamOutcome.repetitive;
+        evidence.observed = !evidence.failed && progress && !this.#stepNatives.length && records.length > 0
+          && records.every(rec => rec && /^(?:tf-bash|tf-read|tf-stat|tf-grep|tf-glob)$/.test(rec.cmd.name));
+        this.#progress.observe(streamOutcome.finish.kind, streamOutcome.usage?.outputTokens, progress, evidence);
+      }
       // 0.6.5（失败归因）：模型改用宿主工具调用格式（`<invoke name="tf-bash"><parameter …>`）
       // 时，解析器不认这种标签、命令被静默丢弃，正文却会被当成最终答案——office-ssb-50916
       // 第 4/6 步连续丢掉三条命令，回合在伪调用标签处 completed（frac 0）。这里识别
@@ -6744,7 +6898,7 @@ export class SingleStreamDriver {
       // 回执不是本步产物，必须让它先核实文件是否存在。
       // 0.7.0：逗号 ACK 也算（55085 第 7 步的形态是「（已执行上一步命令，probe4.py 872 字节…）」
       // 后面接 bodyEcho；旧正则只认分号，于是它被 `isPluginDigestProse` 吞成空正文、纠错不触发。
-      const fakeWriteProse = /^（已执行上一步命令[，,；;]/.test(normalizedProse)
+      const fakeWriteProse = /^（已执行上一步(?:命令)?[，,；;][^\n]{0,180}(?:写|字节|末字节|已保存|已创建|文件)/.test(normalizedProse)
         && this.#contentMutationOkCount() === contentMutationsBeforeStep
         && this.#fakeWriteNudges < 2
         && this.#askPending === null
@@ -6806,7 +6960,7 @@ export class SingleStreamDriver {
       // 不算"提醒失效"）。必须在下面的提醒判定之前执行。
       // 0.6.2（第九轮）：辅助/探查文件过载且产物仍未落地时**不重置**——否则每步写一个
       // 脚本都会把 4 次预算打回 0，硬提醒可以无限重复（office-ssb-41-47 的 9 个探查脚本）。
-      // 0.6.5：modeA 的交付提醒只发一次——写一个新 helper 就重置预算会把同一句
+      // mode A 的提醒按任务累计，写入辅助文件后不重置预算，以免把同一句
       // "产物未落地"重复 4–5 次（needle 真机），既烧 token 又打断检索。
       if (this.#cfg.mode !== 'a'
         && this.#mutationOkCount() > mutationsBeforeStep
@@ -7062,8 +7216,10 @@ export class SingleStreamDriver {
         && !deliverableDone
         && this.#taskMentionsDeliverableFile();
       const progressExhausted = this.#progressContinuations >= MAX_PROGRESS_CONTINUATIONS;
-      // Mode A already continues after tool calls. Spend one correction only at a real stop.
-      const deliveryReminderCap = modeA ? 1 : MAX_DELIVERY_FILE_REMINDERS;
+      // v0.7.2：mode A 默认给 3 次交付提醒（可配置 1..8），避免模型刚算完答案/刚写完脚本
+      // 就在下一次停止步被一次性硬 blocked。非 mode A 仍默认 4 次。
+      const deliveryReminderCap = this.#cfg.deliveryFileReminderCap
+        ?? (modeA ? MODE_A_DELIVERY_FILE_REMINDERS : MAX_DELIVERY_FILE_REMINDERS);
       const missingTarget = (this.#cfg.review || modeA) && !deliverableDone
         && this.#taskMentionsDeliverableFile() && this.#askPending === null
         && streamOutcome.finish.kind !== 'error' && streamOutcome.finish.kind !== 'aborted';
@@ -7074,7 +7230,17 @@ export class SingleStreamDriver {
       if (deliveryFileReminder) {
         this.#deliveryFileNudges += 1;
         const named = this.#taskOutputPaths.slice(0, 4).join(', ');
-        if (scriptOverload) {
+        if (modeA && this.#deliveryFileNudges > 1) {
+          const remaining = this.#taskOutputPaths.filter(token =>
+            !this.#wasMovedAway(token) && this.#outputStamp(token) === this.#initialOutputs.get(token)
+            && !this.#writtenPaths.has(normalizeTaskPath(token))).slice(0, 4);
+          const target = (remaining.length ? remaining.join(', ') : named);
+          const action = /\.(?:xlsx|xlsm|docx|pptx)\b/i.test(target)
+            ? '用已有脚本生成真实文件。若需新脚本，用 tf-write 写 .tf-tmp/tf_job_01.py，再用 tf-bash 配 depends_on 运行。'
+            : '只补缺失的交付物，用 tf-write 写入真实内容。仍缺事实时只查缺口。';
+          injections.blocks.push({ role: 'user', content:
+            '[tf-stream:delivery-check] 尚未交付 ' + target + '。' + action + ' 不要复述工具回执。' });
+        } else if (scriptOverload) {
           injections.blocks.push({
             role: 'user',
             content: `[tf-stream:delivery-check] 你已经写了 ${liveWritten.length} 个辅助/探查脚本，`
@@ -7307,7 +7473,9 @@ export class SingleStreamDriver {
         injections.blocks.push({
           role: 'user',
           content: `[tf-stream:receipt] 产物 ${baseNameOf(unrunDeliverableScript!)} 已落地，但本回合还没有运行过它；`
-            + '请先运行一次（或按题面跑样例/测试），根据结果修正后再收尾。',
+            + (/(?:函数名|类名|导出方式|接口|\b(?:API|module|exports?|callbacks?)\b)/i.test(this.#taskText)
+              ? '这是接口任务。导入模块做最小行为断言，核对返回类型、边界、重复调用和题面指定的异常。不要只运行定义文件或按猜测改接口，通过即收尾。'
+              : '请先运行一次（或按题面跑样例/测试），根据结果修正后再收尾。'),
         });
         this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'deliverable-run-nudge', detail: unrunDeliverableScript });
         this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'deliverable-run-nudge', path: unrunDeliverableScript, turn });
@@ -7630,6 +7798,9 @@ export class SingleStreamDriver {
       }
 
       if (ending) {
+        const blockedDetail = reason.kind === 'blocked' ? reason.detail : '';
+        /** v0.7.2：finalCheck=false 是评测单回合形态；缺产物仍按判分失败，但不再 blocked/exit1。 */
+        const evalMissingDelivery = reason.kind === 'blocked' && deliveryMissing && !this.#cfg.finalCheck;
         // 0.6.2（第七轮）：如实记账——提醒预算用尽且点名产物仍未落地时不得伪装完成。
         if (reason.kind === 'blocked' && deliveryMissing) {
           const named = this.#taskOutputPaths.slice(0, 8);
@@ -7644,8 +7815,17 @@ export class SingleStreamDriver {
           this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'protocol-echo-exhausted', attempts: this.#protocolEchoNudges, turn });
         }
         // 兜底交付：必须在 step/end 之前写（assistant/message 需落在打开的 turn+step 内）
-        if (reason.kind === 'blocked') this.#deliverFallbackFinal(turn, step, reason.detail);
-        this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'turn-blocked', detail: reason.kind === 'blocked' ? reason.detail : reason.kind });
+        if (reason.kind === 'blocked') this.#deliverFallbackFinal(turn, step, blockedDetail, deliveryMissing ? 'delivery' : 'turn');
+        if (evalMissingDelivery) {
+          // v0.7.2（bench 归因）：单回合评测形态没有下一回合；缺产物已在上方如实记 delivery-missing
+          // 与兜底交付，这里按正常 completed 收束，由 bench 对工作区判分——不再以 blocked/exit1
+          // 污染整轮运行健康度。
+          this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'delivery-missing-eval-complete', detail: capText(blockedDetail, 200) });
+          this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'delivery-missing-eval-complete', detail: blockedDetail, turn });
+          reason = { kind: 'completed' };
+        } else {
+          this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'turn-blocked', detail: reason.kind === 'blocked' ? reason.detail : reason.kind });
+        }
         try {
           this.#ports.events?.stepEnd(turn, step);
         } catch (error) {
@@ -7701,6 +7881,25 @@ export class SingleStreamDriver {
         }
       }
       let tail = [...injections.blocks, ...prefetchBlocks, ...toolIndexBlocks];
+      // Only influence an already required request. All delivery, final and
+      // failure gates above remain authoritative.
+      if (this.#adaptiveEnabled()) {
+        if (closeOut || pendingSteerCount || this.#askPending || finalSeen || this.#plan || level !== 'normal') {
+          this.#progress.resetStep();
+        } else {
+          if (silentDeliverableStep || postTestMutationNudge) this.#progress.focus('verify');
+          else if (verificationNudge || modeAScriptPath !== null || wrapUpReminder) this.#progress.focus('run');
+          const limits = this.#limitsFor(this.#cfg.channel, this.#cfg.tier);
+          const preview = this.#progress.preview(limitOf(limits, 'maxTokens'), this.#budgetGuard(level, limits));
+          if (preview.phase === 'verified' && !this.#wrapHintSent) {
+            tail.push({role: 'user', content: '[tf-stream:verified] 已收到本次测试通过的摘要。'
+              + (preview.hint ?? '若所有要求均已满足，请简短收尾。若仍有未覆盖的要求，请只验证缺口。')});
+            this.#wrapHintSent = true;
+          } else if (preview.hint) {
+            tail.push({ role: 'user', content: preview.hint });
+          }
+        }
+      }
       // v0.3.1：重复命令的原结果回灌。只在此处（确实要发下一请求）才物化——
       // 上面所有收敛/阻断分支都已 break，不会白记账、也不会白读内容。
       const replays = this.#materializeReplays();
@@ -7788,9 +7987,15 @@ export class SingleStreamDriver {
     // 不把缺数据写成 0%）。缓存命中是 O6 前缀单调性的直接收益，必须可观测可对账。
     const billedInput = this.#usage.inputTokens + this.#usage.cacheReadTokens + this.#usage.cacheWriteTokens;
     const cacheHitRatio = billedInput > 0 ? Math.round((this.#usage.cacheReadTokens / billedInput) * 100) / 100 : undefined;
+    // finalCheck=false can settle a missing delivery as completed for the host.
+    // Do not reward this as successful recovery in the next task's budget policy.
+    const deliveryReady = this.#cfg.mode === 'a' && this.#taskOutputPaths.length
+      ? this.#deliverablesAllSatisfied() && !this.#emptyDeliverable() : undefined;
     this.#ledgerWrite('plugin:tf-agent/step', {
+      ...(deliveryReady === undefined ? {} : { deliveryReady }),
       turn, steps: step, requests: this.#requestCount,
       taskRequests: this.#taskRequestCount,
+      verificationHint: this.#wrapHintSent,
       taskUsage: {
         inputTokens: this.#usage.inputTokens - this.#usageBase.inputTokens,
         outputTokens: this.#usage.outputTokens - this.#usageBase.outputTokens,
@@ -7802,6 +8007,9 @@ export class SingleStreamDriver {
       reason: reason.kind,
       progress: { information: this.#informationOkCount(), fileMutations: this.#mutationOkCount() },
     });
+    if (this.#adaptiveEnabled() && (reason.kind === 'completed' || reason.kind === 'blocked')) {
+      this.#progress.finish(reason.kind === 'completed' && deliveryReady !== false);
+    }
     return reason;
   }
 
@@ -7836,6 +8044,7 @@ export class SingleStreamDriver {
     usage: null | { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
     /** 0.6.2（第二轮 R2-3）：本流 reasoning 通道字符数（reasoning-only 收束守卫用）。 */
     reasoningChars: number;
+    repetitive?: boolean;
     /** v0.6.6：本流是否因未闭合 DSML invoke 提前中止（`stream-aborted` 不再重复记账）。 */
     dsmlRunaway: boolean;
   }> {
@@ -7878,6 +8087,7 @@ export class SingleStreamDriver {
     const streamStart = performance.now();
     let firstContentMs: number | undefined;
     let requestedMaxTokens = 0;
+    let outputPlan: OutputPlan | undefined;
     let usageChunks = 0;
     let cacheReadReported = false, cacheWriteReported = false;
     // v0.4.3（P0-7①）：本请求的 usage 累计（多条 usage chunk 相加；适配器未上报 → 保持 null）
@@ -7929,7 +8139,9 @@ export class SingleStreamDriver {
       //   → tool_choice='auto'；maxRetries/retryBackoffMs → 建立重试。0 值一律不发字段
       //   （xuxiang：None/0 委托给 provider）。
       const effLimits = this.#limitsFor(this.#cfg.channel, this.#cfg.tier);
-      const wireMaxTokens = limitOf(effLimits, 'maxTokens');
+      const baseOutput = limitOf(effLimits, 'maxTokens');
+      outputPlan = this.#progress.decide(baseOutput, this.#budgetGuard(level, effLimits));
+      const wireMaxTokens = outputPlan.maxTokens;
       requestedMaxTokens = wireMaxTokens;
       const wireThinkingBudget = limitOf(effLimits, 'thinkingBudget');
       const wireStreamUsage = limitOf(effLimits, 'streamUsage');
@@ -8178,7 +8390,8 @@ export class SingleStreamDriver {
     if (finish.kind === 'max-tokens' && this.#truncation === null) {
       const onlyThought = reasoningChars > 0 && !this.#streamProse.trim()
         && !this.#stepCommandIds.length && !natives.size;
-      this.#truncation = { reason: onlyThought ? 'reasoning-limit' : 'max-tokens', raw: this.#streamProse };
+      this.#truncation = { reason: onlyThought ? 'reasoning-limit' : 'max-tokens', raw: this.#streamProse,
+        verification: outputPlan?.reason === 'verify' || outputPlan?.reason === 'run' };
     }
     // v0.6.6：runaway 早退不用"盲续写"——清掉截断事由（续写只会让模型把同一段原生
     // DSML 再写一遍），改为一次格式纠正（每回合一次）驱动重入。
@@ -8214,7 +8427,9 @@ export class SingleStreamDriver {
     // 0.6.2（第四轮）：流中工具派发已把"本段思考/正文"随广告落盘（游标已推进）——
     // 流末消息只写尚未落盘的尾部，思考链不再整段重复出现（桌面端重复/错序的根因）。
     this.#liveStreamOpen = false;
-    const reasoningText = this.#liveReasoningText().slice(this.#liveReasoningCommittedChars).trim();
+    const liveReasoning = this.#liveReasoningText();
+    const repetitive = this.#adaptiveEnabled() && reasoningChars >= 8192 && repetitiveReasoning(liveReasoning);
+    const reasoningText = liveReasoning.slice(this.#liveReasoningCommittedChars).trim();
     const proseTail = normalizeProse(this.#streamProse.slice(this.#liveProseCommitted));
     let settlement: { eventType: string; seq?: number } | undefined;
     try {
@@ -8236,8 +8451,15 @@ export class SingleStreamDriver {
     frameEnd(settlement);
     this.#ledgerWrite('plugin:tf-agent/step', {
       turn, step, reasoningChars, request: this.#requestCount,
+      ...(repetitive ? { reasoningRepetitive: true } : {}),
       finish: finish.kind, usageReported: requestUsage !== null,
       streamMs, firstContentMs, usageChunks, requestedMaxTokens,
+      ...(outputPlan && {
+        budgetPhase: outputPlan.phase, budgetReason: outputPlan.reason, budgetBase: outputPlan.base,
+        budgetReduced: outputPlan.maxTokens < outputPlan.base,
+        ...(outputPlan.reasoningTarget ? { reasoningTarget: outputPlan.reasoningTarget } : {}),
+      }),
+      progressStrategy: this.#adaptiveEnabled() ? this.#progress.strategy : 'off',
       ...(requestUsage === null ? {} : { requestUsage: { ...requestUsage } }),
       commandCount: this.#stepCommandIds.length, nativeCalls: natives.size,
       proseChars: this.#streamProse.length,
@@ -8255,7 +8477,7 @@ export class SingleStreamDriver {
       }
     }
 
-    return { finish, usage: requestUsage, reasoningChars, dsmlRunaway: dsmlRunaway !== null };
+    return { finish, usage: requestUsage, reasoningChars, repetitive, dsmlRunaway: dsmlRunaway !== null };
   }
 
   // ------------------------------------------------------------------ parser 事件处理
@@ -8331,6 +8553,11 @@ export class SingleStreamDriver {
         // 真机 office-ssb-47766：连续两次 `<tf-bash cmd="cd . && python -c "…多行…">`，
         // 两次 bad-attribute-syntax 之后直接收尾，output.xlsx 从未生成（v0.6.5 同题通过）。
         // 与畸形闭合共用一次性纠错注入通道。
+        if (event.reason === 'dsml-unknown-invoke' && /name=["']tf-bash\s+cmd\b/.test(event.raw) && !this.#attrSyntaxGuided) {
+          this.#attrSyntaxGuided = true;
+          this.#protocolNudges.push('[tf-stream:error cmd=protocol] 未识别的 DSML 调用未执行。只重发未执行命令，格式 <tf-bash cmd="命令" id="新id"/>。多行代码先 tf-write 成文件。');
+          this.#ledgerWrite('plugin:tf-agent/fault', { fault: 'dsml-bash-guidance', turn, step });
+        }
         if (event.reason.startsWith('bad-attribute-syntax') && !this.#attrSyntaxGuided) {
           this.#attrSyntaxGuided = true;
           this.#protocolNudges.push('[tf-stream:error cmd=protocol] 标签属性里有裸换行或未转义引号，'
@@ -8426,6 +8653,22 @@ export class SingleStreamDriver {
   }
 
   #onCommand(cmd: TfCommand, turn: number, step: number, streamSeqOverride?: number): void {
+    // Normalize before recording, admission, deduplication and dispatch so they see
+    // the same command. Do not edit any file out of band.
+    if (cmd.name === 'tf-bash' && (this.#cfg.shellTool === 'streambash' || this.#cfg.shellTool === 'bash')) {
+      const fixed = repairPythonArg(cmd.attrs['cmd'] ?? '');
+      if (fixed !== null) {
+        cmd = { ...cmd, attrs: { ...cmd.attrs, cmd: fixed } };
+        this.#ledgerWrite('plugin:tf-agent/note', { note:'python-outer-quote-repaired', turn, step, cmdId:cmd.id });
+      }
+    }
+    if (this.#requireTextLf && cmd.name === 'tf-write' && cmd.body && cmd.body.trim() &&
+        !/[\n\r]$/.test(cmd.body) && !cmd.body.includes('\0') &&
+        /\.(?:txt|csv|tsv|log|md|ini|json|ya?ml)$/i.test(cmd.attrs['path'] ?? '') &&
+        !/(?:^|[\\/])\.tf-(?:tmp|py)[\\/]/i.test(cmd.attrs['path'] ?? '')) {
+      cmd = { ...cmd, body: cmd.body + '\n' };
+      this.#ledgerWrite('plugin:tf-agent/note', { note:'explicit-text-lf', turn, step, cmdId:cmd.id });
+    }
     // v0.6.3（R51 实验，默认关）：预算硬闸——两段式纪律的硬边界之后只放行 tf-final。
     // 硬边界文案只是提示时，模型可以继续产出（真机 55085 硬阶段后仍 40k 输出）。这里真的拦：
     // 被拦命令 status=rejected（经 #collectIssues 变成模型可见的结构化错误，不静默），不执行。
@@ -10470,6 +10713,29 @@ export class SingleStreamDriver {
   }
 
   /**
+   * v0.7.2 冒烟归因：`.tf-tmp/inspect.py` 等辅助脚本与 Python 标准库同名时，运行时
+   * `sys.path[0]` 会遮蔽标准库（openpyxl 导入 inspect 失败）。写入成功时直接把警告
+   * 附在该步观测后，让模型在第一次运行之前改文件名。
+   */
+  #noteStdlibShadowScript(path: string): string | null {
+    const rel = normalizeTaskPath(path).replace(/^\.\//, '');
+    if (!/\.py$/i.test(rel)) return null;
+    if (!rel.split('/').some((seg) => seg === '.tf-tmp')) return null;
+    const base = rel.slice(rel.lastIndexOf('/') + 1);
+    const stem = base.slice(0, -3).toLowerCase();
+    if (!PY_STDLIB_SHADOW_MODULES.has(stem)) return null;
+    if (this.#stdlibShadowWarned.has(rel)) return null;
+    this.#stdlibShadowWarned.add(rel);
+    const safeName = stem === 'inspect' ? 'probe_xlsx' : `task_${stem}`;
+    const line = `（命名警告：${rel} 与 Python 标准库模块 ${stem} 同名，运行时会遮蔽标准库（例如 import openpyxl 失败）；请将本任务创建的冲突脚本改名如 .tf-tmp/${safeName}.py，勿仅复制到新文件，原同名脚本仍会遮蔽导入。）`;
+    this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'script-name-stdlib-shadow', detail: `${rel} 遮蔽标准库 ${stem}` });
+    this.#ledgerWrite('plugin:tf-agent/fault', {
+      fault: 'script-name-stdlib-shadow', path: rel, module: stem, turn: this.#turnCounter,
+    });
+    return line;
+  }
+
+  /**
    * v0.6.6 冒烟归因：`python -c "…"` 的 Python 代码里再写未转义的双引号（常见：
    * `wb="openpyxl.load_workbook(...)"`）在 POSIX 壳里必然 `unexpected '('`。模型看不到
    * 可执行的纠正时会在同一形态上反复重试（41-47 / 55085 实测）。本步观测直接给出正确写法。
@@ -10479,7 +10745,7 @@ export class SingleStreamDriver {
     const command = cmd.attrs['cmd'] ?? '';
     if (this.#shellQuotingHinted || !/\bpython[0-9.]*\s+-c\s+(?:&quot;|\\?["'])/i.test(command)) return null;
     if (!/(unexpected ['`]?\(|syntax error|unexpected token|unexpected EOF|unterminated)/i.test(text)) return null;
-    const line = '单行用 python -c \'print("ok")\'，多行用 tf-write 写 .py，同流用 depends_on 引用写入 id 后运行。';
+    const line = '单行用 python -c \'print("ok")\'（外层单引号，Python 代码里的双引号不要用反斜杠嵌套）；多行用 tf-write 写 .tf-tmp/<非标准库名>.py（不要命名 inspect.py 等），同流用 depends_on 引用写入 id 后运行。';
     if (!this.#shellQuotingHinted) {
       this.#shellQuotingHinted = true;
       this.#record({
@@ -10671,7 +10937,7 @@ export class SingleStreamDriver {
       if (rec.cmd.name !== 'tf-bash' && rec.cmd.name !== 'tf-code') continue;
       const cmd = (rec.cmd.attrs['cmd'] ?? rec.cmd.body ?? '').toLowerCase();
       if (cmd === '') continue;
-      if (cmd.includes(want) || (rec.status === 'ok' && isTestCommand(cmd))) return true;
+      if (cmd.includes(want) || (rec.status === 'ok' && isTestRunCommand(cmd))) return true;
     }
     return false;
   }
@@ -10704,7 +10970,7 @@ export class SingleStreamDriver {
         const later = this.#commands.get(ids[j]!);
         if (later === undefined || later.status !== 'ok') continue;
         if (later.cmd.name !== 'tf-bash' && later.cmd.name !== 'tf-code') continue;
-        if (isTestCommand(later.cmd.attrs['cmd'] ?? '')) {
+        if (isTestRunCommand(later.cmd.attrs['cmd'] ?? '')) {
           testedAfter = true;
           break;
         }
@@ -10793,6 +11059,10 @@ export class SingleStreamDriver {
     const names = this.#currentSurface?.names ?? [];
     const hasStream = names.includes('streambash');
     const hasShell = hasStream || names.includes('pwsh') || names.includes('bash') || names.includes('cmd');
+    if (!this.#budgetGuard('normal', this.#cfg.limits)) {
+      parts.push('[tf-stream:pace] 只查缺失证据，优先跑现有测试或最小断言，失败按首个错误修复，已验证且未改动的部分按需复查。'
+        + (hasShell ? 'tf-bash 的 cmd 单独作为属性。多层引号的 Python 先写入 .tf-tmp 再运行。' : ''));
+    }
     const shell = process.platform !== 'win32'
       ? 'bash'
       : hasStream || this.#cfg.shellTool === 'streambash'
@@ -11339,9 +11609,12 @@ export class SingleStreamDriver {
    * 文案不再要求用户“再发一条”，同轮续跑已在 #tryPrefixAutoContinue 内完成。
    * 同一回合只写一次。异常上抛开发者日志，不作为用户可见终态。
    */
-  #deliverFallbackFinal(turn: number, step: number, detail: string, cause: 'prefix' | 'turn' = 'turn'): void {
+  #deliverFallbackFinal(turn: number, step: number, detail: string, cause: 'prefix' | 'turn' | 'delivery' = 'turn'): void {
     if (this.#fallbackFinalDelivered) return;
-    const text = this.#buildFallbackFinal(detail, cause === 'prefix');
+    const text = this.#buildFallbackFinal(detail, cause === 'prefix')
+      ?? (cause === 'delivery'
+        ? '[未完成交付] ' + capText(detail, 360) + '。本回合没有成功执行的命令，指定产物未交付。'
+        : null);
     if (text === null) {
       this.#record({ seq: ++DRIVER_SEQ, kind: 'fault', fault: 'fallback-final-skipped', detail: '兜底交付为空（不应发生）' });
       return;
@@ -13321,6 +13594,11 @@ export class SingleStreamDriver {
       if (pyHint !== null) contentText += `\n${pyHint}`;
       const quotingHint = this.#noteShellQuotingError(cmd, contentText);
       if (quotingHint !== null) contentText += `\n${quotingHint}`;
+    }
+    if (!isError && WRITE_BODY_COMMANDS.has(cmd.name) && (cmd.attrs['path'] ?? '') !== '') {
+      const shadowHint = this.#noteStdlibShadowScript(cmd.attrs['path'] ?? '');
+      // 写成功结果只走回执/句柄，不进易变观测全文；必须作为显式 user note 注入下一请求。
+      if (shadowHint !== null) this.#pendingNotes.push(shadowHint);
     }
     // 0.6.2：host read 会把单行截到 2000 字符且不提供字符级续读提示。检测到截断标记时
     // 追加一条精确 offset_chars 的续读指令（读文件只为算偏移，不改变原观察内容）。
@@ -17816,6 +18094,11 @@ export async function attachSessionLedger(
 // ---------------------------------------------------------------------------
 
 export interface LoopEntryConfig {
+  /** Per-task reminder cap. Normalized by the driver to 1..8. */
+  deliveryFileReminderCap?: number;
+  /** Enable progress-based request budgeting and verification hints. */
+  adaptiveProgress?: boolean;
+  dependencyRecall?: boolean;
   /** P0-3：只读工具的并发安全标记（默认开）。宿主调度器只认 `isConcurrencySafe === true`，
    *  而 dsh-tool-fs-search 未声明 → glob/grep 名义并行、实际串行。这里在调度决策点补标记；
    *  targets 缺省 ['glob','grep']，enabled:false 为回退点（保持宿主原判）。 */
@@ -18652,6 +18935,9 @@ export default function apply(ctx: {
       const cfg: StreamDriverConfig = {
         provider: agentOptions.provider || config.provider || defaultSelection.provider || '',
         model: agentOptions.model || config.model || defaultSelection.model || '',
+        adaptiveProgress: config.adaptiveProgress,
+        deliveryFileReminderCap: config.deliveryFileReminderCap,
+        dependencyRecall: config.dependencyRecall,
         reasoningEffort: agentOptions.reasoningEffort ?? config.reasoningEffort ?? defaultSelection.reasoningEffort,
         // v0.6.6：壳工具选择与映射必须从装配层透传（旧代码只在类型里声明，生产路径从未赋值）。
         // streambash 已注册 = 默认用真 Git Bash（POSIX），否则保持宿主的 auto 判定。

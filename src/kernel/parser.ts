@@ -1101,19 +1101,24 @@ function fenceTailKeep(buf: string, fence: FenceState): number {
  * 属性值（如 cmd="a > b"）里的 '>' 不终止头部。返回 null 表示需要更多数据。
  */
 function scanHeaderClose(buf: string): { end: number; selfClosing: boolean } | null {
-  let inQuote = false;
-  for (let i = 1; i < buf.length; i++) {
+  // A malformed name="tf-bash cmd="..." lacks the name's closing quote.
+  // Start the scanner at cmd's opening quote, otherwise 2>&1 ends the header early.
+  const joined = /^<[｜|]+DSML[｜|]+\s+invoke\s+name="tf-bash\s+cmd\s*=\s*(?=["'])/.exec(buf);
+  let quote = '';
+  for (let i = joined?.[0].length ?? 1; i < buf.length; i++) {
     const ch = buf[i];
-    if (inQuote) {
-      if (ch === '"') inQuote = false;
+    if (quote) {
+      if (ch === '\\' && buf[i+1] === quote && buf[i+2] !== '>' && buf[i+2] !== '/') { i++; continue; }
+      if (ch === quote) quote = '';
       continue;
     }
-    if (ch === '"') {
-      inQuote = true;
+    if (ch === '"' || (ch === "'" && /=\s*$/.test(buf.slice(0,i)))) {
+      quote = ch;
     } else if (ch === '>') {
       return { end: i, selfClosing: buf[i - 1] === '/' };
     }
   }
+  if (joined || quote === "'") return null;
   // v0.4.2：引号不成对（mangled DSML name 值，奇数个引号——真机 session-d6cd0759
   // seq 110）时严格扫描永不闭合，header 模式等死，整条命令在流末按 malformed 丢弃。
   // 退化通道：取**第一个**满足"前驱是 ""（属性收尾）或 /"（自闭合）"的 '>' 作为
@@ -1196,8 +1201,15 @@ function normalizeDsmlAttrs(segment: string): string {
       const afterEq = i + m[0].length;
       const q = segment[afterEq];
       if (q === '"' || q === "'") {
-        const close = segment.indexOf(q, afterEq + 1);
-        if (close === -1) return out + segment.slice(i); // 未闭合：原样返回，交给上层判错
+        // Keep assignments inside a quoted cmd opaque (e.g. python -c \"x=[]; ...\").
+        // Close only at a real attribute boundary. A backslash can escape a quote.
+        let close = afterEq + 1;
+        for (; close < segment.length; close++) {
+          if (segment[close] === '\\' && close + 1 < segment.length) { close++; continue; }
+          if (segment[close] !== q) continue;
+          if (/^(?:\s*$|\s+[A-Za-z][\w-]*\s*=)/.test(segment.slice(close + 1))) break;
+        }
+        if (close === segment.length) return out + segment.slice(i);
         out += `${m[1]}="${segment.slice(afterEq + 1, close)}"`;
         i = close + 1;
         continue;
@@ -1298,7 +1310,8 @@ function parseDsmlTag(raw: string, selfClosing: boolean): DsmlTag | null {
   //  tf-* 命令名开头且带空格时，把 "name=\"tf-xxx " 改写为 "name=\"tf-xxx\" "，
   //  余段还原为正常属性对（引号结构本就完好）。
   // 0.6.2（ISSUE-4）：先归一单引号/无引号属性值，再走既有引号结构抢救。
-  let attrSegment = normalizeDsmlAttrs(m[2]!);
+  const separated = m[2]!.replace(/^(\s*name="tf-bash)\s+(?=cmd\s*=\s*["'])/, '$1" ');
+  let attrSegment = normalizeDsmlAttrs(separated);
   const nameAttr = /\sname\s*=\s*"(tf-[a-z]+)\s+/.exec(attrSegment);
   if (nameAttr !== null && COMMAND_NAMES.includes(nameAttr[1] as TfCommandName)) {
     attrSegment = attrSegment.replace(nameAttr[0], ` name="${nameAttr[1]}" `);
@@ -1496,6 +1509,10 @@ function findDsmlInvokeEnd(buf: string, name: TfCommandName | null): { end: numb
   const invokeClose = /<\/\s*(?:[｜|]+\s*DSML\s*[｜|]*|dsml[_-]?)\s*invoke\s*>/gi;
   const m = invokeClose.exec(buf);
   if (m !== null) end = m.index + m[0].length;
+  if (name === null && RAW_BASH_HEAD.test(buf)) {
+    const closer = buf.indexOf('</tf-bash>');
+    if (closer !== -1 && (end === -1 || closer < end)) end = closer + '</tf-bash>'.length;
+  }
   if (name !== null) {
     // v0.4.0（自 0.3.3 回流）：闭合标签允许空白/属性（`</tf-write >` / `</tf-write path="x">`）。
     const tagClose = findBodyClose(name, buf);
@@ -1522,6 +1539,23 @@ function findDsmlInvokeEnd(buf: string, name: TfCommandName | null): { end: numb
     }
   }
   return end === -1 ? null : { end };
+}
+
+// Some models combine the tool name and its only argument in name="tf-bash cmd".
+// Accept one complete, unambiguous text call only. Never salvage an open stream,
+// embedded protocol, conflicting attributes, missing id or mixed parameter form.
+const RAW_BASH_HEAD = /^<([｜|]+DSML[｜|]+)\s+invoke\s+name="tf-bash cmd"\s+id="([\w.:-]{1,128})"(?:\s+depends_on="([\w.,: -]{1,512})")?\s*>/;
+function explicitBashBody(block: string): DsmlCommand | null {
+  const head = RAW_BASH_HEAD.exec(block);
+  if (!head) return null;
+  const close = /(?:<\/([｜|]+DSML[｜|]+)\s+invoke\s*>|<\/tf-bash>)$/.exec(block);
+  if (!close || (close[1] && close[1] !== head[1])) return null;
+  const cmd = trimParamValue(block.slice(head[0].length,close.index));
+  if (!cmd.trim() || /[\u0000]|<\/?\s*(?:[｜|]+DSML|dsml[_-]|tf-|invoke\b|parameter\b|calls\b)/i.test(cmd)) return null;
+  const attrs:Record<string,string> = {id:head[2]!,cmd};
+  if (head[3]) attrs['depends_on'] = head[3];
+  const checked = validateCommandAttrs('tf-bash',attrs);
+  return 'error' in checked ? null : {name:'tf-bash',...checked,raw:block};
 }
 
 interface DsmlCommand {
@@ -1616,6 +1650,10 @@ function parseDsmlBlock(
   expected: TfCommandName | null,
   opts: { allowIncompleteBody: boolean },
 ): { commands: DsmlCommand[]; malformed: Array<{ raw: string; reason: string }> } {
+  if (expected === null && opts.allowIncompleteBody) {
+    const recovered = explicitBashBody(block);
+    if (recovered) return {commands:[recovered],malformed:[]};
+  }
   const commands: DsmlCommand[] = [];
   const malformed: Array<{ raw: string; reason: string }> = [];
   let cur: {

@@ -1,4 +1,5 @@
 #include "sb.h"
+#include <limits.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,7 +39,7 @@ static const char *ifs_chars(Shell *sh) {
 
 /* ------------------------------------------------------------ arithmetic */
 
-typedef struct { Shell *sh; const char *s; size_t i, n; int err, depth; } Arith;
+typedef struct { Shell *sh; const char *s; size_t i, n; int err, depth, skip; } Arith;
 
 static long long arith_expr(Arith *a);
 
@@ -75,10 +76,11 @@ static int ar_ident(Arith *a, char **name) {
 }
 
 static long long ar_var_value(Arith *a, const char *name) {
+  if (a->skip) return 0;
   const char *val = sb_var_get(a->sh, name);
   if (val == NULL || val[0] == 0) return 0;
   if (a->depth > 8) { a->err = 1; return 0; }
-  Arith sub;
+  Arith sub = {0};
   sub.sh = a->sh;
   sub.s = val;
   sub.i = 0;
@@ -92,6 +94,7 @@ static long long ar_var_value(Arith *a, const char *name) {
 }
 
 static void ar_var_store(Arith *a, const char *name, long long v) {
+  if (a->skip) return;
   sb_var_set(a->sh, name, sb_strfmt("%lld", v), -1);
 }
 
@@ -246,8 +249,10 @@ static long long ar_mul(Arith *a) {
     if (c != '*' && c != '/' && c != '%') return v;
     a->i++;
     long long r = ar_pow(a);
+    if (a->skip) continue;
     if (c == '*') v *= r;
     else if (r == 0) { a->err = 1; v = 0; }
+    else if (v == LLONG_MIN && r == -1) v = c == '/' ? LLONG_MIN : 0;
     else if (c == '/') v /= r;
     else v %= r;
   }
@@ -276,12 +281,12 @@ static long long ar_shift(Arith *a) {
     if (a->i >= a->n) return v;
     if (a->i + 1 < a->n && a->s[a->i] == '<' && a->s[a->i + 1] == '<') {
       a->i += 2;
-      v <<= ar_add(a);
+      v = (long long)((unsigned long long)v << (ar_add(a) & 63));
       continue;
     }
     if (a->i + 1 < a->n && a->s[a->i] == '>' && a->s[a->i + 1] == '>') {
       a->i += 2;
-      v >>= ar_add(a);
+      v >>= (ar_add(a) & 63);
       continue;
     }
     return v;
@@ -356,7 +361,10 @@ static long long ar_land(Arith *a) {
     ar_ws(a);
     if (a->i + 1 < a->n && a->s[a->i] == '&' && a->s[a->i + 1] == '&') {
       a->i += 2;
+      int saved = a->skip;
+      a->skip |= !v;
       long long r = ar_bor(a);
+      a->skip = saved;
       v = v && r;
       continue;
     }
@@ -370,7 +378,10 @@ static long long ar_lor(Arith *a) {
     ar_ws(a);
     if (a->i + 1 < a->n && a->s[a->i] == '|' && a->s[a->i + 1] == '|') {
       a->i += 2;
+      int saved = a->skip;
+      a->skip |= v != 0;
       long long r = ar_land(a);
+      a->skip = saved;
       v = v || r;
       continue;
     }
@@ -384,11 +395,15 @@ static long long ar_cond(Arith *a) {
   ar_ws(a);
   if (a->i < a->n && a->s[a->i] == '?') {
     a->i++;
+    int saved = a->skip;
+    a->skip |= !v;
     long long t = ar_assignment(a);
     ar_ws(a);
     if (a->i < a->n && a->s[a->i] == ':') a->i++;
     else a->err = 1;
+    a->skip = saved || v;
     long long f = ar_assignment(a);
+    a->skip = saved;
     v = v ? t : f;
   }
   return v;
@@ -404,20 +419,21 @@ static long long ar_assignment(Arith *a) {
     for (int k = 0; k < 11; k++) {
       const char *op = ops[k];
       size_t l = strlen(op);
+      if (l == 1 && a->i + 1 < a->n && a->s[a->i + 1] == '=') continue;
       if (a->i + l <= a->n && memcmp(a->s + a->i, op, l) == 0) {
         a->i += l;
         long long rhs = ar_assignment(a);
-        if (a->err) return 0;
+        if (a->err || a->skip) return 0;
         long long old = (l == 1) ? 0 : ar_var_value(a, name);
         long long res;
         switch (op[0]) {
-          case '<': res = old << rhs; break;
-          case '>': res = old >> rhs; break;
+          case '<': res = (long long)((unsigned long long)old << (rhs & 63)); break;
+          case '>': res = old >> (rhs & 63); break;
           case '+': res = old + rhs; break;
           case '-': res = old - rhs; break;
           case '*': res = old * rhs; break;
-          case '/': if (rhs == 0) { a->err = 1; return 0; } res = old / rhs; break;
-          case '%': if (rhs == 0) { a->err = 1; return 0; } res = old % rhs; break;
+          case '/': if (rhs == 0) { a->err = 1; return 0; } res = old == LLONG_MIN && rhs == -1 ? LLONG_MIN : old / rhs; break;
+          case '%': if (rhs == 0) { a->err = 1; return 0; } res = old == LLONG_MIN && rhs == -1 ? 0 : old % rhs; break;
           case '&': res = old & rhs; break;
           case '^': res = old ^ rhs; break;
           case '|': res = old | rhs; break;
@@ -448,8 +464,12 @@ static char *eval_arith(Shell *sh, const char *s, size_t n) {
   sbuf_init(&m);
   expand_raw(sh, s, n, NULL, &o, &m, 0);
   free(m.p);
-  char *expr = sbuf_take(&o);
-  Arith a;
+  return sb_arith_value(sh, sbuf_take(&o));
+}
+
+/* Evaluate text that has already been expanded without running substitutions twice. */
+char *sb_arith_value(Shell *sh, const char *expr) {
+  Arith a = {0};
   a.sh = sh;
   a.s = expr;
   a.i = 0;
@@ -561,6 +581,7 @@ static void expand_dollar(Shell *sh, const Word *w, size_t *ip, Sbuf *out, Sbuf 
  * `${VAR:-word}` operands and case patterns). */
 static void expand_raw(Shell *sh, const char *s, size_t n, const unsigned char *q,
                        Sbuf *out, Sbuf *mask, int outer_quoted) {
+  if (!q) q = sb_alloc(n+1);
   size_t i = 0;
   while (i < n) {
     char c = s[i];
@@ -655,7 +676,7 @@ static char *operand_text(Shell *sh, const char *s, size_t n, const unsigned cha
 static int param_named(const char *s, size_t n, size_t *len) {
   if (n == 0) return 0;
   char c = s[0];
-  if (c == '@' || c == '*' || c == '#' || c == '?' || c == '$' || c == '!' || c == '-' || c == '_') {
+  if (c == '@' || c == '*' || c == '#' || c == '?' || c == '$' || c == '!' || c == '-') {
     *len = 1;
     return 1;
   }
@@ -666,7 +687,7 @@ static int param_named(const char *s, size_t n, size_t *len) {
     *len = i;
     return 1;
   }
-  if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) return 0;
+  if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_')) return 0;
   size_t i = 1;
   while (i < n && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
                    (s[i] >= '0' && s[i] <= '9') || s[i] == '_')) i++;
@@ -681,6 +702,7 @@ static const char *special_value(Shell *sh, const char *name, size_t nlen, int *
     int idx = 0;
     for (size_t i = 0; i < nlen; i++) {
       if (name[i] < '0' || name[i] > '9') return NULL;
+      if (idx > 214748363) { *unset = 1; return ""; }
       idx = idx * 10 + (name[i] - '0');
     }
     if (idx == 0) return sh->arg0 != NULL ? sh->arg0 : "streambash";
@@ -790,13 +812,29 @@ static char *shell_quote(const char *v) {
 }
 
 /* ${a[1]} / ${a[@]} / ${a[*]} / ${#a[@]} / ${!a[@]} */
+static const char *utf8_advance(const char *p, size_t count) {
+  while (*p && count--) {
+    p++;
+    while (((unsigned char)*p & 0xc0) == 0x80) p++;
+  }
+  return p;
+}
+
+static int utf8_chars(const char *p) {
+  int n = 0;
+  while (*p) { p = utf8_advance(p,1); n++; }
+  return n;
+}
+
 static void emit_array_value(Shell *sh, const char *name, const char *sub, size_t sn,
                              int length, int indirect, int quoted, Sbuf *out, Sbuf *mask) {
   if (sn == 1 && (sub[0] == '@' || sub[0] == '*')) {
     int n = sb_array_len(sh, name);
-    if (length) { emit_value(out, mask, sb_strfmt("%d", n), quoted); return; }
+    int present = 0;
     for (int k = 0; k < n; k++) {
-      if (k > 0) {
+      if (!sb_array_get(sh, name, k)) continue;
+      if (length) { present++; continue; }
+      if (present++ > 0) {
         if (quoted && sub[0] == '@') putc_m(out, mask, 0, Q_BREAK);
         else putc_m(out, mask, ' ', quoted ? Q_SQ : Q_EXP);
       }
@@ -806,27 +844,29 @@ static void emit_array_value(Shell *sh, const char *name, const char *sub, size_
         emit_value(out, mask, v != NULL ? v : "", quoted);
       }
     }
+    if (length) emit_value(out, mask, sb_strfmt("%d", present), quoted);
     return;
   }
-  long idx = 0;
-  if (sn > 0 && sn < 32) {
-    char buf[32];
-    memcpy(buf, sub, sn);
-    buf[sn] = 0;
-    idx = strtol(buf, NULL, 10);
+  char *expr = sn ? sb_eval_arith_text(sh, sb_strndup(sub,sn)) : NULL;
+  long idx = expr ? strtol(expr,NULL,10) : 0;
+  if (!expr || idx >= 1048576 || idx < -1048576) {
+    io_ewrites(&SB_IO_STD,"streambash: invalid array subscript\n");
+    sh->exit_requested = sh->exit_code = 1;
+    return;
   }
   if (indirect) { emit_value(out, mask, sb_strfmt("%ld", idx), quoted); return; }
   int n = sb_array_len(sh, name);
   if (idx < 0) idx += n;
   char *v = (idx >= 0) ? sb_array_get(sh, name, (int)idx) : NULL;
   if (v == NULL) v = "";
-  if (length) emit_value(out, mask, sb_strfmt("%d", (int)strlen(v)), quoted);
+  if (length) emit_value(out, mask, sb_strfmt("%d", utf8_chars(v)), quoted);
   else emit_value(out, mask, v, quoted);
 }
 
 /* Handle the inside of ${...}. */
 static void param_inner(Shell *sh, const char *s, size_t n, const unsigned char *q,
                         int quoted, Sbuf *out, Sbuf *mask) {
+  if (!q) q = sb_alloc(n+1);
   int length = 0, indirect = 0;
   size_t i = 0;
   if (i < n && s[i] == '#') { length = 1; i++; }
@@ -894,7 +934,7 @@ static void param_inner(Shell *sh, const char *s, size_t n, const unsigned char 
     int is_set = 0;
     (void)param_lookup(sh, name, &v, &is_set);
     if (v == NULL) v = "";
-    emit_value(out, mask, sb_strfmt("%d", (int)strlen(v)), quoted);
+    emit_value(out, mask, sb_strfmt("%d", utf8_chars(v)), quoted);
     return;
   }
 
@@ -1110,18 +1150,28 @@ static void param_inner(Shell *sh, const char *s, size_t n, const unsigned char 
     /* ${var:offset[:length]} */
     size_t off = 1;
     char *off_txt = operand_text(sh, rest + off, rlen - off, q + i + off, NULL);
-    /* split offset / length at the last ':' outside parentheses (simple approach) */
     char *colon = strchr(off_txt, ':');
-    long start = strtol(off_txt, NULL, 10);
-    long len = -1;
-    if (colon != NULL) len = strtol(colon + 1, NULL, 10);
-    long vlen = (long)strlen(val);
-    if (start < 0) start = vlen + start;
-    if (start < 0) start = 0;
-    if (start > vlen) start = vlen;
-    if (len < 0) len = vlen - start;
-    if (start + len > vlen) len = vlen - start;
-    emit_value(out, mask, sb_strndup(val + start, (size_t)len), quoted);
+    if (colon) *colon++ = 0;
+    char *from = sb_arith_value(sh, *off_txt ? off_txt : "0");
+    char *span = colon ? sb_arith_value(sh,*colon ? colon : "0") : NULL;
+    if (!from || (colon && !span)) {
+      io_ewrites(&SB_IO_STD,"streambash: invalid substring expression\n");
+      sh->exit_requested = sh->exit_code = 1;
+      return;
+    }
+    long start = strtol(from,NULL,10), vlen = utf8_chars(val);
+    if (start < 0) start += vlen;
+    if (start < 0 || start > vlen) return;
+    long len = span ? strtol(span,NULL,10) : vlen-start;
+    if (len < 0) len += vlen-start;
+    if (len < 0) {
+      io_ewrites(&SB_IO_STD,"streambash: substring expression < 0\n");
+      sh->exit_requested = sh->exit_code = 1;
+      return;
+    }
+    const char *begin = utf8_advance(val,(size_t)start);
+    const char *end = utf8_advance(begin,(size_t)len);
+    emit_value(out,mask,sb_strndup(begin,(size_t)(end-begin)),quoted);
     return;
   }
   if (rest[0] == '^' || rest[0] == ',') {
@@ -1217,7 +1267,7 @@ static void expand_dollar(Shell *sh, const Word *w, size_t *ip, Sbuf *out, Sbuf 
     *ip = i + 2;
     return;
   }
-  if (c == '?' || c == '$' || c == '!' || c == '#' || c == '-' || c == '_') {
+  if (c == '?' || c == '$' || c == '!' || c == '#' || c == '-') {
     int unset = 0;
     const char *v = special_value(sh, &c, 1, &unset);
     emit_value(out, mask, v != NULL ? v : "", quoted);

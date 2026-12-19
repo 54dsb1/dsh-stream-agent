@@ -15,7 +15,7 @@ import {SingleStreamDriver as Driver} from '../dist/entry/loop.js';
 async function run(task,steps,config={},tool=()=>({content:'ok'})){
  let calls=[],events=[];
  let d=new Driver({async *stream(o){
- calls.push(o);let t=steps[calls.length-1]??'done';
+ calls.push(o);let t=calls.length<=steps.length?steps[calls.length-1]:'done';
  if(typeof t==='function')t=await t(o);
  if(o.signal.aborted){yield {type:'finish',reason:{kind:'aborted'}};return}
  if(Array.isArray(t)){yield {type:'reasoning-delta',text:'thinking',index:0};t=await t[0](o)}
@@ -30,20 +30,31 @@ const task='根据 input.xlsx 生成 output.xlsx';
 const write=(p='output.xlsx')=>'<tf-write path="'+p+'" id="w1">ok</tf-write>';
 const bash=(i,cmd='echo '+i)=>'<tf-bash cmd="'+cmd+'" id="b'+i+'"/>';
 const done='已完成全部要求。';
-test('reasoning-only stop: a single recovery, then blocked',async()=>{
- const x=await run(task,[null,null]);
- assert.equal(x.calls.length,2);
+function assertMissing(x) {
+ assert.equal(x.result.kind,'completed');
+ for(const fault of ['delivery-missing','fallback-final','delivery-missing-eval-complete']) assert.ok(x.faults.includes(fault),fault);
+ assert.ok(x.events.some(([,v])=>v.reason==='completed' && v.deliveryReady===false));
+}
+test('strict mode still blocks missing files',async()=>{
+ const x=await run(task,[bash(0),done,done,done],{mode:'b',deliveryFileReminderCap:1});
  assert.equal(x.result.kind,'blocked');
+ assert.ok(x.faults.includes('delivery-missing'));
+ assert.ok(!x.faults.includes('delivery-missing-eval-complete'));
+});
+test('evaluation mode with cap one records missing after one reminder',async()=>{
+ const x=await run(task,[done,done],{deliveryFileReminderCap:1});
+ assert.equal(x.calls.length,2);
+ assertMissing(x);
  assert.deepEqual(x.faults.slice(0,2),['delivery-file-reminder','delivery-missing']);
 });
 test('explicit final cannot bypass missing delivery',async()=>{
- const x=await run(task,['<tf-final id="f" summary="done"/>','done']);
- assert.equal(x.result.kind,'blocked');
+ const x=await run(task,['<tf-final id="f" summary="done"/>','done'],{deliveryFileReminderCap:1});
+ assertMissing(x);
 });
 test('helper receipt does not compete with delivery reminder',async()=>{
- const x=await run(task,[write('helper.py'),null,null]);
+ const x=await run(task,[write('helper.py'),done,done],{deliveryFileReminderCap:1});
  assert.equal(x.calls.length,3);
- assert.equal(x.result.kind,'blocked');
+ assertMissing(x);
  assert.doesNotMatch(JSON.stringify(x.calls[1]),/tf-stream:delivery-check/);
  assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,1);
 });
@@ -54,11 +65,11 @@ test('a valid file on recovery closes without another request',async()=>{
 });
 test('pre-existing file, wrong path, missing second file and placeholder cannot pass',async()=>{
  fs.writeFileSync('output.xlsx','prior');
- assert.equal((await run(task,[done,done])).result.kind,'blocked');
+ assertMissing(await run(task,[done,done],{deliveryFileReminderCap:1}));
  fs.mkdirSync('sub');
  for(const [request,path,data] of [[task,'sub/output.xlsx','ok'],['生成 output.xlsx 和 notes.txt','output.xlsx','valid'],[task,'output.xlsx','  ']]){
- const x=await run(request,[write(path),done,done],{},()=>{fs.writeFileSync(path,data);return {content:'written'}});
- assert.equal(x.result.kind,'blocked');
+ const x=await run(request,[write(path),done,done],{deliveryFileReminderCap:1},()=>{fs.writeFileSync(path,data);return {content:'written'}});
+ assertMissing(x);
  }
 });
 test('read-only question does not require file mutation',async()=>{

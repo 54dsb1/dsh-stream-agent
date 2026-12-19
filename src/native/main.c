@@ -52,6 +52,8 @@ static void run_exit_trap(Shell *sh) {
   if (sh->trap_exit == NULL || sh->trap_exit[0] == 0 || sh->in_subshell) return;
   char *t = sh->trap_exit;
   sh->trap_exit = NULL; /* 防递归 */
+  sh->last_status = sh->exit_requested ? sh->exit_code : sh->last_status;
+  sh->exit_requested = 0;
   sb_exec_text(sh, t, strlen(t), &SB_IO_STD);
 }
 
@@ -220,16 +222,10 @@ int main(void) {
     }
     char *body = command != NULL ? sb_strdup(command) : sb_strdup("");
     if (funcs != NULL && funcs[0] != 0) {
-      size_t n = strlen(funcs) + strlen(body) + 2;
-      char *joined = (char *)sb_alloc(n);
-      size_t used = 0;
-      for (const char *p = funcs; *p != 0; p++) {
-        if (*p == '\x1e') joined[used++] = '\n';
-        else joined[used++] = *p;
-      }
-      joined[used++] = '\n';
-      strcpy(joined + used, body);
-      body = joined;
+      int saved = sh->last_status;
+      int loaded = run_script(sh, funcs, strlen(funcs), 0);
+      if (loaded) return loaded;
+      sh->last_status = saved;
     }
     int st = run_script(sh, body, strlen(body), 0);
     if (sh->exit_requested) st = sh->exit_code;
@@ -291,6 +287,7 @@ int main(void) {
   int st = run_script(sh, src, len, allow_fallback);
   if (sh->exit_requested) st = sh->exit_code;
   if (sh->timed_out) st = 124;
+  run_exit_trap(sh);
   sb_close_job(sh);
   return st;
 }

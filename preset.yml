@@ -64,7 +64,7 @@
         #
         #   limits:
         #     maxSteps: 40              # 轮数（单任务请求数；插件永不预设）
-        #     maxInputTokens: 48000     # 上下文（触顶压缩）
+        #     maxInputTokens: 1000000   # 上下文（触顶压缩）
         #     maxTokens: 8192           # 输出预算（0 = 委托给 provider）
         #     thinkingBudget: 2048      # 思考预算（0 = 关闭；≥1024 生效）
         #     streamUsage: 1            # stream_options.include_usage（0 = 关 1 = 开）

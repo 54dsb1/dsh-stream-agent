@@ -20,7 +20,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 
-#define SB_VERSION L"2.0.1"
+#define SB_VERSION L"2.1.0"
 #define SB_MAX_ARGS 8192
 #define SB_READ_CHUNK 65536
 
@@ -203,7 +203,7 @@ struct Shell {
   int loop_break;          /* >0 break N 层；<0 continue |N| 层；0 无 */
   int loop_depth;
   int func_depth;
-  int no_errexit;
+  int no_errexit, errexit_exempt;
   int func_return, has_return;
   /* 持久的 fd 表（`exec 3>f`）：0..2 是标准流，3..15 仅在 shell 内部可见。 */
   HANDLE pfd[16];
@@ -249,6 +249,7 @@ void sb_sub_init(Shell *sh);
 int sb_var_is_name(const char *s, size_t n);
 int sb_locals_mark(Shell *sh);
 void sb_locals_restore(Shell *sh, int mark);
+char *sb_arith_value(Shell *sh, const char *expr);
 char *sb_eval_arith_text(Shell *sh, const char *expr);
 
 /* ------------------------------------------------------------- builtins */
@@ -282,7 +283,7 @@ void sb_close_job(Shell *sh);
 char *sb_self_path(void);
 
 /* helpers shared by builtins/utils */
-int sb_read_line(IO *io, Sbuf *line);              /* strips CR/LF, 1 on line, 0 EOF */
+int sb_read_line(IO *io, Sbuf *line);              /* strips CR/LF, 1 complete, 2 unterminated, 0 EOF */
 char *sb_getenv(const char *name);
 int sb_write_file(const char *posix, const char *data, size_t len, int append);
 char *sb_path_join(const char *a, const char *b);

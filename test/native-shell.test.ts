@@ -396,3 +396,118 @@ test('wait keeps completed children until the requested PID is collected', { ski
   assert.equal(x.status, 127);
   assert.equal(run('false & wait', noFallback).status, 0);
 });
+
+function isolatedShell(fn: (cmd: (text: string) => ReturnType<typeof run>, dir: string) => void) {
+  const cwd = mkdtempSync(join(tmpdir(), 'sb72-'));
+  try { fn(text => run(text, { ...noFallback, cwd }), cwd); }
+  finally { rmSync(cwd, { recursive: true, force: true }); }
+}
+
+test('errexit distinguishes guarded commands, negation, and final failures', { skip }, () => {
+  assert.equal(run('set -e; false && echo bad; ! true; if false; then echo bad; fi; echo yes', noFallback).stdout, 'yes\n');
+  assert.equal(run('set -e; true && false; echo bad', noFallback).status, 1);
+  assert.equal(run('set -e; (false; echo bad); echo bad', noFallback).stdout, '');
+  assert.equal(run('set -e; f(){ false; echo ok; }; f || echo bad', noFallback).stdout, 'ok\n');
+});
+
+test('arithmetic and [[ ]] skip inactive branches including side effects', { skip }, () => isolatedShell((cmd, dir) => {
+  const x = cmd('i=0; echo $((i==0)) $((1 || ++i)) $((0 ? ++i : 3)) $i $((0 && 1/0)) $((1 ? 2 : 1/0))');
+  assert.equal(x.stdout, '1 1 3 0 0 2\n');
+  assert.equal(cmd('x=4; [[ x -gt 2 || $(echo bad >flag) ]] && echo yes').stdout, 'yes\n');
+  assert.equal(existsSync(join(dir,'flag')), false);
+}));
+
+test('assignment expansion order, +=, temporary bindings and substitution status', { skip }, () => {
+  assert.equal(run('x=old; x=1 x=2 true; y=$x; y+=ok; echo "$x:$y"; x=$(false); echo $?', noFallback).stdout, 'old:oldok\n1\n');
+  assert.equal(run('_x=foo y=$_x; echo "${_x}:$y"', noFallback).stdout, 'foo:foo\n');
+});
+
+test('UTF-8 lengths and slices count code points including non-BMP characters', { skip }, () => {
+  const x = run('v="甲🔬乙z"; i=1; echo "${#v}|${v:i:2}|${v: -2}|${v:1:-1}"', noFallback);
+  assert.equal(x.stdout, '4|🔬乙|乙z|🔬乙\n');
+});
+
+test('indexed arrays preserve holes, use arithmetic subscripts, and cross pipe stages', { skip }, () => {
+  const x = run('s=2; a=(a b c); a[s+2]=w; echo "${a[s]}:${a[$s+2]}:${#a[@]}:${!a[@]}"; echo "${a[4]}" | cat', noFallback);
+  assert.equal(x.stdout, 'c:w:4:0 1 2 4\nw\n');
+  assert.equal(run('a=(x y); a=("${a[@]}" z); echo "${a[@]}"', noFallback).stdout,'x y z\n');
+  assert.equal(run('a[9999999999]=x; echo bad', noFallback).status, 1);
+});
+
+test('subshell metadata preserves separator bytes, status, functions and EXIT status', { skip }, () => {
+  assert.equal(run('false; (echo $?); f(){ echo yes; }; f | cat', noFallback).stdout, '1\nyes\n');
+  assert.equal(run("x=$'a\\x1eb\\x1fc'; echo \"$x\" | wc -c", noFallback).stdout.trim(),'6');
+  const x = run("trap 'echo end:$?' EXIT; exit 7", noFallback);
+  assert.equal(x.status, 7);
+  assert.equal(x.stdout, 'end:7\n');
+});
+
+test('PIPESTATUS exposes per-stage codes independently of pipefail', { skip }, () => {
+  assert.equal(run('false | true; echo "$?:${PIPESTATUS[@]}"; echo "${PIPESTATUS[@]}"', noFallback).stdout, '0:1 0\n0\n');
+  assert.equal(run('set -o pipefail; false | cat; echo "$?:${PIPESTATUS[@]}"', noFallback).stdout, '1:1 0\n');
+});
+
+test('read preserves empty IFS, empty fields and partial EOF data', { skip }, () => {
+  assert.equal(run('IFS= read -r line <<< "  hi  "; echo "[$line]"', noFallback).stdout,'[  hi  ]\n');
+  assert.equal(run('IFS=: read a b c <<< "a::c"; echo "$a/$b/$c"', noFallback).stdout,'a//c\n');
+  assert.equal(run('read v < <(printf abc); echo "$?:$v"', noFallback).stdout,'1:abc\n');
+  assert.equal(run('read <<< hi; echo "$?:$REPLY"', noFallback).stdout,'0:hi\n');
+});
+
+test('duplicated, scoped and closed descriptors have independent lifetimes', { skip }, () => isolatedShell(cmd => {
+  assert.equal(cmd('exec 3>o; exec 4>&3; exec 3>&-; echo ok >&4; cat o').stdout,'ok\n');
+  assert.equal(cmd('exec 3>o; { echo inner >&3; } 3>p; echo outer >&3; cat p o').stdout,'inner\nouter\n');
+  assert.equal(cmd('echo hello >/dev/stdout; echo after').stdout,'hello\nafter\n');
+  assert.equal(cmd('echo bad 1>&-; echo good').stdout,'good\n');
+}));
+
+test('printf preserves long values and wide integers, rejects excessive specifiers', { skip }, () => {
+  const long = 'a'.repeat(6000);
+  assert.equal(run("printf '%s' " + long,noFallback).stdout,long);
+  assert.equal(run("printf '%d:%08x' 4294967297 12",noFallback).stdout,'4294967297:0000000c');
+  assert.equal(run("printf '%b' 'a\\0b'",noFallback).stdout,'a\0b');
+  assert.equal(run("printf '%" + '-'.repeat(80) + "s' a",noFallback).status,1);
+  assert.equal(run("printf '%999999999s' a",noFallback).status,1);
+});
+
+test('builtin-only loops respect the deadline and recursion stops with a diagnostic', { skip }, () => {
+  const x = run('while :; do :; done', {args:['--no-fallback','--timeout-ms','60'],timeoutMs:5000});
+  assert.equal(x.status,124);
+  const rec = run('f(){ f; }; f',noFallback);
+  assert.equal(rec.status,1);
+  assert.match(rec.stderr,/recursion limit/);
+});
+
+test('find -delete is depth-first, never removes unselected children, validates before mutation', { skip }, () => isolatedShell((cmd,dir) => {
+  mkdirSync(join(dir,'d'));
+  writeFileSync(join(dir,'d','keep.txt'),'keep');
+  writeFileSync(join(dir,'d','a.tmp'),'drop');
+  assert.equal(cmd('find d -type d -delete').status,1);
+  assert.equal(cmd('find d -delete -type invalid').status,2);
+  assert.equal(cmd('find d -delete -maxdepth x').status,2);
+  assert.equal(readFileSync(join(dir,'d','a.tmp'),'utf8'),'drop');
+  assert.equal(cmd('find d -name "*.tmp" -delete').status,0);
+  assert.equal(existsSync(join(dir,'d','a.tmp')),false);
+  assert.equal(readFileSync(join(dir,'d','keep.txt'),'utf8'),'keep');
+  assert.equal(cmd('find d -delete').status,0);
+  assert.equal(existsSync(join(dir,'d')),false);
+}));
+
+test('rm, cp and mv reject ambiguous operations without data loss', { skip }, () => isolatedShell((cmd,dir) => {
+  mkdirSync(join(dir,'d'));
+  writeFileSync(join(dir,'a'),'first');
+  writeFileSync(join(dir,'b'),'second');
+  assert.equal(cmd('rm -i a').status,2);
+  assert.equal(cmd('rm -r .').status,1);
+  assert.equal(cmd('rm -r ""').status,1);
+  assert.equal(cmd('cp -r d d/sub').status,1);
+  assert.equal(cmd('cp a ./a').status,1);
+  assert.equal(cmd('cp -f missing b').status,1);
+  assert.equal(cmd('mv a ./a').status,1);
+  assert.equal(cmd('cp a b out').status,2);
+  assert.equal(cmd('mv a b out').status,2);
+  assert.equal(cmd('cp -n a b && mv -n a b').status,0);
+  assert.equal(readFileSync(join(dir,'a'),'utf8'),'first');
+  assert.equal(readFileSync(join(dir,'b'),'utf8'),'second');
+  assert.equal(existsSync(join(dir,'d','sub')),false);
+}));

@@ -190,11 +190,13 @@ test('V065-5 点名产物只有占位 `...` → 空/占位交付提醒', async (
   try {
     h.driver.pushUserTask('把最终答案写入 ANSWER.txt');
     const reason = await h.driver.runTurn();
-    // v0.7.3：空占位不再算「已交付」——提醒一次后仍为空则按未交付收束（blocked），
-    // 不再像 v0.6.6 那样 fail-open 到 completed（空答案不应被判成功）。
-    assert.ok(reason.kind === 'blocked', JSON.stringify(reason));
+    // v0.7.2：空占位仍记未交付；finalCheck=false 的评测形态按 completed + 兜底交付收束，
+    // 不再 blocked/exit1，由判分器对空产物判失败。
+    assert.ok(reason.kind === 'completed', JSON.stringify(reason));
     const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
     assert.equal(faults.filter((r) => r.fault === 'delivery-empty-reminder').length, 1, '占位产物必须被识别');
+    assert.equal(faults.filter((r) => r.fault === 'delivery-missing').length, 1, '空占位仍按未交付记账');
+    assert.ok(faults.some((r) => r.fault === 'delivery-missing-eval-complete'));
     assert.ok(h.requests.length >= 2, '应注入提醒并续跑');
   } finally { h.cleanup(); }
 });
@@ -274,9 +276,8 @@ test('V065-10 只回插件 ACK 的空步 → 续接一次，不得当完成', as
     h.driver.pushUserTask('把当前目录的文件整理成一份清单，输出到 ANSWER.txt');
     await h.driver.runTurn();
     const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
-    // v0.7.3：modeA 只保留一次交付提醒（命令步由静默续接推进，不再重复提醒）；
-    // 第二次仍无命令且产物未落地 → 按未交付收束（blocked），不会静默 completed。
-    assert.equal(faults.filter((r) => r.fault === 'delivery-file-reminder').length, 1, '交付提醒必须发出');
+    // v0.7.2：modeA 默认 3 次交付提醒；预算用尽后按评测形态 completed + 兜底交付收束。
+    assert.equal(faults.filter((r) => r.fault === 'delivery-file-reminder').length, 3, '交付提醒必须按新预算发出');
     assert.equal(faults.filter((r) => r.fault === 'empty-step-continue').length, 0, '不重复注入通用续接');
     assert.ok(h.requests.length >= 3, `应多续一次（实际 ${h.requests.length} 请求）`);
   } finally { h.cleanup(); }
@@ -298,8 +299,9 @@ test('V065-14 modeA：零命令零正文（只剩 reasoning）收尾 + 产物未
     h.driver.pushUserTask('把当前目录的文件整理成一份清单，输出到 ANSWER.txt');
     await h.driver.runTurn();
     const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
-    assert.equal(faults.filter((r) => r.fault === 'delivery-file-reminder').length, 1,
-      `reasoning-only 收尾也必须发交付提醒：${JSON.stringify(faults.map((r) => r.fault))}`);
+    assert.equal(faults.filter((r) => r.fault === 'delivery-file-reminder').length, 3,
+      `reasoning-only 收尾也必须按预算发交付提醒：${JSON.stringify(faults.map((r) => r.fault))}`);
+    assert.equal(faults.filter((r) => r.fault === 'delivery-missing').length, 1);
     assert.ok(h.requests.length >= 3, `不得在第 2 步直接完成（实际 ${h.requests.length} 请求）`);
     assert.ok(requestText(h.requests[2]!).includes('ANSWER.txt'), '提醒必须点名产物路径');
   } finally { h.cleanup(); }
@@ -358,4 +360,28 @@ test('V065-8 插件自造 ACK 不算交付正文', () => {
   assert.equal(isPluginDigestProse('答案是 42'), false);
   assert.equal(isPluginDigestProse('（已执行上一步命令，结果见随后的工具回执。）\n答案 342'), false);
   assert.equal(isPluginDigestProse(''), false);
+});
+
+test('V072-1 .tf-tmp 标准库同名脚本写入即警告，普通脚本与根目录同名不误报', async () => {
+  const h = harness({
+    config: { mode: 'a', maxSteps: 4 },
+    steps: [
+      [text('<tf-write path=".tf-tmp/inspect.py" id="w1">print(1)</tf-write>\n'
+        + '<tf-write path=".tf-tmp/build.py" id="w2">print(2)</tf-write>\n'
+        + '<tf-write path="inspect.py" id="w3">print(3)</tf-write>\n'), stop()],
+      [text('<tf-write path="ANSWER.txt" id="w4">42</tf-write>\n'), stop()],
+      [text('完成'), stop()],
+    ],
+  });
+  try {
+    h.driver.pushUserTask('把结果写入 ANSWER.txt');
+    const reason = await h.driver.runTurn();
+    assert.ok(reason.kind === 'completed' || reason.kind === 'blocked', JSON.stringify(reason));
+    const shadows = h.driver.snapshot().records.filter((r) => r.kind === 'fault' && r.fault === 'script-name-stdlib-shadow');
+    assert.equal(shadows.length, 1, `只有 .tf-tmp/inspect.py 应触发：${JSON.stringify(shadows)}`);
+    assert.match(String(shadows[0]!.detail), /\.tf-tmp\/inspect\.py/);
+    assert.ok(h.requests.length >= 2, `应把警告带回模型（实际 ${h.requests.length} 请求）`);
+    assert.match(requestText(h.requests[1]!), /命名警告/);
+    assert.match(requestText(h.requests[1]!), /标准库模块 inspect/);
+  } finally { h.cleanup(); }
 });

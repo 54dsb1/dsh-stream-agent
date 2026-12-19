@@ -174,7 +174,7 @@ static int bi_printf(Shell *sh, char **argv, int argc, IO *io) {
   int ai = 2;
   Sbuf out;
   sbuf_init(&out);
-  int first_pass = 1;
+  int rc = 0;
   for (;;) {
     int consumed = 0;
     for (size_t i = 0; fmt[i] != 0; i++) {
@@ -213,48 +213,54 @@ static int bi_printf(Shell *sh, char **argv, int argc, IO *io) {
       size_t start = i;
       i++;
       char spec[32];
-      size_t sp = 0;
-      spec[sp++] = '%';
-      while (fmt[i] != 0 && strchr("-+ #0", fmt[i]) != NULL) spec[sp++] = fmt[i++];
-      while (fmt[i] >= '0' && fmt[i] <= '9') spec[sp++] = fmt[i++];
-      if (fmt[i] == '.') {
-        spec[sp++] = fmt[i++];
-        while (fmt[i] >= '0' && fmt[i] <= '9') spec[sp++] = fmt[i++];
+      while (fmt[i] && strchr("-+ #0",fmt[i])) i++;
+      for (int field = 0; field < 2; field++) {
+        unsigned width = 0;
+        while (fmt[i] >= '0' && fmt[i] <= '9') {
+          width = width * 10 + (unsigned)(fmt[i++] - '0');
+          if (width > 1048576) goto bad_format;
+        }
+        if (field || fmt[i] != '.') break;
+        i++;
       }
       char conv = fmt[i];
-      if (conv == 0) { sbuf_add(&out, fmt + start, i - start); break; }
+      size_t sp = i - start;
+      if (sp > sizeof(spec)-4 || !conv || !strchr("sbcdiuxXofeg",conv)) goto bad_format;
+      memcpy(spec,fmt+start,sp);
+      if (strchr("diuxXo",conv)) { spec[sp++] = 'l'; spec[sp++] = 'l'; }
+      spec[sp++] = conv == 'b' ? 's' : conv;
+      spec[sp] = 0;
       const char *arg = ai < argc ? argv[ai] : "";
       if (ai < argc) { ai++; consumed = 1; }
-      char buf[4096];
-      spec[sp++] = conv;
-      spec[sp] = 0;
       switch (conv) {
-        case 's': snprintf(buf, sizeof(buf), spec, arg); break;
+        case 's': sbuf_addf(&out, spec, arg); break;
         case 'b': {
           Sbuf tmp;
           sbuf_init(&tmp);
-          decode_escapes(arg, &tmp, NULL);
-          spec[sp - 1] = 's';
-          snprintf(buf, sizeof(buf), spec, tmp.p == NULL ? "" : tmp.p);
+          int stop = 0;
+          decode_escapes(arg, &tmp, &stop);
+          if (sp == 2) { if (tmp.len) sbuf_add(&out,tmp.p,tmp.len); }
+          else sbuf_addf(&out,spec,tmp.p ? tmp.p : "");
           free(tmp.p);
+          if (stop) goto done;
           break;
         }
-        case 'c': snprintf(buf, sizeof(buf), spec, arg[0] != 0 ? arg[0] : 0); break;
-        case 'd': case 'i': snprintf(buf, sizeof(buf), spec, (long long)strtoll(arg, NULL, 10)); break;
-        case 'u': snprintf(buf, sizeof(buf), spec, (unsigned long long)strtoull(arg, NULL, 10)); break;
-        case 'x': case 'X': case 'o': snprintf(buf, sizeof(buf), spec, (unsigned long long)strtoull(arg, NULL, 10)); break;
-        case 'f': case 'e': case 'g': snprintf(buf, sizeof(buf), spec, atof(arg)); break;
-        default: snprintf(buf, sizeof(buf), "%%%c", conv); break;
+        case 'c': sbuf_addf(&out, spec, (int)(unsigned char)arg[0]); break;
+        case 'd': case 'i': sbuf_addf(&out, spec, strtoll(arg,NULL,0)); break;
+        case 'u': case 'x': case 'X': case 'o': sbuf_addf(&out, spec, strtoull(arg,NULL,0)); break;
+        default: sbuf_addf(&out, spec, atof(arg)); break;
       }
-      sbuf_adds(&out, buf);
     }
     if (ai >= argc || !consumed) break;
-    if (!first_pass && consumed == 0) break;
-    first_pass = 0;
   }
+  goto done;
+bad_format:
+  io_ewrites(io, "printf: invalid or excessive format\n");
+  rc = 1;
+done:
   io_write(io, out.p == NULL ? "" : out.p, out.len);
   free(out.p);
-  return 0;
+  return rc;
 }
 
 static int bi_pwd(Shell *sh, char **argv, int argc, IO *io) {
@@ -484,41 +490,50 @@ static int bi_read(Shell *sh, char **argv, int argc, IO *io) {
     break;
   }
   if (prompt != NULL && sh->interactive) io_writes(io, prompt);
+  for (int k = i; k < argc; ++k) if (!sb_var_is_name(argv[k], strlen(argv[k]))) {
+    io_eprintf(io, "read: invalid name: %s\n", argv[k]);
+    return 2;
+  }
   Sbuf line;
   sbuf_init(&line);
-  if (!sb_read_line(io, &line)) { free(line.p); return 1; }
-  char *text = line.p == NULL ? sb_strdup("") : line.p;
-  if (!raw) {
-    Sbuf clean;
-    sbuf_init(&clean);
-    for (size_t k = 0; text[k] != 0; k++) {
-      if (text[k] == '\\' && text[k + 1] != 0) { clean.len = clean.len; sbuf_addc(&clean, text[k + 1]); k++; }
-      else sbuf_addc(&clean, text[k]);
+  int status = sb_read_line(io, &line) == 1 ? 0 : 1;
+  char *text = sbuf_take(&line);
+  size_t len = strlen(text);
+  unsigned char *escaped = NULL;
+  if (!raw && strchr(text, '\\')) {
+    escaped = sb_alloc(len + 1);
+    size_t dst = 0;
+    for (size_t src = 0; src < len; ++src) {
+      if (text[src] == '\\' && src + 1 < len) {
+        escaped[dst] = 1;
+        src++;
+      }
+      text[dst++] = text[src];
     }
-    text = sbuf_take(&clean);
+    text[dst] = 0;
+    len = dst;
+  }
+  if (i == argc) {
+    sb_var_set(sh, "REPLY", text, -1);
+    return status;
   }
   const char *ifs = sb_var_get(sh, "IFS");
   if (ifs == NULL) ifs = " \t\n";
-  int nnames = argc - i;
-  if (nnames <= 0) {
-    sb_var_set(sh, "REPLY", text, -1);
-    return 1;
-  }
   size_t pos = 0;
-  for (int k = 0; k < nnames; k++) {
-    while (text[pos] != 0 && (text[pos] == ' ' || text[pos] == '\t' || strchr(ifs, text[pos]) != NULL)) pos++;
-    if (k == nnames - 1) {
-      size_t end = strlen(text);
-      while (end > pos && (text[end - 1] == ' ' || text[end - 1] == '\t')) end--;
-      sb_var_set(sh, argv[i + k], sb_strndup(text + pos, end - pos), -1);
-      pos = end;
+  for (; i < argc; ++i) {
+    while (pos < len && (!escaped || !escaped[pos]) && strchr(ifs, text[pos]) && strchr(" \t",text[pos])) pos++;
+    size_t start = pos;
+    if (i == argc-1) {
+      pos = len;
+      while (pos > start && (!escaped || !escaped[pos-1]) && strchr(ifs,text[pos-1]) && strchr(" \t",text[pos-1])) pos--;
     } else {
-      size_t start = pos;
-      while (text[pos] != 0 && text[pos] != ' ' && text[pos] != '\t' && strchr(ifs, text[pos]) == NULL) pos++;
-      sb_var_set(sh, argv[i + k], sb_strndup(text + start, pos - start), -1);
+      while (pos < len && ((escaped && escaped[pos]) || !strchr(ifs, text[pos]))) pos++;
     }
+    sb_var_set(sh, argv[i], sb_strndup(text+start, pos-start), -1);
+    while (pos < len && (!escaped || !escaped[pos]) && strchr(ifs,text[pos]) && strchr(" \t",text[pos])) pos++;
+    if (pos < len && (!escaped || !escaped[pos]) && strchr(ifs,text[pos])) pos++;
   }
-  return 0;
+  return status;
 }
 
 static int bi_source(Shell *sh, char **argv, int argc, IO *io) {

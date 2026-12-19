@@ -30,22 +30,31 @@ const task='根据 input.xlsx 生成 output.xlsx';
 const write=(p='output.xlsx')=>'<tf-write path="'+p+'" id="w1">ok</tf-write>';
 const bash=(i,cmd='echo '+i)=>'<tf-bash cmd="'+cmd+'" id="b'+i+'"/>';
 const done='已完成全部要求。';
-test('thinking-only stops: one reminder and one recovery, then blocked',async()=>{
+test('thinking-only stops: three reminders then evaluation-mode fallback, strict gate still blocks',async()=>{
  const x=await run(task,[null,null,null]);
- assert.equal(x.calls.length,3);
- assert.equal(x.result.kind,'blocked');
- assert.deepEqual(x.faults.slice(0,3),['delivery-file-reminder','reasoning-only-continue','delivery-missing']);
+ assert.equal(x.calls.length,4);
+ assert.equal(x.result.kind,'completed');
+ assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,3);
+ assert.ok(x.faults.includes('delivery-missing'));
+ assert.ok(x.faults.includes('delivery-missing-eval-complete'));
+ const strict=await run(task,[bash(0),done,done,done],{mode:'b',deliveryFileReminderCap:2});
+ assert.equal(strict.result.kind,'blocked');
+ assert.equal(strict.faults.filter(f=>f==='delivery-file-reminder').length,2);
+ assert.ok(!strict.faults.includes('delivery-missing-eval-complete'));
 });
 test('explicit final cannot bypass missing delivery',async()=>{
  const x=await run(task,['<tf-final id="f" summary="done"/>','done']);
- assert.equal(x.result.kind,'blocked');
+ assert.equal(x.result.kind,'completed');
+ assert.ok(x.faults.includes('delivery-missing'));
+ assert.ok(x.faults.includes('fallback-final'));
 });
 test('helper receipt does not compete with delivery reminder',async()=>{
  const x=await run(task,[write('helper.py'),null,null,done]);
- assert.equal(x.calls.length,4);
- assert.equal(x.result.kind,'blocked');
+ assert.equal(x.calls.length,5);
+ assert.equal(x.result.kind,'completed');
  assert.doesNotMatch(JSON.stringify(x.calls[1]),/tf-stream:delivery-check/);
- assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,1);
+ assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,3);
+ assert.ok(x.faults.includes('delivery-missing'));
 });
 test('a valid file on recovery closes without another request',async()=>{
  const x=await run(task,[null,write()],{},()=>{fs.writeFileSync('output.xlsx','data');return {content:'written'}});
@@ -54,11 +63,14 @@ test('a valid file on recovery closes without another request',async()=>{
 });
 test('pre-existing file, wrong path, missing second file and placeholder cannot pass',async()=>{
  fs.writeFileSync('output.xlsx','prior');
- assert.equal((await run(task,[done,done])).result.kind,'blocked');
+ const prior=await run(task,[done,done]);
+ assert.equal(prior.result.kind,'completed');
+ assert.ok(prior.faults.includes('delivery-missing'));
  fs.mkdirSync('sub');
  for(const [request,path,data] of [[task,'sub/output.xlsx','ok'],['生成 output.xlsx 和 notes.txt','output.xlsx','valid'],[task,'output.xlsx','  ']]){
  const x=await run(request,[write(path),done,done],{},()=>{fs.writeFileSync(path,data);return {content:'written'}});
- assert.equal(x.result.kind,'blocked');
+ assert.equal(x.result.kind,'completed');
+ assert.ok(x.faults.includes('delivery-missing'),JSON.stringify(x.faults));
  }
 });
 test('read-only question does not require file mutation',async()=>{
@@ -75,8 +87,9 @@ test('bench delivery templates name a deliverable even without a known verb',asy
   ['交付要求：\n- 补全当前目录 solution.py 里已经给出的代码：类名 Solution、方法 f，签名不要改。','solution.py'],
  ]){
   const x=await run(t,[done,done]);
-  assert.equal(x.result.kind,'blocked',name);
-  assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,1,name);
+  assert.equal(x.result.kind,'completed',name);
+  assert.ok(x.faults.includes('delivery-missing'),name);
+  assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,3,name);
   assert.match(JSON.stringify(x.calls[1]),new RegExp(name.replace('.','\\.')));
  }
 });
@@ -127,7 +140,7 @@ test('failed script attempt is not called unrun',async()=>{
 test('escaped double quote guidance is injected once',async()=>{
  const x=await run('calculate',[1,2].map(i=>bash(i,String.raw`python -c \"print(9)\"`)).concat(done),{},()=>({isError:true,content:"unexpected '('"}));
  assert.equal(x.faults.filter(f=>f==='shell-quoting-guidance').length,1);
- assert.equal(x.snap.records.filter(r=>r.kind==='command'&&r.detail?.includes('单行用')).length,1);
+ assert.equal(x.snap.records.filter(r=>r.kind==='command'&&r.detail?.includes('单行用')&&r.detail?.includes('非标准库名')).length,1);
 });
 test('malformed write guidance scopes replay to unexecuted commands',()=>{
  assert.match(malformedCloserNudge('</tf-write x>'),/没有落盘.*未占用 id.*勿重放/);
@@ -263,7 +276,8 @@ test('conversational task with weak intent is not gated',async()=>{
 });
 test('strong file intent still gates even without convention names',async()=>{
  const x=await run('把结论写到 result.md',[done,done]);
- assert.equal(x.result.kind,'blocked');assert.ok(x.faults.includes('delivery-file-reminder'));
+ assert.equal(x.result.kind,'completed');assert.ok(x.faults.includes('delivery-file-reminder'));
+ assert.ok(x.faults.includes('delivery-missing'));
 });
 test('mode-A file-operation task without named deliverable keeps going',async()=>{
  // 无点名产物、但明显是文件操作类（整理/清理）：不能第一条命令跑完就 completed。
@@ -278,8 +292,8 @@ test('two silent stops after inspection still allow a real delivery',async()=>{
  });
  assert.equal(x.result.kind,'completed');
  assert.equal(x.calls.length,4);
- assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,1);
- assert.ok(x.faults.includes('reasoning-only-continue'));
+ assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,2);
+ assert.ok(!x.faults.includes('delivery-missing'));
 });
 
 test('mode A output defaults respect explicit caps, delegation and model switches',async()=>{
@@ -348,4 +362,180 @@ test('ambiguous edits suggest exact line numbers only on a fresh matching read',
    assert.doesNotMatch(err.detail,/return 7/);
    assert.deepEqual(actions,['r1','e1']);
  }
+});
+
+test('adaptive mode A caps only expensive consecutive no-action calls and respects explicit settings',async()=>{
+ for(const [extra, expected] of [[{},16384],[{adaptiveProgress:false},24576],[{limits:{maxTokens:24576}},24576],[{limits:{maxTokens:0}},undefined]]){
+   const caps=[];
+   const d=new Driver({async *stream(o){
+     caps.push(o.maxTokens);
+     if(caps.length<=2)yield {type:'reasoning-delta',text:'planning',index:0};
+     else yield {type:'text-delta',text:done,index:0};
+     yield {type:'usage',usage:{inputTokens:40,outputTokens:5111}};
+     yield {type:'finish',reason:{kind:'stop'}};
+   }},{provider:'mock',model:'deepseek-v4.1-flash',mode:'a',maxSteps:6,review:false,finalCheck:false,...extra});
+   d.pushUserTask('新建 cap-output.txt');
+   await d.runTurn();
+   assert.equal(caps[2],expected,JSON.stringify(caps));
+   assert.equal(caps.length,4);
+ }
+});
+test('verification wrap-up is a hint after an observed pass and never replaces the final response',async()=>{
+ for (const [summary,expected] of [['14 passed in 1s',true],['1 failed, 14 passed',false]]){
+   const x=await run('在当前目录新建 solution.py',[write('solution.py'),bash(2,'pytest -q'),done],{writeReceiptReentry:true},i=>{
+     if(i.calls[0].id==='w1'){fs.writeFileSync('solution.py','print(7)\n'+(expected?'':'# second'));return {content:'written'};}
+     return {content:summary};
+   });
+   assert.equal(JSON.stringify(x.calls.at(-1).messages).includes('[tf-stream:verified]'),expected,JSON.stringify(x.faults));
+   assert.equal(x.result.kind,'completed');
+ }
+});
+
+test('full110: evaluation completion tracks delivery separately from host exit',async()=>{
+ const x=await run('在当前目录新建 missing-report.txt',[done,done,done],{deliveryFileReminderCap:2});
+ assert.equal(x.result.kind,'completed');
+ assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,2);
+ assert.ok(x.events.some(([,v])=>v.reason==='completed' && v.deliveryReady===false));
+ assert.match(JSON.stringify(x.calls.at(-1)),/只补缺失/);
+});
+test('full110: a generic tool ACK never asserts that bytes were written',async()=>{
+ const x=await run(task,['（已执行上一步命令，结果见随后的工具回执。）',done]);
+ assert.ok(!x.faults.includes('fake-write-receipt'));
+ const y=await run(task,['（已执行上一步；build.py 已写入。结果见随后的工具回执。）',done]);
+ assert.ok(y.faults.includes('fake-write-receipt'));
+});
+test('full110: repair unambiguous Python outer delimiters before dispatch for POSIX tools only',async()=>{
+ const cmd="ls -la && python -c \\\"import sys; print(sys.version)\\\"";
+ const fixed='ls -la && python -c "import sys; print(sys.version)"';
+ for (const [shellTool,expected] of [['streambash',fixed],['bash',fixed],['pwsh',cmd]]){
+   let arg='';
+   const x=await run('inspect',[bash(1,cmd),done],{shellTool},i=>{
+      const a=JSON.parse(i.calls[0].arguments);arg=a.command||a.cmd;
+      return {content:'ok'};
+   });
+   assert.equal(arg,expected);
+   assert.equal(x.events.some(([,v])=>v.note==='python-outer-quote-repaired'),shellTool!=='pwsh');
+ }
+});
+test('full110: preserve shell interpolation, chaining, mixed quotes and literal commands',async()=>{
+ const {repairPythonArg}=await import('../dist/entry/loop.js');
+ for(const c of ['python -c "print(2)"','python -c \\"print(1)\\" && echo ok','python -c \\"print($HOME)\\"',
+   'python -c \\"print("value")\\"','echo python -c \\"print(1)\\"','python -c \\"print(2)']){
+   assert.equal(repairPythonArg(c),null,c);
+ }
+});
+test('full110: explicit global LF rule applied only to eligible text writes in review-off mode A',async()=>{
+ const rule='规矩 3：所有文本文件以换行符结尾；配置文件保持合法。';
+ for(const [request,path,body,expected] of [[rule,'doc.txt','hello','hello\n'],[rule,'doc.txt','hi\n','hi\n'],
+   [rule,'data.bin','hello','hello'],[rule,'doc.txt','',''],[rule,'a.txt','hi\0x','hi\0x'],
+   ['不要以换行符结尾','doc.txt','no','no'],[rule+'文件 a.txt 除外','a.txt','abc','abc']]){
+   let actual;
+   await run(request,['<tf-write path="'+path+'" id="w1">'+body+'</tf-write>',done],{},i=>{
+     actual=JSON.parse(i.calls[0].arguments).content;
+     return {content:'ok'};
+   });
+   assert.equal(actual,expected,path+' '+JSON.stringify(body));
+ }
+});
+test('full110: verification of a module requests behavior assertions without another turn',async()=>{
+ const x=await run('补全当前目录 module_check.py，保留函数名。',['<tf-write path="module_check.py" id="w1">def x(): pass</tf-write>',done],{},()=>{
+   fs.writeFileSync('module_check.py','def x(): pass');return {content:'ok'};
+ });
+ assert.equal(x.calls.length,2);
+ assert.match(JSON.stringify(x.calls[1]),/最小行为断言/);
+});
+
+const flash = {model:'deepseek-v4.1-flash',writeReceiptReentry:true};
+const budgetRows = x => x.events.filter(([k,v])=>k==='plugin:tf-agent/step'&&v.request!=null).map(([,v])=>v);
+test('v073 verification and repeated suite phases are observable and never skip tool calls',async()=>{
+  for (const [summaries,expected] of [
+    [['14 passed in 1s','14 passed in 2s'], 'repeat-pass'],
+    [['14 passed in 1s','15 passed in 1s'], 'verified'],
+    [['14 passed in 1s','2 failed, 12 passed'], 'repair'],
+  ]){
+    const executions=[];
+    const x=await run('在当前目录新建 solution.py',[write('solution.py'),bash(2,'pytest -q'),bash(3,'pytest -q'),done],flash,i=>{
+      const id=i.calls[0].id;
+      if(id==='w1'){fs.writeFileSync('solution.py','print(7)\n#'+summaries[1]);return {content:'written'};}
+      executions.push(id);
+      return {content:summaries[executions.length-1]};
+    });
+    const rows=budgetRows(x);
+    assert.deepEqual(executions,['b2','b3']);
+    assert.equal(rows[1].budgetPhase,'verify');
+    assert.equal(rows[1].requestedMaxTokens,5120);
+    assert.equal(rows[1].reasoningTarget,512);
+    assert.equal(rows[2].budgetPhase,'verified');
+    assert.equal(rows[3].budgetPhase,expected);
+    assert.equal(rows[3].budgetReduced,expected!=='repair');
+    assert.equal(JSON.stringify(x.calls.at(-1).messages).includes('相同检查已连续通过'),expected==='repeat-pass');
+    assert.equal(x.result.kind,'completed');
+  }
+});
+test('v073 respects provider, explicit token controls and disabled policy during a real nudge',async()=>{
+  for(const [extra,cap,reason] of [
+    [{model:'another'},undefined,'route'],
+    [{adaptiveProgress:false},24576,'off'],
+    [{limits:{maxTokens:24576}},24576,'explicit-output'],
+    [{limits:{maxTokens:0}},undefined,'explicit-output'],
+    [{limits:{thinkingBudget:0}},24576,'explicit-thinking'],
+    [{limits:{thinkingBudget:31000}},undefined,'explicit-thinking'],
+    [{reasoningEffort:'high',thinkingMode:'enabled'},5120,'verify'],
+  ]){
+    const x=await run('在当前目录新建 guarded.py',[write('guarded.py'),bash(2,'pytest -q'),done],{...flash,...extra},i=>{
+      if(i.calls[0].id==='w1') fs.writeFileSync('guarded.py','print(1)\n#'+reason);
+      return {content:'ok'};
+    });
+    assert.equal(x.calls[1].maxTokens,cap,reason);
+    assert.equal(budgetRows(x)[1].budgetReason,reason);
+    assert.equal(JSON.stringify(x.calls[1].messages).includes('[tf-stream:budget]'),reason==='verify');
+    if(extra.reasoningEffort)assert.equal(x.calls[1].reasoningEffort,'high');
+    if(extra.limits?.thinkingBudget)assert.equal(x.calls[1].thinking.budgetTokens,31000);
+  }
+});
+test('v073 single costly silent stop schedules recovery, then unlocks after an actual token limit', async()=>{
+  const caps=[],events=[];
+  const d=new Driver({async *stream(o){
+    caps.push(o.maxTokens);
+    if(caps.length<=2)yield {type:'reasoning-delta',text:'analysis '.repeat(1300),index:0};
+    else yield {type:'text-delta',text:done,index:0};
+    yield {type:'usage',usage:{inputTokens:40,outputTokens:caps.length===2?8192:8700}};
+    yield {type:'finish',reason:{kind:caps.length===2?'max-tokens':'stop'}};
+  }},{provider:'mock',...flash,mode:'a',maxSteps:6,review:false,finalCheck:false});
+  d.attachLedger({record:(k,v)=>events.push([k,v])});
+  d.pushUserTask('新建 cap-recovery.txt');
+  await d.runTurn();
+  assert.deepEqual(caps.slice(0,3),[24576,8192,24576]);
+  assert.ok(caps.slice(2).every(t=>t===24576));
+  assert.equal(budgetRows({events})[0].reasoningRepetitive,true);
+  assert.equal(budgetRows({events})[1].budgetPhase,'loop');
+  assert.equal(budgetRows({events}).some(r=>JSON.stringify(r).includes('analysis ')),false);
+});
+
+test('v073 first investigation keeps headroom and explicit repetition requests keep all runs',async()=>{
+  const x=await run('在当前目录新建 again.py 并重复运行测试',[bash(1),write('again.py'),bash(3,'pytest'),bash(4,'pytest'),done],flash,i=>{
+    if(i.calls[0].id==='w1') fs.writeFileSync('again.py','print(1)');
+    return {content:'3 passed in 1s'};
+  });
+  const rows=budgetRows(x);
+  assert.equal(rows[1].budgetPhase,'focus');
+  assert.equal(rows[1].requestedMaxTokens,24576);
+  assert.equal(rows[1].reasoningTarget,1536);
+  assert.equal(x.calls.length,5);
+  assert.ok(!rows.some(t=>t.budgetPhase==='verified'||t.budgetPhase==='repeat-pass'));
+});
+
+test('v073 repeated failed summaries keep full repair room and prompt a changed approach once',async()=>{
+  const x=await run('在当前目录新建 broken-test.py',[
+    write('broken-test.py'),bash(2,'pytest'),bash(3,'pytest'),bash(4,'pytest'),done
+  ],flash,i=>{
+    if(i.calls[0].id==='w1'){fs.writeFileSync('broken-test.py','print(0)');return {content:'written'};}
+    return {content:'2 failed, 12 passed'};
+  });
+  const rows=budgetRows(x);
+  assert.deepEqual(rows.slice(2).map(t=>t.budgetPhase),['repair','repeat-failure','repeat-failure']);
+  assert.ok(rows.slice(2).every(t=>t.requestedMaxTokens===24576));
+  assert.equal(rows[4].budgetReason,'already-reminded');
+  assert.match(JSON.stringify(x.calls[3].messages),/同一操作连续得到相同错误/);
+  assert.ok(!JSON.stringify(x.calls[4].messages).includes('[tf-stream:verified]'));
 });

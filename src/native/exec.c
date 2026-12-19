@@ -43,9 +43,18 @@ static SbArray *get_array(Shell *sh, const char *name, int create) {
 }
 
 void sb_array_set(Shell *sh, const char *name, int idx, const char *value) {
-  if (idx < 0) return;
+  if (idx < 0 || idx >= 1048576) {
+    io_ewrites(&SB_IO_STD, "streambash: array index out of range\n");
+    sh->exit_requested = 1;
+    sh->exit_code = 1;
+    return;
+  }
+  Var *scalar = find_var(sh,name);
+  const char *old = scalar ? scalar->value : NULL;
+  if (scalar) sb_var_unset(sh,name);
   SbArray *a = get_array(sh, name, 1);
-  if (idx + 1 >= a->cap) {
+  if (old && idx > 0) sb_array_set(sh,name,0,old);
+  if (idx >= a->cap) {
     int cap = a->cap == 0 ? 4 : a->cap;
     while (cap <= idx) cap *= 2;
     char **next = (char **)sb_alloc(sizeof(char *) * (size_t)cap);
@@ -53,14 +62,14 @@ void sb_array_set(Shell *sh, const char *name, int idx, const char *value) {
     a->vals = next;
     a->cap = cap;
   }
-  for (int k = a->n; k <= idx; k++) a->vals[k] = sb_strdup("");
+  for (int k = a->n; k < idx; k++) a->vals[k] = NULL;
   a->vals[idx] = sb_strdup(value != NULL ? value : "");
   if (idx + 1 > a->n) a->n = idx + 1;
 }
 
 char *sb_array_get(Shell *sh, const char *name, int idx) {
   SbArray *a = find_array(sh, name);
-  if (a != NULL) {
+  if (a != NULL && a->n) {
     if (idx < 0) idx += a->n;
     if (idx < 0 || idx >= a->n) return NULL;
     return a->vals[idx];
@@ -74,7 +83,7 @@ char *sb_array_get(Shell *sh, const char *name, int idx) {
 
 int sb_array_len(Shell *sh, const char *name) {
   SbArray *a = find_array(sh, name);
-  if (a != NULL) return a->n;
+  if (a != NULL && a->n) return a->n;
   return sb_var_get(sh, name) != NULL ? 1 : 0;
 }
 
@@ -159,7 +168,6 @@ void sb_import_env(Shell *sh, wchar_t **envp, int count) {
     if (eq == NULL) continue;
     size_t nlen = (size_t)(eq - e);
     char *name = (char *)sb_alloc(nlen * 4 + 1);
-    WideCharToMultiByte(CP_UTF8, 0, e, (int)nlen, name, (int)(nlen * 4), NULL, NULL);
     name[nlen * 4] = 0;
     /* WideCharToMultiByte does not NUL-terminate for explicit lengths. */
     int got = WideCharToMultiByte(CP_UTF8, 0, e, (int)nlen, name, (int)(nlen * 4), NULL, NULL);
@@ -241,6 +249,21 @@ void sb_export_env(Shell *sh, Sbuf *out) {
 
 /* ------------------------------------------------------------------- meta */
 
+/* Record lengths count UTF-8 bytes. Field separators inside values are data. */
+static void meta_put(Sbuf *b, const char *s) {
+  sbuf_addf(b, "%zu:", strlen(s));
+  sbuf_adds(b, s);
+}
+
+static char *meta_get(const char **p, const char *end) {
+  if (*p >= end || **p < '0' || **p > '9') return NULL;
+  char *after;
+  unsigned long n = strtoul(*p, &after, 10);
+  if (after >= end || *after++ != ':' || n > (size_t)(end - after)) return NULL;
+  *p = after + n;
+  return sb_strndup(after, n);
+}
+
 static void meta_begin(Shell *sh, Sbuf *vars, Sbuf *funcs, Sbuf *pos) {
   sbuf_init(vars);
   sbuf_init(funcs);
@@ -248,25 +271,35 @@ static void meta_begin(Shell *sh, Sbuf *vars, Sbuf *funcs, Sbuf *pos) {
   for (int i = 0; i < sh->nvars; i++) {
     Var *v = &sh->vars[i];
     if (strncmp(v->name, "__SB_", 5) == 0) continue;
-    sbuf_addf(vars, "%s\x1f%s\x1f%c\x1e", v->name, v->value, v->exported ? '1' : '0');
+    sbuf_addc(vars, v->exported ? '1' : '0');
+    meta_put(vars, v->name);
+    meta_put(vars, v->value);
+  }
+  for (int i = 0; i < sh->narrays; i++) {
+    SbArray *a = &sh->arrays[i];
+    for (int k = 0; k < a->n; k++) if (a->vals[k]) {
+      sbuf_addc(vars, 'A');
+      meta_put(vars, a->name);
+      meta_put(vars, sb_strfmt("%d", k));
+      meta_put(vars, a->vals[k]);
+    }
   }
   for (int i = 0; i < sh->nfuncs; i++) {
     if (sh->funcs[i].def_src != NULL) {
       sbuf_adds(funcs, sh->funcs[i].def_src);
-      sbuf_addc(funcs, '\x1e');
+      sbuf_addc(funcs, '\n');
     }
   }
-  for (int i = 0; i < sh->npos; i++) {
-    sbuf_adds(pos, sh->pos[i]);
-    sbuf_addc(pos, '\x1e');
-  }
+  for (int i = 0; i < sh->npos; i++) meta_put(pos, sh->pos[i]);
 }
 
 static void inject_meta(Shell *sh, Sbuf *vars, Sbuf *funcs, Sbuf *pos) {
-  sb_var_set(sh, "__SB_VARS", vars->p == NULL ? "" : vars->p, 1);
-  sb_var_set(sh, "__SB_FUNCS", funcs->p == NULL ? "" : funcs->p, 1);
-  sb_var_set(sh, "__SB_POS", pos->p == NULL ? "" : pos->p, 1);
-  sb_var_set(sh, "__SB_ARG0", sh->arg0 != NULL ? sh->arg0 : "streambash", 1);
+  sb_var_set(sh, "__SB_VARS", vars->p ? vars->p : "", 1);
+  sb_var_set(sh, "__SB_FUNCS", funcs->p ? funcs->p : "", 1);
+  sb_var_set(sh, "__SB_POS", pos->p ? pos->p : "", 1);
+  sb_var_set(sh, "__SB_ARG0", sh->arg0 ? sh->arg0 : "streambash", 1);
+  sb_var_set(sh, "__SB_STATE", sb_strfmt("%d %d %d %d", sh->last_status, sh->opt_u,
+             sh->opt_pipefail, sh->opt_e && !sh->no_errexit), 1);
 }
 
 static void drop_meta(Shell *sh) {
@@ -274,66 +307,56 @@ static void drop_meta(Shell *sh) {
   sb_var_unset(sh, "__SB_FUNCS");
   sb_var_unset(sh, "__SB_POS");
   sb_var_unset(sh, "__SB_ARG0");
-}
-
-static void split_meta(const char *blob, void (*fn)(const char *, void *), void *ctx) {
-  if (blob == NULL) return;
-  const char *p = blob;
-  while (*p != 0) {
-    const char *e = strchr(p, '\x1e');
-    if (e == NULL) e = p + strlen(p);
-    if (e > p) {
-      char *one = sb_strndup(p, (size_t)(e - p));
-      fn(one, ctx);
-    }
-    if (*e == 0) break;
-    p = e + 1;
-  }
+  sb_var_unset(sh, "__SB_STATE");
+  sb_var_unset(sh, "__SB_DEPTH");
 }
 
 void sb_sub_init(Shell *sh) {
-  const char *vars = sb_getenv("__SB_VARS");
-  if (vars != NULL) {
-    const char *p = vars;
-    while (*p != 0) {
-      const char *e = strchr(p, '\x1e');
-      if (e == NULL) e = p + strlen(p);
-      if (e > p) {
-        char *one = sb_strndup(p, (size_t)(e - p));
-        char *f1 = strchr(one, '\x1f');
-        if (f1 != NULL) {
-          *f1 = 0;
-          char *f2 = strchr(f1 + 1, '\x1f');
-          char exp = '0';
-          if (f2 != NULL) { *f2 = 0; exp = f2[1]; }
-          sb_var_set(sh, one, f1 + 1, exp == '1');
-        }
-      }
-      if (*e == 0) break;
-      p = e + 1;
+  const char *p = sb_getenv("__SB_VARS");
+  if (p) {
+    const char *end = p + strlen(p);
+    while (p < end) {
+      char kind = *p++;
+      char *name = meta_get(&p, end);
+      char *v = meta_get(&p, end);
+      if (!name || !v) break;
+      if (kind == 'A') {
+        char *value = meta_get(&p, end);
+        if (!value) break;
+        sb_array_set(sh, name, (int)strtol(v,NULL,10), value);
+      } else sb_var_set(sh, name, v, kind == '1');
     }
   }
-  const char *pos = sb_getenv("__SB_POS");
-  if (pos != NULL && pos[0] != 0) {
-    int n = 0;
-    for (const char *p = pos; *p != 0; p++) if (*p == '\x1e') n++;
-    char **argv = (char **)sb_alloc(sizeof(char *) * (size_t)(n + 1));
-    int i = 0;
-    const char *p = pos;
-    while (*p != 0 && i < n + 1) {
-      const char *e = strchr(p, '\x1e');
-      if (e == NULL) e = p + strlen(p);
-      argv[i++] = sb_strndup(p, (size_t)(e - p));
-      if (*e == 0) break;
-      p = e + 1;
+  p = sb_getenv("__SB_POS");
+  if (p && *p) {
+    const char *end = p + strlen(p);
+    int cap = 8, n = 0;
+    char **args = sb_alloc(sizeof(char *) * cap);
+    while (p < end) {
+      char *v = meta_get(&p, end);
+      if (!v) break;
+      if (n == cap) {
+        cap *= 2;
+        char **next = sb_alloc(sizeof(char *) * cap);
+        memcpy(next, args, n * sizeof(char *));
+        args = next;
+      }
+      args[n++] = v;
     }
-    sh->pos = argv;
-    sh->npos = i;
+    sb_set_pos(sh, args, n);
   }
   const char *arg0 = sb_getenv("__SB_ARG0");
-  if (arg0 != NULL && arg0[0] != 0) sh->arg0 = sb_strdup(arg0);
+  if (arg0) sh->arg0 = sb_strdup(arg0);
+  const char *state = sb_getenv("__SB_STATE");
+  if (state) {
+    char *end;
+    sh->last_status = (int)strtol(state, &end, 10);
+    sh->opt_u = strtol(end, &end, 10) != 0;
+    sh->opt_pipefail = strtol(end, &end, 10) != 0;
+    sh->opt_e = strtol(end, NULL, 10) != 0;
+  }
+  drop_meta(sh);
 }
-
 /* ----------------------------------------------------------------- funcs */
 
 static Func *find_func(Shell *sh, const char *name) {
@@ -384,16 +407,35 @@ static void rs_close(RedirState *rs) {
   }
 }
 
-/* 把句柄的所有权从 rs 拿走：持久化 exec 重定向时，句柄交给 Shell 的 pfd 表。 */
-static int rs_take(RedirState *rs, HANDLE h) {
-  for (int i = 0; i < rs->nowned; i++) {
-    if (rs->owned[i] == h) {
-      for (int k = i + 1; k < rs->nowned; k++) rs->owned[k - 1] = rs->owned[k];
-      rs->nowned--;
-      return 1;
-    }
+/* A lexical redirection shadows the corresponding persistent descriptor
+ * only for the command body. Its handles remain owned by RedirState. */
+typedef struct { HANDLE h[16]; int set[16], owned[16]; } FdScope;
+
+static void scope_enter(Shell *sh, RedirState *rs, FdScope *old) {
+  for (int i = 0; i < 16; ++i) if (rs->fdset[i]) {
+    old->h[i] = sh->pfd[i];
+    old->set[i] = sh->pfd_set[i];
+    old->owned[i] = sh->pfd_owned[i];
+    sh->pfd[i] = rs->fd[i];
+    sh->pfd_set[i] = 1;
+    sh->pfd_owned[i] = 0;
   }
-  return 0;
+}
+
+static void scope_leave(Shell *sh, RedirState *rs, FdScope *old) {
+  for (int i = 0; i < 16; ++i) if (rs->fdset[i]) {
+    if (sh->pfd_owned[i]) CloseHandle(sh->pfd[i]);
+    sh->pfd[i] = old->h[i];
+    sh->pfd_set[i] = old->set[i];
+    sh->pfd_owned[i] = old->owned[i];
+  }
+}
+
+static HANDLE clone_fd(HANDLE h) {
+  HANDLE copy;
+  HANDLE self = GetCurrentProcess();
+  return h && h != INVALID_HANDLE_VALUE && DuplicateHandle(self,h,self,&copy,0,FALSE,DUPLICATE_SAME_ACCESS)
+    ? copy : INVALID_HANDLE_VALUE;
 }
 
 static void rs_own(RedirState *rs, HANDLE h) {
@@ -404,9 +446,9 @@ static HANDLE open_read(const char *posix, IO *io) {
   if (strcmp(posix, "/dev/null") == 0) {
     return CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
   }
-  if (strcmp(posix, "/dev/stdin") == 0) return io->in;
-  if (strcmp(posix, "/dev/stderr") == 0) return io->err;
-  if (strcmp(posix, "/dev/stdout") == 0) return io->out;
+  if (strcmp(posix, "/dev/stdin") == 0) return clone_fd(io->in ? io->in : GetStdHandle(STD_INPUT_HANDLE));
+  if (strcmp(posix, "/dev/stderr") == 0) return clone_fd(io->err ? io->err : GetStdHandle(STD_ERROR_HANDLE));
+  if (strcmp(posix, "/dev/stdout") == 0) return clone_fd(io->out ? io->out : GetStdHandle(STD_OUTPUT_HANDLE));
   wchar_t wpath[MAX_PATH * 4];
   if (!sb_expand_path(posix, wpath, MAX_PATH * 4)) return INVALID_HANDLE_VALUE;
   SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
@@ -419,9 +461,9 @@ static HANDLE open_write(const char *posix, int append) {
   if (strcmp(posix, "/dev/null") == 0) {
     wcscpy(wpath, L"NUL");
   } else if (strcmp(posix, "/dev/stdout") == 0) {
-    return GetStdHandle(STD_OUTPUT_HANDLE);
+    return clone_fd(GetStdHandle(STD_OUTPUT_HANDLE));
   } else if (strcmp(posix, "/dev/stderr") == 0) {
-    return GetStdHandle(STD_ERROR_HANDLE);
+    return clone_fd(GetStdHandle(STD_ERROR_HANDLE));
   } else if (!sb_expand_path(posix, wpath, MAX_PATH * 4)) {
     return INVALID_HANDLE_VALUE;
   }
@@ -510,13 +552,13 @@ static int apply_redirs(Shell *sh, Redir *list, IO *base, RedirState *rs) {
         } else goto bad_fd;
       }
       if (src != -2) {
-        if (src > 15 || (src >= 0 && !fd[src])) {
+        if (src > 15 || (src >= 0 && (!fd[src] || fd[src] == INVALID_HANDLE_VALUE))) {
 bad_fd:
           io_eprintf(base, "streambash: bad file descriptor\n");
           rs_close(rs);
           return 0;
         }
-        rs->fd[r->fd] = fd[r->fd] = src < 0 ? NULL : fd[src];
+        rs->fd[r->fd] = fd[r->fd] = src < 0 ? INVALID_HANDLE_VALUE : fd[src];
         rs->fdset[r->fd] = 1;
         continue;
       }
@@ -560,6 +602,7 @@ bad_fd:
       sbuf_adds(&b, body);
       sbuf_addc(&b, '\n');
       h = temp_with_data(sh, b.p, b.len);
+      free(b.p);
 
     } else if (r->kind == R_PROCFD) {
       if (r->dup_fd) {
@@ -615,6 +658,8 @@ static int is_assignment(const Word *w, size_t *eq) {
   for (i = 1; i < w->len; i++) {
     c = w->s[i];
     if (c == '=' && w->q[i] == Q_NONE) { *eq = i; return 1; }
+    if (c == '+' && w->q[i] == Q_NONE && i+1 < w->len &&
+        w->s[i+1] == '=' && w->q[i+1] == Q_NONE) { *eq = i+1; return 1; }
     if (w->q[i] != Q_NONE) return 0;
     if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return 0;
   }
@@ -622,7 +667,7 @@ static int is_assignment(const Word *w, size_t *eq) {
 }
 
 /* `a[1]=v`：索引数组元素赋值（仅数字下标）。 */
-static int parse_array_elem(const Word *w, char **name_out, int *idx_out, size_t *eq_out) {
+static int parse_array_elem(Shell *sh, const Word *w, char **name_out, int *idx_out, size_t *eq_out) {
   size_t i = 0;
   if (w->len < 5 || w->q[0] != Q_NONE) return 0;
   char c = w->s[0];
@@ -637,12 +682,13 @@ static int parse_array_elem(const Word *w, char **name_out, int *idx_out, size_t
   size_t name_len = i;
   i++;
   size_t ds = i;
-  while (i < w->len && w->s[i] >= '0' && w->s[i] <= '9') i++;
-  if (i == ds || i >= w->len || w->s[i] != ']') return 0;
-  int idx = atoi(sb_strndup(w->s + ds, i - ds));
-  i++;
-  if (i >= w->len || w->s[i] != '=' || w->q[i] != Q_NONE) return 0;
+  while (i < w->len && w->s[i] != ']') i++;
+  if (i == ds || i+1 >= w->len || w->s[i+1] != '=' || w->q[i+1] != Q_NONE) return 0;
   *name_out = sb_strndup(w->s, name_len);
+  char *val = sb_eval_arith_text(sh, sb_strndup(w->s + ds, i - ds));
+  int idx = val ? (int)strtol(val,NULL,10) : -1048577;
+  if (idx < 0) idx += sb_array_len(sh,*name_out);
+  i++;
   *idx_out = idx;
   *eq_out = i;
   return 1;
@@ -656,7 +702,12 @@ static char *assign_value(Shell *sh, const Word *w, size_t eq) {
   v.quoted = w->quoted;
   /* 赋值 RHS 不做字段切分 / 通配：x=$(printf "a\nb\n") 必须保留换行，
    * x=* 必须保存字面 *。 */
-  return sb_expand_assign(sh, &v);
+  char *value = sb_expand_assign(sh,&v);
+  if (eq && w->s[eq-1] == '+') {
+    const char *before = sb_var_get(sh,sb_strndup(w->s,eq-1));
+    if (before) return sb_strfmt("%s%s",before,value);
+  }
+  return value;
 }
 
 typedef struct { char *name; char *value; } Assign;
@@ -697,7 +748,7 @@ static void build_cmd(Shell *sh, Node *n, Cmd *c) {
     Word *w = n->u.simple.argv[i];
     size_t eq = 0;
     if (!saw_cmd && is_assignment(w, &eq)) {
-      cmd_assign(c, sb_strndup(w->s, eq), assign_value(sh, w, eq));
+      cmd_assign(c, sb_strndup(w->s, eq - (w->s[eq-1] == '+')), assign_value(sh, w, eq));
       continue;
     }
     saw_cmd = 1;
@@ -711,7 +762,7 @@ static void build_cmd(Shell *sh, Node *n, Cmd *c) {
 }
 
 /* Apply/restore temporary assignments around a command. */
-typedef struct { char *name; char *old; int had; } SavedVar;
+typedef struct { char *name; char *old; int had, exported; } SavedVar;
 
 static SavedVar *save_assigns(Shell *sh, Cmd *c) {
   SavedVar *sv = (SavedVar *)sb_alloc(sizeof(SavedVar) * (size_t)(c->nassign + 1));
@@ -719,6 +770,7 @@ static SavedVar *save_assigns(Shell *sh, Cmd *c) {
     Var *v = find_var(sh, c->assign[i].name);
     sv[i].name = c->assign[i].name;
     sv[i].had = v != NULL;
+    sv[i].exported = v ? v->exported : 0;
     sv[i].old = v != NULL ? v->value : NULL;
     sb_var_set(sh, c->assign[i].name, c->assign[i].value, 1);
   }
@@ -726,8 +778,8 @@ static SavedVar *save_assigns(Shell *sh, Cmd *c) {
 }
 
 static void restore_assigns(Shell *sh, Cmd *c, SavedVar *sv) {
-  for (int i = 0; i < c->nassign; i++) {
-    if (sv[i].had) sb_var_set(sh, sv[i].name, sv[i].old, -1);
+  for (int i = c->nassign - 1; i >= 0; i--) {
+    if (sv[i].had) sb_var_set(sh, sv[i].name, sv[i].old, sv[i].exported);
     else sb_var_unset(sh, sv[i].name);
   }
 }
@@ -745,6 +797,7 @@ static int run_external(Shell *sh, Cmd *c, IO *io) {
 }
 
 static int run_function(Shell *sh, Func *f, char **argv, int argc, IO *io) {
+  if (sh->func_depth >= 48) { io_ewrites(io, "streambash: function recursion limit exceeded\n"); return 1; }
   char **saved_pos = sh->pos;
   int saved_n = sh->npos;
   int saved_ret = sh->has_return;
@@ -766,8 +819,10 @@ static int run_function(Shell *sh, Func *f, char **argv, int argc, IO *io) {
     }
     eff = &rs.io;
   }
+  FdScope scope;
+  if (eff != io) scope_enter(sh, &rs, &scope);
   int status = sb_exec_node(sh, f->body, eff);
-  if (f->redirs != NULL) rs_close(&rs);
+  if (eff != io) { scope_leave(sh, &rs, &scope); rs_close(&rs); }
   if (sh->has_return) status = sh->func_return;
   sh->has_return = saved_ret;
   sh->func_return = saved_ret_val;
@@ -786,10 +841,28 @@ static int exec_simple(Shell *sh, Node *n, IO *io) {
     size_t aeq = 0;
     char *aname = NULL;
     int aidx = 0;
-    if (parse_array_elem(n->u.simple.argv[0], &aname, &aidx, &aeq)) {
+    if (parse_array_elem(sh, n->u.simple.argv[0], &aname, &aidx, &aeq)) {
       sb_array_set(sh, aname, aidx, assign_value(sh, n->u.simple.argv[0], aeq));
       return 0;
     }
+  }
+  // Assignment-only lists see earlier bindings in the same list. Arguments of
+  // a command with an assignment prefix must still see the outer environment.
+  int assignments = 0;
+  size_t eq;
+  while (assignments < n->u.simple.argc && is_assignment(n->u.simple.argv[assignments], &eq)) assignments++;
+  if (assignments && assignments == n->u.simple.argc) {
+    for (int i = 0; i < assignments; i++) {
+      Word *word = n->u.simple.argv[i];
+      is_assignment(word, &eq);
+      char *value = assign_value(sh, word, eq);
+      if (sh->exit_requested) return sh->exit_code;
+      char *name = sb_strndup(word->s, eq - (word->s[eq-1] == '+'));
+      SbArray *a = find_array(sh,name);
+      if (a && a->n) sb_array_set(sh,name,0,value);
+      else sb_var_set(sh,name,value,-1);
+    }
+    return sh->cmdsub_status;
   }
   Cmd c;
   build_cmd(sh, n, &c);
@@ -875,7 +948,7 @@ static int spawn_subshell(Shell *sh, const char *src, size_t len, IO *io, DWORD 
   argv[argc] = NULL;
   int rc = sb_spawn(sh, argv, argc, io, NULL, pid);
   drop_meta(sh);
-  sb_var_unset(sh, "__SB_DEPTH");
+  free(vars.p); free(funcs.p); free(pos.p);
   return rc;
 }
 
@@ -999,6 +1072,8 @@ static int exec_pipeline(Shell *sh, Node *n, IO *io) {
     if (pids[i] != 0 && sb_wait(sh, pids[i], &status[i]) != 0) return 124;
     if (status[i] != 0) pipefail_status = status[i];
   }
+  sb_array_clear(sh,"PIPESTATUS");
+  for (int i=0; i<count; i++) sb_array_set(sh,"PIPESTATUS",i,sb_strfmt("%d",status[i]));
   return sh->opt_pipefail ? pipefail_status : status[count - 1];
 }
 
@@ -1014,7 +1089,7 @@ typedef struct {
   int has;
   Shell *sh;
   IO *io;
-  int err;
+  int err, skip;
 } CondState;
 
 static Token *cond_peek(CondState *c) {
@@ -1093,10 +1168,10 @@ static int cond_primary(CondState *c) {
     if (nx->kind == TK_WORD) {
       Word rhs = nx->word;
       cond_adv(c);
-      return cond_unary(c, op, &rhs);
+      return c->skip ? 0 : cond_unary(c, op, &rhs);
     }
     /* 不是单目谓词：把 `-f` 当作普通字符串，继续检查二元运算。 */
-    lhs = t->word;
+    return !c->skip && lhs.len != 0;
   }
   cond_adv(c);
 
@@ -1115,6 +1190,7 @@ static int cond_primary(CondState *c) {
     op = b->op;
   }
   if (op == NULL) {
+    if (c->skip) return 0;
     char *v = sb_expand_assign(c->sh, &lhs);
     return v[0] != 0;
   }
@@ -1132,6 +1208,7 @@ static int cond_primary(CondState *c) {
   Word rhs_w = rt->word;
   cond_adv(c);
 
+  if (c->skip) return 0;
   char *lv = sb_expand_assign(c->sh, &lhs);
   if (strcmp(opname, "==") == 0 || strcmp(opname, "=") == 0) {
     char *pat = sb_expand_pattern(c->sh, &rhs_w);
@@ -1148,7 +1225,10 @@ static int cond_primary(CondState *c) {
   char *rv = sb_expand_assign(c->sh, &rhs_w);
   if (strcmp(opname, "<") == 0) return strcmp(lv, rv) < 0;
   if (strcmp(opname, ">") == 0) return strcmp(lv, rv) > 0;
-  long long a = strtoll(lv, NULL, 10), bb = strtoll(rv, NULL, 10);
+  char *left = sb_arith_value(c->sh, *lv ? lv : "0");
+  char *right = sb_arith_value(c->sh, *rv ? rv : "0");
+  if (!left || !right) { c->err = 1; return 0; }
+  long long a = strtoll(left, NULL, 10), bb = strtoll(right, NULL, 10);
   if (strcmp(opname, "-eq") == 0) return a == bb;
   if (strcmp(opname, "-ne") == 0) return a != bb;
   if (strcmp(opname, "-lt") == 0) return a < bb;
@@ -1179,7 +1259,10 @@ static int cond_and(CondState *c) {
   int v = cond_not(c);
   while (!c->err && cond_is_op(c, "&&")) {
     cond_adv(c);
+    int saved = c->skip;
+    c->skip |= !v;
     int r = cond_not(c);
+    c->skip = saved;
     v = v && r;
   }
   return v;
@@ -1189,7 +1272,10 @@ static int cond_or(CondState *c) {
   int v = cond_and(c);
   while (!c->err && cond_is_op(c, "||")) {
     cond_adv(c);
+    int saved = c->skip;
+    c->skip |= v != 0;
     int r = cond_and(c);
+    c->skip = saved;
     v = v || r;
   }
   return v;
@@ -1237,14 +1323,21 @@ static int exec_persist(Shell *sh, Redir *list, IO *io) {
   IO base = sh_base_io(sh, io);
   RedirState rs;
   if (!apply_redirs(sh, list, &base, &rs)) return 1;
-  for (int i = 0; i < 16; i++) {
-    if (!rs.fdset[i]) continue;
-    HANDLE h = rs.fd[i];
-    int owned = rs_take(&rs, h);
-    if (sh->pfd_set[i] && sh->pfd_owned[i] && sh->pfd[i] != h) CloseHandle(sh->pfd[i]);
-    sh->pfd[i] = h;
+  /* Snapshot every alias before replacing any old descriptor. */
+  HANDLE copies[16] = {0};
+  for (int i = 0; i < 16; ++i) if (rs.fdset[i] && rs.fd[i] != INVALID_HANDLE_VALUE) {
+    copies[i] = clone_fd(rs.fd[i]);
+    if (copies[i] == INVALID_HANDLE_VALUE) {
+      for (int j = 0; j < i; ++j) if (copies[j]) CloseHandle(copies[j]);
+      rs_close(&rs);
+      return 1;
+    }
+  }
+  for (int i = 0; i < 16; ++i) if (rs.fdset[i]) {
+    if (sh->pfd_owned[i]) CloseHandle(sh->pfd[i]);
+    sh->pfd[i] = copies[i] ? copies[i] : INVALID_HANDLE_VALUE;
     sh->pfd_set[i] = 1;
-    sh->pfd_owned[i] = owned;
+    sh->pfd_owned[i] = copies[i] != NULL;
   }
   rs_close(&rs);
   return 0;
@@ -1259,7 +1352,10 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
       IO base = sh_base_io(sh, io);
       RedirState rs;
       if (!apply_redirs(sh, n->redirs, &base, &rs)) return 1;
+      FdScope scope;
+      if (n->redirs) scope_enter(sh, &rs, &scope);
       int st = exec_simple(sh, n, &rs.io);
+      if (n->redirs) scope_leave(sh, &rs, &scope);
       rs_close(&rs);
       return st;
     }
@@ -1271,7 +1367,7 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
         if (sh->exit_requested) return sh->exit_code;
         if (sh->loop_break != 0) return st;
         if (sh->has_return) return st; /* source/函数里的 return 立即结束当前列表 */
-        if (st != 0 && sh->opt_e && sh->no_errexit == 0) {
+        if (st != 0 && sh->opt_e && !sh->no_errexit && !sh->errexit_exempt) {
           sh->exit_requested = 1;
           sh->exit_code = st;
           return st;
@@ -1283,20 +1379,28 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
       sh->no_errexit++;
       int left = exec_n(sh, n->u.bin.left, io);
       sh->no_errexit--;
+      sh->last_status = left;
+      if (sh->exit_requested || sh->has_return || sh->loop_break) return left;
       if (left == 0) return exec_n(sh, n->u.bin.right, io);
+      sh->errexit_exempt = 1;
       return left;
     }
     case N_OR: {
       sh->no_errexit++;
       int left = exec_n(sh, n->u.bin.left, io);
       sh->no_errexit--;
+      sh->last_status = left;
+      if (sh->exit_requested || sh->has_return || sh->loop_break) return left;
       if (left != 0) return exec_n(sh, n->u.bin.right, io);
       return left;
     }
     case N_PIPE:
       return exec_pipeline(sh, n, io);
     case N_NOT: {
+      sh->no_errexit++;
       int st = exec_n(sh, n->u.grp.body, io);
+      sh->no_errexit--;
+      sh->errexit_exempt = 1;
       return st == 0 ? 1 : 0;
     }
     case N_GROUP:
@@ -1313,6 +1417,7 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
       sh->no_errexit++;
       int cond = exec_n(sh, n->u.ifc.cond, io);
       sh->no_errexit--;
+      if (sh->exit_requested || sh->has_return || sh->loop_break) return cond;
       if (cond == 0) return exec_n(sh, n->u.ifc.body, io);
       if (n->u.ifc.els != NULL) return exec_n(sh, n->u.ifc.els, io);
       return 0;
@@ -1323,6 +1428,7 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
         sh->no_errexit++;
         int cond = exec_n(sh, n->u.loop.cond, io);
         sh->no_errexit--;
+        if (sh->exit_requested || sh->has_return || sh->loop_break) return cond;
         if (n->aux ? (cond == 0) : (cond != 0)) break;
         sh->loop_depth++;
         st = exec_n(sh, n->u.loop.body, io);
@@ -1330,7 +1436,6 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
         if (sh->loop_break > 0) { sh->loop_break--; break; }
         if (sh->loop_break < 0) { sh->loop_break++; continue; }
         if (sh->exit_requested || sh->has_return) break;
-        if (sh->opt_e && st != 0) { sh->exit_requested = 1; sh->exit_code = st; break; }
       }
       return st;
     }
@@ -1374,7 +1479,6 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
         if (sh->loop_break > 0) { sh->loop_break--; break; }
         if (sh->loop_break < 0) { sh->loop_break++; continue; }
         if (sh->exit_requested || sh->has_return) break;
-        if (sh->opt_e && st != 0) { sh->exit_requested = 1; sh->exit_code = st; break; }
       }
       /* bash：循环变量保留最后一次迭代的值；空列表才保持原值。 */
 
@@ -1407,7 +1511,6 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
         if (sh->loop_break > 0) { sh->loop_break--; break; }
         if (sh->loop_break < 0) sh->loop_break++;
         if (sh->exit_requested || sh->has_return) break;
-        if (sh->opt_e && st != 0) { sh->exit_requested = 1; sh->exit_code = st; break; }
         if (step != NULL && step[0] != 0) {
           char *r = sb_eval_arith_text(sh, step);
           if (r == NULL) {
@@ -1432,10 +1535,10 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
       return cond_eval_text(sh, io, text);
     }
     case N_ARR: {
-      if (!n->u.arr.append) sb_var_unset(sh, n->u.arr.name);
       FieldList fl;
       fields_init(&fl);
       for (int i = 0; i < n->u.arr.nwords; i++) sb_expand_word(sh, n->u.arr.words[i], &fl);
+      if (!n->u.arr.append) sb_var_unset(sh, n->u.arr.name);
       int base = sb_array_len(sh, n->u.arr.name);
       for (int k = 0; k < fl.n; k++) {
         sb_array_set(sh, n->u.arr.name, base + k, fl.v[k].v);
@@ -1483,7 +1586,7 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
     case N_COPROC: {
       if (sh->njobs >= 128) { io_ewrites(io, "coproc: too many jobs\n"); return 1; }
       int rd = -1, wr = -1;
-      for (int k = 15; k >= 3; --k) if (!sh->pfd[k]) {
+      for (int k = 15; k >= 3; --k) if (!sh->pfd[k] || sh->pfd[k] == INVALID_HANDLE_VALUE) {
         if (rd < 0) rd = k;
         else { wr = k; break; }
       }
@@ -1532,14 +1635,33 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
  * 简单命令在 exec_n_inner 的 N_SIMPLE 分支自行 apply；函数定义的重定向在定义时
  * 不生效（bash 同样在调用时应用），因此这里只包复合执行节点。 */
 static int exec_n(Shell *sh, Node *n, IO *io) {
+  sh->errexit_exempt = 0;
+  if (sh->timed_out || sb_expired(sh)) {
+    if (!sh->timed_out) {
+      sb_kill_job(sh, 124);
+      io_ewrites(&SB_IO_STD, "streambash: timed out; process tree killed\n");
+    }
+    sh->timed_out = sh->exit_requested = 1;
+    return sh->exit_code = 124;
+  }
   int compound = n->kind == N_GROUP || n->kind == N_SUBSHELL || n->kind == N_IF
     || n->kind == N_WHILE || n->kind == N_SELECT || n->kind == N_FOR || n->kind == N_CFOR || n->kind == N_COND
-    || n->kind == N_CASE;
-  if (!compound || n->redirs == NULL) return exec_n_inner(sh, n, io);
+    || n->kind == N_CASE || n->kind == N_ARITH || n->kind == N_TIME;
+  if (!compound || n->redirs == NULL) {
+    int result = exec_n_inner(sh,n,io);
+    if (n->kind == N_SIMPLE) {
+      sb_array_clear(sh,"PIPESTATUS");
+      sb_array_set(sh,"PIPESTATUS",0,sb_strfmt("%d",result));
+    }
+    return result;
+  }
   RedirState rs;
   IO base = sh_base_io(sh, io);
   if (!apply_redirs(sh, n->redirs, &base, &rs)) return 1;
+  FdScope scope;
+  scope_enter(sh, &rs, &scope);
   int st = exec_n_inner(sh, n, &rs.io);
+  scope_leave(sh, &rs, &scope);
   rs_close(&rs);
   return st;
 }
@@ -1566,7 +1688,10 @@ char *sb_capture(Shell *sh, const char *src, size_t len) {
   io.out = wr;
   io.err = NULL;
   DWORD pid = 0;
-  if (spawn_subshell(sh, src, len, &io, &pid) != 0) {
+  sh->no_errexit++; /* command substitution does not inherit -e */
+  int spawn_status = spawn_subshell(sh, src, len, &io, &pid);
+  sh->no_errexit--;
+  if (spawn_status != 0) {
     CloseHandle(rd);
     CloseHandle(wr);
     sh->cmdsub_status = 127;

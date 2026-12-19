@@ -1,9 +1,16 @@
 # streambash：零依赖原生 POSIX shell
 
 > 一句话：Windows 上的 `tf-bash` 不再桥接 PowerShell，也不再桥接 Git Bash——插件自带一个
-> 用 C11 写的 POSIX shell（`bin/streambash.exe`，约 150 KB），自己完成词法、展开、管道与
+> 用 C11 写的 POSIX shell（`bin/streambash.exe`，约 189 KiB），自己完成词法、展开、管道与
 > 进程管理；`ls`/`cat`/`grep`/`find`/`sed`/… 全部内建，冷启动与 `cmd` 同级。未实现的语法
 > 才回退 Git Bash（可选），工具结果格式与宿主 `tool-bash` 保持同形。
+
+### 2.1.0 行为与边界
+
+- `set -e` 区分条件测试、取反与末端失败。`[[ ]]` 和算术的未选分支跳过求值。索引数组支持算术下标、负索引和空洞，最大下标 1048575。字符串长度和切片按 UTF-8 码点计算。
+- `read` 的部分行在 EOF 时仍赋值并返回非零。`printf` 支持长字符串和 64 位整数，单个宽度与精度限制为 1048576。函数最多嵌套 48 层。
+- `find -delete` 先访问子项，只删除匹配的文件或空目录。对非空目录返回失败。遍历遇到目录重解析点时不向下递归。`-execdir` 暂不支持。建议先用相同谓词配合 `-depth -print` 核对清单。
+- `rm -r` 拒绝当前目录、其上级和卷根目录。`cp -n`、`mv -n` 跳过已有目标。不支持的交互选项会报错。目录跨卷移动可能失败，失败时保留源目录。
 
 ## 1. 为什么需要它
 
@@ -69,10 +76,9 @@ dirname tee env which sleep date seq du xargs ln chmod stat`
 - `ls`：`-a -A -l -h -1 -d -R -t -S -r`；输出到管道/重定向时自动一行一个。
 - `grep`：`-r -R -n -i -v -l -c -q -w -H -h -E -F -e`；递归搜索目录。
 - `sed`：`-n`、`-e`、`-i`、行号/`$`/`/re/` 地址与 `N,M` 区间、`s///g`、`p`、`d`、`q`。
-- `find`：`-name -iname -type -maxdepth -mindepth -print -delete -exec … {} ;`。
+- `find`：`-name -iname -path -ipath -type -maxdepth -mindepth -depth -print -delete -exec … {} ;`。
 
-工具全部在**当前进程**内执行，因此 `cat a | grep b | wc -l` 不产生额外进程；只有管道里的
-复合命令/函数才用 `--sub` 子 shell（语义与 bash 的管道子 shell 一致：变量改动不外泄）。
+独立内建命令在当前进程执行。管道里的内建命令、复合命令和函数在子 shell 执行。管道最多 32 段，执行后可立即读取 `"${PIPESTATUS[@]}"`。
 
 ## 5. 两种入口
 
@@ -147,7 +153,7 @@ POSIX 机器用 `bin/streambash.sh`（`exec bash --noprofile --norc "$@"`）。
 
 | 产物 | 大小 |
 | --- | --- |
-| `bin/streambash.exe` | ~150 KB |
+| `bin/streambash.exe` | ~189 KiB |
 | `src/native/` | ~8k 行 C11 |
 | `dist/entry/streambash.js` | ~25 KB |
 
@@ -163,7 +169,7 @@ POSIX 机器用 `bin/streambash.sh`（`exec bash --noprofile --norc "$@"`）。
 | Windows PowerShell 5.1 `-NoProfile -Command exit` | 527 ms |
 
 本机数字随安全软件与磁盘负载波动（早先一轮慢盘上是 127 / 116 / 123 / 325 / 330 / 1075 ms）；
-关键结论始终是 **streambash 的启动与 `cmd` 同级、不慢于 Git Bash**，且内建工具管道不额外付进程创建成本。
+启动耗时取决于宿主和进程创建成本。比较时请分别测量独立命令与多段管道。
 
 绝对值受磁盘/杀软影响很大；换机器请用同一台、同一热身次数重新跑。新编译的未签名 exe
 首次运行可能被杀软扫描数十秒，之后恢复正常。

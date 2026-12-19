@@ -124,7 +124,7 @@ test('resolveEffectiveWindow：模型窗口收敛配置并告警，回退与未�
   assert.equal(inferModelWindow('claude-sonnet-4'), 200_000);
   assert.equal(inferModelWindow('unknown-model'), 0);
 
-  const clamped = resolveEffectiveWindow({ model: 'deepseek-v4', configuredMaxInput: 2_000_000, highWater: 0.9 });
+  const clamped = resolveEffectiveWindow({ model: 'deepseek-v4', configuredMaxInput: 1_200_000, highWater: 0.9 });
   assert.equal(clamped.window, 1_000_000);
   assert.equal(clamped.maxInput, 1_000_000);
   assert.equal(clamped.highWaterTokens, Math.floor(1_000_000 * 0.9));
@@ -268,7 +268,7 @@ test('composeGovernanceSnapshot：窗口/地板/水位一次取数', () => {
     samples: [50_000, 80_000, 60_000],
     floorSamples: [50_000],
     model: 'deepseek-v4',
-    configuredMaxInput: 2_000_000,
+    configuredMaxInput: 1_200_000,
     highWater: 0.9,
     lowWater: 0.25,
     keepRecentMessages: 30,

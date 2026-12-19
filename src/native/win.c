@@ -38,20 +38,13 @@ char *sb_getcwd(void) {
 }
 
 int sb_expand_path(const char *posix, wchar_t *out, size_t cap) {
-  if (posix == NULL) posix = "";
-  if (posix[0] == 0) {
-    char *cwd = sb_getcwd();
-    wchar_t *w = sb_wide(cwd);
-    if (w == NULL || wcslen(w) + 1 > cap) return 0;
-    wcscpy(out, w);
-    return 1;
-  }
+  if (!posix || !*posix) return 0;
   if (strcmp(posix, "/dev/null") == 0) {
     wcscpy(out, L"NUL");
     return 1;
   }
   char *tmp = NULL;
-  if (strncmp(posix, "/tmp/", 5) == 0) {
+  if (!strcmp(posix,"/tmp") || strncmp(posix, "/tmp/", 5) == 0) {
     const char *t = sb_getenv("TEMP");
     if (t == NULL) t = sb_getenv("TMP");
     if (t != NULL) {
@@ -400,6 +393,7 @@ int sb_spawn(Shell *sh, char **argv, int argc, IO *io, const char *cwd, DWORD *p
   handles[1] = io != NULL && io->out != NULL ? io->out : std_handle(STD_OUTPUT_HANDLE);
   handles[2] = io != NULL && io->err != NULL ? io->err : std_handle(STD_ERROR_HANDLE);
   for (int i = 0; i < 3; i++) {
+    if (handles[i] == INVALID_HANDLE_VALUE) handles[i] = NULL;
     if (handles[i] != NULL) SetHandleInformation(handles[i], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
   }
 

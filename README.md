@@ -1,6 +1,8 @@
 # dsh-stream-agent
 
-**v0.7.1** 默认上下文窗口为 1,000,000 输入 token。显式设置 `maxInputTokens: 0` 可关闭预算压缩。工具投影使用 `resultProjection`，原样档关闭投影。保留最近结果、任务原文和可回查的证据摘录。避免与独立压缩插件同时接管一个会话。安装包自带编译产物。Node 22.18+ 可用 `npm run build` 重建本次修改的模块，`npm test` 运行离线回归，`npm run replay` 运行合成请求回放。
+**v0.7.2** 默认工作预算为 1,000,000 输入 token（1M 上下文窗口）。显式设置 `maxInputTokens: 0` 可关闭预算压缩。工具投影使用 `resultProjection`，原样档关闭投影。保留最近结果、任务原文和可回查的证据摘录。避免与独立压缩插件同时接管一个会话。安装包自带编译产物。Node 22.18+ 可用 `npm run build` 重建本次修改的模块，`npm test` 运行离线回归，`node scripts/replay.mjs` 运行合成请求回放。
+
+**本版新增**　模式 A 按证据、验证、停滞和修复阶段分配下一次请求的预算。任务首次生成和失败修复保留完整额度。明确的通过摘要只用于提示收尾，工具仍照常执行。可用 `adaptiveProgress: false` 关闭。压缩摘要可附带最多五条已观察文件之间的引用线索，使用 `dependencyRecall: false` 关闭。Windows 自带 [Streambash 2.1.0](./docs/streambash.md)。
 
 ![ci](https://github.com/54dsb1/dsh-stream-agent/actions/workflows/ci.yml/badge.svg)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
@@ -14,13 +16,13 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `0.7.1`（协议规范 v1.7.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
+| 当前版本 | `0.7.2`（协议规范 v1.7.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（含 `0.3.0-alpha.1` / `0.3.0-rc.2`；SessionData 架构与 Cordis 4.2 已适配） |
 | 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |
 | 许可 | Apache-2.0（第三方归属见 [NOTICE](./NOTICE)） |
-| 构建产物 | `dist/` 59 个文件 |
-| 单元测试 | 1399 用例 / 1398 通过（1 项环境依赖测试跳过） |
+| 构建产物 | `dist/` 60 个文件 |
+| 单元测试 | 1440 用例 / 1438 通过（2 项环境跳过，宿主校验和 Git Bash MSYS） |
 
 ---
 
@@ -112,6 +114,8 @@
 
 - StreamBash 命令失败且输出过长时，可从被裁掉的中段保留完整诊断行。编辑多处匹配时，仅从校验一致的已读快照提示候选行号。
 - Mode A 使用 deepseek-v4.1-flash 时默认单次输出上限为 24,576 tokens。显式上限优先，limits.maxTokens 设为 0 可委托供应商。设有正 thinkingBudget 时不加这层默认值。
+- 默认路由下，普通取证只给推理建议。准备验证交付脚本时输出上限可降到 5,120，运行辅助脚本或处理空转时可降到 8,192。明确通过后的收尾可降到 4,096，同一检查连续通过后可降到 3,072。降档只影响下一请求。输出触顶后本任务保留完整上限。
+- 显式 `limits.maxTokens` 或 `limits.thinkingBudget`（含 0）优先。`reasoningTarget` 是提示中的建议值，`requestedMaxTokens` 是发给供应商的总输出上限。台账的 `budgetPhase`、`budgetReason`、`budgetReduced` 分别说明阶段、决策依据和是否降档。原样上下文、非模式 A 和其他模型不启用动态上限。
 - 请求台账新增首段内容延时、流耗时和请求用量。回合台账另列任务级用量。仅推理触顶时提示下一步行动，后续正常响应无需重复续写。
 
 ## 控制面

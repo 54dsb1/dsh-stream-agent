@@ -246,8 +246,8 @@ int sb_read_line(IO *io, Sbuf *line) {
   for (;;) {
     DWORD got = 0;
     if (!ReadFile(h, &c, 1, &got, NULL) || got == 0) break;
-    any = 1;
-    if (c == '\n') break;
+    any = 2;
+    if (c == '\n') return 1;
     if (c != '\r') sbuf_addc(line, c);
   }
   return any;

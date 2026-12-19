@@ -85,14 +85,14 @@ static int wstat_of(const char *path, WIN32_FIND_DATAW *fd) {
   return 1;
 }
 
-static int copy_file(const char *src, const char *dst) {
+static int copy_file(const char *src, const char *dst, int noclobber) {
   wchar_t wsrc[MAX_PATH * 4], wdst[MAX_PATH * 4];
   if (!sb_expand_path(src, wsrc, MAX_PATH * 4) || !sb_expand_path(dst, wdst, MAX_PATH * 4)) return 0;
   HANDLE in = CreateFileW(wsrc, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
   if (in == INVALID_HANDLE_VALUE) return 0;
-  HANDLE out = CreateFileW(wdst, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-  if (out == INVALID_HANDLE_VALUE) { CloseHandle(in); return 0; }
+  HANDLE out = CreateFileW(wdst, GENERIC_WRITE, 0, NULL, noclobber ? CREATE_NEW : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (out == INVALID_HANDLE_VALUE) { int skip = noclobber && GetLastError() == ERROR_FILE_EXISTS; CloseHandle(in); return skip; }
   char buf[65536];
   int ok = 1;
   for (;;) {
@@ -126,9 +126,43 @@ static int mkdir_p(const char *path) {
   return mkdir_one(copy);
 }
 
+static int same_or_below(const wchar_t *base, const wchar_t *path) {
+  size_t n = wcslen(base);
+  while (n && base[n-1] == L'\\') n--;
+  return n && !_wcsnicmp(base, path, n) && (!path[n] || path[n] == L'\\');
+}
+
+/* Empty input, roots and the active working directory (including parents)
+ * are never recursive removal targets. Resolve . and .. before comparing. */
+static int removal_target(const char *path) {
+  wchar_t raw[MAX_PATH*4], full[MAX_PATH*4], cwd[MAX_PATH*4], volume[MAX_PATH*4];
+  if (!path || !*path || !sb_expand_path(path, raw, MAX_PATH*4)) return 0;
+  DWORD n = GetFullPathNameW(raw, MAX_PATH*4, full, NULL);
+  DWORD c = GetCurrentDirectoryW(MAX_PATH*4, cwd);
+  if (!n || n >= MAX_PATH*4 || !c || c >= MAX_PATH*4 || same_or_below(full,cwd)) return 0;
+  if (!GetVolumePathNameW(full,volume,MAX_PATH*4) || same_or_below(full,volume)) return 0;
+  size_t len = strlen(path);
+  while (len && (path[len-1]=='/' || path[len-1]=='\\')) len--;
+  const char *last = sb_base_name(sb_strndup(path,len));
+  return *last && strcmp(last,".") && strcmp(last,"..");
+}
+
+static int copy_target(const char *src, const char *dst) {
+  wchar_t raw[MAX_PATH*4], source[MAX_PATH*4], dest[MAX_PATH*4];
+  if (!*src || !*dst || !sb_expand_path(src,raw,MAX_PATH*4)) return 0;
+  DWORD n = GetFullPathNameW(raw,MAX_PATH*4,source,NULL);
+  if (!n || n >= MAX_PATH*4 || !sb_expand_path(dst,raw,MAX_PATH*4)) return 0;
+  n = GetFullPathNameW(raw,MAX_PATH*4,dest,NULL);
+  return n && n < MAX_PATH*4 && !same_or_below(source,dest);
+}
+
 static int remove_tree(const char *path) {
   DWORD a = 0;
-  if (!attrs_of(path, &a)) return 1;
+  if (!attrs_of(path, &a)) return 0;
+  if ((a & FILE_ATTRIBUTE_DIRECTORY) && (a & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    wchar_t link[MAX_PATH*4];
+    return sb_expand_path(path,link,MAX_PATH*4) && RemoveDirectoryW(link);
+  }
   if ((a & FILE_ATTRIBUTE_DIRECTORY) == 0) {
     wchar_t wpath[MAX_PATH * 4];
     if (!sb_expand_path(path, wpath, MAX_PATH * 4)) return 0;
@@ -156,10 +190,12 @@ static int remove_tree(const char *path) {
   return RemoveDirectoryW(wpath) != 0;
 }
 
-static int copy_tree(const char *src, const char *dst) {
+static int copy_tree(const char *src, const char *dst, int noclobber) {
   DWORD a = 0;
-  if (!attrs_of(src, &a)) return 0;
-  if ((a & FILE_ATTRIBUTE_DIRECTORY) == 0) return copy_file(src, dst);
+  DWORD dest_attrs;
+  if (!attrs_of(src, &a) || (a & FILE_ATTRIBUTE_REPARSE_POINT) ||
+      (attrs_of(dst, &dest_attrs) && (dest_attrs & FILE_ATTRIBUTE_REPARSE_POINT))) return 0;
+  if ((a & FILE_ATTRIBUTE_DIRECTORY) == 0) return copy_file(src, dst, noclobber);
   if (!mkdir_one(dst)) return 0;
   wchar_t wpath[MAX_PATH * 4];
   if (!sb_expand_path(src, wpath, MAX_PATH * 4)) return 0;
@@ -167,15 +203,16 @@ static int copy_tree(const char *src, const char *dst) {
   swprintf(mask, MAX_PATH * 4, L"%ls\\*", wpath);
   WIN32_FIND_DATAW fd;
   HANDLE h = FindFirstFileW(mask, &fd);
-  if (h == INVALID_HANDLE_VALUE) return 1;
+  if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
   int ok = 1;
   do {
     if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
     char *name = sb_utf8(fd.cFileName);
     char *cs = sb_strfmt("%s/%s", src, name);
     char *cd = sb_strfmt("%s/%s", dst, name);
-    if (!copy_tree(cs, cd)) ok = 0;
+    if (!copy_tree(cs, cd, noclobber)) ok = 0;
   } while (FindNextFileW(h, &fd));
+  if (GetLastError() != ERROR_NO_MORE_FILES) ok = 0;
   FindClose(h);
   return ok;
 }
@@ -319,7 +356,7 @@ static int ls_dir(Shell *sh, IO *io, const char *path, int show_all, int show_al
   ls_emit(io, &l, show_all, show_almost, longfmt, human, one);
   if (recurse && depth < 32) {
     for (int i = 0; i < l.n; i++) {
-      if ((l.v[i].attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+      if ((l.v[i].attrs & FILE_ATTRIBUTE_DIRECTORY) && !(l.v[i].attrs & FILE_ATTRIBUTE_REPARSE_POINT) &&
           strcmp(l.v[i].name, ".") != 0 && strcmp(l.v[i].name, "..") != 0) {
         char *child = sb_strfmt("%s/%s", path, l.v[i].name);
         io_printf(io, "\n%s:\n", child);
@@ -864,7 +901,7 @@ static void grep_file(GrepCtx *g, const char *path, const char *label) {
 static void grep_walk(GrepCtx *g, const char *path, int depth) {
   if (depth > 32) return;
   DWORD a = 0;
-  if (!attrs_of(path, &a)) return;
+  if (!attrs_of(path, &a) || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return;
   if ((a & FILE_ATTRIBUTE_DIRECTORY) == 0) {
       if (!grep_accept(g, path)) return;
       g->files_seen++;
@@ -1002,7 +1039,7 @@ struct FindPred {
 };
 
 typedef struct {
-  int maxdepth, mindepth;
+  int maxdepth, mindepth, depth_first;
   IO *io;
   Shell *sh;
   int status;
@@ -1026,6 +1063,17 @@ static FindPred *find_parse_or(char **argv, int argc, int *pi, FindCtx *f);
 
 static FindPred *find_parse_primary(char **argv, int argc, int *pi, FindCtx *f) {
   const char *a = argv[*pi];
+  if (!strcmp(a,"-maxdepth") || !strcmp(a,"-mindepth")) {
+    if (++(*pi) >= argc || !*argv[*pi] || strspn(argv[*pi],"0123456789") != strlen(argv[*pi])) {
+      io_eprintf(f->io,"find: invalid depth for %s\n",a);
+      f->err = 1; return NULL;
+    }
+    int depth = (int)strtol(argv[(*pi)++],NULL,10);
+    if (!strcmp(a,"-maxdepth")) f->maxdepth = depth;
+    else f->mindepth = depth;
+    return fp_new(FP_TRUE);
+  }
+  if (!strcmp(a,"-depth")) { f->depth_first = 1; (*pi)++; return fp_new(FP_TRUE); }
   if (strcmp(a, "-name") == 0 || strcmp(a, "-iname") == 0) {
     if (*pi + 1 >= argc) { f->err = 1; return NULL; }
     FindPred *p = fp_new(a[1] == 'i' ? FP_INAME : FP_NAME);
@@ -1045,19 +1093,24 @@ static FindPred *find_parse_primary(char **argv, int argc, int *pi, FindCtx *f) 
   if (strcmp(a, "-type") == 0) {
     if (*pi + 1 >= argc) { f->err = 1; return NULL; }
     FindPred *p = fp_new(FP_TYPE);
-    p->type = argv[++(*pi)][0];
+    const char *type = argv[++(*pi)];
+    if (strlen(type) != 1 || !strchr("fdl",type[0])) {
+      io_ewrites(f->io,"find: expected -type f, d or l\n");
+      f->err = 1; return NULL;
+    }
+    p->type = type[0];
     (*pi)++;
     return p;
   }
   if (strcmp(a, "-true") == 0) { (*pi)++; return fp_new(FP_TRUE); }
   if (strcmp(a, "-false") == 0) { (*pi)++; return fp_new(FP_FALSE); }
   if (strcmp(a, "-print") == 0) { (*pi)++; return fp_new(FP_PRINT); }
-  if (strcmp(a, "-delete") == 0) { (*pi)++; return fp_new(FP_DELETE); }
+  if (strcmp(a, "-delete") == 0) { f->depth_first = 1; (*pi)++; return fp_new(FP_DELETE); }
   if (strcmp(a, "-exec") == 0 || strcmp(a, "-execdir") == 0) {
     int start = *pi + 1;
     int j = start;
     while (j < argc && strcmp(argv[j], ";") != 0 && strcmp(argv[j], "+") != 0) j++;
-    if (j >= argc) { f->err = 1; return NULL; }
+    if (j >= argc || j == start || !strcmp(a,"-execdir")) { f->err = 1; return NULL; }
     FindPred *p = fp_new(FP_EXEC);
     p->exec_argv = argv + start;
     p->exec_argc = j - start;
@@ -1123,7 +1176,7 @@ static void find_print(FindCtx *f, const char *path) {
   io_printf(f->io, "%s\n", path);
 }
 
-static void find_run_exec(FindCtx *f, FindPred *p, const char *path) {
+static int find_run_exec(FindCtx *f, FindPred *p, const char *path) {
   char **argv = (char **)sb_alloc(sizeof(char *) * (size_t)(p->exec_argc + 2));
   int n = 0;
   for (int i = 0; i < p->exec_argc; i++) {
@@ -1135,10 +1188,10 @@ static void find_run_exec(FindCtx *f, FindPred *p, const char *path) {
   if (sb_spawn(f->sh, argv, n, f->io, NULL, &pid) == 0) {
     int st = 0;
     sb_wait(f->sh, pid, &st);
-    if (st != 0) f->status = 1;
-  } else {
-    f->status = 1;
+    return st == 0;
   }
+  f->status = 1;
+  return 0;
 }
 
 static int find_eval(FindCtx *f, FindPred *p, const char *path, int depth) {
@@ -1159,6 +1212,8 @@ static int find_eval(FindCtx *f, FindPred *p, const char *path, int depth) {
       DWORD a = 0;
       if (!attrs_of(path, &a)) return 0;
       int isdir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+      if (a & FILE_ATTRIBUTE_REPARSE_POINT) return p->type == 'l';
+      if (p->type == 'l') return 0;
       if (p->type == 'd') return isdir;
       if (p->type == 'f') return !isdir;
       return 1;
@@ -1166,8 +1221,17 @@ static int find_eval(FindCtx *f, FindPred *p, const char *path, int depth) {
     case FP_TRUE: return 1;
     case FP_FALSE: return 0;
     case FP_PRINT: find_print(f, path); return 1;
-    case FP_DELETE: remove_tree(path); return 1;
-    case FP_EXEC: find_run_exec(f, p, path); return 1;
+    case FP_DELETE: {
+      DWORD a;
+      wchar_t target[MAX_PATH*4];
+      if (!strcmp(path,".")) return 1;
+      if (attrs_of(path,&a) && sb_expand_path(path,target,MAX_PATH*4) &&
+          ((a & FILE_ATTRIBUTE_DIRECTORY) ? (removal_target(path) && RemoveDirectoryW(target)) : DeleteFileW(target))) return 1;
+      io_eprintf(f->io,"find: cannot delete '%s'\n",path);
+      f->status = 1;
+      return 0;
+    }
+    case FP_EXEC: return find_run_exec(f, p, path);
     case FP_NOT: return !find_eval(f, p->l, path, depth);
     case FP_AND: {
       int a = find_eval(f, p->l, path, depth);
@@ -1187,8 +1251,8 @@ static int find_walk(FindCtx *f, FindPred *expr, const char *path, int depth) {
   DWORD a = 0;
   if (!attrs_of(path, &a)) return 0;
   int isdir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
-  if (depth >= f->mindepth) find_eval(f, expr, path, depth);
-  if (isdir && (f->maxdepth < 0 || depth < f->maxdepth)) {
+  if (!f->depth_first && depth >= f->mindepth) find_eval(f, expr, path, depth);
+  if (isdir && !(a & FILE_ATTRIBUTE_REPARSE_POINT) && (f->maxdepth < 0 || depth < f->maxdepth)) {
     wchar_t wpath[MAX_PATH * 4];
     if (sb_expand_path(path, wpath, MAX_PATH * 4)) {
       wchar_t mask[MAX_PATH * 4];
@@ -1206,6 +1270,7 @@ static int find_walk(FindCtx *f, FindPred *expr, const char *path, int depth) {
       }
     }
   }
+  if (f->depth_first && depth >= f->mindepth) find_eval(f, expr, path, depth);
   return 1;
 }
 
@@ -1218,38 +1283,15 @@ static int u_find(Shell *sh, char **argv, int argc, IO *io) {
   const char *paths[64];
   int npaths = 0;
   int i = 1;
-  while (i < argc && argv[i][0] != '-') {
-    if (npaths < 64) paths[npaths++] = argv[i];
-    i++;
+  while (i < argc && argv[i][0] != '-' && strcmp(argv[i],"!") && strcmp(argv[i],"(")) {
+    if (npaths == 64 || !*argv[i]) return 2;
+    paths[npaths++] = argv[i++];
   }
   if (npaths == 0) paths[npaths++] = ".";
-
-  char **rest = (char **)sb_alloc(sizeof(char *) * (size_t)(argc + 1));
-  int rn = 0;
-  for (int k = 1; k < argc; k++) {
-    if (strcmp(argv[k], "-maxdepth") == 0 && k + 1 < argc) {
-      f.maxdepth = (int)strtol(argv[++k], NULL, 10);
-      continue;
-    }
-    if (strcmp(argv[k], "-mindepth") == 0 && k + 1 < argc) {
-      f.mindepth = (int)strtol(argv[++k], NULL, 10);
-      continue;
-    }
-    rest[rn++] = argv[k];
-  }
-  rest[rn] = NULL;
-
   FindPred *expr = NULL;
-  int q = 0;
-  while (q < rn && rest[q][0] != '-') q++;
-  if (q < rn) {
-    int idx = q;
-    expr = find_parse_or(rest, rn, &idx, &f);
-    if (f.err) return 2;
-    if (idx != rn) {
-      io_eprintf(io, "find: unexpected '%s'\n", rest[idx]);
-      return 2;
-    }
+  if (i < argc) {
+    expr = find_parse_or(argv,argc,&i,&f);
+    if (f.err || i != argc || !expr) { io_ewrites(io,"find: invalid or unsupported expression\n"); return 2; }
   }
   if (expr == NULL) {
     expr = fp_new(FP_PRINT);
@@ -1315,14 +1357,16 @@ static int u_rm(Shell *sh, char **argv, int argc, IO *io) {
   int recursive = 0, force = 0, verbose = 0;
   int i = 1;
   for (; i < argc; i++) {
-    if (argv[i][0] != '-') break;
+    if (argv[i][0] != '-' || !argv[i][1]) break;
     if (strcmp(argv[i], "--") == 0) { i++; break; }
     for (const char *p = argv[i] + 1; *p != 0; p++) {
       if (*p == 'r' || *p == 'R') recursive = 1;
       else if (*p == 'f') force = 1;
       else if (*p == 'v') verbose = 1;
+      else { io_eprintf(io, "rm: unsupported option -%c\n", *p); return 2; }
     }
   }
+  if (i == argc && !force) { io_ewrites(io, "rm: missing operand\n"); return 2; }
   int rc = 0;
   for (; i < argc; i++) {
     DWORD a = 0;
@@ -1335,7 +1379,7 @@ static int u_rm(Shell *sh, char **argv, int argc, IO *io) {
       rc = 1;
       continue;
     }
-    if (!remove_tree(argv[i])) { io_eprintf(io, "rm: %s: cannot remove\n", argv[i]); rc = 1; }
+    if (((a & FILE_ATTRIBUTE_DIRECTORY) && !removal_target(argv[i])) || !remove_tree(argv[i])) { io_eprintf(io, "rm: %s: cannot remove\n", argv[i]); rc = 1; }
     else if (verbose) io_printf(io, "removed '%s'\n", argv[i]);
   }
   return rc;
@@ -1343,15 +1387,17 @@ static int u_rm(Shell *sh, char **argv, int argc, IO *io) {
 
 static int u_cp(Shell *sh, char **argv, int argc, IO *io) {
   (void)sh;
-  int recursive = 0, force = 0, verbose = 0;
+  int recursive = 0, noclobber = 0, verbose = 0;
   int i = 1;
   for (; i < argc; i++) {
-    if (argv[i][0] != '-') break;
+    if (argv[i][0] != '-' || !argv[i][1]) break;
     if (strcmp(argv[i], "--") == 0) { i++; break; }
     for (const char *p = argv[i] + 1; *p != 0; p++) {
       if (*p == 'r' || *p == 'R' || *p == 'a') recursive = 1;
-      else if (*p == 'f') force = 1;
+      else if (*p == 'f') noclobber = 0;
+      else if (*p == 'n') noclobber = 1;
       else if (*p == 'v') verbose = 1;
+      else { io_eprintf(io, "cp: unsupported option -%c\n", *p); return 2; }
     }
   }
   if (argc - i < 2) {
@@ -1360,20 +1406,27 @@ static int u_cp(Shell *sh, char **argv, int argc, IO *io) {
   }
   const char *dst = argv[argc - 1];
   int isdir = sb_dir_exists(dst);
+  if (!isdir && argc - i > 2) { io_ewrites(io, "cp: target must be a directory\n"); return 2; }
   int rc = 0;
   for (int k = i; k < argc - 1; k++) {
+    if (!argv[k][0] || !dst[0]) { io_ewrites(io, "cp: empty path\n"); rc = 1; continue; }
     char *target = isdir ? sb_strfmt("%s/%s", dst, sb_base_name(argv[k])) : sb_strdup(dst);
+    if (!copy_target(argv[k],target)) {
+      io_ewrites(io,"cp: invalid target or source contains target\n"); rc = 1; continue;
+    }
     DWORD a = 0;
     if (!attrs_of(argv[k], &a)) {
-      if (!force) { io_eprintf(io, "cp: %s: no such file\n", argv[k]); rc = 1; }
+      io_eprintf(io, "cp: %s: no such file\n", argv[k]); rc = 1;
       continue;
     }
+    DWORD ta;
+    if (noclobber && attrs_of(target,&ta) && !(a & FILE_ATTRIBUTE_DIRECTORY)) continue;
     int ok;
     if (a & FILE_ATTRIBUTE_DIRECTORY) {
       if (!recursive) { io_eprintf(io, "cp: %s: is a directory (use -r)\n", argv[k]); rc = 1; continue; }
-      ok = copy_tree(argv[k], target);
+      ok = copy_tree(argv[k], target, noclobber);
     } else {
-      ok = copy_file(argv[k], target);
+      ok = copy_file(argv[k], target, noclobber);
     }
     if (!ok) { io_eprintf(io, "cp: cannot copy '%s' to '%s'\n", argv[k], target); rc = 1; }
     else if (verbose) io_printf(io, "'%s' -> '%s'\n", argv[k], target);
@@ -1383,33 +1436,40 @@ static int u_cp(Shell *sh, char **argv, int argc, IO *io) {
 
 static int u_mv(Shell *sh, char **argv, int argc, IO *io) {
   (void)sh;
-  int force = 0, verbose = 0;
+  int noclobber = 0, verbose = 0;
   int i = 1;
   for (; i < argc; i++) {
-    if (argv[i][0] != '-') break;
+    if (argv[i][0] != '-' || !argv[i][1]) break;
     if (strcmp(argv[i], "--") == 0) { i++; break; }
     for (const char *p = argv[i] + 1; *p != 0; p++) {
-      if (*p == 'f') force = 1;
+      if (*p == 'f') noclobber = 0;
+      else if (*p == 'n') noclobber = 1;
       else if (*p == 'v') verbose = 1;
+      else { io_eprintf(io, "mv: unsupported option -%c\n", *p); return 2; }
     }
   }
   if (argc - i < 2) { io_ewrites(io, "mv: missing destination file operand\n"); return 2; }
   const char *dst = argv[argc - 1];
   int isdir = sb_dir_exists(dst);
+  if (!isdir && argc - i > 2) { io_ewrites(io, "mv: target must be a directory\n"); return 2; }
   int rc = 0;
   for (int k = i; k < argc - 1; k++) {
+    if (!argv[k][0] || !dst[0]) { io_ewrites(io, "mv: empty path\n"); rc = 1; continue; }
     char *target = isdir ? sb_strfmt("%s/%s", dst, sb_base_name(argv[k])) : sb_strdup(dst);
+    if (!copy_target(argv[k],target)) {
+      io_ewrites(io,"mv: invalid target or source contains target\n"); rc = 1; continue;
+    }
     wchar_t wsrc[MAX_PATH * 4], wdst[MAX_PATH * 4];
     if (!sb_expand_path(argv[k], wsrc, MAX_PATH * 4) || !sb_expand_path(target, wdst, MAX_PATH * 4)) {
       rc = 1;
       continue;
     }
-    if (!MoveFileExW(wsrc, wdst, force ? MOVEFILE_REPLACE_EXISTING : 0)) {
-      if (!copy_tree(argv[k], target) || !remove_tree(argv[k])) {
-        io_eprintf(io, "mv: cannot move '%s' to '%s'\n", argv[k], target);
-        rc = 1;
-        continue;
-      }
+    if (noclobber && GetFileAttributesW(wsrc) != INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW(wdst) != INVALID_FILE_ATTRIBUTES) continue;
+    if (!MoveFileExW(wsrc, wdst, MOVEFILE_COPY_ALLOWED | (noclobber ? 0 : MOVEFILE_REPLACE_EXISTING))) {
+      io_eprintf(io, "mv: cannot move '%s' to '%s'\n", argv[k], target);
+      rc = 1;
+      continue;
     }
     if (verbose) io_printf(io, "'%s' -> '%s'\n", argv[k], target);
   }
@@ -2257,7 +2317,7 @@ static int u_ln(Shell *sh, char **argv, int argc, IO *io) {
     if (CreateSymbolicLinkW(wdst, wsrc, 0) != 0) return 0;
   }
   if (CreateHardLinkW(wdst, wsrc, NULL) != 0) return 0;
-  if (copy_file(argv[i], argv[i + 1])) return 0;
+  if (copy_file(argv[i], argv[i + 1], 0)) return 0;
   io_eprintf(io, "ln: cannot link '%s' to '%s'\n", argv[i], argv[i + 1]);
   return 1;
 }

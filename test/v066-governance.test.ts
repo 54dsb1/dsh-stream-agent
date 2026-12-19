@@ -277,7 +277,7 @@ describe('v0.6.6 P0：窗口 / 地板 / 掩码 / WAL', () => {
     const h = makeHarness({
       task: '窗口收敛演练。',
       streams: [finalStream()],
-      config: { ...BASE_COMPACT, model: 'deepseek-v4.1-flash', maxInputTokens: 2_000_000, surfaceCompaction: true },
+      config: { ...BASE_COMPACT, model: 'deepseek-v4.1-flash', maxInputTokens: 1_200_000, surfaceCompaction: true },
     });
     try {
       await h.driver.runTurn();
