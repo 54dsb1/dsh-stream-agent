@@ -963,7 +963,13 @@ export class TfStreamParser {
     on                                   ,
   )       {
     const seq = ++this.seqCounter;
-    const id = attrs['id'] ?? `cmd${++this.autoIdCounter}`;
+    // v0.7.5：空/纯空白 id 必须回退自动 id。宿主 v4 校验要求 toolCallId/source.callId 非空；
+    // 模型写 `id=""`（或仅空白）曾让空 id 直达 advertiseToolCalls/tool-call/tool/result，
+    // 整条会话日志在下一步被判 corrupt，回合被 3 次流错误终止。
+    let id = attrs['id'] ?? '';
+    if (id.trim() === '') {
+      do { id = `cmd${++this.autoIdCounter}`; } while (this.commands.has(id));
+    }
     // 重复 id 不在 parser 层拦截（v0.2 起移交驱动器裁决）：同 id 同内容 = 幂等返回原回执，
     // 同 id 不同内容 = 拒绝换新 id，被拒命令可用原 id 修正重发（上游 ThinkFlow 分层语义：
     // "parser 仅在语义校验成功后登记 id"，id 幂等是 context/账本层职责）。
@@ -1812,6 +1818,13 @@ function validateCommandAttrs(
   for (const key of Object.keys(attrs)) {
     if (!allowed.has(key)) continue;
     kept[key] = attrs[key] ;
+  }
+  // v0.7.5：id 归一——去首尾空白；空/纯空白视为未提供（emitCommand 回退唯一自动 id），
+  // 绝不让空 toolCallId 进入会话工具生命周期。
+  if (kept['id'] !== undefined) {
+    const normalizedId = kept['id'].trim();
+    if (normalizedId === '') delete kept['id'];
+    else kept['id'] = normalizedId;
   }
   const lines = attrs['lines'];
   if (lines !== undefined && (name === 'tf-peek' || name === 'tf-read')) {

@@ -1054,6 +1054,9 @@ export interface ToolCallAdvertisement {
 export interface TurnEventWriter {
   turnStart(turn: number): void;
   stepStart(turn: number, step: number): void;
+  /** v0.7.5：请求路由/窗口元数据（宿主 `request/context`）——context meter 依赖它拿到
+   *  `contextWindow`；宿主侧本身也按变化去重，这里再按同值去重避免重复写事件。 */
+  requestContext?(context: { provider: string; model: string; contextWindow?: number }): void;
   /** v0.3.1：返回落盘结算信息（事件类型 + seq），供 assistant-stream end 帧配对。
    *  无落盘（写入失败/无会话）返回 undefined —— 驱动器按 abandoned 收束实时帧。 */
   assistantMessage(turn: number, step: number, text: string, info: {
@@ -1307,6 +1310,16 @@ const PROTOCOL_ECHO_PREFIXES: readonly string[] = [
   '[已执行上一步',
 ];
 
+/** v0.7.5：实时正文帧过滤前缀（在原协议回显前缀之外补插件 ACK / 写正文回史模板）。
+ *  桌面端实时帧会逐 delta 显示文本；模型复述这些模板时若先显示再在落盘时被
+ *  visibleAssistantProse 过滤，用户会看到一段"文件内容"闪现后消失。 */
+const LIVE_ECHO_PREFIXES: readonly string[] = [
+  ...PROTOCOL_ECHO_PREFIXES,
+  '（已执行上一步',
+  '（本步的写入/代码内容',
+  '（本步的代码/写入内容',
+];
+
 /** v0.6.3：空正文工具步落史前的中性 assistant 正文（digest 结构隔离用）。
  *  极短、只陈述"命令已执行"，不给模型可模仿的工具输出模板。 */
 const STEP_DIGEST_ACK = '（已执行上一步命令，结果见随后的工具回执。）';
@@ -1336,6 +1349,16 @@ export function isPluginDigestProse(text: string): boolean {
     || line === '（已执行上一步命令，结果见随后的工具回执）'
     || line === '（已执行上一步命令，结果见随后的工具回执。）';
   return trimmed.split('\n').map((line) => line.trim()).filter((line) => line !== '').every(accept);
+}
+
+/** v0.7.5：模型复述的插件回执/内部模板只用于协议判定，不得作为可见 assistant 正文
+ *  落盘（桌面端会把它显示成答案的一部分）。只隐藏整段都属于内部回显的文本；真实正文
+ *  即使紧跟在 ACK 后也由 isPluginDigestProse 的保守口径保留，避免吞掉交付。 */
+export function visibleAssistantProse(text: string): string {
+  const normalized = normalizeProse(text);
+  if (normalized === '') return '';
+  if (isPluginDigestProse(normalized) || startsWithProtocolEcho(normalized)) return '';
+  return text;
 }
 
 /** v0.6.3（R54-A）：写入正文回史上限。
@@ -1457,7 +1480,10 @@ const MAX_ERROR_DETAIL_CHARS = 4000;
 
 /** 技术验证（未发布）：英文融合行为准则（DSH + Claude Code + ZCode 风格；仅提示词，不设思考预算/截断）。 */
 const SYSTEM_GUIDE_EN = [
-  "You are an AI agent powered by DeepSeek Harness. Complete the task in one continuous response stream using `tf-*` commands; base every claim on files, command output, and observed tool results. These rules are mandatory and override remembered conventions from external libraries, exercise suites, or canonical solutions.",
+  "You are an AI agent powered by DeepSeek Harness. Complete the task using `tf-*` commands in the single-stream protocol; base every claim on files, command output, and observed tool results. These rules are mandatory and override remembered conventions from external libraries, exercise suites, or canonical solutions.",
+  "",
+  "# Task scope and staged boundaries",
+  "Task and user instructions—not this prompt—define scope, batch size, milestones, pause points, and whether to pause or end the turn before the whole task is complete. If task instructions explicitly ask to report progress and end the turn at a milestone/batch boundary, use the protocol's turn-yield mechanism (`tf-yield`) with a concise progress summary and stop; that is a normal yield, not task completion or failure. Do not treat a task-requested boundary as a conflict with these rules and do not re-litigate it in later steps. If task instructions conflict internally, choose the most explicit final deliverable requirement once, state the assumption briefly, and proceed.",
   "",
   "# Act first",
   "Take the cheapest informative action first (read/list/run a check), then choose the next command from its result. Think only enough to choose it, then emit it; never respond with reasoning alone or try to solve the whole problem before acting. Resolve uncertainty with one small read/run; never re-read a file whose content already appeared in a tool result.",
@@ -1475,7 +1501,7 @@ const SYSTEM_GUIDE_EN = [
   "# Execute and verify",
   "Follow the single-stream protocol exactly; never use native tool-call syntax. Commands execute as they close; use result rules and `[tf-stream:error]`. Output only executable `tf-*` commands or the final answer; never copy ACK, receipts, observation/handle blocks, or placeholders. Every response must contain an actual `tf-*` command or final answer.",
   "Write temp tests/verification scripts under `.tf-tmp/` with unique non-library names, include their run command in the same response, and rerun in the same response after editing; never split a write and its run or leave a helper unrun. For multi-line/quote-heavy Python use a .py file, not `python -c`/heredocs. For an unspecified no-result/empty return use the neutral value of the function's normal return type, never null: '' for strings, empty collection for collections (false/0 only for booleans/numbers); lock that contract unless visible requirements say otherwise; even if a remembered canonical solution uses null, these rules take precedence.",
-  "Keep edits minimal and within requested scope; no unrelated features/refactors/shims or planning docs unless asked. When a command/test fails, read the error, fix behavior, rerun same verification; never change a test to match a wrong implementation unless evidence shows the check is wrong. Verification must derive expected values/boundaries independently of the builder, inspect the final saved artifact not intermediate logs, treat any error/mismatch/duplicate/missing item as failure, prove required behavior, and assert stated requirements only (no invented stricter constraints or exact messages). After changing a deliverable rerun the affected check; if a self-written test fails, decide assumption vs implementation, fix, rerun. Keep working until complete or genuinely blocked; ordinary errors/timeouts/locks/surprises are to diagnose, not stop reasons.",
+  "Keep edits minimal and within requested scope; no unrelated features/refactors/shims or planning docs unless asked. When a command/test fails, read the error, fix behavior, rerun same verification; never change a test to match a wrong implementation unless evidence shows the check is wrong. Verification must derive expected values/boundaries independently of the builder, inspect the final saved artifact not intermediate logs, treat any error/mismatch/duplicate/missing item as failure, prove required behavior, and assert stated requirements only (no invented stricter constraints or exact messages). After changing a deliverable rerun the affected check; if a self-written test fails, decide assumption vs implementation, fix, rerun. Unless task instructions define a pause/yield boundary, keep working until complete or genuinely blocked; ordinary errors/timeouts/locks/surprises are to diagnose, not stop reasons.",
   "Run one focused verification per deliverable. Once visible samples/tests pass and stated limits/size rules are satisfied, freeze and finish; do not add stress/benchmark/adversarial/duplicate checks or re-derive a passing solution unless a check fails or a stated performance/size requirement is missed. If optimization is required, change one thing at a time in scratch, rerun same verification, revert on failure.",
   "",
   "# Reporting and safety",
@@ -2139,6 +2165,8 @@ interface NativeCallAccumulator {
   id: string;
   name?: string;
   arguments: string;
+  /** 块序号（空/缺失 provider id 时用于把 delta 与 block-end 归并到同一调用）。 */
+  index?: number;
 }
 
 export interface DriverSnapshot {
@@ -2678,6 +2706,15 @@ export class SingleStreamDriver {
    *  输入**；cacheRead/cacheWrite 单列（计费输入 = 三者之和）。缺省 0 = 适配器未上报缓存字段
    *  （离线 mock / 旧宿主），此时行为与旧版完全一致。 */
   #usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  /** 最近一次请求的 provider prompt token（input+cacheRead+cacheWrite；未上报 = null）。 */
+  #lastPromptTokens: number | null = null;
+  /** 最近一次请求发送前的本地估算（上下文占比兜底/控制页展示；未发送 = null）。 */
+  #lastWireEstimate: number | null = null;
+  /** 性能页口径：按 provider 回报输出 token / 解码墙钟（首 token 后到流末）累计。 */
+  #speedDecodeTokens = 0;
+  #speedDecodeMs = 0;
+  #lastTps: number | null = null;
+  #lastTtftMs: number | null = null;
   #injectedChars = 0;
   #stableHashes: string[] = [];
   #aborted = false;
@@ -2819,6 +2856,10 @@ export class SingleStreamDriver {
   /** 0.5.4 调整批次：`compaction-no-progress`（droppable=0）台账本任务只落一次——
    *  否则每请求刷一条同样的台账（事实不变，只是噪声）。 */
   #compactionNoProgressLogged = false;
+  /** v0.7.5：上一请求以「纯思考 / 截断续写」结束——先让模型完成这一轮思考再压缩，
+   *  避免把进行中的思考链/续写上下文压掉（硬溢出/到达窗口上限时仍放行）。 */
+  #deferCompactionForReasoning = false;
+  #compactionDeferredLogged = false;
   /** v0.6.6：治理运行时指标（水位样本 / 重读跟踪 / 压缩账本 / 预热缓存）。 */
   readonly #governance = new GovernanceState();
   /** P1-3：压缩归档块构建的 BM25F 索引（懒构建，归档追加后失效重建）。 */
@@ -3013,6 +3054,9 @@ export class SingleStreamDriver {
   #liveStreamOpen = false;
   #liveTurn = 0;
   #liveStep = 0;
+  /** v0.7.5：实时正文帧内部回显过滤（按 attempt 重置；与落盘过滤同口径）。 */
+  #liveTextGuardState: 'undecided' | 'pass' | 'suppress' = 'undecided';
+  #liveTextGuardPending = '';
 
   // ---------------------------------------------------------- v0.3.1 实时帧（agent/assistant-stream）
 
@@ -3038,6 +3082,46 @@ export class SingleStreamDriver {
     this.#frameAttemptId = `${this.#sessionId}:${++this.#attemptCounter}`;
     this.#frameChunkIndex = 0;
     this.#frameEmit({ type: 'start', attemptId: this.#frameAttemptId, revision: ++this.#frameRevision, turn, step });
+  }
+
+  #resetLiveTextGuard(): void {
+    this.#liveTextGuardState = 'undecided';
+    this.#liveTextGuardPending = '';
+  }
+
+  /** v0.7.5：过滤实时正文帧里的插件回执/写正文回史模板。普通正文原样透传；候选前缀
+   *  先暂存到可判定为止，确认是内部回显后整段静默到本 attempt 结束，避免先显示后消失。 */
+  #guardLiveText(text: string): string {
+    if (text === '') return '';
+    if (this.#liveTextGuardState === 'suppress') return '';
+    if (this.#liveTextGuardState === 'pass') {
+      if (/（本步的(?:写入|代码)\/(?:代码|写入)内容/.test(text)) {
+        this.#liveTextGuardState = 'suppress';
+        return '';
+      }
+      return text;
+    }
+    if (/^\s+$/.test(text)) return text;
+    let pending = this.#liveTextGuardPending + text;
+    const trimmed = pending.replace(/^\s+/, '');
+    const leading = pending.slice(0, pending.length - trimmed.length);
+    pending = trimmed;
+    if (pending === '') {
+      this.#liveTextGuardPending = '';
+      return leading;
+    }
+    if (LIVE_ECHO_PREFIXES.some((prefix) => pending.startsWith(prefix))) {
+      this.#liveTextGuardState = 'suppress';
+      this.#liveTextGuardPending = '';
+      return leading;
+    }
+    if (LIVE_ECHO_PREFIXES.some((prefix) => prefix.startsWith(pending))) {
+      this.#liveTextGuardPending = pending;
+      return leading;
+    }
+    this.#liveTextGuardState = 'pass';
+    this.#liveTextGuardPending = '';
+    return leading + pending;
   }
 
   /** 思考 delta 帧（正文不逐帧透传：流文本是协议标记，实时显示会闪现乱码）。
@@ -3072,6 +3156,7 @@ export class SingleStreamDriver {
         : { kind: 'abandoned' },
     });
     this.#frameAttemptId = undefined;
+    this.#resetLiveTextGuard();
   }
 
   /**
@@ -4145,6 +4230,18 @@ export class SingleStreamDriver {
         const preview = stable.slice(1, 65).flatMap((message, index) =>
           this.#isPinnedTaskBlock(message, index) ? [] : [this.#compactItemFor(message)]);
         this.#governance.prewarm(preview, compactOptions);
+      }
+      return;
+    }
+    // 思考中间不压缩：上一请求只有思考/被截断续写时，下一请求先让思考收束；只有硬溢出
+    // 或已到模型窗口上限才放行，避免把正在进行的推理/续写上下文压掉。
+    if (this.#deferCompactionForReasoning && !overflow && estimated < maxInput) {
+      if (!this.#compactionDeferredLogged) {
+        this.#compactionDeferredLogged = true;
+        this.#ledgerWrite('plugin:tf-agent/compaction', {
+          event: 'deferred-reasoning', turn, completedSteps, estimated, maxInput,
+          highWaterTokens: windowResolution.highWaterTokens,
+        });
       }
       return;
     }
@@ -5250,6 +5347,21 @@ export class SingleStreamDriver {
     return { released, failed };
   }
 
+  #contextWindowTokens(): number {
+    const configured = this.effectiveLimits().maxInputTokens;
+    if (this.#cfg.governance.enabled) {
+      const resolved = resolveRuntimeWindow({
+        model: this.#cfg.model,
+        configuredMaxInput: configured,
+        highWater: this.#cfg.compaction.highWater,
+        governance: this.#cfg.governance,
+      });
+      if (resolved.window > 0) return resolved.window;
+      if (resolved.maxInput > 0) return resolved.maxInput;
+    }
+    return configured > 0 ? configured : 0;
+  }
+
   /** 控制栏运行状态（§3.3 底部状态行数据源；ControlStatsFace）。 */  runtimeStatus(): {
     channel: ChannelId; tier: TierId; codeSource: 'preset' | 'bridge' | 'none' | undefined;
     channelFallback: string | undefined; requestedChannel: ChannelId;
@@ -5302,6 +5414,26 @@ export class SingleStreamDriver {
       learnedLowWater: number | null;
       /** 本次判定依据（上次装配）。 */
       basedOn: 'overflow' | 'feedback' | 'estimate' | null;
+    };
+    /** v0.7.5：控制页性能/用量补全（宿主隐藏 TPS 与上下文条时的同源展示）。 */
+    performance: {
+      tps: number | null;
+      lastTps: number | null;
+      ttftMs: number | null;
+      decodeTokens: number;
+      decodeMs: number;
+    };
+    usage: {
+      inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number;
+      totalTokens: number;
+    };
+    context: {
+      tokens: number | null;
+      source: 'provider' | 'estimate' | 'none';
+      providerTokens: number | null;
+      estimatedTokens: number | null;
+      window: number;
+      percent: number | null;
     };
     /** v0.6.6（P0-1/P0-6/P1-4/P1-5）：治理指标——平均水位/P95/地板、有效窗口、
      *  压缩决策账、重读率、预热。 */
@@ -5369,6 +5501,42 @@ export class SingleStreamDriver {
           learnedHighWater: this.#compactionFeedback.highWater,
           learnedLowWater: this.#compactionFeedback.lowWater,
           basedOn: this.#lastCompactionBasis,
+        };
+      })(),
+      ...(() => {
+        const window = this.#contextWindowTokens();
+        const providerTokens = this.#lastPromptTokens;
+        const estimatedTokens = this.#lastWireEstimate;
+        const tokens = providerTokens ?? estimatedTokens;
+        const source: 'provider' | 'estimate' | 'none' = providerTokens !== null
+          ? 'provider'
+          : (estimatedTokens !== null ? 'estimate' : 'none');
+        const averageTps = this.#speedDecodeMs > 0
+          ? Math.round((this.#speedDecodeTokens / (this.#speedDecodeMs / 1000)) * 10) / 10
+          : null;
+        const billedInput = this.#usage.inputTokens + this.#usage.cacheReadTokens + this.#usage.cacheWriteTokens;
+        return {
+          performance: {
+            tps: averageTps,
+            lastTps: this.#lastTps,
+            ttftMs: this.#lastTtftMs,
+            decodeTokens: this.#speedDecodeTokens,
+            decodeMs: this.#speedDecodeMs,
+          },
+          usage: {
+            ...this.#usage,
+            totalTokens: billedInput + this.#usage.outputTokens,
+          },
+          context: {
+            tokens,
+            source,
+            providerTokens,
+            estimatedTokens,
+            window,
+            percent: tokens !== null && window > 0
+              ? Math.round((tokens / window) * 1000) / 10
+              : null,
+          },
         };
       })(),
       governance: (() => {
@@ -5715,6 +5883,8 @@ export class SingleStreamDriver {
     this.#compactionArmed = true;
     this.#compactionNoProgressStreak = 0;
     this.#compactionNoProgressLogged = false;
+    this.#deferCompactionForReasoning = false;
+    this.#compactionDeferredLogged = false;
     // 0.6.0 审查 P2：溢出/等待压缩后样本是"上一任务最后一请求"的悬置状态——跨任务复用会把
     // 新任务首样本误学成低水位，或凭空触发一次 rebase。学习水位与样本数保留。
     this.#compactionFeedback.overflowPending = false;
@@ -5950,6 +6120,8 @@ export class SingleStreamDriver {
     // 0.6.2（第二轮）：reasoning-only 守卫按回合重置；stray-close 计数是**任务级**
     //（同一任务反复闭合只记前 8 条，跨回合不重新放洪水）。
     this.#reasoningOnlyNudges = 0;
+    this.#deferCompactionForReasoning = false;
+    this.#compactionDeferredLogged = false;
     // ---- 0.5.0（§4.5.3 / R11）：任务预算下限保护——低于 3×前缀估算时拒绝启动，
     // 返回"至少需要 N"的明确提示，避免必然失败的任务烧掉整个前缀（零请求）。----
     // 0.6.1 审计 P2：本回合若马上要执行段边界丢块，当前估算包含即将被丢掉的历史——
@@ -6425,6 +6597,17 @@ export class SingleStreamDriver {
       // 缓存读零损失；有 transient 时前缀在该 index 断裂，损失 bounded 一块）。
       // 本步的 digest 在流结束时就地落史（见 consumeStream 之后），时序：转正 → digest。
       this.#commitDeliveredTail();
+      this.#lastWireEstimate = wireEstimate;
+      const resolvedContextWindow = this.#contextWindowTokens();
+      try {
+        this.#ports.events?.requestContext?.({
+          provider: this.#cfg.provider,
+          model: this.#cfg.model,
+          ...(resolvedContextWindow > 0 ? { contextWindow: resolvedContextWindow } : {}),
+        });
+      } catch (error) {
+        this.#warn('request/context 事件写入失败', error);
+      }
       // 0.6.0（RA-1）：plan 模式的承诺前缀 = 实际发送的投影内容（去掉易变尾）；
       // host 模式保持 0.5.x 的"转正后稳定段"，行为逐字节不变。
       this.#lastRequest = planApplied
@@ -6916,6 +7099,12 @@ export class SingleStreamDriver {
       let protocolEcho = rawProse !== '' && startsWithProtocolEcho(rawProse);
       // 本步命令数（reasoning-only 收束守卫与交付提醒的判据）。
       const stepCommandCount = this.#turnCommandIds.size - commandsBeforeStep;
+      // v0.7.5：纯思考或输出被截断 → 下一步还要继续这一轮思考/续写；先暂缓压缩，
+      // 等模型产出命令或正常结束本轮后再压（避免把正在进行的推理链上下文丢掉）。
+      this.#deferCompactionForReasoning = streamOutcome.finish.kind !== 'error'
+        && streamOutcome.finish.kind !== 'aborted'
+        && (this.#truncation !== null
+          || (streamOutcome.reasoningChars > 0 && stepCommandCount === 0 && rawProse === ''));
       // 零命令步骤把插件自己的回执/正文回史模板抄成 assistant 文本：不是正文也不是动作，
       // 必须按回显续跑（否则 fake-write 预算耗尽后会静默结束）。
       if (digestEcho && stepCommandCount === 0) protocolEcho = true;
@@ -8200,6 +8389,7 @@ export class SingleStreamDriver {
     this.#liveStreamOpen = true;
     this.#liveTurn = turn;
     this.#liveStep = step;
+    this.#resetLiveTextGuard();
     // P8-r1（S2-4）：tf-on 分支段是否参与解析由装配开关决定——关闭时 parser 不解析/不剥离
     //（tf-code 程序体保留字面量；tf-bash 配对正文回到 0.3.2 的 unexpected-body 语义）。
     const parser = new TfStreamParser({ branchPrewrite: this.#cfg.branchPrewrite.enabled });
@@ -8412,18 +8602,40 @@ export class SingleStreamDriver {
             break;
           }
           case 'tool-call-delta': {
-            const acc = natives.get(chunk.id) ?? { id: chunk.id, arguments: '' };
+            // v0.7.5：provider 偶发空/纯空白 tool-call id；宿主 v4 要求 toolCallId 非空，
+            // 这里按 (id 非空 ? id : block index) 归并，并生成稳定合法的 wire id。
+            const trimmedId = typeof chunk.id === 'string' ? chunk.id.trim() : '';
+            const key = trimmedId !== '' ? `id:${trimmedId}` : `idx:${chunk.index}`;
+            const acc = natives.get(key) ?? {
+              id: trimmedId !== '' ? trimmedId : `native-${turn}-${step}-${chunk.index}`,
+              arguments: '',
+              index: chunk.index,
+            };
+            if (acc.id.trim() === '') acc.id = `native-${turn}-${step}-${chunk.index}`;
             if (chunk.name !== undefined) acc.name = chunk.name;
             acc.arguments += chunk.argumentsDelta;
-            natives.set(chunk.id, acc);
+            natives.set(key, acc);
             break;
           }
           case 'block-end':
-            if (chunk.block.type === 'tool-call' && chunk.block.id !== undefined) {
-              const acc = natives.get(chunk.block.id) ?? { id: chunk.block.id, name: chunk.block.name, arguments: '' };
-              if (chunk.block.name !== undefined) acc.name = chunk.block.name;
-              if (chunk.block.arguments !== undefined && acc.arguments.length === 0) acc.arguments = chunk.block.arguments;
-              natives.set(chunk.block.id, acc);
+            if (chunk.block.type === 'tool-call') {
+              const rawBlockId = typeof chunk.block.id === 'string' ? chunk.block.id.trim() : '';
+              const key = rawBlockId !== '' ? `id:${rawBlockId}` : `idx:${chunk.index}`;
+              let acc = natives.get(key);
+              let storeKey = key;
+              if (acc === undefined) {
+                const byIndex = [...natives.entries()].find(([, candidate]) => candidate.index === chunk.index);
+                if (byIndex !== undefined) {
+                  storeKey = byIndex[0];
+                  acc = byIndex[1];
+                }
+              }
+              const fallbackId = `native-${turn}-${step}-${chunk.index}`;
+              const next = acc ?? { id: rawBlockId !== '' ? rawBlockId : fallbackId, arguments: '', index: chunk.index };
+              if (next.id.trim() === '') next.id = rawBlockId !== '' ? rawBlockId : fallbackId;
+              if (chunk.block.name !== undefined) next.name = chunk.block.name;
+              if (chunk.block.arguments !== undefined && next.arguments.length === 0) next.arguments = chunk.block.arguments;
+              natives.set(storeKey, next);
             } else if (chunk.block.type === 'text' && typeof chunk.block.text === 'string') {
               const seen = textBlocks.get(chunk.index) ?? '';
               const full = chunk.block.text;
@@ -8507,6 +8719,19 @@ export class SingleStreamDriver {
       this.#warn('流未以 finish chunk 终止（按契约这是异常，已归一为 error）');
     }
     const streamMs = Math.round(performance.now() - streamStart);
+    if (requestUsage !== null) {
+      const requestPromptTokens = requestUsage.inputTokens + requestUsage.cacheReadTokens + requestUsage.cacheWriteTokens;
+      if (requestPromptTokens > 0) this.#lastPromptTokens = requestPromptTokens;
+    }
+    if (firstContentMs !== undefined) {
+      this.#lastTtftMs = firstContentMs;
+      const decodeMs = Math.max(1, streamMs - firstContentMs);
+      if (requestUsage !== null && requestUsage.outputTokens > 0) {
+        this.#speedDecodeTokens += requestUsage.outputTokens;
+        this.#speedDecodeMs += decodeMs;
+        this.#lastTps = Math.round((requestUsage.outputTokens / (decodeMs / 1000)) * 10) / 10;
+      }
+    }
     debugTrace('stream.finish', finish);
 
     // 流终止：冲刷 parser（truncated / done）。
@@ -8619,7 +8844,10 @@ export class SingleStreamDriver {
         // v0.3.1：prose 累积（落盘 assistant/message 的正文；0.3.0 落整段原文，协议
         // 标记会在桌面端渲染成乱码）。命令本体已作为 command 事件处理，不进 prose。
         this.#streamProse += event.text;
-        if (event.text) this.#frameDelta('text-delta', this.#liveTextIndex, event.text);
+        if (event.text) {
+          const visibleFrameText = this.#guardLiveText(event.text);
+          if (visibleFrameText !== '') this.#frameDelta('text-delta', this.#liveTextIndex, visibleFrameText);
+        }
         break;
       case 'command':
         this.#streamParsedNames.add(event.command.name);
@@ -9148,7 +9376,7 @@ export class SingleStreamDriver {
     // 0.6.2（第十三轮）：同一判据扩展到摘要块头（【系统自动记录…】）与正文里的伪 tf-*
     // 命令（`[tf-`）——这三种回显都不是模型输出，落史只会让后续步骤继续模仿。
     // v0.6.3（D 组）：前缀集合单点化（PROTOCOL_ECHO_PREFIXES），新块头同样在排除之列。
-    const committedProse = prose !== '' && !startsWithProtocolEcho(prose);
+    const committedProse = prose !== '' && !startsWithProtocolEcho(prose) && !isPluginDigestProse(prose);
     const lines: string[] = [];
     for (const id of digest.cmdIds) {
       const rec = this.#commands.get(id);
@@ -17079,6 +17307,19 @@ export function createSessionEventWriter(session: unknown, modelInfo?: () => Mod
   };
   /** v0.3.1：带结算信息的 append（seq 供 assistant-stream end 帧配对）。 */
   let settledKey = '', settledText = '', lastText = '';
+  let lastRequestContextKey = '';
+  /** 宿主 usage 投影只读最后一条 usage raw chunk（assistant/attempt 无顶层 usage 字段）；
+   *  全零样本是中止/空流的占位，不能覆盖 contextPressure 的最后有效样本。 */
+  const meaningfulUsage = (usage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number } | undefined) => {
+    if (usage === undefined) return undefined;
+    const total = usage.inputTokens + usage.outputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+    return total > 0 ? usage : undefined;
+  };
+  const usageStream = (usage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number } | undefined): unknown[] => {
+    const meaningful = meaningfulUsage(usage);
+    if (meaningful === undefined) return [];
+    return [{ type: 'chunk', time: Date.now(), chunk: { type: 'usage', usage: meaningful } }];
+  };
   const appendSettling = (type: 'assistant/message' | 'assistant/attempt', data: unknown, opts?: unknown): { eventType: 'assistant/message' | 'assistant/attempt'; seq?: number } => {
     const appended = s.append!(type, data, opts) as { seq?: number } | number | null | undefined;
     const seq = typeof appended === 'number' ? appended : appended?.seq;
@@ -17101,24 +17342,37 @@ export function createSessionEventWriter(session: unknown, modelInfo?: () => Mod
     stepStart(turn, step) {
       append('step/start', { turn, step });
     },
+    requestContext(context) {
+      const key = `${context.provider}\u0000${context.model}\u0000${context.contextWindow ?? ''}`;
+      if (key === lastRequestContextKey) return;
+      lastRequestContextKey = key;
+      append('request/context', {
+        provider: context.provider,
+        model: context.model,
+        ...(context.contextWindow === undefined ? {} : { contextWindow: context.contextWindow }),
+      });
+    },
     assistantMessage(turn, step, text, info) {
-      const usageField = info.usage === undefined ? {} : { usage: info.usage };
+      const visibleText = visibleAssistantProse(text);
+      const reportedUsage = meaningfulUsage(info.usage);
+      const usageField = reportedUsage === undefined ? {} : { usage: reportedUsage };
+      const streamField = reportedUsage === undefined ? [] : usageStream(reportedUsage);
       const toolCalls = info.toolCalls ?? [];
       const reasoning = info.reasoning;
       if (info.finish.kind === 'error' || info.finish.kind === 'aborted') {
-        if (text.length > 0 || reasoning?.trim()) {
+        if (visibleText.length > 0 || reasoning?.trim()) {
           // 中断但有部分正文：assistant/message + interrupted（镜像内建 :891-905）
           return appendSettling('assistant/message', {
             turn, step,
-            message: makeAssistantMessage(text, [], reasoning, modelInfo?.()),
+            message: makeAssistantMessage(visibleText, [], reasoning, modelInfo?.()),
             interrupted: true,
             ...usageField,
             stream: [],
           }, { surfaceOp: 'append' });
         }
-        return appendSettling('assistant/attempt', { turn, step, stream: [] });
+        return appendSettling('assistant/attempt', { turn, step, stream: streamField });
       }
-      if (text.length === 0 && toolCalls.length === 0) {
+      if (visibleText.length === 0 && toolCalls.length === 0) {
         // 成功终止、无文本也无原生调用：先看**思考块**是否为空，再决定空内容分支。
         // 0.5.4（P4 推理连续性）：内建 :906-915 的"空内容 → attempt"判据是**整条 content
         // 为空**（内建把 reasoning 也算进 content）；本插件 reasoning 是独立参数，只按
@@ -17134,12 +17388,13 @@ export function createSessionEventWriter(session: unknown, modelInfo?: () => Mod
             stream: [],
           }, { surfaceOp: 'append' });
         }
-        // 真的空内容（无正文/无思考/无调用）：assistant/attempt（镜像内建 :906-915）
-        return appendSettling('assistant/attempt', { turn, step, stream: [] });
+        // 真的空内容（无正文/无思考/无调用）：assistant/attempt（镜像内建 :906-915）；
+        // 但 usage 必须随 stream 落盘，否则宿主 tokenUsage/contextPressure 会漏记这一步。
+        return appendSettling('assistant/attempt', { turn, step, stream: streamField });
       }
       return appendSettling('assistant/message', {
         turn, step,
-        message: makeAssistantMessage(text, toolCalls, reasoning, modelInfo?.()),
+        message: makeAssistantMessage(visibleText, toolCalls, reasoning, modelInfo?.()),
         ...usageField,
         stream: [],
       }, { surfaceOp: 'append' });
@@ -17153,7 +17408,7 @@ export function createSessionEventWriter(session: unknown, modelInfo?: () => Mod
       // 以 committed 收束后，桌面端思考链按发生顺序完整可见（不再"广告前 abandoned、
       // 之后的思考丢弃、流末整段重发"）。
       const reasoning = extra?.reasoning;
-      const text = extra?.text ?? '';
+      const text = visibleAssistantProse(extra?.text ?? '');
       return appendSettling('assistant/message', {
         turn, step,
         message: makeAssistantMessage(text, calls, reasoning, modelInfo?.()),
@@ -17209,10 +17464,12 @@ export function createSessionEventWriter(session: unknown, modelInfo?: () => Mod
       append('turn/end', { turn, reason });
     },
     finalAnswer(turn, step, text) {
-      if (settledKey === turn + '/' + step && [lastText, settledText].some(t => normalizeProse(t) === normalizeProse(text))) return;
+      const visibleText = visibleAssistantProse(text);
+      if (visibleText === '') return;
+      if (settledKey === turn + '/' + step && [lastText, settledText].some(t => normalizeProse(t) === normalizeProse(visibleText))) return;
       append('assistant/message', {
         turn, step,
-        message: makeAssistantMessage(text, [], undefined, modelInfo?.()),
+        message: makeAssistantMessage(visibleText, [], undefined, modelInfo?.()),
         stream: [],
       }, { surfaceOp: 'append' });
     },

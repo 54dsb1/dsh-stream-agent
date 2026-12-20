@@ -1,5 +1,7 @@
 # dsh-stream-agent
 
+**v0.7.5**　修正单流提示词的阶段边界与 `tf-yield` 让出语义；推理/续写进行中暂缓主动压缩；桌面控制页补全 TPS、TTFT、上下文窗口与累计用量；空 tool-call id 自动回退唯一 id；插件回执/写正文回史模板不再作为 assistant 正文落盘或闪现于实时帧。
+
 **v0.7.3** 修复桌面端接管后 agent 作用域缺少 `systemPrompt` 授权（issue #2），并修复续写既有会话时 turn 编号未接续导致的会话日志损坏。默认工作预算为 1,000,000 输入 token（1M 上下文窗口）。显式设置 `maxInputTokens: 0` 可关闭预算压缩。工具投影使用 `resultProjection`，原样档关闭投影。保留最近结果、任务原文和可回查的证据摘录。避免与独立压缩插件同时接管一个会话。安装包自带编译产物。Node 22.18+ 可用 `npm run build` 重建本次修改的模块，`npm test` 运行离线回归，`node scripts/replay.mjs` 运行合成请求回放。
 
 **v0.7.4**　更新内置 Streambash 2.1.1，修正文本筛选、原地编辑、子进程路径、超时与截断行为；改进单流系统提示词与续跑协议，抑制重复推理，不新增思考预算或截断。详见 [2.1.1 说明](./docs/streambash.md)。
@@ -18,13 +20,13 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `0.7.4`（协议规范 v1.7.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
+| 当前版本 | `0.7.5`（协议规范 v1.7.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（含 `0.3.0-alpha.1` / `0.3.0-rc.2`；SessionData 架构与 Cordis 4.2 已适配） |
 | 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |
 | 许可 | Apache-2.0（第三方归属见 [NOTICE](./NOTICE)） |
 | 构建产物 | `dist/` 60 个文件 |
-| 单元测试 | 1458 用例 / 1457 通过（1 项环境跳过：宿主校验） |
+| 单元测试 | 1470 用例 / 1469 通过（1 项环境跳过：宿主校验） |
 
 ---
 

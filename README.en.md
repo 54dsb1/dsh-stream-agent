@@ -1,5 +1,7 @@
 # dsh-stream-agent
 
+**New in v0.7.5**　Clarifies task-defined stage boundaries and normal `tf-yield` handoffs in the single-stream prompt; defers proactive compaction while reasoning/truncated continuation is in progress; adds TPS, TTFT, context window and cumulative usage to the desktop control page; falls back to unique non-empty tool-call ids for blank ids; keeps plugin receipts and write-body history templates out of persisted assistant prose and live text frames.
+
 **New in v0.7.4**　Streambash 2.1.1 fixes text filtering, in-place editing, child process paths, timeout limits and output truncation. The single-stream system prompt and continuation protocol were tightened against repeated reasoning without adding thinking budgets or truncation.
 
 **New in v0.7.3**　Fixes the desktop takeover missing `systemPrompt` inject authorization (issue #2), and resumes existing session turn numbering so stored logs stay valid. The default input context window is 1,000,000 tokens. Mode A on deepseek-v4.1-flash keeps the full 24,576-token default during initial work and repairs. A verification request may use 5,120 tokens, a helper run or recovery from a silent stall 8,192, and a wrap-up 4,096 or 3,072. Explicit `limits.maxTokens` and `limits.thinkingBudget` take precedence, including zero. `reasoningTarget` is guidance. `requestedMaxTokens` is the combined output ceiling. See `budgetPhase`, `budgetReason` and `budgetReduced` in the request ledger. A passing test summary can prompt a concise wrap-up. All checks still run. Set `adaptiveProgress: false` to disable adaptive budgeting and verification hints. Set `dependencyRecall: false` to omit links between observed source files during compaction. Includes [Streambash 2.1.1](./docs/streambash.md) on Windows.
@@ -18,13 +20,13 @@ compaction, segmentation and channel switches reset the cache explicitly and are
 
 | Item | Value |
 | --- | --- |
-| Version | `0.7.4` (protocol spec v1.7.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
+| Version | `0.7.5` (protocol spec v1.7.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | Host | DeepSeek Harness ≥ `0.2.2-rc.1` (includes `0.3.0-alpha.1` / `0.3.0-rc.2`; SessionData architecture and Cordis 4.2 supported) |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
 | License | Apache-2.0 (third-party notices in [NOTICE](./NOTICE)) |
 | Build | `dist/` 60 files |
-| Unit tests | 1458 cases / 1457 passed (1 environmental skip for host validation) |
+| Unit tests | 1470 cases / 1469 passed (1 environmental skip for host validation) |
 
 ---
 

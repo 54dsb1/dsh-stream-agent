@@ -60,6 +60,22 @@ window.__ModuleLoader__.load({
 				sourceNone: "不可用：未检测到 PTC 预设或 ptcRuntime",
 				sourceStandard: "不适用（标准通道）",
 				runtimeTitle: "运行状态",
+				perfTitle: "性能与上下文（补全宿主隐藏统计）",
+				perfHint: "每 2 秒刷新。TPS = provider 回报输出 token ÷ 解码墙钟（首 token 后到流末）；上下文来自最近一次请求的 provider 用量，未上报时退回本地估算。",
+				perfTps: "TPS（最近）",
+				perfTpsAvg: "TPS（平均）",
+				perfTtft: "首 token 延迟",
+				perfContext: "上下文占用",
+				perfContextSource: "口径",
+				perfSourceProvider: "provider 实测",
+				perfSourceEstimate: "本地估算",
+				perfSourceNone: "等待下一次请求",
+				perfTotalTokens: "累计总用量",
+				perfInput: "未缓存输入",
+				perfCacheRead: "缓存读",
+				perfCacheWrite: "缓存写",
+				perfOutput: "输出",
+				perfUnavailable: "暂无数据",
 				taskN: "本任务 N",
 				rebases: "换基",
 				redundant: "重复取回",
@@ -180,6 +196,22 @@ window.__ModuleLoader__.load({
 				sourceNone: "unavailable: no PTC preset or ptcRuntime detected",
 				sourceStandard: "n/a (standard channel)",
 				runtimeTitle: "Runtime status",
+				perfTitle: "Performance and context (replaces hidden host stats)",
+				perfHint: "Refreshes every 2s. TPS = provider-reported output tokens ÷ decode wall time (first token to stream end). Context uses the latest provider prompt usage, falling back to the local estimate.",
+				perfTps: "TPS (last)",
+				perfTpsAvg: "TPS (avg)",
+				perfTtft: "TTFT",
+				perfContext: "Context used",
+				perfContextSource: "Source",
+				perfSourceProvider: "provider usage",
+				perfSourceEstimate: "local estimate",
+				perfSourceNone: "waiting for next request",
+				perfTotalTokens: "Total tokens",
+				perfInput: "Uncached input",
+				perfCacheRead: "Cache read",
+				perfCacheWrite: "Cache write",
+				perfOutput: "Output",
+				perfUnavailable: "No data yet",
 				taskN: "task N",
 				rebases: "rebases",
 				redundant: "redundant peeks",
@@ -340,6 +372,21 @@ window.__ModuleLoader__.load({
 			useEffect(() => {
 				load();
 			}, [load]);
+
+			useEffect(() => {
+				let cancelled = false;
+				const timer = setInterval(async () => {
+					try {
+						const payload = await call("GET");
+						if (cancelled || !payload?.status) return;
+						setStatus(payload.status);
+						setHostPresets(payload.presets ?? null);
+					} catch {
+						// Keep the last good snapshot; explicit refresh still reports errors.
+					}
+				}, 2000);
+				return () => { cancelled = true; clearInterval(timer); };
+			}, []);
 
 			const mutate = useCallback(async (patch) => {
 				if (busy) return false;
@@ -608,6 +655,24 @@ window.__ModuleLoader__.load({
 			);
 		}
 
+		function fmtCompactNumber(value) {
+			if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+			if (Math.abs(value) >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
+			if (Math.abs(value) >= 1_000) return `${(value / 1_000).toFixed(value >= 100_000 ? 0 : 1)}K`;
+			return String(Math.round(value));
+		}
+
+		function fmtDurationMs(value) {
+			if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+			return value >= 1000 ? `${(value / 1000).toFixed(2)}s` : `${Math.round(value)}ms`;
+		}
+
+		function perfSourceLabel(t, source) {
+			if (source === "provider") return t.perfSourceProvider;
+			if (source === "estimate") return t.perfSourceEstimate;
+			return t.perfSourceNone;
+		}
+
 		function ControlPage() {
 			const { phase, status, hostPresets, error, notice, busy, reload, mutate } = useControl();
 			const lang = status?.lang === "en" ? "en" : "zh";
@@ -642,6 +707,9 @@ window.__ModuleLoader__.load({
 			const langLocked = status.langLocked === true;
 			const channelSourceLabel = sourceLabel(t, status.channelSource);
 			const runtime = status.runtime ?? null;
+			const perf = runtime?.performance ?? null;
+			const usage = runtime?.usage ?? null;
+			const ctx = runtime?.context ?? null;
 			const codeSource = status.channel === "code" ? status.codeSource : undefined;
 
 			return h("div", { className: "sa-root" },
@@ -688,6 +756,65 @@ window.__ModuleLoader__.load({
 						),
 						channelLocked ? h("div", { className: "sa-hint" }, status.channelSource === "env" ? t.lockedEnv : t.lockedConfig) : null,
 					),
+
+					// 性能与上下文：插件接管后宿主底部统计隐藏/失真时的补全展示（数据来自同一驱动器）。
+					runtime ? h("section", { className: "sa-section" },
+						h("div", { className: "sa-section-head" },
+							h("h2", { className: "sa-section-title" }, t.perfTitle),
+							h("span", { className: "sa-section-hint" }, t.perfHint),
+						),
+						h("div", { className: "sa-params" },
+							h("div", { className: "sa-param" },
+								h("span", { className: "sa-param-key" }, t.perfTps),
+								h("span", { className: "sa-param-value" },
+									perf?.lastTps !== null && perf?.lastTps !== undefined
+										? `${perf.lastTps.toFixed(1)} tok/s`
+										: t.perfUnavailable),
+							),
+							h("div", { className: "sa-param" },
+								h("span", { className: "sa-param-key" }, t.perfTpsAvg),
+								h("span", { className: "sa-param-value" },
+									perf?.tps !== null && perf?.tps !== undefined
+										? `${perf.tps.toFixed(1)} tok/s`
+										: t.perfUnavailable),
+							),
+							h("div", { className: "sa-param" },
+								h("span", { className: "sa-param-key" }, t.perfTtft),
+								h("span", { className: "sa-param-value" }, fmtDurationMs(perf?.ttftMs ?? null)),
+							),
+							h("div", { className: "sa-param" },
+								h("span", { className: "sa-param-key" }, t.perfContext),
+								h("span", { className: "sa-param-value" },
+									ctx?.tokens !== null && ctx?.tokens !== undefined && ctx?.window > 0
+										? `${fmtCompactNumber(ctx.tokens)} / ${fmtCompactNumber(ctx.window)} (${ctx.percent}%)`
+										: t.perfUnavailable),
+							),
+							h("div", { className: "sa-param" },
+								h("span", { className: "sa-param-key" }, t.perfContextSource),
+								h("span", { className: "sa-param-value" }, perfSourceLabel(t, ctx?.source)),
+							),
+							h("div", { className: "sa-param" },
+								h("span", { className: "sa-param-key" }, t.perfTotalTokens),
+								h("span", { className: "sa-param-value" }, fmtCompactNumber(usage?.totalTokens ?? null)),
+							),
+							h("div", { className: "sa-param" },
+								h("span", { className: "sa-param-key" }, t.perfInput),
+								h("span", { className: "sa-param-value" }, fmtCompactNumber(usage?.inputTokens ?? null)),
+							),
+							h("div", { className: "sa-param" },
+								h("span", { className: "sa-param-key" }, t.perfCacheRead),
+								h("span", { className: "sa-param-value" }, fmtCompactNumber(usage?.cacheReadTokens ?? null)),
+							),
+							h("div", { className: "sa-param" },
+								h("span", { className: "sa-param-key" }, t.perfCacheWrite),
+								h("span", { className: "sa-param-value" }, fmtCompactNumber(usage?.cacheWriteTokens ?? null)),
+							),
+							h("div", { className: "sa-param" },
+								h("span", { className: "sa-param-key" }, t.perfOutput),
+								h("span", { className: "sa-param-value" }, fmtCompactNumber(usage?.outputTokens ?? null)),
+							),
+						),
+					) : null,
 
 					// 0.6.4：三种工作模式（唯一模式入口；通道/档位只在状态行作诊断展示）
 					h("section", { className: "sa-section" },
