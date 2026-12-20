@@ -50,7 +50,7 @@ export function terminalPresentation(defaultCwd: string) {
 export const name = 'stream-agent-streambash';
 export const inject = ['tools'];
 export const TOOL_NAME = 'streambash';
-export const STREAMBASH_VERSION = '2.1.0';
+export const STREAMBASH_VERSION = '2.1.1';
 
 export interface StreambashConfig {
   /** 总开关（默认 true；false 时 entry 装载但不注册工具）。 */
@@ -333,6 +333,9 @@ function assertNotReadOnly(ctx: unknown, exec: unknown): void {
   } catch (error) {
     throw new Error(`streambash: sandbox policy unavailable (${error instanceof Error ? error.message : String(error)}); refusing to run (fail-closed)`);
   }
+  if (typeof mode !== 'string' || !mode.trim()) {
+    throw new Error('streambash: sandbox policy returned no mode; refusing to run (fail-closed)');
+  }
   if (mode === 'read-only') {
     throw new Error('streambash: the session is read-only; the command was not run (use pwsh for host-sandboxed reads)');
   }
@@ -434,9 +437,10 @@ export class HeadTail {
   #tailLen = 0;
   #tailPos = 0;
   #total = 0;
+  #invalidOverflow = false;
 
   constructor(cap: number) {
-    this.#cap = Math.min(cap, MAX_CAPTURE_BYTES);
+    this.#cap = Number.isFinite(cap) ? Math.max(0, Math.min(Math.floor(cap), MAX_CAPTURE_BYTES)) : DEFAULTS.maxOutputBytes;
     this.#headCap = Math.floor(this.#cap * 0.6);
     this.#tailCap = this.#cap - this.#headCap;
   }
@@ -475,25 +479,44 @@ export class HeadTail {
   text(failed = false): string {
     const pieces: Buffer[] = [];
     if (this.#head !== undefined) pieces.push(this.#head.subarray(0, this.#headLen));
-    if (!this.truncated) {
+    if (this.#total <= this.#cap) {
       if (this.#tail !== undefined) pieces.push(this.#tail.subarray(0, this.#tailLen));
-      return Buffer.concat(pieces).toString('utf8');
+      return this.#fit((pieces.length === 1 ? pieces[0]! : Buffer.concat(pieces)).toString('utf8'));
     }
     const middle = failed ? this.#errors?.excerpt(Math.min(2048, Math.floor(this.#cap / 4))) : '';
     if (middle && this.#head && this.#tail) {
       const gap = '\n[…]\n' + middle + '\n[…]\n';
       const headSize = this.#headLen - Buffer.byteLength(gap);
       const end = Buffer.concat([this.#tail.subarray(this.#tailPos), this.#tail.subarray(0, this.#tailPos)]);
-      return trimIncompleteTail(this.#head.subarray(0, headSize)) + gap + trimContinuationHead(end);
+      return this.#fit(trimIncompleteTail(this.#head.subarray(0, headSize)) + gap + trimContinuationHead(end));
     }
-    const head = this.#head === undefined ? '' : trimIncompleteTail(this.#head.subarray(0, this.#headLen));
-    const tail = this.#tail === undefined ? ''
-      : trimContinuationHead(Buffer.concat([this.#tail.subarray(this.#tailPos), this.#tail.subarray(0, this.#tailPos)]));
-    return [head, '[…]', tail].filter((part) => part !== '').join('\n');
+    // Reserve the marker before decoding. Even a tiny cap includes the
+    // separator, and neither UTF-8 boundary may split a code point.
+    const gap = this.#cap >= 7 ? '\n[…]\n' : this.#cap >= 3 ? '…' : '';
+    const room = this.#cap - Buffer.byteLength(gap);
+    const left = Math.min(this.#headLen, Math.floor(room * 0.6));
+    const right = room - left;
+    const head = this.#head && left ? trimIncompleteTail(this.#head.subarray(0,left)) : '';
+    const ring = this.#tail;
+    let tail = '';
+    if (ring && right) {
+      const start = (this.#tailPos + this.#tailCap - right) % this.#tailCap;
+      const suffix = start + right <= ring.length ? ring.subarray(start,start+right)
+        : Buffer.concat([ring.subarray(start),ring.subarray(0,this.#tailPos)]);
+      tail = trimContinuationHead(suffix);
+    }
+    return this.#fit(head + gap + tail);
+  }
+
+  #fit(text: string): string {
+    // Invalid input bytes can expand to a three-byte replacement character.
+    if (!text.includes('\uFFFD') || Buffer.byteLength(text) <= this.#cap) return text;
+    this.#invalidOverflow = true;
+    return trimIncompleteTail(Buffer.from(text).subarray(0,this.#cap));
   }
 
   get truncated(): boolean {
-    return this.#total > this.#cap;
+    return this.#invalidOverflow || this.#total > this.#cap;
   }
 }
 
@@ -546,7 +569,7 @@ export function runBash(options: RunOptions): Promise<BashResult> {
     });
   }
   const env = buildBashEnv(options.baseEnv ?? process.env, isNative ? undefined : options.gitRoot, options.scrubEnv !== false);
-  const timeoutMs = Math.min(MAX_TIMEOUT_MS, positive(options.timeoutMs, DEFAULTS.timeoutMs));
+  const timeoutMs = Math.min(MAX_TIMEOUT_MS, timeoutValue(options.timeoutMs, DEFAULTS.timeoutMs));
   const argv = isNative
     ? [exe, '-c', options.command, '--timeout-ms', String(timeoutMs), ...(options.fallback === false ? ['--no-fallback'] : [])]
     : [exe, '--noprofile', '--norc', '-c', options.command];
@@ -756,8 +779,8 @@ export default function apply(ctx: HostCtxLike, config: StreambashConfig = {}): 
   handle.bashPath = native !== undefined ? native.path : fallbackBash!.bashPath;
   handle.native = native !== undefined;
 
-  const defaultTimeout = Math.min(MAX_TIMEOUT_MS, positive(config.timeoutMs, DEFAULTS.timeoutMs));
-  const maxTimeout = Math.min(MAX_TIMEOUT_MS, Math.max(defaultTimeout, positive(config.maxTimeoutMs, DEFAULTS.maxTimeoutMs)));
+  const maxTimeout = Math.min(MAX_TIMEOUT_MS, timeoutValue(config.maxTimeoutMs, DEFAULTS.maxTimeoutMs));
+  const defaultTimeout = Math.min(maxTimeout, timeoutValue(config.timeoutMs, DEFAULTS.timeoutMs));
   const maxOutputBytes = positive(config.maxOutputBytes, DEFAULTS.maxOutputBytes);
   const defaultCwd = getService<{ defaultDirectory?: string }>(ctx, 'workingDirectory')?.defaultDirectory ?? process.cwd();
   const scrubEnv = config.scrubEnv !== false;
@@ -802,7 +825,7 @@ export default function apply(ctx: HostCtxLike, config: StreambashConfig = {}): 
       if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
         throw new Error('streambash: timeoutMs must be a positive number');
       }
-      timeoutMs = Math.min(timeoutMs, maxTimeout);
+      timeoutMs = Math.min(timeoutValue(timeoutMs, defaultTimeout), maxTimeout);
       const e = exec as { signal?: AbortSignal; agent?: unknown; cwd?: unknown };
       if (enforceReadOnly) assertNotReadOnly(ctx, exec);
       const base = typeof e.cwd === 'string' && e.cwd !== '' ? e.cwd : (cwdOf(e.agent) ?? defaultCwd);
@@ -843,6 +866,10 @@ export default function apply(ctx: HostCtxLike, config: StreambashConfig = {}): 
     logInfo(ctx, `[streambash] registered (${detail})`);
   }
   return asPluginEffect(handle);
+}
+
+function timeoutValue(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.max(1, Math.floor(value)) : fallback;
 }
 
 function positive(value: number | undefined, fallback: number): number {

@@ -223,7 +223,10 @@ test('timeout kills the process tree', { skip }, () => {
 
 test('subshell isolation', { skip }, () => {
   assert.equal(run('(X=inner); echo "[${X-none}]"').stdout, '[none]\n');
-  assert.equal(run('(cd src); pwd | grep -c "src"', { cwd: pkgRoot }).stdout.trim(), '0');
+  const dirs = run('pwd; (cd src && pwd); pwd', { cwd: pkgRoot, args: ['--no-fallback'] });
+  assert.equal(dirs.status, 0, dirs.stderr);
+  const root = pkgRoot.replaceAll('\\', '/');
+  assert.deepEqual(dirs.stdout.trimEnd().split('\n'), [root, root + '/src', root]);
   assert.equal(run('echo before; (echo sub); echo after').stdout, 'before\nsub\nafter\n');
 });
 
@@ -511,3 +514,131 @@ test('rm, cp and mv reject ambiguous operations without data loss', { skip }, ()
   assert.equal(readFileSync(join(dir,'b'),'utf8'),'second');
   assert.equal(existsSync(join(dir,'d','sub')),false);
 }));
+
+test('review: head and tail preserve bytes, blank lines, zero and signed counts', {skip}, () => isolatedShell((cmd, dir)=>{
+  writeFileSync(join(dir,'a'),'abc\n123');
+  writeFileSync(join(dir,'b'),'\na');
+  assert.equal(cmd('head -c3 a').stdout,'abc');
+  assert.equal(cmd('head -c -1 a').stdout,'abc\n12');
+  assert.equal(cmd('head -n -1 a').stdout,'abc\n');
+  assert.equal(cmd('head -2 a').stdout,'abc\n123');
+  assert.equal(cmd('tail -c +2 a').stdout,'bc\n123');
+  assert.equal(cmd('tail -n1 b').stdout,'a');
+  assert.equal(cmd('tail -n0 a').stdout,'');
+  assert.equal(cmd('tail -c0 a').stdout,'');
+  assert.notEqual(cmd('head -nxyz a').status,0);
+  assert.notEqual(cmd('tail -c a').status,0);
+  assert.equal(cmd('{ head -n1; cat; } <a').stdout,'abc\n123');
+  assert.equal(cmd('printf "abc\\n123" | head -n -1').stdout,'abc\n');
+  assert.equal(cmd('printf "abc\\n123" | tail -c +2').stdout,'bc\n123');
+  assert.equal(cmd('printf "abc\\n123" | tail -n1').stdout,'123');
+  assert.equal(cmd('head -q -c1 a b').stdout,'a\n');
+}));
+
+test('review: suffix scans cross 64 KiB boundaries and match the pipe path', {skip}, () => isolatedShell((cmd,dir)=>{
+  const final='x'.repeat(65537)+'\nend';
+  writeFileSync(join(dir,'big'),'discard\n'+final);
+  for(const prefix of ['cat big | ', '']) {
+    const arg=prefix?'':' big';
+    assert.equal(cmd(prefix+'tail -2'+arg).stdout,final);
+    assert.equal(cmd(prefix+'head -n -2'+arg).stdout,'discard\n');
+    assert.equal(cmd(prefix+'tail -c 4'+arg).stdout,'\nend');
+  }
+  assert.equal(cmd('wc -c < big').stdout.trim(),String(Buffer.byteLength('discard\n'+final)));
+}));
+
+test('review: wc streams UTF-8 and word boundaries, reports totals and propagates errors', {skip}, () => isolatedShell((cmd,dir)=>{
+  writeFileSync(join(dir,'a'),'中😀\n');
+  writeFileSync(join(dir,'b'),'abc\n123');
+  writeFileSync(join(dir,'wide'),'x'.repeat(65535)+'中😀\fsecond\vthird');
+  assert.deepEqual(cmd('wc -m a b').stdout.trim().split(/\s+/),['3','a','7','b','10','total']);
+  assert.equal(cmd('wc -wm < wide').stdout.trim(),'3 65550');
+  assert.equal(cmd('wc -m - < a').stdout.trim(),'3 -');
+  assert.equal(cmd('wc -l missing').status,1);
+  assert.equal(cmd('set -o pipefail; echo abc | wc -l missing').status,1);
+  assert.equal(cmd('tee missing/output <a').status,1);
+  assert.equal(cmd('cat -n <b').stdout,'     1\tabc\n     2\t123');
+  assert.equal(cmd("printf 'a\\n\\nb\\n' | cat -bE").stdout,'     1\ta$\n$\n     2\tb$\n');
+}));
+
+test('review: grep counts, boundaries, anchor offsets and multiple patterns', {skip}, () => isolatedShell((cmd,dir)=>{
+  writeFileSync(join(dir,'a'),'abcde abc\nabcde\n');
+  writeFileSync(join(dir,'b'),'abc\n123');
+  assert.equal(cmd('grep -Fw abc a').stdout,'abcde abc\n');
+  assert.equal(cmd('grep -ow abc a').stdout,'abc\n');
+  assert.equal(cmd('grep -oiFw ABC a').stdout,'abc\n');
+  assert.equal(cmd('grep -Eo "^." b').stdout,'a\n1\n');
+  assert.equal(cmd('grep -Eo "a|abc" b').stdout,'abc\n');
+  assert.equal(cmd('grep -c abc a b').stdout,'a:2\nb:1\n');
+  assert.equal(cmd('grep -hco abc a b').stdout,'2\n1\n');
+  assert.equal(cmd('grep -x -e abc -e123 b').stdout,'abc\n123\n');
+  assert.equal(cmd('grep -n abc - <b').stdout,'1:abc\n');
+  assert.equal(cmd('grep -q abc b none').status,0);
+  assert.equal(cmd('grep abc b none').status,2);
+  assert.equal(cmd('{ grep -m1 abc; cat; } <b').stdout,'abc\n123');
+  assert.equal(cmd("grep -Eo '([[:digit:]]+|a?)*' b").stdout,'a\n123\n');
+}));
+
+test('review: regex errors have status 2 and nullable repetitions terminate', {skip}, () => isolatedShell((cmd,dir)=>{
+  writeFileSync(join(dir,'a'),'aaa\nbbb\n');
+  for(const pattern of ['[','a{3,1}','a{99999999999}','(a','[z-a]','\\']) {
+    assert.equal(cmd("grep -E '"+pattern+"' a").status,2,pattern);
+  }
+  assert.equal(cmd("grep -E '^(a?)*$' a").stdout,'aaa\n');
+  assert.equal(cmd("grep -E '^(|a)+$' a").stdout,'aaa\n');
+  assert.equal(cmd("p='['; [[ x =~ $p ]]").status,2);
+}));
+
+test('review: sed preflight and in-place writes preserve source bytes on errors', {skip}, () => isolatedShell((cmd,dir)=>{
+  const file=join(dir,'a');
+  writeFileSync(file,'abc\r\nx/y');
+  assert.equal(cmd("sed 's/^/Z/g' a").stdout,'Zabc\r\nZx/y');
+  assert.equal(cmd("sed '1q' a").stdout,'abc\r\n');
+  assert.equal(cmd("sed 's/abc/ok/p' a").stdout,'ok\r\nok\r\nx/y');
+  assert.equal(cmd("sed -n '$p' a").stdout,'x/y');
+  assert.equal(cmd("sed -e 's#abc#yes#' -e 's/x\\/y/ok/' a").stdout,'yes\r\nok');
+  for(const script of ['s/abc/foo','s/[/x/','1d;unknown','/bad','s/abc/\\1/','s/x/y/z']) {
+    assert.notEqual(cmd("sed -i '"+script+"' a").status,0,script);
+    assert.equal(readFileSync(file,'utf8'),'abc\r\nx/y');
+  }
+  const changed=cmd("sed -i 's/abc/OK/' a");
+  assert.equal(changed.status,0,changed.stderr);
+  assert.equal(readFileSync(file,'utf8'),'OK\r\nx/y');
+  writeFileSync(file,'ok\0binary');
+  assert.notEqual(cmd("sed -i 's/ok/x/' a").status,0);
+  assert.equal(readFileSync(file,'utf8'),'ok\0binary');
+}));
+
+test('review: array append, holes, negative unset and substitution status', {skip}, () => {
+  const result=run('a=(x y); a[1]+=z; a[4]=end; unset "a[-1]"; echo "${a[-1]}"; unset "a[0]"; echo "${!a[@]}:${a[@]}"; a[1]=$(false); echo $?',noFallback);
+  assert.equal(result.stdout,'yz\n1:yz\n1\n');
+  assert.equal(run('set -e; a[0]=$(false); echo unexpected',noFallback).status,1);
+});
+
+test('review: read joins odd trailing backslashes and preserves raw data', {skip}, () => isolatedShell((cmd,dir)=>{
+  writeFileSync(join(dir,'r'),'a\\\r\nb\nlast\n');
+  assert.equal(cmd('{ read a; read b; echo "$a:$b"; } <r').stdout,'ab:last\n');
+  assert.equal(cmd('{ read -r a; read b; echo "$a:$b"; } <r').stdout,'a\\:b\n');
+  writeFileSync(join(dir,'r'),'a\\\\\nb\n');
+  assert.equal(cmd('{ read a; read b; echo "$a:$b"; } <r').stdout,'a\\:b\n');
+}));
+
+test('review: child PATH handles Windows Path spelling, drive roots and mixed separators', {skip}, () => {
+  const node=process.execPath.replaceAll('\\','/');
+  const slash=node.replace(/^([a-z]):\//i,(_,d)=>'/'+d.toLowerCase()+'/');
+  const dir=slash.slice(0,slash.lastIndexOf('/'));
+  const runWithPath=(command:string,key:string)=>{
+    const res=spawnSync(exe,['-c',command,'--no-fallback'],{
+      encoding:'utf8',env:{SystemRoot:process.env.SystemRoot,[key]:'C:/original'},
+      windowsHide:true,timeout:10000,
+    });
+    assert.equal(res.status,0,command+' '+res.stderr);
+    return res.stdout.trim();
+  };
+  for (const key of ['Path','PATH']) {
+    assert.equal(runWithPath("export PATH='/c/one:/d/two'; '"+node+"' -p 'process.env.PATH'",key),'C:\\one;D:\\two');
+    assert.equal(runWithPath("export PATH='C:/one:/d/two;E:/three'; '"+node+"' -p 'process.env.PATH'",key),'C:\\one;D:\\two;E:\\three');
+  }
+  assert.equal(runWithPath("export PATH='"+dir+"'; node -p '2+3' | cat",'Path'),'5');
+  assert.equal(runWithPath("'"+slash+"' -p '2+2'",'PATH'),'4');
+});

@@ -179,7 +179,7 @@ static int drive_colon_at(const char *start, const char *p) {
   return p[1] == '\\' || p[1] == '/' || p[1] == 0;
 }
 
-static const char *path_entry_end(const char *p) {
+const char *sb_path_entry_end(const char *p) {
   const char *e = p;
   while (*e != 0) {
     if (*e == ';') break;
@@ -243,7 +243,7 @@ char *sb_resolve_command(Shell *sh, const char *name) {
   if (path == NULL) return NULL;
   const char *p = path;
   while (*p != 0) {
-    const char *e = path_entry_end(p);
+    const char *e = sb_path_entry_end(p);
     if (e > p) {
       char *dir = sb_strndup(p, (size_t)(e - p));
       if (dir[0] == '"') {
@@ -321,7 +321,11 @@ static void proc_store(DWORD pid, HANDLE h);
 
 int sb_spawn(Shell *sh, char **argv, int argc, IO *io, const char *cwd, DWORD *pid_out) {
   if (argc <= 0) return 1;
-  char *resolved = sb_resolve_command(sh, argv[0]);
+  return sb_spawn_resolved(sh,argv,argc,io,cwd,pid_out,sb_resolve_command(sh,argv[0]));
+}
+
+/* Resolution is reusable for one launch only, never across cwd/PATH changes. */
+int sb_spawn_resolved(Shell *sh,char **argv,int argc,IO *io,const char *cwd,DWORD *pid_out,const char *resolved) {
   if (resolved == NULL) {
     io_eprintf(io, "streambash: %s: command not found\n", argv[0]);
     return 1;
@@ -331,6 +335,9 @@ int sb_spawn(Shell *sh, char **argv, int argc, IO *io, const char *cwd, DWORD *p
   /* PATH 拼出来的路径可能混用 `/`（如 C:\Windows\System32/cmd.exe）。cmd.exe 会
    * 把 argv[0] 里的正斜杠当成开关，直接报“命令语法不正确”，所以 spawn 前统一
    * 换成反斜杠。 */
+  wchar_t expanded[MAX_PATH*4];
+  if (*resolved=='/' && sb_expand_path(resolved,expanded,MAX_PATH*4)) resolved=sb_utf8(expanded);
+  if (!resolved) return 1;
   char *winpath = sb_strdup(resolved);
   for (char *p = winpath; *p != 0; p++) if (*p == '/') *p = '\\';
 

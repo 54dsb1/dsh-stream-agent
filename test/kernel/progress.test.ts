@@ -171,3 +171,12 @@ test('new evidence gets a soft target at most twice, preserving normal and prote
   assert.match(p.preview(24576).hint,/重复推演/);
   assert.equal(p.decide(24576,'explicit-output').hint,undefined);
 });
+
+test('review: a partial success before a failed or omitted check cannot trigger verification closeout',()=>{
+  const cmd='python .tf-tmp/check_test.py';
+  for(const output of ['OK\nnot ok 2 - invalid','OK\nwrong answer','ALL OK\n1 mismatch','OK\nstill running','[…]\n2 passed','OK\n[exit code: 2]']) {
+    assert.equal(passedSuite(cmd,output),false,output);
+  }
+  assert.ok(passedSuite(cmd,'all done\nALL OK\n[exit code: 0]'));
+  assert.equal(passedSuite('pytest','AssertionError: mismatch\n1 passed'),false);
+});

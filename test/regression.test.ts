@@ -539,3 +539,16 @@ test('v073 repeated failed summaries keep full repair room and prompt a changed 
   assert.match(JSON.stringify(x.calls[3].messages),/同一操作连续得到相同错误/);
   assert.ok(!JSON.stringify(x.calls[4].messages).includes('[tf-stream:verified]'));
 });
+
+test('helper reminders share delivery recovery and still cover new build scripts',async()=>{
+ const before=await run('Write to final-notes.txt',[write('probe.py'),null,done],{deliveryFileReminderCap:1});
+ assert.equal(before.calls.length,3);
+ assert.equal(before.faults.filter(f=>f==='delivery-file-reminder').length,1);
+ assert.ok(!before.faults.includes('modea-unrun-script'));
+ const after=await run('Write to final-notes.txt',[write('final-notes.txt')+'<tf-write path="build_final.py" id="w2">print(1)</tf-write>',null,null,done],{},i=>{
+  fs.writeFileSync(i.calls[0].id==='w1'?'final-notes.txt':'build_final.py','ok');return {content:'written'};
+ });
+ assert.equal(after.faults.filter(f=>f==='modea-unrun-script').length,1,JSON.stringify(after.faults));
+ assert.ok(!after.faults.includes('delivery-wrapup-reminder'));
+ assert.equal(after.result.kind,'completed');
+});

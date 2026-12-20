@@ -316,7 +316,8 @@ describe('0.5.0 预算：下限保护 E2E', () => {
     // 装配 maxInputTokens 抬到 48k → 下限保护通过 → 任务正常启动。
     const h = makeHarness({
       task: '[tf-budget: 12k]\n下限放宽演练。',
-      config: { maxInputTokens: 48_000 },
+      // 本用例测任务指令放宽装配预算；用紧凑提示词夹具，避免生产提示词长度改变 12k 下限判定。
+      config: { maxInputTokens: 48_000, systemPrompt: 'Compact test prompt.', invariants: '' },
       scenarios: [{
         name: 'finish-fast',
         match: { promptIncludes: '下限放宽演练' },

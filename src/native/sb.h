@@ -20,7 +20,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 
-#define SB_VERSION L"2.1.0"
+#define SB_VERSION L"2.1.1"
 #define SB_MAX_ARGS 8192
 #define SB_READ_CHUNK 65536
 
@@ -259,6 +259,8 @@ int sb_util_p(const char *name);
 int sb_util_run(Shell *sh, const char *name, char **argv, int argc, IO *io);
 
 /* --------------------------------------------------------------- win32 */
+const char *sb_path_entry_end(const char *p);
+int sb_spawn_resolved(Shell *sh, char **argv, int argc, IO *io, const char *cwd, DWORD *pid, const char *resolved);
 int sb_spawn(Shell *sh, char **argv, int argc, IO *io, const char *cwd, DWORD *pid);
 int sb_wait(Shell *sh, DWORD pid, int *status);
 HANDLE sb_take_proc_handle(DWORD pid);
@@ -289,6 +291,10 @@ int sb_write_file(const char *posix, const char *data, size_t len, int append);
 char *sb_path_join(const char *a, const char *b);
 const char *sb_base_name(const char *path);
 char *sb_dir_name(const char *path);
+typedef struct SbRegex SbRegex;
+SbRegex *sb_regex_compile(const char *pattern, int icase);
+int sb_regex_find(SbRegex *r, const char *s, size_t offset, int word, int full, size_t *so, size_t *eo);
+int sb_word_byte(unsigned char c);
 int sb_match_ere(const char *pat, const char *s, int icase);
 int sb_match_ere_span(const char *pat, const char *s, int icase, size_t *so, size_t *eo);
 int sb_path_is_dir(const char *posix);

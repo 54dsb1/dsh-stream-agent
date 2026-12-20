@@ -245,6 +245,7 @@ function suiteCommand(command: string): boolean {
 export function failedSuite(command: string, output: string): boolean {
   if (!suiteCommand(command)) return false;
   const clean = output.replace(/\x1b\[[\d;]*m/g, '');
+  if (/^\s*(?:not ok\b|wrong answer\b|assertionerror\b|traceback \(most recent call last\)|(?:[1-9]\d*\s+)?mismatch(?:es)?\b|[\w.]+(?:Error|Exception):)/im.test(clean)) return true;
   if (scriptSuiteCommand(command)
     && /Traceback \(most recent call last\)|AssertionError|\[exit code:\s*[1-9]|(?:^|\n)\s*(?:FAIL|FAILED|ERROR)\b/m.test(clean)) return true;
   return /\b[1-9]\d*\s+(?:failed|errors?)\b|^[#ℹ]\s+fail\s+[1-9]\d*\b|^test result:\s+FAILED|\[exit code:\s*[1-9]/im
@@ -255,12 +256,13 @@ export function passedSuite(command: string, output: string): boolean {
   if (!suiteCommand(command) || failedSuite(command, output)) return false;
   if (!output || output.length > 65536) return false;
   const plain = output.replace(/\x1b\[[\d;]*m/g, '');
+  if (/^\s*\[…\]\s*$/m.test(plain)) return false;
   if (/\b(?:truncated|omitted|incomplete|timeout|timed out|interrupted|aborted)\b|已截断|已省略|\[exit code:\s*[1-9]/i.test(plain)) return false;
   const counts = plain.replace(/\b0\s+(?:failed|errors?|skipped|todo|cancelled|ignored|filtered out|deselected)\b/gi, '');
   if (/\b(?:FAIL(?:ED|URE|URES)?|ERRORS?|panic|cancelled|skipped|todo|xfailed|xpassed|deselected|ignored|filtered out)\b(?!\s*[:=]?\s*0\b)/i.test(counts)) return false;
   const tail = plain.slice(-3000);
   if (scriptSuiteCommand(command)
-    && /(?:^|\n)\s*(?:ALL\s+OK|ALL\s+TESTS?\s+PASSED|SAME|OK)\s*[.!]?\s*(?:\n|$)/i.test(tail)
+    && /(?:^|\n)\s*(?:ALL\s+OK|ALL\s+TESTS?\s+PASSED|SAME|OK)\s*[.!]?\s*(?:\[exit code:\s*0\]\s*)?$/i.test(tail)
     && !/(?:^|\n)\s*(?:Traceback|AssertionError|[A-Za-z]*(?:Error|Exception):|FAIL(?:ED)?\b|ERROR\b)/m.test(plain)) return true;
   return /^\s*(?:=+\s*|Tests?:?\s+|Test Suites:\s+|test result:\s+ok\.\s+)?[1-9]\d* passed\b/im.test(tail)
     || (/(?:^|\n)[#ℹ]\s+pass\s+[1-9]\d*\b/m.test(tail) && /[#ℹ]\s+fail\s+0\b/.test(tail));

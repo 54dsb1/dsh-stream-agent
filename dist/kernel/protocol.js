@@ -428,9 +428,49 @@ export const SECTION_TEXTS                                                      
                                                          
                                                     
                        
+                                                                   
+                       
                                                                                
                       
  
+
+/** 无流末验收时的段文本改写：彻底去掉 tf-final 的语法、规则与验收描述。 */
+function noFinalSectionText(id                   , text        )         {
+  if (id === 'syntax') {
+    return text
+      .replace('\n<tf-final id="f1" summary="一句话完成说明"/>', '')
+      .replace(
+        '（收尾纪律：命令全部闭合后，本流必须以 tf-final 结束；写完文件、执行完命令不等于任务结束。）',
+        '（收尾纪律：命令全部闭合后，直接在流末尾写出最终答案正文；写完文件、执行完命令不等于任务结束。）',
+      )
+      .replace(
+        '（tf-read 可选 offset/limit，大文件按行段取，省 token。收尾纪律：命令全部闭合后，本流必须以 tf-final 结束。）',
+        '（tf-read 可选 offset/limit，大文件按行段取，省 token。收尾纪律：命令全部闭合后，直接在流末尾写出最终答案正文。）',
+      )
+      .replace(
+        '（收尾纪律：命令全部闭合后，本流必须以 tf-final 结束。）',
+        '（收尾纪律：命令全部闭合后，直接在流末尾写出最终答案正文。）',
+      );
+  }
+  if (id === 'plan') {
+    return text.replace(
+      '- 全部验收项都有命令成功回执后 tf-final 才会通过；缺项/未验证会被判为过早并注入提示——\n  模型自述"已完成"不构成验收证据。',
+      '- 全部验收项只按命令成功回执判断；模型自述"已完成"不构成验收证据。',
+    );
+  }
+  if (id === 'rules') {
+    return text
+      .replace(
+        '6. 全部命令成功且无需更多信息时输出 tf-final；收到 tf-final 后本任务收敛，不再有下一请求。',
+        '6. 全部命令成功且无需更多信息时，直接在流末尾写出最终答案；写出后本任务收敛。',
+      )
+      .replace(
+        '5. 见 [tf-stream:error] 先修复或改道该命令，再继续其余任务；全部命令成功且无需更多信息时输出 tf-final。',
+        '5. 见 [tf-stream:error] 先修复或改道该命令，再继续其余任务；全部命令成功且无需更多信息时，直接在流末尾写出最终答案。',
+      );
+  }
+  return text;
+}
 
 /** 组装协议文本（段间空行连接，canonical 段序；缺省调用 = 0.4.0-beta.1 原文逐字节）。 */
 export function composeProtocolText(opts                         = {})         {
@@ -450,9 +490,13 @@ export function composeProtocolText(opts                         = {})         {
     else if (value === false) included.delete(key                     );
   }
   if (opts.enablePlan === false) included.delete('plan');
+  if (opts.finalCheck === false) included.delete('finalSummary');
   const text = PROTOCOL_SECTION_IDS
     .filter((id) => included.has(id))
-    .map((id) => SECTION_TEXTS[level][id] ?? SECTION_TEXTS.full[id] )
+    .map((id) => {
+      const section = SECTION_TEXTS[level][id] ?? SECTION_TEXTS.full[id] ;
+      return opts.finalCheck === false ? noFinalSectionText(id, section) : section;
+    })
     .join('\n\n');
   // 0.6.0：contentIdentity 默认关闭时，协议里不再宣传 expect_sha（默认装配省 token）；
   // 缺省（undefined）= true，保持 full 档原文逐字节不变（金样兼容）。
@@ -497,20 +541,23 @@ export function protocolPreview(opts                         = {})              
     else if (value === false) baseSet.delete(key                     );
   }
   if (opts.enablePlan === false) baseSet.delete('plan');
+  if (opts.finalCheck === false) baseSet.delete('finalSummary');
   const sections = PROTOCOL_SECTION_IDS.map((id)                         => {
     if (!baseSet.has(id)) return { id, included: false, chars: null, source: level };
     const levelText = SECTION_TEXTS[level][id];
     // 来源如实标注：档位文本缺省回退、或与 full 同文（如 lean/minimal 的 plan）时标 full
     // 0.6.0 审查 P3：levelText 缺失时实际用的是 full 文本，source 不能标成当前档位。
+    const sourceText = levelText ?? SECTION_TEXTS.full[id] ;
+    const text = opts.finalCheck === false ? noFinalSectionText(id, sourceText) : sourceText;
     return {
       id,
       included: true,
-      chars: (levelText ?? SECTION_TEXTS.full[id] ).length,
+      chars: text.length,
       source: levelText === undefined || level === 'full' || levelText === SECTION_TEXTS.full[id] ? 'full' : level,
     };
   });
-  // 基准必须与本次预览使用同一 expectSha 口径，否则 savedChars 把开关差异算成节省。
-  const fullChars = composeProtocolText({ expectSha: opts.expectSha }).length;
+  // 基准必须与本次预览使用同一 expectSha/finalCheck 口径，否则 savedChars 把开关差异算成节省。
+  const fullChars = composeProtocolText({ expectSha: opts.expectSha, finalCheck: opts.finalCheck }).length;
   return {
     level,
     text,

@@ -140,6 +140,8 @@ function makeHarness(opts: HarnessOpts): Harness {
     model: 'mock',
     projectDir: root,
     requireFinal: true,
+    systemPrompt: 'Compact test prompt.',
+    invariants: '',
     streamIdleTimeoutMs: 30_000,
     // v0.6.6：本组钉住 0.5.4 的无进展护栏口径（净收益闸会提前跳过边际 rebase；
     // 新治理层的默认路径由 v066-governance 覆盖）。

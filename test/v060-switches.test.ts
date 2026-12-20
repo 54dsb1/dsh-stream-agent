@@ -106,7 +106,7 @@ test('A1-1. contextFold=false：阈值都设了也不压缩、不折叠、不丢
     segmentMaxChars: 50,
     effectElisionKeepRecent: 1,
     keepRecent: 0,
-    maxInputTokens: 12_000,
+    maxInputTokens: 24_000,
   });
   try {
     for (let i = 0; i < 10; i += 1) {
@@ -208,7 +208,7 @@ test('A2. enablePlan × finalCheck 2×2：false 时无 final 也正常交付、�
   }
 });
 
-test('A2-3. finalCheck=false 的静态提示不要求 tf-final；true 时要求（开关不能只关运行期闸门）', async () => {
+test('A2-3. finalCheck=false 的静态提示不出现 tf-final；true 时要求（开关不能只关运行期闸门）', async () => {
   const on = makeHarness([finishLike()], { finalCheck: true });
   const off = makeHarness([finishLike()], { finalCheck: false });
   try {
@@ -217,8 +217,8 @@ test('A2-3. finalCheck=false 的静态提示不要求 tf-final；true 时要求�
     off.driver.pushUserTask('直接交付。');
     await off.driver.runTurn();
     assert.ok(on.prompts[0]!.includes('tf-final'), 'finalCheck=true：系统提示必须要求 tf-final');
-    assert.ok(off.prompts[0]!.includes('不需要 tf-final'), `finalCheck=false：提示必须明确不要求 tf-final（实际前 400 字：${off.prompts[0]!.slice(0, 400)}）`);
-    assert.ok(!off.prompts[0]!.includes('回合必须以 <tf-final'), 'finalCheck=false：不变量里不得再出现"必须以 tf-final 收尾"');
+    assert.ok(off.prompts[0]!.includes('write the final answer directly at the end of the stream'), `finalCheck=false：提示必须给出直接收尾要求（实际前 400 字：${off.prompts[0]!.slice(0, 400)}）`);
+    assert.ok(!off.prompts[0]!.includes('tf-final'), 'finalCheck=false：完整系统提示不得出现 tf-final（含协议段与不变量）');
   } finally {
     on.cleanup();
     off.cleanup();

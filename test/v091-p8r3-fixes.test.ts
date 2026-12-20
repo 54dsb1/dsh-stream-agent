@@ -141,6 +141,8 @@ function makeHarness(opts: HarnessOpts): Harness {
     model: 'mock',
     projectDir: root,
     requireFinal: true,
+    systemPrompt: 'Compact test prompt.',
+    invariants: '',
     streamIdleTimeoutMs: 30_000,
     // v0.6.6：本组钉住压缩边界/生命周期旧口径；新治理层默认路径由 v066-governance 覆盖。
     compactionGovernance: false,

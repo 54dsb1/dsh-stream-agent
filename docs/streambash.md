@@ -1,9 +1,18 @@
 # streambash：零依赖原生 POSIX shell
 
 > 一句话：Windows 上的 `tf-bash` 不再桥接 PowerShell，也不再桥接 Git Bash——插件自带一个
-> 用 C11 写的 POSIX shell（`bin/streambash.exe`，约 189 KiB），自己完成词法、展开、管道与
+> 用 C11 写的 POSIX shell（`bin/streambash.exe`，约 193 KiB），自己完成词法、展开、管道与
 > 进程管理；`ls`/`cat`/`grep`/`find`/`sed`/… 全部内建，冷启动与 `cmd` 同级。未实现的语法
 > 才回退 Git Bash（可选），工具结果格式与宿主 `tool-bash` 保持同形。
+
+### 2.1.1 行为与复测
+
+- Windows 将宿主传入的 `Path` 归一为 `PATH`。解析外部命令和构造子进程搜索路径共用盘符识别逻辑。同一次启动复用已经找到的程序路径，下一次启动重新查找。
+- `grep` 和 `sed` 按模式编译正则并复用匹配状态。空匹配循环可终止，后续匹配保留原始行首。正则使用字节和 ASCII 字符类别，未实现完整 Unicode 词边界。过深嵌套和过大的量词会报错。
+- `head`、`tail` 对文件和管道都保留末行原字节，支持带符号的行数和字节数。普通文件按需读取，管道保留尚不能输出的尾部，超长行仍会增加内存。 `wc` 分块计数，多个文件的字符数纳入合计，读失败返回非零。
+- `sed -i` 先解析整组脚本，写到同目录的临时文件后再替换原文件。按单个文件提交，不支持带备份后缀的 `-i`、二进制 NUL 文本或重解析点。编辑模式仍需缓存该文件的输出。建议先在副本上核对改写范围。
+- 工具回传的单流字节预算包含省略标记。配置的最长超时覆盖默认超时。测试结果含明确错误或截断信号时停止提示验证通过。
+- 在 Windows 上运行 `python scripts/check-native-cases.py` 检查 184 项对照用例。使用 `python scripts/bench-review.py <旧版exe> <新版exe> 15` 复现同机对照，要求 Windows、Python 3.10+。命令仅使用自建的临时文件。
 
 ### 2.1.0 行为与边界
 
@@ -74,7 +83,7 @@ bin/streambash.exe  构建产物（MinGW，-Os -s，无 MinGW DLL）
 dirname tee env which sleep date seq du xargs ln chmod stat`
 
 - `ls`：`-a -A -l -h -1 -d -R -t -S -r`；输出到管道/重定向时自动一行一个。
-- `grep`：`-r -R -n -i -v -l -c -q -w -H -h -E -F -e`；递归搜索目录。
+- `grep`：`-r -R -n -i -v -l -c -q -w -H -h -E -F -e -x -m -o`；递归搜索目录。
 - `sed`：`-n`、`-e`、`-i`、行号/`$`/`/re/` 地址与 `N,M` 区间、`s///g`、`p`、`d`、`q`。
 - `find`：`-name -iname -path -ipath -type -maxdepth -mindepth -depth -print -delete -exec … {} ;`。
 
@@ -153,7 +162,7 @@ POSIX 机器用 `bin/streambash.sh`（`exec bash --noprofile --norc "$@"`）。
 
 | 产物 | 大小 |
 | --- | --- |
-| `bin/streambash.exe` | ~189 KiB |
+| `bin/streambash.exe` | ~193 KiB |
 | `src/native/` | ~8k 行 C11 |
 | `dist/entry/streambash.js` | ~25 KB |
 

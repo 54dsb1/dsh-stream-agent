@@ -60,7 +60,7 @@ function makeHarness(opts: { task: string; streams: Array<Array<unknown>>; files
     executeTools: contentExecutor(opts.files ?? {}),
     onToolSettled: () => {},
   };
-  const config: StreamDriverConfig = { provider: 'mock', model: 'mock-scenario', streamIdleTimeoutMs: 30_000, maxSteps: 16, requireFinal: true, ...opts.config };
+  const config: StreamDriverConfig = { provider: 'mock', model: 'mock-scenario', streamIdleTimeoutMs: 30_000, maxSteps: 16, requireFinal: true, systemPrompt: 'Compact test prompt.', invariants: '', ...opts.config };
   const driver = new SingleStreamDriver(ports, config);
   driver.attachLedger({ record: (type, data) => ledger.push({ type: type as string, data }) });
   driver.pushUserTask(opts.task);

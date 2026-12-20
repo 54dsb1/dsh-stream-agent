@@ -19,11 +19,11 @@ typedef struct { Inst *code; int n, cap; } Prog;
 typedef struct {
   const char *pat;
   size_t i, n;
-  int err;
+  int err, depth;
 } Parser;
 
 static void ensure(Prog *p, int extra) {
-  if (p->n + extra < p->cap) return;
+  if (p->n + extra <= p->cap) return;
   int cap = p->cap == 0 ? 32 : p->cap;
   while (cap < p->n + extra) cap *= 2;
   Inst *next = (Inst *)sb_alloc(sizeof(Inst) * (size_t)cap);
@@ -119,6 +119,7 @@ static Class *parse_class(Parser *ps) {
     if (ps->i + 2 < ps->n && ps->pat[ps->i + 1] == '-' && ps->pat[ps->i + 2] != ']') {
       unsigned char lo = (unsigned char)c;
       unsigned char hi = (unsigned char)ps->pat[ps->i + 2];
+      if (lo > hi) ps->err = 1;
       for (unsigned v = lo; v <= hi; v++) set_bit(cls, (unsigned char)v);
       ps->i += 3;
       continue;
@@ -148,7 +149,7 @@ static Prog *parse_atom(Parser *ps) {
   if (c == '^') { ps->i++; emit(p, I_BOL, 0, NULL, 0, 0); return p; }
   if (c == '$') { ps->i++; emit(p, I_EOL, 0, NULL, 0, 0); return p; }
   if (c == '\\') {
-    if (ps->i + 1 >= ps->n) { ps->err = 1; return p; }
+    if (ps->i + 1 >= ps->n) { ps->i++; ps->err = 1; return p; }
     char d = ps->pat[ps->i + 1];
     ps->i += 2;
     if (d == 'n') { emit(p, I_CHAR, '\n', NULL, 0, 0); return p; }
@@ -216,17 +217,21 @@ static void parse_repeat(Prog *dst, Parser *ps) {
   if (q == '{') {
     size_t j = ps->i + 1;
     int lo = 0, hi = -1, seen = 0;
-    while (j < ps->n && ps->pat[j] >= '0' && ps->pat[j] <= '9') { lo = lo * 10 + (ps->pat[j] - '0'); j++; seen = 1; }
+    while (j < ps->n && ps->pat[j] >= '0' && ps->pat[j] <= '9') { if (lo > 3276) { ps->err=1; return; } lo = lo * 10 + (ps->pat[j] - '0'); j++; seen = 1; }
     if (j < ps->n && ps->pat[j] == ',') {
       j++;
       if (j < ps->n && ps->pat[j] >= '0' && ps->pat[j] <= '9') {
         hi = 0;
-        while (j < ps->n && ps->pat[j] >= '0' && ps->pat[j] <= '9') { hi = hi * 10 + (ps->pat[j] - '0'); j++; }
+        while (j < ps->n && ps->pat[j] >= '0' && ps->pat[j] <= '9') { if (hi > 3276) { ps->err=1; return; } hi = hi * 10 + (ps->pat[j] - '0'); j++; }
       }
     } else {
       hi = lo;
     }
     if (seen && j < ps->n && ps->pat[j] == '}') {
+      if (lo > 32767 || hi > 32767 || (hi >= 0 && hi < lo) ||
+          (long long)(atom->n+1) * (hi < 0 ? lo+1 : hi) + dst->n > 65536) {
+        ps->err = 1; return;
+      }
       ps->i = j + 1;
       for (int k = 0; k < lo; k++) append_atom(dst, atom);
       if (hi < 0) {
@@ -256,16 +261,21 @@ static void parse_concat_into(Prog *dst, Parser *ps) {
     char c = ps->pat[ps->i];
     if (c == '|' || c == ')') break;
     parse_repeat(dst, ps);
+    if (ps->err || dst->n > 65536) { ps->err = 1; return; }
   }
 }
 
 static void parse_alt_into(Prog *dst, Parser *ps) {
+  if (ps->err || ++ps->depth > 128) { ps->err=1; return; }
   Prog *left = (Prog *)sb_alloc(sizeof(Prog));
   parse_concat_into(left, ps);
+  if (ps->err) return;
   if (ps->i < ps->n && ps->pat[ps->i] == '|') {
     ps->i++;
     Prog *right = (Prog *)sb_alloc(sizeof(Prog));
     parse_alt_into(right, ps);
+    if (ps->err || left->n + right->n > 65534) { ps->err=1; return; }
+    ps->depth--;
     int split = emit(dst, I_SPLIT, 0, NULL, 0, 0);
     int lbase = dst->n;
     copy_prog(dst, left, lbase);
@@ -277,6 +287,7 @@ static void parse_alt_into(Prog *dst, Parser *ps) {
     dst->code[jmp].x = dst->n;
     return;
   }
+  ps->depth--;
   int base = dst->n;
   copy_prog(dst, left, base);
 }
@@ -287,49 +298,69 @@ static Prog *re_compile(const char *pat, int icase, int *ok) {
   ps.pat = pat;
   ps.i = 0;
   ps.n = strlen(pat);
-  ps.err = 0;
+  ps.err = ps.depth = 0;
   Prog *root = (Prog *)sb_alloc(sizeof(Prog));
   parse_alt_into(root, &ps);
   emit(root, I_MATCH, 0, NULL, 0, 0);
-  *ok = !ps.err;
+  *ok = !ps.err && ps.i == ps.n;
   return root;
 }
 
 /* ---------------------------------------------------------- simulation */
 
-typedef struct { int *v; int n, cap; } IntList;
+/* One reusable Thompson machine per pattern. At a given byte position,
+ * threads are visited in ascending start order. The first thread at a pc
+ * dominates later ones. Mark epsilon nodes too: (a?)* must terminate. */
+typedef struct { int pc; size_t start; } Thread;
+typedef struct { Thread *v; int n; } Threads;
+struct SbRegex {
+  Prog *prog;
+  int icase;
+  Thread *a, *b;
+  int *stack;
+  unsigned *seen, epoch;
+};
 
-static void il_add(IntList *l, int v) {
-  for (int i = 0; i < l->n; i++) if (l->v[i] == v) return;
-  if (l->n + 1 >= l->cap) {
-    int cap = l->cap == 0 ? 32 : l->cap * 2;
-    int *next = (int *)sb_alloc(sizeof(int) * (size_t)cap);
-    if (l->n > 0) memcpy(next, l->v, sizeof(int) * (size_t)l->n);
-    l->v = next;
-    l->cap = cap;
-  }
-  l->v[l->n++] = v;
+SbRegex *sb_regex_compile(const char *pattern, int icase) {
+  int ok;
+  Prog *p = re_compile(pattern,icase,&ok);
+  if (!ok) return NULL;
+  SbRegex *r = sb_alloc(sizeof(*r));
+  r->prog = p;
+  r->icase = icase;
+  r->a = sb_alloc(sizeof(Thread)*p->n);
+  r->b = sb_alloc(sizeof(Thread)*p->n);
+  r->stack = sb_alloc(sizeof(int)*p->n);
+  r->seen = sb_alloc(sizeof(unsigned)*p->n);
+  return r;
 }
 
-static void add_thread(Prog *re, IntList *l, int pc, const char *s, size_t pos) {
+static void next_epoch(SbRegex *r) {
+  if (++r->epoch == 0) {
+    memset(r->seen,0,sizeof(unsigned)*r->prog->n);
+    r->epoch = 1;
+  }
+}
+
+static void add_thread(SbRegex *r, Threads *list, int pc, size_t start, const char *s, size_t pos) {
+  int top = 0;
   for (;;) {
-    Inst *in = &re->code[pc];
-    if (in->op == I_JMP) { pc = in->x; continue; }
-    if (in->op == I_SPLIT) {
-      add_thread(re, l, in->x, s, pos);
-      pc = in->y;
-      continue;
+    while (r->seen[pc] != r->epoch) {
+      r->seen[pc] = r->epoch;
+      Inst *in = &r->prog->code[pc];
+      if (in->op == I_JMP) { pc = in->x; continue; }
+      if (in->op == I_SPLIT) {
+        r->stack[top++] = in->y;
+        pc = in->x;
+        continue;
+      }
+      if (in->op == I_BOL) { if (pos) break; pc++; continue; }
+      if (in->op == I_EOL) { if (s[pos]) break; pc++; continue; }
+      list->v[list->n++] = (Thread){pc,start};
+      break;
     }
-    if (in->op == I_BOL) {
-      if (pos == 0) { pc++; continue; }
-      return;
-    }
-    if (in->op == I_EOL) {
-      if (s[pos] == 0) { pc++; continue; }
-      return;
-    }
-    il_add(l, pc);
-    return;
+    if (!top) return;
+    pc = r->stack[--top];
   }
 }
 
@@ -347,42 +378,49 @@ static int step_ok(Inst *in, unsigned char c, int icase) {
   return 0;
 }
 
-static int run_from(Prog *re, const char *s, size_t start, int icase) {
-  IntList cur = { 0 }, next = { 0 };
-  add_thread(re, &cur, 0, s, start);
-  int best = -1;
-  for (size_t pos = start; ; pos++) {
-    for (int i = 0; i < cur.n; i++) {
-      Inst *in = &re->code[cur.v[i]];
-      /* POSIX 最左最长：命中后继续跑，取更长的结束位置。 */
-      if (in->op == I_MATCH) { best = (int)pos; continue; }
-      if (s[pos] != 0 && step_ok(in, (unsigned char)s[pos], icase)) {
-        add_thread(re, &next, cur.v[i] + 1, s, pos + 1);
+int sb_word_byte(unsigned char c) {
+  return (lowc(c) >= 'a' && lowc(c) <= 'z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+/* Offsets are always relative to the original line, including on the next
+ * match of grep -o and sed s///g. Never turn a suffix into a new ^ anchor. */
+int sb_regex_find(SbRegex *r, const char *s, size_t offset, int word, int full, size_t *so, size_t *eo) {
+  if (!r) return 0;
+  int anchored = full || r->prog->code[0].op == I_BOL;
+  if (anchored && offset) return 0;
+  Threads cur = {r->a,0}, next = {r->b,0};
+  size_t first = 0, end = 0;
+  int found = 0;
+  next_epoch(r);
+  for (size_t pos=offset; ; pos++) {
+    if (!found && (!anchored || !pos) && (!word || !pos || !sb_word_byte(s[pos-1])))
+      add_thread(r,&cur,0,pos,s,pos);
+    next_epoch(r);
+    for (int k=0; k<cur.n; k++) {
+      Thread t = cur.v[k];
+      if (found && t.start > first) break;
+      Inst *in = &r->prog->code[t.pc];
+      if (in->op == I_MATCH) {
+        if ((!full || !s[pos]) && (!word || !sb_word_byte(s[pos]))) {
+          if (!so && !eo) return 1;
+          found = 1; first = t.start; end = pos;
+        }
+      } else if (s[pos] && step_ok(in,(unsigned char)s[pos],r->icase)) {
+        add_thread(r,&next,t.pc+1,t.start,s,pos+1);
       }
     }
-    if (s[pos] == 0) break;
-    IntList t = cur; cur = next; next = t;
-    next.n = 0;
-    if (cur.n == 0) break;
+    if (!s[pos] || (!next.n && (anchored || found))) break;
+    Threads swap = cur; cur = next; next = swap; next.n = 0;
   }
-  return best;
+  if (found) {
+    if (so) *so = first;
+    if (eo) *eo = end;
+  }
+  return found;
 }
 
 int sb_match_ere_span(const char *pat, const char *s, int icase, size_t *so, size_t *eo) {
-  int ok = 1;
-  Prog *re = re_compile(pat, icase, &ok);
-  if (!ok) return 0;
-  int anchored = re->n > 0 && re->code[0].op == I_BOL;
-  for (size_t start = 0; ; start++) {
-    int end = run_from(re, s, start, icase);
-    if (end >= 0) {
-      if (so != NULL) *so = start;
-      if (eo != NULL) *eo = (size_t)end;
-      return 1;
-    }
-    if (anchored || s[start] == 0) break;
-  }
-  return 0;
+  return sb_regex_find(sb_regex_compile(pat,icase),s,0,0,0,so,eo);
 }
 
 int sb_match_ere(const char *pat, const char *s, int icase) {

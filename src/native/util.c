@@ -247,8 +247,11 @@ int sb_read_line(IO *io, Sbuf *line) {
     DWORD got = 0;
     if (!ReadFile(h, &c, 1, &got, NULL) || got == 0) break;
     any = 2;
-    if (c == '\n') return 1;
-    if (c != '\r') sbuf_addc(line, c);
+    if (c == '\n') {
+      if (line->len && line->p[line->len-1]=='\r') line->p[--line->len]=0;
+      return 1;
+    }
+    if (c) sbuf_addc(line,c);
   }
   return any;
 }

@@ -1,16 +1,17 @@
 #include "sb.h"
 #include <string.h>
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <wchar.h>
 
 /* ------------------------------------------------------------------------
  * Zero-dependency coreutils.  These are what makes the shell useful without
  * Git for Windows: ls/cat/grep/find/sed/... are implemented in-process, so a
- * command like `cat a | grep x` costs zero extra processes.
+ * builtins avoid launching external utility programs.
  * ------------------------------------------------------------------------ */
 
-typedef struct { HANDLE h; int close_me; char buf[65536]; size_t pos, len; int eof; } LR;
+typedef struct { HANDLE h; int close_me; char buf[65536]; size_t pos, len; int eof, newline, error; } LR;
 
 static int lr_open(LR *r, const char *path, IO *io) {
   memset(r, 0, sizeof(*r));
@@ -30,41 +31,37 @@ static int lr_open(LR *r, const char *path, IO *io) {
 
 static void lr_close(LR *r) { if (r->close_me && r->h != NULL) CloseHandle(r->h); }
 
+static int read_chunk(HANDLE h, char *buf, DWORD cap, DWORD *got);
+
 static int lr_line(LR *r, Sbuf *out) {
   out->len = 0;
-  if (out->p != NULL) out->p[0] = 0;
-  int any = 0;
+  if (out->p) out->p[0] = 0;
+  r->newline = 0;
   for (;;) {
-    if (r->pos >= r->len) {
-      if (r->eof) break;
+    if (r->pos == r->len) {
       DWORD got = 0;
-      if (!ReadFile(r->h, r->buf, sizeof(r->buf), &got, NULL) || got == 0) { r->eof = 1; break; }
-      r->pos = 0;
-      r->len = got;
-      continue;
+      if (!r->eof && !read_chunk(r->h,r->buf,sizeof(r->buf),&got)) r->error=1;
+      if (r->eof || !got) {
+        r->eof = 1;
+        return out->len != 0;
+      }
+      r->pos = 0; r->len = got;
     }
-    any = 1;
-    char c = r->buf[r->pos++];
-    if (c == '\n') break;
-    if (c != '\r') sbuf_addc(out, c);
+    const char *start = r->buf+r->pos;
+    const char *lf = memchr(start,'\n',r->len-r->pos);
+    size_t n = lf ? (size_t)(lf-start) : r->len-r->pos;
+    sbuf_add(out,start,n);
+    r->pos += n;
+    if (lf) {
+      r->pos++;
+      r->newline = 1;
+      if (out->len && out->p[out->len-1]=='\r') {
+        out->p[--out->len] = 0;
+        r->newline = 2;
+      }
+      return 1;
+    }
   }
-  return any;
-}
-
-static char *read_text(const char *path, IO *io, size_t *len) {
-  LR r;
-  if (!lr_open(&r, path, io)) return NULL;
-  Sbuf b;
-  sbuf_init(&b);
-  char chunk[65536];
-  for (;;) {
-    DWORD got = 0;
-    if (!ReadFile(r.h, chunk, sizeof(chunk), &got, NULL) || got == 0) break;
-    sbuf_add(&b, chunk, got);
-  }
-  lr_close(&r);
-  if (len != NULL) *len = b.len;
-  return sbuf_take(&b);
 }
 
 static int attrs_of(const char *path, DWORD *out) {
@@ -451,6 +448,7 @@ static int u_cat(Shell *sh, char **argv, int argc, IO *io) {
   int i = 1;
   for (; i < argc; i++) {
     if (argv[i][0] != '-' || strcmp(argv[i], "-") == 0) break;
+    if (!strcmp(argv[i],"--")) { i++; break; }
     for (const char *p = argv[i] + 1; *p != 0; p++) {
       if (*p == 'n') number = 1;
       else if (*p == 'b') number_nonblank = 1;
@@ -459,32 +457,23 @@ static int u_cat(Shell *sh, char **argv, int argc, IO *io) {
     }
   }
   int rc = 0;
-  if (i >= argc) {
-    LR r;
-    if (!lr_open(&r, "-", io)) return 1;
-    char chunk[65536];
-    for (;;) {
-      DWORD got = 0;
-      if (!ReadFile(r.h, chunk, sizeof(chunk), &got, NULL) || got == 0) break;
-      io_write(io, chunk, got);
-    }
-    return 0;
-  }
+  int implicit = i >= argc;
   int lineno = 0;
   int last_blank = 0;
-  for (; i < argc; i++) {
+  for (; i < argc || implicit; i++, implicit=0) {
+    const char *path=implicit?"-":argv[i];
     LR r;
-    if (!lr_open(&r, argv[i], io)) {
-      io_eprintf(io, "cat: %s: no such file\n", argv[i]);
+    if (!lr_open(&r,path,io)) {
+      io_eprintf(io, "cat: %s: no such file\n", path);
       rc = 1;
       continue;
     }
     if (!number && !number_nonblank && !squeeze && !show_ends) {
-      char chunk[65536];
       for (;;) {
-        DWORD got = 0;
-        if (!ReadFile(r.h, chunk, sizeof(chunk), &got, NULL) || got == 0) break;
-        io_write(io, chunk, got);
+        DWORD got;
+        if (!read_chunk(r.h,r.buf,sizeof(r.buf),&got)) { rc=1; break; }
+        if (!got) break;
+        io_write(io,r.buf,got);
       }
       lr_close(&r);
       continue;
@@ -500,9 +489,11 @@ static int u_cat(Shell *sh, char **argv, int argc, IO *io) {
         io_printf(io, "%6d\t", number_nonblank ? lineno : ++lineno);
       }
       io_write(io, line.p, line.len);
-      if (show_ends) io_writes(io, "$");
-      io_writes(io, "\n");
+      if (r.newline==2) io_writes(io,"\r");
+      if (show_ends && r.newline) io_writes(io, "$");
+      if (r.newline) io_writes(io, "\n");
     }
+    if (r.error) rc=1;
     free(line.p);
     lr_close(&r);
   }
@@ -516,225 +507,218 @@ static int need_file(IO *io, const char *tool, const char *path) {
   return 1;
 }
 
-/* count 参数：`-n 5` / `-n -1` / `-n +2`。mode: 0 绝对值, 1 plus, -1 负数。 */
-static void parse_count_arg(const char *s, long *v, int *mode) {
-  int m = 0;
-  if (*s == '+') { m = 1; s++; }
-  else if (*s == '-') { m = -1; s++; }
-  *v = strtol(s, NULL, 10);
-  *mode = m;
+/* Shared byte/line slicing. Preserve the input bytes and final newline.
+ * Positive head and tail +N stream forwards. For ordinary files, find the
+ * suffix by scanning backwards only as far as needed. */
+static int read_chunk(HANDLE h, char *buf, DWORD cap, DWORD *got) {
+  if (ReadFile(h,buf,cap,got,NULL)) return 1;
+  *got = 0;
+  return GetLastError()==ERROR_BROKEN_PIPE || GetLastError()==ERROR_HANDLE_EOF;
 }
 
-static int u_head(Shell *sh, char **argv, int argc, IO *io) {
-  (void)sh;
-  long n = 10, bytes = -1;
-  int nmode = 0;
-  int i = 1;
-  for (; i < argc; i++) {
-    if (argv[i][0] != '-' || argv[i][1] == 0) break;
-    if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) { parse_count_arg(argv[++i], &n, &nmode); continue; }
-    if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { bytes = strtol(argv[++i], NULL, 10); continue; }
-    if (argv[i][1] >= '0' && argv[i][1] <= '9') { n = strtol(argv[i] + 1, NULL, 10); continue; }
-    if (argv[i][1] == 'n' && argv[i][2] != 0) { parse_count_arg(argv[i] + 2, &n, &nmode); continue; }
-    if (argv[i][1] == 'c' && argv[i][2] != 0) { bytes = strtol(argv[i] + 2, NULL, 10); continue; }
-  }
-  if (n < 0) n = 0;
-  int files = argc - i;
-  if (files == 0) {
-    size_t len = 0;
-    char *data = io_read_all(io, &len);
-    if (bytes >= 0) {
-      size_t take = (size_t)bytes < len ? (size_t)bytes : len;
-      io_write(io, data, take);
-      return 0;
-    }
-    long total = 0;
-    for (size_t k = 0; k < len; k++) if (data[k] == '\n') total++;
-    if (len > 0 && data[len - 1] != '\n') total++;
-    long keep = nmode < 0 ? (total - n > 0 ? total - n : 0) : n;
-    size_t pos = 0;
-    while (pos < len && keep > 0) {
-      size_t e = pos;
-      while (e < len && data[e] != '\n') e++;
-      io_write(io, data + pos, e - pos);
-      io_writes(io, "\n");
-      pos = e < len ? e + 1 : e;
-      keep--;
-    }
-    return 0;
-  }
-  int rc = 0;
-  for (int k = i; k < argc; k++) {
-    if (files > 1) io_printf(io, "==> %s <==\n", argv[k]);
-    size_t len = 0;
-    char *data = read_text(argv[k], io, &len);
-    if (data == NULL) { need_file(io, "head", argv[k]); rc = 1; continue; }
-    if (bytes >= 0) {
-      size_t take = (size_t)bytes < len ? (size_t)bytes : len;
-      io_write(io, data, take);
-      io_writes(io, "\n");
+static int slice_forward(LR *r, IO *io, int skip, int bytes, unsigned long long n) {
+  while (n || skip) {
+    DWORD got, want = sizeof(r->buf);
+    if (bytes && !skip && n<want) want=(DWORD)n;
+    if (!read_chunk(r->h,r->buf,want,&got)) return 1;
+    if (!got) break;
+    DWORD pos=0;
+    if (bytes) {
+      pos = n<got ? (DWORD)n : got;
+      n-=pos;
     } else {
-      long total = 0;
-      for (size_t x = 0; x < len; x++) if (data[x] == '\n') total++;
-      if (len > 0 && data[len - 1] != '\n') total++;
-      long keep = nmode < 0 ? (total - n > 0 ? total - n : 0) : n;
-      size_t pos = 0;
-      while (pos < len && keep > 0) {
-        size_t e = pos;
-        while (e < len && data[e] != '\n') e++;
-        io_write(io, data + pos, e - pos);
-        io_writes(io, "\n");
-        pos = e < len ? e + 1 : e;
-        keep--;
+      while (n && pos<got) {
+        char *lf=memchr(r->buf+pos,'\n',got-pos);
+        if (!lf) { pos=got; break; }
+        pos=(DWORD)(lf-r->buf)+1;
+        n--;
+      }
+    }
+    if (skip) io_write(io,r->buf+pos,got-pos);
+    else {
+      io_write(io,r->buf,pos);
+      if (pos<got && !r->close_me && GetFileType(r->h)==FILE_TYPE_DISK) {
+        LARGE_INTEGER back; back.QuadPart=(LONGLONG)pos-got;
+        if (!SetFilePointerEx(r->h,back,NULL,FILE_CURRENT)) return 1;
       }
     }
   }
-  return rc;
+  return 0;
 }
 
-/* tail 起点：plus 模式从第 n 行开始（+1 = 全文），否则取最后 n 行。 */
-static size_t tail_start(const char *data, size_t len, long n, int plus) {
-  if (plus) {
-    long skip = n > 0 ? n - 1 : 0;
-    size_t pos = 0;
-    while (skip > 0 && pos < len) {
-      while (pos < len && data[pos] != '\n') pos++;
-      if (pos < len) pos++;
-      skip--;
+static int slice_suffix(LR *r, IO *io, int tail, int bytes, unsigned long long n) {
+  LARGE_INTEGER start, end, at;
+  at.QuadPart=0;
+  if (GetFileType(r->h)==FILE_TYPE_DISK && SetFilePointerEx(r->h,at,&start,FILE_CURRENT)
+      && GetFileSizeEx(r->h,&end) && start.QuadPart<=end.QuadPart) {
+    at=end;
+    if (bytes) {
+      LONGLONG length=end.QuadPart-start.QuadPart;
+      at.QuadPart -= n>(unsigned long long)length ? length : (LONGLONG)n;
+    } else {
+      while (n && at.QuadPart>start.QuadPart) {
+        LONGLONG available=at.QuadPart-start.QuadPart;
+        DWORD got, want=available>(LONGLONG)sizeof(r->buf) ? sizeof(r->buf) : (DWORD)available;
+        at.QuadPart-=want;
+        if (!SetFilePointerEx(r->h,at,NULL,FILE_BEGIN) ||
+            !read_chunk(r->h,r->buf,want,&got) || got!=want) return 1;
+        for (DWORD i=got; i>0; i--) {
+          if (r->buf[i-1]=='\n' && at.QuadPart+i<end.QuadPart && !--n) {
+            at.QuadPart+=i; break;
+          }
+        }
+      }
     }
-    return pos;
+    if (!SetFilePointerEx(r->h,tail?at:start,NULL,FILE_BEGIN)) return 1;
+    return slice_forward(r,io,0,1,tail?end.QuadPart-at.QuadPart:at.QuadPart-start.QuadPart);
   }
-  if (n <= 0) return len;
-  long count = 0;
-  size_t start = len;
-  while (start > 0 && count < n) {
-    start--;
-    if (data[start] == '\n' && start + 1 < len) count++;
+  /* A pipe cannot seek. Keep only the undecided suffix, compacting in
+   * batches. A long final line may necessarily occupy more than one block. */
+  Sbuf pending;
+  sbuf_init(&pending);
+  size_t begin=0, lines=0;
+  int error=0;
+  for (;;) {
+    DWORD got;
+    if (!read_chunk(r->h,r->buf,sizeof(r->buf),&got)) { error=1; break; }
+    if (!got) break;
+    if (begin && begin>=pending.len/2) {
+      memmove(pending.p,pending.p+begin,pending.len-begin);
+      pending.len-=begin; begin=0;
+    }
+    sbuf_add(&pending,r->buf,got);
+    size_t old=begin;
+    if (bytes || !n) {
+      if (pending.len-begin>n) begin=pending.len-(size_t)n;
+    } else {
+      for (DWORD i=0;i<got;i++) if (r->buf[i]=='\n') lines++;
+      size_t keep=n-(pending.p[pending.len-1]!='\n');
+      while (lines>keep) {
+        char *lf=memchr(pending.p+begin,'\n',pending.len-begin);
+        begin=(size_t)(lf-pending.p)+1;
+        lines--;
+      }
+    }
+    if (!tail) io_write(io,pending.p+old,begin-old);
   }
-  if (start > 0) start++;
-  return start;
+  if (tail && pending.len>begin) io_write(io,pending.p+begin,pending.len-begin);
+  free(pending.p);
+  return error;
 }
 
-static int u_tail(Shell *sh, char **argv, int argc, IO *io) {
-  (void)sh;
-  long n = 10, bytes = -1;
-  int nmode = 0;
-  int i = 1;
-  for (; i < argc; i++) {
-    if (argv[i][0] != '-' || argv[i][1] == 0) break;
-    if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) { parse_count_arg(argv[++i], &n, &nmode); continue; }
-    if (argv[i][1] == 'n' && argv[i][2] != 0) { parse_count_arg(argv[i] + 2, &n, &nmode); continue; }
-    if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { bytes = strtol(argv[++i], NULL, 10); continue; }
-    if (argv[i][1] == 'c' && argv[i][2] != 0) { bytes = strtol(argv[i] + 2, NULL, 10); continue; }
-    if (argv[i][1] >= '0' && argv[i][1] <= '9') { n = strtol(argv[i] + 1, NULL, 10); nmode = 0; continue; }
+static int slice_files(char **argv,int argc,IO *io,int tail) {
+  const char *tool=tail?"tail":"head";
+  unsigned long long n=10;
+  int bytes=0,mode=0,headers=-1,i=1;
+  for (;i<argc && argv[i][0]=='-' && argv[i][1];i++) {
+    const char *arg=argv[i]+1;
+    if (!strcmp(arg,"-")) { i++; break; }
+    if (!strcmp(arg,"q") || !strcmp(arg,"v")) { headers=*arg=='v'; continue; }
+    bytes=*arg=='c';
+    if (*arg=='c' || *arg=='n') {
+      arg++;
+      if (!*arg) arg=++i<argc?argv[i]:"";
+    } else if (*arg<'0'||*arg>'9') goto invalid;
+    mode=(*arg=='+')-(*arg=='-');
+    if (mode) arg++;
+    if (!*arg || strspn(arg,"0123456789")!=strlen(arg)) goto invalid;
+    errno=0;
+    n=strtoull(arg,NULL,10);
+    if (errno==ERANGE) goto invalid;
   }
-  int files = argc - i;
-  if (files == 0) {
-    size_t len = 0;
-    char *data = io_read_all(io, &len);
-    if (bytes >= 0) {
-      size_t take = (size_t)bytes < len ? (size_t)bytes : len;
-      io_write(io, data + len - take, take);
-      return 0;
-    }
-    size_t start = tail_start(data, len, n, nmode > 0);
-    io_write(io, data + start, len - start);
-    return 0;
-  }
-  int rc = 0;
-  for (int k = i; k < argc; k++) {
-    if (files > 1) io_printf(io, "==> %s <==\n", argv[k]);
-    size_t len = 0;
-    char *data = read_text(argv[k], io, &len);
-    if (data == NULL) { need_file(io, "tail", argv[k]); rc = 1; continue; }
-    if (bytes >= 0) {
-      size_t take = (size_t)bytes < len ? (size_t)bytes : len;
-      io_write(io, data + len - take, take);
-      if (len == 0 || data[len - 1] != '\n') io_writes(io, "\n");
-      continue;
-    }
-    size_t start = tail_start(data, len, n, nmode > 0);
-    io_write(io, data + start, len - start);
-    if (len > 0 && data[len - 1] != '\n') io_writes(io, "\n");
+  int rc=0, files=argc-i, printed=0;
+  if (headers<0) headers=files>1;
+  for (int k=0;k<(files?files:1);k++) {
+    const char *path=files?argv[i+k]:"-";
+    LR r;
+    if (!lr_open(&r,path,io)) { rc=need_file(io,tool,path); continue; }
+    if (headers) io_printf(io,"%s==> %s <==\n",printed++?"\n":"",!strcmp(path,"-")?"standard input":path);
+    int error = (tail ? mode>0 : mode>=0)
+      ? slice_forward(&r,io,tail,bytes,tail&&n?n-1:n)
+      : slice_suffix(&r,io,tail,bytes,n);
+    if (error) { io_eprintf(io,"%s: %s: read error\n",tool,path); rc=1; }
+    lr_close(&r);
   }
   return rc;
+invalid:
+  io_eprintf(io,"%s: invalid option or count\n",tool);
+  return 1;
+}
+
+static int u_head(Shell *sh,char **argv,int argc,IO *io) {
+  (void)sh; return slice_files(argv,argc,io,0);
+}
+static int u_tail(Shell *sh,char **argv,int argc,IO *io) {
+  (void)sh; return slice_files(argv,argc,io,1);
 }
 
 /* ------------------------------------------------------------------- wc */
-
-static size_t utf8_count(const char *s, size_t n) {
-  size_t c = 0;
-  for (size_t i = 0; i < n; i++) {
-    if (((unsigned char)s[i] & 0xC0) != 0x80) c++;
-  }
-  return c;
-}
-
 static int u_wc(Shell *sh, char **argv, int argc, IO *io) {
   (void)sh;
-  int lines = 0, words = 0, bytes = 0, chars = 0;
-  int i = 1;
-  for (; i < argc; i++) {
-    if (argv[i][0] != '-') break;
-    for (const char *p = argv[i] + 1; *p != 0; p++) {
-      if (*p == 'l') lines = 1;
-      else if (*p == 'w') words = 1;
-      else if (*p == 'c') bytes = 1;
-      else if (*p == 'm') chars = 1;
+  int i=1,mask=0;
+  for (;i<argc && argv[i][0]=='-' && argv[i][1];i++) {
+    if (!strcmp(argv[i],"--")) { i++; break; }
+    for (const char *p=argv[i]+1;*p;p++) {
+      const char *opts="lwmc", *f=strchr(opts,*p);
+      if (!f) { io_eprintf(io,"wc: invalid option: -%c\n",*p); return 1; }
+      mask |= 1<<(f-opts);
     }
   }
-  if (!lines && !words && !bytes && !chars) { lines = words = bytes = 1; }
-  int files = argc - i;
-  unsigned long long tl = 0, tw = 0, tb = 0;
-  if (files == 0) {
-    size_t len = 0;
-    char *data = io_read_all(io, &len);
-    unsigned long long l = 0, w = 0;
-    int inword = 0;
-    for (size_t k = 0; k < len; k++) {
-      if (data[k] == '\n') l++;
-      if (data[k] == ' ' || data[k] == '\t' || data[k] == '\n' || data[k] == '\r') inword = 0;
-      else if (!inword) { inword = 1; w++; }
+  if (!mask) mask=11;
+  int files=argc-i,rc=0;
+  unsigned long long total[4]={0};
+  for (int k=0;k<(files>1?files+1:1);k++) {
+    int summary=files>1 && k==files;
+    const char *path=summary?"total":files?argv[i+k]:"-";
+    unsigned long long count[4]={0};
+    if (!summary) {
+      LR r;
+      if (!lr_open(&r,path,io)) { rc=need_file(io,"wc",path); continue; }
+      int inword=0;
+      LARGE_INTEGER zero={0},from,end;
+      if (mask==8 && GetFileType(r.h)==FILE_TYPE_DISK &&
+          SetFilePointerEx(r.h,zero,&from,FILE_CURRENT) && GetFileSizeEx(r.h,&end)
+          && from.QuadPart<=end.QuadPart && SetFilePointerEx(r.h,end,NULL,FILE_BEGIN)) {
+        count[3]=end.QuadPart-from.QuadPart;
+      } else for (;;) {
+        DWORD got;
+        if (!read_chunk(r.h,r.buf,sizeof(r.buf),&got)) { io_eprintf(io,"wc: %s: read error\n",path); rc=1; break; }
+        if (!got) break;
+        count[3]+=got;
+        if (mask==8) continue;
+        for (DWORD j=0;j<got;j++) {
+          unsigned char c=r.buf[j];
+          count[0]+=c=='\n';
+          if (mask&4) count[2]+=(c&0xc0)!=0x80;
+          if (mask&2) {
+            int space=c==' ' || (c>='\t' && c<='\r');
+            count[1]+=!space && !inword;
+            inword=!space;
+          }
+        }
+      }
+      lr_close(&r);
+      for (int j=0;j<4;j++) total[j]+=count[j];
     }
-    if (lines) io_printf(io, "%llu", l);
-    if (words) io_printf(io, lines ? " %llu" : "%llu", w);
-    if (bytes) io_printf(io, (lines || words) ? " %zu" : "%zu", len);
-    if (chars) io_printf(io, " %zu", utf8_count(data, len));
-    io_writes(io, "\n");
-    return 0;
-  }
-  for (int k = i; k < argc; k++) {
-    size_t len = 0;
-    char *data = read_text(argv[k], io, &len);
-    if (data == NULL) { need_file(io, "wc", argv[k]); continue; }
-    unsigned long long l = 0, w = 0;
-    int inword = 0;
-    for (size_t x = 0; x < len; x++) {
-      if (data[x] == '\n') l++;
-      if (data[x] == ' ' || data[x] == '\t' || data[x] == '\n' || data[x] == '\r') inword = 0;
-      else if (!inword) { inword = 1; w++; }
+    int first=1;
+    for (int j=0;j<4;j++) if (mask&(1<<j)) {
+      io_printf(io,first?"%llu":" %llu",summary?total[j]:count[j]);
+      first=0;
     }
-    tl += l; tw += w; tb += len;
-    if (lines) io_printf(io, "%8llu", l);
-    if (words) io_printf(io, "%8llu", w);
-    if (bytes) io_printf(io, "%8zu", len);
-    if (chars) io_printf(io, "%8zu", utf8_count(data, len));
-    io_printf(io, " %s\n", argv[k]);
+    if (files) io_printf(io," %s",path);
+    io_writes(io,"\n");
   }
-  if (files > 1) {
-    if (lines) io_printf(io, "%8llu", tl);
-    if (words) io_printf(io, "%8llu", tw);
-    if (bytes) io_printf(io, "%8llu", tb);
-    io_writes(io, " total\n");
-  }
-  return 0;
+  return rc;
 }
 
 /* ----------------------------------------------------------------- grep */
 
 typedef struct {
   int n, i, v, l, c, q, w, H, h, F, o, bre, recurse, icase;
-  const char *pat;
+  const char *pats[256];
+  SbRegex *rx[256];
+  int npats, full;
+  long limit;
   IO *io;
   int status;
   int error;
@@ -777,124 +761,92 @@ static char *bre_to_ere(const char *p) {
   return sbuf_take(&b);
 }
 
-static void grep_emit_o(GrepCtx *g, const char *line, const char *label, long lineno) {
-  size_t len = strlen(line);
-  size_t pos = 0;
-  int any = 0;
-  while (pos <= len) {
-    size_t so = 0, eo = 0;
-    int hit = 0;
+/* All matching modes share the same selection logic, including -w and -o.
+ * Keep literal searches out of the regex compiler. */
+static int grep_span(GrepCtx *g, const char *line, size_t pos, size_t *so, size_t *eo) {
+  int found = 0;
+  for (int k=0; k<g->npats; k++) {
+    size_t a=0,b=0;
     if (g->F) {
-      size_t m = strlen(g->pat);
-      if (m == 0) break;
-      for (size_t i = pos; i + m <= len; i++) {
-        size_t k = 0;
-        while (k < m) {
-          char a = line[i + k], bch = g->pat[k];
-          if (g->icase) {
-            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
-            if (bch >= 'A' && bch <= 'Z') bch = (char)(bch + 32);
-          }
-          if (a != bch) break;
-          k++;
-        }
-        if (k == m) { so = i; eo = i + m; hit = 1; break; }
+      const char *s = line+pos, *pat = g->pats[k];
+      size_t m = strlen(pat);
+      if (g->full && pos) continue;
+      for (;;) {
+        if (!g->icase) s = strstr(s,pat);
+        else while (*s && _strnicmp(s,pat,m)) s++;
+        if (!s || (!*s && m)) break;
+        a = (size_t)(s-line); b = a+m;
+        if (g->full && (a || line[b])) break;
+        if (!g->w || ((!a || !sb_word_byte(line[a-1])) && !sb_word_byte(line[b]))) goto matched;
+        if (!*s) break;
+        s++;
       }
-    } else {
-      char *pat = g->bre ? bre_to_ere(g->pat) : (char *)g->pat;
-      hit = sb_match_ere_span(pat, line + pos, g->icase, &so, &eo);
-      if (hit) { so += pos; eo += pos; }
-    }
-    if (!hit) break;
-    if (eo == so) {
-      if (pos >= len) break;
-      pos++;
       continue;
     }
-    any = 1;
-    if (g->files_seen > 1 || g->H) {
-      if (g->n) io_printf(g->io, "%s:%ld:", label != NULL ? label : "-", lineno);
-      else io_printf(g->io, "%s:", label != NULL ? label : "-");
-    } else if (g->n) {
-      io_printf(g->io, "%ld:", lineno);
-    }
-    io_write(g->io, line + so, eo - so);
-    io_writes(g->io, "\n");
-    pos = eo;
+    if (!sb_regex_find(g->rx[k],line,pos,g->w,g->full,so?&a:NULL,eo?&b:NULL)) continue;
+matched:
+    if (!so) return 1;
+    if (!found || a < *so || (a == *so && b > *eo)) { *so=a; *eo=b; }
+    found = 1;
   }
-  (void)any;
+  return found;
 }
 
-static int grep_match(GrepCtx *g, const char *line) {
-  char *pat = (!g->F && g->bre) ? bre_to_ere(g->pat) : (char *)g->pat;
-  if (g->F) {
-    if (g->icase) {
-      size_t n = strlen(line), m = strlen(g->pat);
-      if (m == 0) return 1;
-      for (size_t i = 0; i + m <= n; i++) {
-        size_t k = 0;
-        while (k < m && (line[i + k] == g->pat[k] ||
-               (line[i + k] >= 'A' && line[i + k] <= 'Z' && line[i + k] + 32 == g->pat[k]) ||
-               (g->pat[k] >= 'A' && g->pat[k] <= 'Z' && g->pat[k] + 32 == line[i + k]))) k++;
-        if (k == m) {
-          if (g->w) {
-            int lb = i == 0 || !((line[i - 1] >= 'a' && line[i - 1] <= 'z') || (line[i - 1] >= 'A' && line[i - 1] <= 'Z') || (line[i - 1] >= '0' && line[i - 1] <= '9') || line[i - 1] == '_');
-            int rb = line[i + m] == 0 || !((line[i + m] >= 'a' && line[i + m] <= 'z') || (line[i + m] >= 'A' && line[i + m] <= 'Z') || (line[i + m] >= '0' && line[i + m] <= '9') || line[i + m] == '_');
-            if (lb && rb) return 1;
-          } else return 1;
-        }
-      }
-      return 0;
-    }
-    return strstr(line, g->pat) != NULL;
-  }
-  if (g->w) {
-    size_t so = 0, eo = 0;
-    if (!sb_match_ere_span(pat, line, g->icase, &so, &eo)) return 0;
-    int lb = so == 0 || !((line[so - 1] >= 'a' && line[so - 1] <= 'z') || (line[so - 1] >= 'A' && line[so - 1] <= 'Z') || (line[so - 1] >= '0' && line[so - 1] <= '9') || line[so - 1] == '_');
-    int rb = line[eo] == 0 || !((line[eo] >= 'a' && line[eo] <= 'z') || (line[eo] >= 'A' && line[eo] <= 'Z') || (line[eo] >= '0' && line[eo] <= '9') || line[eo] == '_');
-    return lb && rb;
-  }
-  return sb_match_ere(pat, line, g->icase);
+static void grep_prefix(GrepCtx *g, const char *label, long lineno) {
+  if (g->H || (!g->h && g->files_seen>1)) io_printf(g->io,"%s:",label);
+  if (g->n && lineno) io_printf(g->io,"%ld:",lineno);
 }
 
 static void grep_file(GrepCtx *g, const char *path, const char *label) {
   LR r;
   if (!lr_open(&r, path, g->io)) {
     io_eprintf(g->io, "grep: %s: no such file\n", path);
-    g->status = 2;
+    g->error = 1;
     return;
   }
+  if (!label) label = "(standard input)";
   Sbuf line;
   sbuf_init(&line);
-  long lineno = 0, hits = 0;
-  while (lr_line(&r, &line)) {
+  long lineno=0,hits=0;
+  while ((g->limit<0 || hits<g->limit) && lr_line(&r,&line)) {
     lineno++;
-    int m = grep_match(g, line.p == NULL ? "" : line.p);
-    if (g->v) m = !m;
-    if (!m) continue;
+    const char *s = line.p ? line.p : "";
+    size_t a=0,b=0;
+    int match = grep_span(g,s,0,g->o?&a:NULL,g->o?&b:NULL);
+    if (match == g->v) continue;
+    g->status=0;
     hits++;
-    g->status = 0;
-    if (g->q) { g->status = 0; lr_close(&r); return; }
-    if (g->l) { io_printf(g->io, "%s\n", label != NULL ? label : path); lr_close(&r); return; }
+    if (g->q) break;
+    if (g->l) { io_printf(g->io,"%s\n",label); break; }
     if (g->c) continue;
-    if (g->o) {
-      if (!g->v) grep_emit_o(g, line.p == NULL ? "" : line.p, label != NULL ? label : path, lineno);
-      continue;
+    if (!g->o) {
+      grep_prefix(g,label,lineno);
+      io_write(g->io,s,line.len);
+      io_writes(g->io,"\n");
+    } else if (!g->v) {
+      do {
+        if (a==b) {
+          if (!s[b]) break;
+          b++;
+        } else {
+          grep_prefix(g,label,lineno);
+          io_write(g->io,s+a,b-a);
+          io_writes(g->io,"\n");
+        }
+      } while (grep_span(g,s,b,&a,&b));
     }
-    if ((g->files_seen > 1 || g->H) && !g->h) {
-      if (g->n) io_printf(g->io, "%s:%ld:", label != NULL ? label : path, lineno);
-      else io_printf(g->io, "%s:", label != NULL ? label : path);
-    } else if (g->n) {
-      io_printf(g->io, "%ld:", lineno);
-    }
-    io_write(g->io, line.p, line.len);
-    io_writes(g->io, "\n");
   }
-  if (g->c) {
-    if (g->files_seen > 1 || g->H) io_printf(g->io, "%s:%ld\n", label != NULL ? label : path, hits);
-    else io_printf(g->io, "%ld\n", hits);
+  if (g->c && !g->l && !g->q) {
+    grep_prefix(g,label,0);
+    io_printf(g->io,"%ld\n",hits);
   }
+  if (r.error) g->error=1;
+  if (!r.close_me && g->limit>=0 && hits==g->limit && r.pos<r.len && GetFileType(r.h)==FILE_TYPE_DISK) {
+    LARGE_INTEGER back;
+    back.QuadPart=(LONGLONG)r.pos-r.len;
+    if (!SetFilePointerEx(r.h,back,NULL,FILE_CURRENT)) g->error=1;
+  }
+  free(line.p);
   lr_close(&r);
 }
 
@@ -919,6 +871,7 @@ static void grep_walk(GrepCtx *g, const char *path, int depth) {
     if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
     char *name = sb_utf8(fd.cFileName);
     char *child = sb_strfmt("%s/%s", path, name);
+    if (g->q && !g->status) break;
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) grep_walk(g, child, depth + 1);
       else if (grep_accept(g, name)) { g->files_seen++; grep_file(g, child, child); }
   } while (FindNextFileW(h, &fd));
@@ -932,7 +885,7 @@ static int u_grep(Shell *sh, char **argv, int argc, IO *io) {
   g.io = io;
   g.status = 1;
   g.bre = 1; /* grep 默认 BRE；-E/-F 关闭 */
-  const char *pat = NULL;
+  g.limit = -1;
   const char *files[256];
   int nfiles = 0;
    int options = 1;
@@ -957,7 +910,6 @@ static int u_grep(Shell *sh, char **argv, int argc, IO *io) {
          continue;
       }
       if (options && a[0] == '-' && a[1] != 0) {
-      if (strcmp(a, "-e") == 0 && i + 1 < argc) { pat = argv[++i]; continue; }
       for (const char *p = a + 1; *p != 0; p++) {
         switch (*p) {
           case 'n': g.n = 1; break;
@@ -967,47 +919,55 @@ static int u_grep(Shell *sh, char **argv, int argc, IO *io) {
           case 'c': g.c = 1; break;
           case 'q': g.q = 1; break;
           case 'w': g.w = 1; break;
-          case 'H': g.H = 1; break;
-          case 'h': g.h = 1; break;
+          case 'H': g.H = 1; g.h = 0; break;
+          case 'h': g.h = 1; g.H = 0; break;
           case 'o': g.o = 1; break;
           case 'F': g.F = 1; break;
           case 'E': g.F = 0; g.bre = 0; break;
           case 'G': g.F = 0; g.bre = 1; break;
           case 'r': case 'R': g.recurse = 1; break;
-          case 'e': if (i + 1 < argc) pat = argv[++i]; break;
-          default: break;
+          case 'e': case 'm': {
+            const char *v = p[1] ? p+1 : (++i < argc ? argv[i] : NULL);
+            if (!v) { io_eprintf(io,"grep: -%c requires a value\n",*p); return 2; }
+            if (*p == 'e') {
+              if (g.npats==256) return 2;
+              g.pats[g.npats++]=v;
+            } else {
+              if (!*v || strspn(v,"0123456789") != strlen(v)) return 2;
+              g.limit=strtol(v,NULL,10);
+            }
+            goto next_arg;
+          }
+          case 'x': g.full=1; break;
+          default: io_eprintf(io,"grep: unsupported option: -%c\n",*p); return 2;
         }
       }
+next_arg:
       continue;
     }
-    if (pat == NULL) { pat = a; continue; }
-    if (nfiles < 256) files[nfiles++] = a;
+    if (!g.npats) { g.pats[g.npats++]=a; continue; }
+    if (nfiles==256) { io_ewrites(io,"grep: too many files\n"); return 2; }
+    files[nfiles++] = a;
   }
-  if (pat == NULL) {
-    io_ewrites(io, "grep: usage: grep [options] pattern [files...]\n");
+  if (!g.npats) {
+    io_ewrites(io,"grep: missing pattern\n");
     return 2;
   }
-  g.pat = pat;
-  if (g.recurse && nfiles == 0) files[nfiles++] = ".";
-  if (nfiles == 0) {
-    g.files_seen = 1;
-    grep_file(&g, "-", NULL);
-    return g.q ? g.status : (g.status == 2 ? 2 : (g.status == 0 ? 0 : 1));
+  if (!g.F) for (int k=0; k<g.npats; k++) {
+    g.rx[k] = sb_regex_compile(g.bre ? bre_to_ere(g.pats[k]) : g.pats[k],g.icase);
+    if (!g.rx[k]) { io_ewrites(io,"grep: invalid regular expression\n"); return 2; }
   }
-  if (!g.l && !g.c && !g.q) {
-    g.files_seen = nfiles;
+  if (!nfiles) files[nfiles++] = g.recurse ? "." : "-";
+  g.files_seen = nfiles;
+  for (int i=0; i<nfiles && !(g.q && !g.status); i++) {
+    if (!strcmp(files[i],"-")) { grep_file(&g,"-",NULL); continue; }
+    DWORD a=0;
+    if (attrs_of(files[i],&a) && (a & FILE_ATTRIBUTE_DIRECTORY) && g.recurse) {
+      g.files_seen=2;
+      grep_walk(&g,files[i],0);
+    } else if (grep_accept(&g,files[i])) grep_file(&g,files[i],files[i]);
   }
-  for (int i = 0; i < nfiles; i++) {
-    DWORD a = 0;
-    if (attrs_of(files[i], &a)) {
-      if ((a & FILE_ATTRIBUTE_DIRECTORY) && g.recurse) grep_walk(&g, files[i], 0);
-         else if (grep_accept(&g, files[i])) grep_file(&g, files[i], files[i]);
-    } else {
-      io_eprintf(io, "grep: %s: no such file\n", files[i]);
-      g.error = 1;
-    }
-  }
-  if (g.q) return g.error ? 2 : g.status;
+  if (g.q && !g.status) return 0;
   return g.error ? 2 : g.status;
 }
 
@@ -1502,227 +1462,222 @@ static int u_touch(Shell *sh, char **argv, int argc, IO *io) {
 
 /* ------------------------------------------------------------------ sed */
 
-static void sed_replace(const char *pat, const char *rep, int global, const char *line, Sbuf *out) {
-  /* GNU sed 的空匹配规则：紧贴在上一处匹配末尾的空匹配不替换，而是原样复制
-   * 一个字符后继续。否则把 a-star 全局替换成 X 时，"abc" 会得到 "XXbXcX"
-   * （多出一个 X）。 */
-  size_t pos = 0, last_end = 0;
-  int had = 0;
-  for (;;) {
-    size_t so = 0, eo = 0;
-    if (!sb_match_ere_span(pat, line + pos, 0, &so, &eo)) break;
-    size_t abs_so = pos + so, abs_eo = pos + eo;
-    if (had && eo == 0 && abs_so == last_end) {
-      if (line[abs_so] == 0) break;
-      sbuf_add(out, line + pos, abs_so - pos + 1);
-      pos = abs_so + 1;
-      continue;
+/* sed: validate and compile every command before opening files for editing. */
+typedef struct { int kind; long num; SbRegex *re; } SedAddr;
+typedef struct {
+  SedAddr from,to;
+  char op;
+  SbRegex *pattern;
+  char *rep;
+  int global, print, active;
+} SedCmd;
+
+static char *sed_part(const char **cursor, char delim, int replacement) {
+  const char *p=*cursor;
+  Sbuf out; sbuf_init(&out);
+  while (*p && *p!=delim) {
+    if (*p=='\\' && p[1]) {
+      if (p[1]==delim && !(replacement && delim=='&')) p++;
+      else {
+        if (replacement && p[1]>='1' && p[1]<='9') { free(out.p); return NULL; }
+        sbuf_addc(&out,*p++);
+      }
     }
-    sbuf_add(out, line + pos, abs_so - pos);
-    for (const char *r = rep; *r != 0; r++) {
-      if (*r == '&') sbuf_add(out, line + abs_so, abs_eo - abs_so);
-      else if (*r == '\\' && r[1] != 0) { sbuf_addc(out, r[1]); r++; }
-      else sbuf_addc(out, *r);
-    }
-    pos = abs_eo;
-    last_end = abs_eo;
-    had = 1;
-    if (!global) break;
-    if (eo == 0) {
-      if (line[pos] == 0) break;
-      sbuf_addc(out, line[pos]);
-      pos++;
-    }
+    sbuf_addc(&out,*p++);
   }
-  sbuf_adds(out, line + pos);
+  if (!*p) { free(out.p); return NULL; }
+  *cursor=p+1;
+  return sbuf_take(&out);
 }
 
-typedef struct { int kind; long num; char *re; } SedAddr; /* 1=行号 2=$ 3=/re/ */
-
-static int sed_parse_addr(const char **pp, SedAddr *a) {
-  const char *p = *pp;
-  while (*p == ' ') p++;
-  if (*p >= '0' && *p <= '9') {
-    char *end = NULL;
-    a->kind = 1;
-    a->num = strtol(p, &end, 10);
-    p = end;
-  } else if (*p == '$') {
-    a->kind = 2;
+static int sed_addr(const char **cursor,SedAddr *a) {
+  const char *p=*cursor;
+  while (*p==' ' || *p=='\t') p++;
+  if (*p>='0' && *p<='9') {
+    char *end;
+    a->kind=1; a->num=strtol(p,&end,10); p=end;
+    if (!a->num) return 0;
+  } else if (*p=='$') { a->kind=2; p++; }
+  else if (*p=='/') {
     p++;
-  } else if (*p == '/') {
-    const char *close = strchr(p + 1, '/');
-    if (close == NULL) return 0;
-    a->kind = 3;
-    a->re = sb_strndup(p + 1, (size_t)(close - p - 1));
-    p = close + 1;
-  } else {
-    return 0;
+    char *pat=sed_part(&p,'/',0);
+    if (!pat || !*pat || !(a->re=sb_regex_compile(pat,0))) return 0;
+    a->kind=3;
   }
-  *pp = p;
+  *cursor=p; return 1;
+}
+
+static int sed_compile(const char *p,SedCmd *cmds,int *count,int *last) {
+  while (*p) {
+    if (strchr(" ;\t\n\r",*p)) { p++; continue; }
+    if (*count>=32) return 0;
+    SedCmd *c=cmds+(*count)++;
+    if (!sed_addr(&p,&c->from)) return 0;
+    if (*p==',') {
+      p++;
+      if (!c->from.kind || !sed_addr(&p,&c->to) || !c->to.kind) return 0;
+    }
+    if (c->from.kind==2 || c->to.kind==2) *last=1;
+    while (*p==' ' || *p=='\t') p++;
+    if (!*p) return 0;
+    c->op=*p++;
+    if (c->op=='s') {
+      if (!*p || *p=='\\' || *p=='\n') return 0;
+      char d=*p++;
+      char *pat=sed_part(&p,d,0);
+      c->rep=sed_part(&p,d,1);
+      if (!pat || !*pat || !c->rep) return 0;
+      int icase=0;
+      while (*p=='g' || *p=='p' || *p=='i' || *p=='I') {
+        if (*p=='g') c->global=1;
+        else if (*p=='p') c->print=1;
+        else icase=1;
+        p++;
+      }
+      c->pattern=sb_regex_compile(pat,icase);
+      if (!c->pattern) return 0;
+    } else if (c->op!='d' && c->op!='p' && c->op!='q') return 0;
+    while (*p==' ' || *p=='\t' || *p=='\r') p++;
+    if (*p && *p!=';' && *p!='\n') return 0;
+  }
   return 1;
 }
 
-static int sed_addr_hit(const SedAddr *a, const char *line, long lineno, long total) {
-  if (a->kind == 1) return lineno == a->num;
-  if (a->kind == 2) return lineno == total;
-  return sb_match_ere(a->re, line, 0);
+static int sed_hit(SedAddr *a, const char *s,long number,int last) {
+  if (!a->kind) return 1;
+  if (a->kind==1) return number==a->num;
+  if (a->kind==2) return last;
+  return sb_regex_find(a->re,s,0,0,0,NULL,NULL);
 }
 
-static int u_sed(Shell *sh, char **argv, int argc, IO *io) {
+static int sed_change(SedCmd *c,Sbuf *line,Sbuf *out) {
+  const char *s=line->p ? line->p : "";
+  size_t pos=0,so,eo;
+  int had=0,after_nonempty=0;
+  out->len=0;
+  if (out->p) out->p[0]=0;
+  while (sb_regex_find(c->pattern,s,pos,0,0,&so,&eo)) {
+    sbuf_add(out,s+pos,so-pos);
+    if (!(after_nonempty && so==pos && eo==so)) {
+      for (const char *r=c->rep;*r;r++) {
+        if (*r=='&') sbuf_add(out,s+so,eo-so);
+        else if (*r=='\\' && r[1]) {
+          r++;
+          sbuf_addc(out,*r=='n'?'\n':*r=='t'?'\t':*r);
+        } else sbuf_addc(out,*r);
+      }
+      had=1;
+    }
+    pos=eo; after_nonempty=so!=eo;
+    if (!c->global) break;
+    if (so==eo) {
+      if (!s[pos]) break;
+      do { sbuf_addc(out,s[pos++]); } while (((unsigned char)s[pos]&0xc0)==0x80);
+    }
+  }
+  if (had) {
+    sbuf_adds(out,s+pos);
+    Sbuf temp=*line; *line=*out; *out=temp;
+  }
+  return had;
+}
+
+/* Never truncate a target before a complete replacement is available. */
+static int sed_commit(const char *path,Sbuf *data) {
+  wchar_t target[MAX_PATH*4],temp[MAX_PATH*4];
+  if (!sb_expand_path(path,target,MAX_PATH*4)) return 0;
+  DWORD attr=GetFileAttributesW(target);
+  if (attr==INVALID_FILE_ATTRIBUTES || (attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_READONLY))) return 0;
+  if (wcslen(target)+36>=MAX_PATH*4) return 0;
+  swprintf(temp,MAX_PATH*4,L"%ls.sb-%lu-%lu.tmp",target,GetCurrentProcessId(),GetTickCount());
+  HANDLE h=CreateFileW(temp,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
+  if (h==INVALID_HANDLE_VALUE) return 0;
+  DWORD wrote=0;
+  int ok=data->len<=MAXDWORD && WriteFile(h,data->p?data->p:"",(DWORD)data->len,&wrote,NULL) && wrote==data->len;
+  if (!CloseHandle(h)) ok=0;
+  if (ok && ReplaceFileW(target,temp,NULL,0,NULL,NULL)) return 1;
+  DeleteFileW(temp);
+  return 0;
+}
+
+static void sed_print(Sbuf *out, Sbuf *line, int newline) {
+  if (out->len && out->p[out->len-1]!='\n') sbuf_addc(out,'\n');
+  sbuf_add(out,line->p,line->len);
+  if (newline==2) sbuf_addc(out,'\r');
+  if (newline) sbuf_addc(out,'\n');
+}
+
+static int u_sed(Shell *sh,char **argv,int argc,IO *io) {
   (void)sh;
-  int quiet = 0;
-  const char *script = NULL;
+  SedCmd cmds[32]={0};
   const char *files[64];
-  int nfiles = 0;
-  int inplace = 0;
-  for (int i = 1; i < argc; i++) {
-    const char *a = argv[i];
-    if (a[0] == '-' && a[1] != 0) {
-      if (a[1] == 'n') { quiet = 1; continue; }
-      if (a[1] == 'e' && i + 1 < argc) { script = argv[++i]; continue; }
-      if (a[1] == 'i') { inplace = 1; continue; }
-      continue;
+  int quiet=0,inplace=0,nfiles=0,ncmd=0,last=0,options=1,script=0;
+  for (int i=1;i<argc;i++) {
+    const char *a=argv[i];
+    if (options && !strcmp(a,"--")) { options=0; continue; }
+    if (options && a[0]=='-' && a[1]) {
+      if (!strcmp(a,"-n")) { quiet=1; continue; }
+      if (!strcmp(a,"-i")) { inplace=1; continue; }
+      if (!strcmp(a,"-E") || !strcmp(a,"-r")) continue;
+      if (a[1]!='e') goto invalid;
+      if (a[2]) a+=2;
+      else if (++i<argc) a=argv[i];
+      else goto invalid;
+    } else if (script) {
+      if (nfiles>=64 || (inplace && !strcmp(a,"-"))) goto invalid;
+      files[nfiles++]=a; continue;
     }
-    if (script == NULL) { script = a; continue; }
-    if (nfiles < 64) files[nfiles++] = a;
+    if (!sed_compile(a,cmds,&ncmd,&last)) goto invalid;
+    script=1;
   }
-  if (script == NULL) {
-    io_ewrites(io, "sed: usage: sed [-n] [-e] 'script' [files...]\n");
-    return 2;
-  }
-  if (nfiles == 0) files[nfiles++] = "-";
-  /* Split on `;`，但跳过 s///、y/// 里的分隔符与转义（s/;/:/g 不能拆坏）。 */
-  char *cmds[32];
-  int ncmds = 0;
-  char *copy = sb_strdup(script);
-  {
-    char *p = copy, *start = copy;
-    int in_s = 0, part = 0;
-    char delim = 0;
-    while (*p != 0) {
-      if (!in_s && (*p == 's' || *p == 'y') && p[1] != 0 && p[1] != ';' &&
-          p[1] != ' ' && p[1] != '\t' && p[1] != '\n') {
-        in_s = 1;
-        delim = p[1];
-        part = 0;
-        p += 2;
-        continue;
-      }
-      if (in_s) {
-        if (*p == '\\' && p[1] != 0) { p += 2; continue; }
-        if (*p == delim) {
-          part++;
-          if (part == 2) in_s = 0;
-          p++;
-          continue;
+  if (!script || !ncmd || (inplace && !nfiles)) goto invalid;
+  if (!nfiles) files[nfiles++]="-";
+  int rc=0,quit=0;
+  for (int fi=0;fi<nfiles && !quit;fi++) {
+    LR r;
+    if (inplace && !strcmp(files[fi],"-")) goto invalid;
+    if (!lr_open(&r,files[fi],io)) { need_file(io,"sed",files[fi]); rc=2; continue; }
+    Sbuf line={0},look={0},tmp={0},out={0};
+    long num=0;
+    for (int ci=0;ci<ncmd;ci++) cmds[ci].active=0;
+    int have=lr_line(&r,&line),bad=0;
+    while (have && !quit) {
+      int newline=r.newline,deleted=0;
+      int more=last && lr_line(&r,&look);
+      num++;
+      if (line.len && memchr(line.p,0,line.len)) { bad=1; break; }
+      for (int ci=0;ci<ncmd;ci++) {
+        SedCmd *c=&cmds[ci];
+        const char *s=line.p?line.p:"";
+        int start=!c->active;
+        if (start && !sed_hit(&c->from,s,num,!more)) continue;
+        if (c->to.kind) {
+          c->active=c->to.kind==1 ? num<c->to.num :
+            (start && c->to.kind==3) || !sed_hit(&c->to,s,num,!more);
         }
-        p++;
-        continue;
-      }
-      if (*p == ';') {
-        *p = 0;
-        while (*start == ' ') start++;
-        if (*start != 0 && ncmds < 32) cmds[ncmds++] = start;
-        p++;
-        start = p;
-        continue;
-      }
-      p++;
-    }
-    while (*start == ' ') start++;
-    if (*start != 0 && ncmds < 32) cmds[ncmds++] = start;
-  }
-  int rc = 0;
-  for (int fi = 0; fi < nfiles; fi++) {
-    size_t len = 0;
-    char *data = fi == 0 && strcmp(files[fi], "-") == 0 ? io_read_all(io, &len) : read_text(files[fi], io, &len);
-    if (data == NULL) { io_eprintf(io, "sed: %s: no such file\n", files[fi]); rc = 2; continue; }
-    Sbuf out;
-    sbuf_init(&out);
-    size_t pos = 0;
-    long lineno = 0;
-    long total = 0;
-    for (size_t k = 0; k < len; k++) if (data[k] == '\n') total++;
-    if (len > 0 && data[len - 1] != '\n') total++;
-    int rng_on[32];
-    memset(rng_on, 0, sizeof(rng_on));
-    while (pos < len) {
-      size_t e = pos;
-      while (e < len && data[e] != '\n') e++;
-      char *line = sb_strndup(data + pos, e - pos);
-      lineno++;
-      int deleted = 0, printed = 0;
-      for (int ci = 0; ci < ncmds; ci++) {
-        char *cmd = cmds[ci];
-        const char *pp = cmd;
-        SedAddr a1, a2;
-        memset(&a1, 0, sizeof(a1));
-        memset(&a2, 0, sizeof(a2));
-        int has1 = sed_parse_addr(&pp, &a1);
-        int has2 = 0;
-        if (has1 && *pp == ',') { pp++; has2 = sed_parse_addr(&pp, &a2); }
-        int active;
-        if (!has1) {
-          active = 1;
-        } else if (!has2) {
-          active = sed_addr_hit(&a1, line, lineno, total);
-        } else {
-          int started_now = 0;
-          if (rng_on[ci]) {
-            active = 1;
-          } else {
-            active = sed_addr_hit(&a1, line, lineno, total);
-            started_now = active;
-          }
-          if (started_now) rng_on[ci] = 1;
-          /* 区间起点当行不参与终点匹配（行号终点除外，`2,2p` 要生效）。 */
-          if (active && (!started_now || a2.kind == 1) &&
-              sed_addr_hit(&a2, line, lineno, total)) {
-            rng_on[ci] = 0;
-          }
-        }
-        cmd = (char *)pp;
-        while (*cmd == ' ') cmd++;
-        if (!active) continue;
-        if (cmd[0] == 's' && cmd[1] != 0) {
-          char delim = cmd[1];
-          char *p1 = cmd + 2;
-          char *p2 = strchr(p1, delim);
-          if (p2 == NULL) continue;
-          char *p3 = strchr(p2 + 1, delim);
-          if (p3 == NULL) p3 = p2 + 1 + strlen(p2 + 1);
-          char *pat = sb_strndup(p1, (size_t)(p2 - p1));
-          char *rep = sb_strndup(p2 + 1, (size_t)(p3 - p2 - 1));
-          int global = strchr(p3, 'g') != NULL;
-          Sbuf nb;
-          sbuf_init(&nb);
-          sed_replace(pat, rep, global, line, &nb);
-          line = sbuf_take(&nb);
-        } else if (cmd[0] == 'd') {
-          deleted = 1;
-          break;
-        } else if (cmd[0] == 'p') {
-          printed = 1;
-        } else if (cmd[0] == 'q') {
-          break;
+        if (c->op=='d') { deleted=1; break; }
+        if (c->op=='q') { quit=1; break; }
+        if (c->op=='p' || (sed_change(c,&line,&tmp) && c->print)) {
+          sed_print(&out,&line,newline);
         }
       }
-      if (!deleted && (!quiet || printed)) {
-        sbuf_adds(&out, line);
-        sbuf_addc(&out, '\n');
-      }
-      if (deleted && quiet) { /* nothing */ }
-      if (e >= len) break;
-      pos = e + 1;
+      if (!quiet && !deleted) sed_print(&out,&line,newline);
+      if (!inplace && out.len>=65536) { io_write(io,out.p,out.len); out.len=0; }
+      if (quit) break;
+      if (last) { Sbuf swap=line;line=look;look=swap;have=more; }
+      else have=lr_line(&r,&line);
     }
-    if (inplace && strcmp(files[fi], "-") != 0) {
-      sb_write_file(files[fi], out.p == NULL ? "" : out.p, out.len, 0);
-    } else {
-      io_write(io, out.p == NULL ? "" : out.p, out.len);
-    }
+    lr_close(&r);
+    if (bad || r.error) { io_eprintf(io,"sed: %s: invalid text or read error\n",files[fi]); rc=2; }
+    else if (inplace) {
+      if (!sed_commit(files[fi],&out)) { io_eprintf(io,"sed: %s: cannot replace file\n",files[fi]); rc=2; }
+    } else io_write(io,out.p,out.len);
+    free(line.p); free(look.p); free(tmp.p); free(out.p);
   }
   return rc;
+invalid:
+  io_ewrites(io,"sed: invalid or unsupported script, option or input\n");
+  return 2;
 }
 
 /* ---------------------------------------------------------- sort/uniq/cut */
@@ -2019,9 +1974,13 @@ static int u_tee(Shell *sh, char **argv, int argc, IO *io) {
   for (; i < argc && argv[i][0] == '-'; i++) if (strchr(argv[i], 'a') != NULL) append = 1;
   size_t len = 0;
   char *data = io_read_all(io, &len);
-  for (int k = i; k < argc; k++) sb_write_file(argv[k], data, len, append);
-  io_write(io, data, len);
-  return 0;
+  int rc=0;
+  for (int k=i;k<argc;k++) if (!sb_write_file(argv[k],data,len,append)) {
+    io_eprintf(io,"tee: %s: write failed\n",argv[k]);
+    rc=1;
+  }
+  io_write(io,data,len);
+  return rc;
 }
 
 static int u_env(Shell *sh, char **argv, int argc, IO *io) {

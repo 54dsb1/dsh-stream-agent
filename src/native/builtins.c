@@ -335,7 +335,28 @@ static int bi_unset(Shell *sh, char **argv, int argc, IO *io) {
         }
       }
     } else {
-      sb_var_unset(sh, argv[i]);
+      const char *open=strchr(argv[i],'[');
+      if (!open) { sb_var_unset(sh,argv[i]); continue; }
+      size_t len=strlen(open);
+      if (len<3 || open[len-1]!=']' || !sb_var_is_name(argv[i],open-argv[i])) {
+        io_eprintf(io,"unset: invalid subscript: %s\n",argv[i]); return 1;
+      }
+      char *name=sb_strndup(argv[i],open-argv[i]);
+      if (len==3 && (open[1]=='*'||open[1]=='@')) { sb_var_unset(sh,name); continue; }
+      char *value=sb_eval_arith_text(sh,sb_strndup(open+1,len-2));
+      if (sh->exit_requested || !value) return 1;
+      long idx=strtol(value,NULL,10);
+      int size=sb_array_len(sh,name);
+      if (idx<0) idx+=size;
+      if (idx<0) { io_eprintf(io,"unset: invalid subscript: %s\n",argv[i]); return 1; }
+      if (idx>=size) continue;
+      SbArray *array=NULL;
+      for (int k=0;k<sh->narrays;k++) if (!strcmp(name,sh->arrays[k].name)) array=&sh->arrays[k];
+      if (!array || !array->n) sb_var_unset(sh,name);
+      else {
+        array->vals[idx]=NULL;
+        while (array->n && !array->vals[array->n-1]) array->n--;
+      }
     }
   }
   return 0;
@@ -496,7 +517,19 @@ static int bi_read(Shell *sh, char **argv, int argc, IO *io) {
   }
   Sbuf line;
   sbuf_init(&line);
-  int status = sb_read_line(io, &line) == 1 ? 0 : 1;
+  int status = sb_read_line(io,&line)==1 ? 0 : 1;
+  if (!raw) {
+    Sbuf more={0};
+    while (!status && line.len) {
+      size_t end=line.len;
+      while (end && line.p[end-1]=='\\') end--;
+      if (!((line.len-end)&1)) break;
+      line.p[--line.len]=0;
+      status=sb_read_line(io,&more)==1 ? 0 : 1;
+      sbuf_add(&line,more.p,more.len);
+    }
+    free(more.p);
+  }
   char *text = sbuf_take(&line);
   size_t len = strlen(text);
   unsigned char *escaped = NULL;
@@ -755,8 +788,6 @@ static int bi_jobs(Shell *sh, char **argv, int argc, IO *io) {
   (void)sh; (void)argv; (void)argc; (void)io;
   return 0;
 }
-
-static int bi_which(Shell *sh, char **argv, int argc, IO *io);
 
 /* --------------------------------------------------------------- test/[ */
 

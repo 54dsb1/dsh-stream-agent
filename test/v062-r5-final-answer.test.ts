@@ -162,7 +162,7 @@ test('B1. 协议三档 + 不变量不再包含占位词表（改成正面说明�
     assert.ok(!invariants.includes('占位'), '不变量不得出现占位词');
   }
   assert.ok(DEFAULT_INVARIANTS.includes('summary 写答案本身'), '收尾要求必须绑定"答案本身"');
-  assert.ok(DEFAULT_SYSTEM_PROMPT.includes('答案还没拿到就先继续工作'), '首轮 system 提示也要给出"没答案先干活"的秩序');
+  assert.ok(DEFAULT_SYSTEM_PROMPT.includes('If the answer or artifact is not ready, keep working'), '首轮 system 提示也要给出"没答案先干活"的秩序');
 });
 
 // ---------------------------------------------------------------- C. 收束期可取回

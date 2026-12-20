@@ -188,6 +188,8 @@ function makeHarness(opts: HarnessOpts): Harness {
     model: 'mock',
     projectDir: root,
     requireFinal: true,
+    systemPrompt: 'Compact test prompt.',
+    invariants: '',
     streamIdleTimeoutMs: 30_000,
     ...opts.config,
   });

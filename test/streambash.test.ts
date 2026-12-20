@@ -10,6 +10,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
@@ -228,9 +229,15 @@ test('runBash（Git Bash 回退）：仍可执行', async (t) => {
     timeoutMs: 30_000,
     maxOutputBytes: 30_000,
   });
-  if (process.platform === 'win32' && r.exitCode === 0xc0000142 && /NtCreateDirectoryObject/.test(r.stderr)) {
-    t.skip('Git Bash 的 MSYS 运行时无法在当前 Windows 沙箱中初始化');
-    return;
+  if (win && r.exitCode === 0xc0000142) {
+    // STATUS_DLL_INIT_FAILED 可能发生在 MSYS 写出 stderr 之前。只有独立启动也失败才跳过。
+    const direct = spawnSync(bash.bashPath, ['--noprofile', '--norc', '-c', 'echo fallback'], {
+      cwd: pkgRoot, timeout: 10_000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (!direct.error && direct.status === r.exitCode) {
+      t.skip('Git Bash 独立启动与插件回退都无法初始化 (0xC0000142)');
+      return;
+    }
   }
   assert.equal(r.exitCode, 0);
   assert.equal(r.stdout.trim(), 'fallback');
@@ -406,4 +413,48 @@ test('bulk scanner skips ordinary complete lines without losing split error mark
     cap.push(all.subarray(0,cut)); cap.push(all.subarray(cut));
     assert.match(cap.text(true),/TypeError: marker/);
   }
+});
+
+test('review: both normal and diagnostic output include separators in their byte budgets',async()=>{
+  const { HeadTail }=await import('../src/entry/streambash.ts');
+  for(const cap of [0,1,2,3,4,5,6,7,8,9,10,11,21,40,128,256,400,512]){
+    const bytes=Buffer.from('例🙂abc'.repeat(119)+'\nAssertionError: 错误\n'+'a🙂尾'.repeat(114));
+    const normalized=new Set();
+    for(const size of [1,13,300,4096]){
+      const capture=new HeadTail(cap);
+      for(let i=0;i<bytes.length;i+=size)capture.push(bytes.subarray(i,i+size));
+      for(const failed of [false,true]){
+        const text=capture.text(failed);
+        assert.ok(Buffer.byteLength(text)<=cap,'cap '+cap+' size '+size);
+        assert.ok(!text.includes('\ufffd'));
+      }
+      normalized.add(capture.text());
+    }
+    assert.equal(normalized.size,1,'cap '+cap);
+  }
+  const cap=new HeadTail(10);
+  cap.push(Buffer.alloc(10,255));
+  assert.ok(Buffer.byteLength(cap.text())<=10);
+  assert.equal(cap.truncated,true);
+});
+
+test('review: a configured maximum limits the default and submillisecond timeouts remain bounded',async t=>{
+  const bin=requireNative(t);
+  const host=makeHost();
+  applyStreambash(host.ctx as never,{ binaryPath:bin.path, maxTimeoutMs:200 });
+  assert.equal(host.registered.definition.timeoutMs,10200);
+  const exec=host.registered.definition.execute as (args:unknown)=>Promise<{exitCode:number;timedOut:boolean}>;
+  for (const args of [{},{timeoutMs:0.5},{timeoutMs:1e6}]) {
+    const result=await exec({command:'sleep 1',...args});
+    assert.equal(result.timedOut,true,JSON.stringify(args));
+    assert.equal(result.exitCode,124);
+  }
+});
+
+test('review: present sandbox policy must return a mode to execute',async t=>{
+  const bin=requireNative(t);
+  const host=makeHost({sandboxMode:''});
+  applyStreambash(host.ctx as never,{binaryPath:bin.path});
+  const exec=host.registered.definition.execute as (args:unknown)=>Promise<unknown>;
+  await assert.rejects(()=>exec({command:'echo ignored'}),/policy returned no mode/);
 });

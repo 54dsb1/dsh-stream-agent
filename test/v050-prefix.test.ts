@@ -64,7 +64,7 @@ function makeHarness(opts: { task: string; streams: Array<Array<unknown>>; files
     executeTools: opts.files === undefined ? noopExecutor() : contentExecutor(opts.files),
     onToolSettled: () => {},
   };
-  const config: StreamDriverConfig = { provider: 'mock', model: 'mock-scenario', streamIdleTimeoutMs: 30_000, maxSteps: 16, ...opts.config };
+  const config: StreamDriverConfig = { provider: 'mock', model: 'mock-scenario', streamIdleTimeoutMs: 30_000, maxSteps: 16, systemPrompt: 'Compact test prompt.', invariants: '', ...opts.config };
   const driver = new SingleStreamDriver(ports, config);
   driver.pushUserTask(opts.task);
   return { driver, wireRequests, cleanup: () => rmSync(sandboxDir, { recursive: true, force: true }) };

@@ -82,7 +82,7 @@ function makeHarness(
       finalAnswer: () => {},
     },
   };
-  const driver = new SingleStreamDriver(ports, { provider: 'mock', model: 'mock-v060-asm', requireFinal: true, ...config });
+  const driver = new SingleStreamDriver(ports, { provider: 'mock', model: 'mock-v060-asm', requireFinal: true, systemPrompt: 'Compact test prompt.', invariants: '', ...config });
   driver.attachLedger({ record: (type, data) => ledger.push({ type, data: data as Record<string, unknown> }) });
   return {
     driver,

@@ -85,6 +85,8 @@ function makeHarness(opts: {
     streamIdleTimeoutMs: 30_000,
     maxSteps: 16,
     requireFinal: true,
+    systemPrompt: 'Compact test prompt.',
+    invariants: '',
     effectElision: false,
     stateDigest: false,
     observeBudgetTokens: 0,

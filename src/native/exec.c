@@ -174,13 +174,20 @@ void sb_import_env(Shell *sh, wchar_t **envp, int count) {
     if (got > 0) name[got] = 0;
     char *value = sb_utf8(eq + 1);
     if (value == NULL) value = "";
+    /* A Windows environment may use Path. A second PATH entry would be
+     * invisible to an external child looking up the first spelling. */
+    if (sb_ci_eq(name,"PATH")) name="PATH";
+    if (sb_ci_eq(name,"PATHEXT")) name="PATHEXT";
     sb_var_set(sh, name, value, 1);
   }
 }
 
 static int path_has_posix_seps(const char *p) {
-  for (const char *s = p; *s != 0; s++) {
-    if (*s == ':' && !(s[1] == '\\' || s[1] == '/')) return 1;
+  while (*p) {
+    const char *end=sb_path_entry_end(p);
+    if (*end==':' || (*p=='/' && p[1] && p[2]=='/')) return 1;
+    if (!*end) break;
+    p=end+1;
   }
   return 0;
 }
@@ -211,30 +218,12 @@ void sb_export_env(Shell *sh, Sbuf *out) {
       Sbuf b;
       sbuf_init(&b);
       const char *p = v->value;
-      int first = 1;
-      while (*p != 0) {
-        const char *end = p;
-        while (*end != 0 && *end != ':') end++;
-        if (!(end - p == 1 && (p[0] >= 'a' && p[0] <= 'z' || p[0] >= 'A' && p[0] <= 'Z') &&
-              (end[1] == '\\' || end[1] == '/'))) {
-          if (!first) sbuf_addc(&b, ';');
-          char *one = sb_strndup(p, (size_t)(end - p));
-          sbuf_adds(&b, winize_one(one));
-          first = 0;
-          if (*end == 0) break;
-          p = end + 1;
-          while (*p == ':') { if (!first) sbuf_addc(&b, ';'); first = 0; p++; }
-          continue;
-        }
-        /* drive letter: keep scanning past the colon */
-        const char *q = end + 1;
-        while (*q != 0 && *q != ':') q++;
-        if (!first) sbuf_addc(&b, ';');
-        char *one = sb_strndup(p, (size_t)(q - p));
-        sbuf_adds(&b, winize_one(one));
-        first = 0;
-        p = q;
-        if (*p == ':') p++;
+      while (*p) {
+        const char *end=sb_path_entry_end(p);
+        if (end>p) sbuf_adds(&b,winize_one(sb_strndup(p,(size_t)(end-p))));
+        if (!*end) break;
+        sbuf_addc(&b,';');
+        p=end+1;
       }
       sbuf_addf(out, "%s=%s", v->name, b.p == NULL ? "" : b.p);
       sbuf_addc(out, '\0');
@@ -666,7 +655,7 @@ static int is_assignment(const Word *w, size_t *eq) {
   return 0;
 }
 
-/* `a[1]=v`：索引数组元素赋值（仅数字下标）。 */
+/* Indexed assignment, including arithmetic subscripts and +=. */
 static int parse_array_elem(Shell *sh, const Word *w, char **name_out, int *idx_out, size_t *eq_out) {
   size_t i = 0;
   if (w->len < 5 || w->q[0] != Q_NONE) return 0;
@@ -683,14 +672,16 @@ static int parse_array_elem(Shell *sh, const Word *w, char **name_out, int *idx_
   i++;
   size_t ds = i;
   while (i < w->len && w->s[i] != ']') i++;
-  if (i == ds || i+1 >= w->len || w->s[i+1] != '=' || w->q[i+1] != Q_NONE) return 0;
+  if (i == ds || i+1 >= w->len || w->q[i]!=Q_NONE) return 0;
+  size_t eq=i+1;
+  if (w->s[eq]=='+' && w->q[eq]==Q_NONE) eq++;
+  if (eq>=w->len || w->s[eq]!='=' || w->q[eq]!=Q_NONE) return 0;
   *name_out = sb_strndup(w->s, name_len);
   char *val = sb_eval_arith_text(sh, sb_strndup(w->s + ds, i - ds));
   int idx = val ? (int)strtol(val,NULL,10) : -1048577;
   if (idx < 0) idx += sb_array_len(sh,*name_out);
-  i++;
   *idx_out = idx;
-  *eq_out = i;
+  *eq_out = eq;
   return 1;
 }
 
@@ -703,7 +694,7 @@ static char *assign_value(Shell *sh, const Word *w, size_t eq) {
   /* 赋值 RHS 不做字段切分 / 通配：x=$(printf "a\nb\n") 必须保留换行，
    * x=* 必须保存字面 *。 */
   char *value = sb_expand_assign(sh,&v);
-  if (eq && w->s[eq-1] == '+') {
+  if (eq && w->s[eq-1] == '+' && !memchr(w->s,'[',eq)) {
     const char *before = sb_var_get(sh,sb_strndup(w->s,eq-1));
     if (before) return sb_strfmt("%s%s",before,value);
   }
@@ -784,10 +775,10 @@ static void restore_assigns(Shell *sh, Cmd *c, SavedVar *sv) {
   }
 }
 
-static int run_external(Shell *sh, Cmd *c, IO *io) {
+static int run_external(Shell *sh, Cmd *c, IO *io, const char *resolved) {
   if (c->argc == 0) return 0;
   DWORD pid = 0;
-  int spawn_status = sb_spawn(sh, c->argv, c->argc, io, NULL, &pid);
+  int spawn_status = sb_spawn_resolved(sh, c->argv, c->argc, io, NULL, &pid, resolved);
   if (spawn_status != 0) {
     return 127;
   }
@@ -842,8 +833,15 @@ static int exec_simple(Shell *sh, Node *n, IO *io) {
     char *aname = NULL;
     int aidx = 0;
     if (parse_array_elem(sh, n->u.simple.argv[0], &aname, &aidx, &aeq)) {
-      sb_array_set(sh, aname, aidx, assign_value(sh, n->u.simple.argv[0], aeq));
-      return 0;
+      Word *word=n->u.simple.argv[0];
+      char *value=assign_value(sh,word,aeq);
+      if (sh->exit_requested) return sh->exit_code;
+      if (word->s[aeq-1]=='+' && aidx>=0) {
+        const char *before=sb_array_get(sh,aname,aidx);
+        if (before) value=sb_strfmt("%s%s",before,value);
+      }
+      sb_array_set(sh,aname,aidx,value);
+      return sh->exit_requested ? sh->exit_code : sh->cmdsub_status;
     }
   }
   // Assignment-only lists see earlier bindings in the same list. Arguments of
@@ -902,7 +900,7 @@ static int exec_simple(Shell *sh, Node *n, IO *io) {
       sh->last_status = 127;
       return 127;
     }
-    status = run_external(sh, &c, io);
+    status = run_external(sh, &c, io, resolved);
   }
   restore_assigns(sh, &c, sv);
   sh->last_status = status;
@@ -1031,13 +1029,12 @@ static int exec_pipeline(Shell *sh, Node *n, IO *io) {
       build_cmd(sh, st, &c);
     }
 
-    int external = 0;
-    if (st->kind == N_SIMPLE && c.argc > 0) {
-      if (!sb_builtin_p(sh, c.argv[0]) && find_func(sh, c.argv[0]) == NULL &&
-          sb_resolve_command(sh, c.argv[0]) != NULL) external = 1;
-    }
+    const char *external = NULL;
+    if (st->kind == N_SIMPLE && c.argc > 0 && !c.nassign &&
+        !sb_builtin_p(sh,c.argv[0]) && !find_func(sh,c.argv[0]))
+      external = sb_resolve_command(sh,c.argv[0]);
 
-    for (Redir *r = st->redirs; r; r = r->next) if (r->kind == R_PROCFD) external = 0;
+    for (Redir *r = st->redirs; r; r = r->next) if (r->kind == R_PROCFD) external = NULL;
     if (external) {
       RedirState rs;
       if (!apply_redirs(sh, st->redirs, &sio, &rs)) {
@@ -1045,7 +1042,7 @@ static int exec_pipeline(Shell *sh, Node *n, IO *io) {
       } else {
         if (st->pipe_err) rs.io.err = rs.io.out;
         SavedVar *sv = save_assigns(sh, &c);
-        int rc = sb_spawn(sh, c.argv, c.argc, &rs.io, NULL, &pid);
+        int rc = sb_spawn_resolved(sh, c.argv, c.argc, &rs.io, NULL, &pid, external);
         restore_assigns(sh, &c, sv);
         rs_close(&rs);
         if (rc != 0) status[i] = 127;
@@ -1220,7 +1217,9 @@ static int cond_primary(CondState *c) {
   }
   if (strcmp(opname, "=~") == 0) {
     char *pat = sb_expand_pattern(c->sh, &rhs_w);
-    return sb_match_ere(pat, lv, 0);
+    SbRegex *rx=sb_regex_compile(pat,0);
+    if (!rx) { c->err=1; return 0; }
+    return sb_regex_find(rx,lv,0,0,0,NULL,NULL);
   }
   char *rv = sb_expand_assign(c->sh, &rhs_w);
   if (strcmp(opname, "<") == 0) return strcmp(lv, rv) < 0;
