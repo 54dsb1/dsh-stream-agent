@@ -172,6 +172,12 @@ test('full110: malformed DSML opening name must not turn a redirection fd into a
   }
   assert.equal(commandsOf(feedAll(new TfStreamParser(),[src.slice(0,src.indexOf('>')+1)])).length,0);
 });
+test('header scan keeps embedded quotes and > inside quoted cmd values',()=>{
+  const raw = `<tf-bash cmd="node -e "import('./x.js').then(m=>m)" 2>&1" id="b1"/>`;
+  const c = commandsOf(feedAll(new TfStreamParser(), Array.from(raw)));
+  assert.equal(c.length, 1);
+  assert.equal(c[0].attrs.cmd, `node -e "import('./x.js').then(m=>m)" 2>&1`);
+});
 test('full110: parser leaves assignments inside python payload and quoted redirections intact',()=>{
   const cmd="python -c \\\"import sys;d=open('ab');print(d)\\\"";
   for(const raw of ['<｜DSML｜ invoke name="tf-bash" id="b1" cmd="'+cmd+'"/>','<tf-bash id="b1" cmd="'+cmd+'"/>']){

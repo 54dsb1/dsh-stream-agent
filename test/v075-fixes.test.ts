@@ -75,6 +75,8 @@ test('提示词保留自主判断与基于观测回答', () => {
   assert.match(DEFAULT_SYSTEM_PROMPT,/when to stop and whether to report progress/);
   assert.match(DEFAULT_SYSTEM_PROMPT,/actual observations/);
   assert.doesNotMatch(DEFAULT_SYSTEM_PROMPT,/tf-yield|tf-final|batch|must deliver/);
+  assert.match(DEFAULT_SYSTEM_PROMPT,/Do not recompute facts/);
+  assert.match(DEFAULT_SYSTEM_PROMPT,/neutral empty value/);
 });
 
 test('v075② 会话事件：request/context 去重、空 attempt 保留有效 usage、全零 usage 不落盘', () => {

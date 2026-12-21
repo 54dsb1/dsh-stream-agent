@@ -121,7 +121,7 @@ test('R13-1 摘要块头被当正文复述 → protocol-echo + 重入，不当�
     assert.equal(h.requests.length, 2, `摘要回显必须纠正并重入（实际 ${h.requests.length} 次请求）`);
     const follow = requestText(h.requests[1]!);
     assert.ok(follow.includes('[tf-stream:protocol-error]'), '必须注入回显纠正块');
-    assert.ok(follow.includes('【系统自动记录'), '纠正文案必须点名摘要块头');
+    assert.ok(follow.includes('系统记录'), '纠正文案必须说明系统记录回显');
     assert.ok(!follow.includes('tf-write output.py → ok'), '摘要原文不得作为 assistant 正文落史');
     assert.deepEqual(h.finalAnswers, ['完成'], '交付正文必须是真正的最终答案，不是摘要回显');
   } finally {

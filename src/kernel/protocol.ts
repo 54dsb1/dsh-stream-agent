@@ -68,7 +68,7 @@ const FULL_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 
 （tf-read 可选 offset/limit：1 基行号起点与行数，大文件按行段取，省 token。）
 
-（命令闭合后执行，后续请求可查看实际结果。普通正文可以自然结束。）`;
+（命令闭合后执行，后续请求可查看实际结果。未完成时继续发下一步命令，完成后可直接用正文回答。）`;
 
 const FULL_PLAN = `## 可选任务清单\n<tf-plan id="p1">\n- [a1] 事项说明\n- [a2] 另一事项\n</tf-plan>\n新清单替换旧清单，不影响停止时机。`;
 
@@ -84,7 +84,7 @@ tf-bash 的输出与 tf-read 一样**完整回灌**（内容未变时去重成�
 （BM25F、零模型；命中行带 [L#]，再按 handle + 行号读原文）。`;
 
 const FULL_SELFREAD = `## 读取已写入的文件
-tf-read 读取自写文件时默认也会回灌全文。上下文压缩后可以重新读取原文，局部内容可用 tf-peek 按行取回。不要凭记忆整文件重写。`;
+tf-read 读取自写文件时默认也会回灌全文。写入/编辑成功的回执即表示已落盘，无需立刻 tf-read 自证；上下文压缩后可以重新读取原文，局部内容可用 tf-peek 按行取回。不要凭记忆整文件重写。`;
 
 /** full.timing：幂等/写序/peek 延迟/平台注意。 */
 const FULL_TIMING = `## 时序与重发规则
@@ -95,7 +95,7 @@ const FULL_TIMING = `## 时序与重发规则
   要么给 peek 加 depends_on 挂到产出命令上（如 <tf-peek ... depends_on="r1"/>），
   要么等下一请求（句柄会出现在句柄目录增量里）再 peek。`;
 
-const FULL_FINALSUMMARY = '可选结束标记 <tf-final id="f1" summary="回答内容"/>。普通正文同样可以结束，无需固定格式。';
+const FULL_FINALSUMMARY = '可选结束标记 <tf-final id="f1" summary="回答内容"/>。任务完成后也可直接用正文回答，无需固定格式。';
 
 /** full.rules：规则 1-7（含 DSML/原生格式禁令）。 */
 const FULL_RULES = `规则：
@@ -108,8 +108,7 @@ const FULL_RULES = `规则：
    tf-edit 匹配失败（原文不唯一/不存在）会以结构化错误注入：核对后修正 OLD 段重发，
    不要扩大替换范围改全文。tf-grep/tf-glob 只回匹配行/路径，超长会截断并提示 tf-peek。
 5. [tf-stream:error] 表示调用失败，可以参考错误详情调整参数或改用其他工具。
-6. 调用工具只允许上表的 tf-* 标记：不要输出 <｜｜DSML｜｜…>、<think> 包裹、JSON tool_call
-   等任何原生调用格式——它们不会被解析成命令，只会浪费输出 token 并在界面显示为乱码。`;
+6. 调用工具只使用上表的 tf-* 标签；其他调用格式不会执行，也不会产生工具结果。`;
 
 // ---------------------------------------------------------------------------
 // lean 段文本（压缩说明文字；语法表与关键语义不减）
@@ -137,14 +136,14 @@ const LEAN_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 <tf-peek handle="obs:read:c3@v1" from_line="10" to_line="20" id="p1"/>
 
 （改既有文件用 tf-edit/tf-append，不整文件重写；找内容用 tf-grep/tf-glob，不要用 tf-bash 调 shell 搜索，也不要把搜索当"读文件"——grep 结果超长会截断并提示 tf-peek。）
-（命令闭合后执行，后续请求可查看实际结果。普通正文可以自然结束。）`;
+（命令闭合后执行，后续请求可查看实际结果。未完成时继续发下一步命令，完成后可直接用正文回答。）`;
 
 const LEAN_RESULTS = `## 结果获取（关键）
 tf-read 首次/内容变化的结果完整注入下一请求；tf-bash 的输出同样完整回灌（未变化时去重一行）；tf-write / tf-edit / tf-append 成功只记台账（回执）不回灌正文；以实际回执和 [tf-stream:error] 为准。
 回看已去重的旧输出才用 tf-peek 按句柄取回（handle 从 [tf-stream:observation] 与句柄目录增量取）；不要为确认而 peek。`;
 
 const LEAN_SELFREAD = `## 读取已写入的文件
-tf-read 读取自写文件时默认也会回灌全文，局部内容可用 tf-peek 按行取回。`;
+tf-read 读取自写文件时默认也会回灌全文；写入/编辑成功的回执即表示已落盘，无需立刻 tf-read 自证。局部内容可用 tf-peek 按行取回。`;
 
 const LEAN_TIMING = `## 时序与重发规则
 - 同 id 同内容重复声明 = 幂等（返回原回执不重复执行）；同 id 不同内容被拒（换新 id）；被拒的命令可用原 id 修正后重发。
@@ -156,7 +155,7 @@ const LEAN_RULES = `规则：
 3. 命令闭合即开始执行（独立命令可并行），不必等流结束再发后续命令。
 4. tf-read 首次/变化结果完整注入；其余产出只句柄化，细节用 tf-peek（行段 1-based 闭区间）。
    tf-edit 匹配失败会以结构化错误注入：核对后修正 OLD 段重发，不要扩大范围改全文。
-5. 只允许上表的 tf-* 标记：不要输出 <｜｜DSML｜｜…>、<think> 包裹、JSON tool_call 等原生调用格式——不会解析成命令，浪费输出 token 且界面显示为乱码。`;
+5. 只使用上表的 tf-* 标签；其他调用格式不会执行，也不会产生工具结果。`;
 
 // ---------------------------------------------------------------------------
 // minimal 段文本（语法铁律面；解释性散文落选，harness 才是权威）
@@ -184,7 +183,7 @@ const MINIMAL_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 <tf-peek handle="obs:read:c3@v1" from_line="10" to_line="20" id="p1"/>
 
 （改既有文件用 tf-edit/tf-append，不整文件重写；找内容用 tf-grep/tf-glob，不要用 tf-bash 搜。）
-（命令闭合后执行，后续请求可查看实际结果。普通正文可以自然结束。）`;
+（命令闭合后执行，后续请求可查看实际结果。未完成时继续发下一步命令，完成后可直接用正文回答。）`;
 
 const MINIMAL_RESULTS = `## 结果获取（关键）
 tf-read 首次/变化结果完整注入；tf-bash 输出同样完整回灌（未变化去重一行）；tf-write / tf-edit / tf-append 成功只记台账（回执）不回灌正文；以实际回执和 [tf-stream:error] 为准。
@@ -196,7 +195,7 @@ const MINIMAL_RULES = `规则：
 1. tf-write 的文件正文原样放在标签体内。
 2. id 全任务唯一；depends_on 可省略。
 3. 命令闭合即开始执行；见 [tf-stream:error] 先修复或改道。
-4. 只允许上表的 tf-* 标记：不要输出 <｜｜DSML｜｜…>、<think>、JSON tool_call 等原生调用格式。`;
+4. 只使用上表的 tf-* 标签；其他调用格式不会执行。`;
 
 /** full.peek：取回纪律（0.5.0 §7.3(4) 协议引导——目标 k→1，分页取回每次都是一次新请求）。
  *  文本为自有 PROTOCOL-v1 语义（语义见 PROTOCOL-v1.md §peek；thinkflow 列为参考实现）。 */

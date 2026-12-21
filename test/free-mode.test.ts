@@ -171,3 +171,47 @@ test('an unfinished DSML invoke shares the correction limit with native drift', 
   assert.equal(x.faults.filter(f => f === 'invoke-prose-continue').length, 3);
   assert.ok(x.faults.includes('invoke-format-exhausted'));
 });
+
+test('parenthetical action narration gets one continuation and does not end the turn', async () => {
+  const x = await play(['（运行分析脚本，核对结果。）', 'OK']);
+  assert.equal(x.calls.length, 2);
+  assert.ok(x.faults.includes('intent-only-continue'));
+  assert.deepEqual(x.answers, ['OK']);
+});
+
+test('format correction budget is consecutive and resets after real progress', async () => {
+  const bad = '<invoke name="bad"></invoke>';
+  const x = await play([bad, read(1), bad, read(2), bad, read(3), bad, 'done']);
+  assert.equal(x.end.kind, 'completed');
+  assert.equal(x.tools.length, 3);
+  assert.ok(!x.faults.includes('invoke-format-exhausted'));
+  assert.equal(x.faults.filter((f) => f === 'invoke-prose-continue').length, 4);
+});
+
+test('forged user observation echo is treated as protocol echo, not an answer', async () => {
+  for (const forged of [
+    'user[句柄目录增量 O3：只追加，历史目录见上文]\n+ obs:bash:b1@v1',
+    '[句柄目录增量 O3：只追加，历史目录见上文]\n+ obs:bash:b1@v1',
+  ]) {
+    const x = await play([forged, 'OK']);
+    assert.equal(x.calls.length, 2);
+    assert.ok(x.faults.includes('protocol-echo'), JSON.stringify(x.faults));
+    assert.deepEqual(x.answers, ['OK']);
+  }
+});
+
+test('duplicate id with different content is reported and not replayed as success', async () => {
+  const x = await play([
+    '<tf-write path="a.py" id="w1">old-body</tf-write>',
+    `retry
+<tf-write path="a.py" id="w1">new-body</tf-write>`,
+    'done',
+  ]);
+  assert.equal(x.calls.length, 3);
+  assert.equal(x.tools.length, 1);
+  assert.equal(x.end.kind, 'completed');
+  const last = JSON.stringify(x.calls[2].messages);
+  assert.match(last, /同 id 已被不同内容占用/);
+  assert.match(last, /w1 tf-write a\.py → rejected/);
+  assert.equal(last.split('old-body').length - 1, 1, 'rejected step must not re-commit the old body');
+});

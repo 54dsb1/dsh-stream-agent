@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { repetitiveReasoning, dependencyHints } from '../../src/kernel/progress.ts';
+import { repetitiveReasoning, repetitiveReasoningAcrossSteps, dependencyHints } from '../../src/kernel/progress.ts';
 
 test('dependency hints use observed imports, avoid ambiguous, external and unobserved files',()=>{
  const f=(path,text='')=>({path,text,handle:'obs:read:r1@v1'});
@@ -23,4 +23,12 @@ test('repetition detector ignores short or distinct samples and retains no previ
   assert.equal(repetitiveReasoning(unique),false);
   assert.equal(repetitiveReasoning(unique+unique),true);
   assert.equal(repetitiveReasoning(unique),false);
+});
+
+test('cross-step repetition hint detects a long phrase recurring across recent steps', () => {
+  const phrase = 'the output cas sheet should contain the aggregated values for each item number and bucket';
+  const previous = Array.from({ length: 5 }, (_, i) => `${phrase} step ${i} ` + Array.from({ length: 200 }, (_, j) => `filler_${i}_${j}`).join(' '));
+  assert.equal(repetitiveReasoningAcrossSteps(phrase.repeat(50), previous), true);
+  const distinct = Array.from({ length: 5 }, (_, i) => Array.from({ length: 600 }, (_, j) => `token_${i}_${j}`).join(' '));
+  assert.equal(repetitiveReasoningAcrossSteps(distinct[0]! + ' extra', distinct.slice(1)), false);
 });

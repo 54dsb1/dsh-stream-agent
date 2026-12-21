@@ -16,6 +16,35 @@ export function repetitiveReasoning(text: string): boolean {
   }
   return repeats >= total * 0.18;
 }
+
+/**
+ * Cross-step repetition signal: a long reasoning phrase (10 tokens) that recurs
+ * in the current step plus at least 4 of the last 7 prior steps (5 of the last
+ * 8 steps including current) indicates the model is reopening the same
+ * deliberation. Hint-only; callers decide how to rate-limit. Bounded to the
+ * tail of each step and retains no text beyond the caller's own history.
+ */
+export function repetitiveReasoningAcrossSteps(current: string, previous: readonly string[]): boolean {
+  if (current.length < 4000 || previous.length < 3) return false;
+  const tokens = (text: string): string[] =>
+    text.slice(-16384).toLowerCase().match(/[a-z0-9_]+|[\u4e00-\u9fff]/g) ?? [];
+  const shingles = (list: readonly string[]): Set<string> => {
+    const out = new Set<string>();
+    for (let i = 0; i + 10 <= list.length; i++) out.add(list.slice(i, i + 10).join(' '));
+    return out;
+  };
+  const currentShingles = shingles(tokens(current));
+  if (currentShingles.size === 0) return false;
+  const seen = new Map<string, number>();
+  for (const prior of previous.slice(-7)) {
+    for (const shingle of shingles(tokens(prior))) {
+      if (currentShingles.has(shingle)) seen.set(shingle, (seen.get(shingle) ?? 0) + 1);
+    }
+  }
+  for (const count of seen.values()) if (count >= 4) return true;
+  return false;
+}
+
 export interface ObservedSource { path: string; handle: string; text: string }
 
 // Edges are hints only. Resolve relative references against observed files, never disk.

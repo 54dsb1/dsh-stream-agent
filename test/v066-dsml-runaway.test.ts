@@ -155,7 +155,7 @@ test('未闭合未知 DSML invoke 超过阈值 → 中止本请求、只记一�
     // 下一请求带格式纠正，且不夹带 runaway 正文。
     assert.equal(h.prompts.length, 2, `应重入一次：${h.prompts.length}`);
     const next = h.prompts[1] ?? '';
-    assert.ok(next.includes('未闭合的 DSML invoke'), '下一请求必须带格式纠正');
+    assert.ok(next.includes('工具调用格式未闭合'), '下一请求必须带格式纠正');
     assert.ok(next.includes('<tf-bash'), '纠正必须点名 tf-* 标签写法');
     assert.ok(!next.includes('echo hello; echo hello;'), 'runaway 正文不得进入下一请求');
   } finally {

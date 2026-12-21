@@ -4,16 +4,16 @@ import { createHash } from 'node:crypto';
 import { composeProtocolText } from '../src/kernel/protocol.ts';
 
 const snapshots = {
-  full: '0ffe9524298702a1c06d0bffcffccd21fea9f747a46b22eb37f85c55ca89ca9e',
-  lean: '090d0ba1e093203f9fedc3cf93b67a0534a4b592355f1311fb0586b2f4c6c2d8',
-  minimal: '963e60d7f52bc3cfcd6c6941ad57c8d9ed3b8639d9e21b1d4551f380a8208dd0',
+  full: '8aa9cb76b32cd82caaeb0c02e9efae37be7225adb3a952644a261fe16db6744d',
+  lean: '292bd88c041bf1ab3fc96f87dfceff964381402a3cf5ce7b4424e08f5cfe853e',
+  minimal: 'c2b084a7b2c509534dedb6891d938559c0cfcd8df47bb04cf53871bc8cf2031a',
 };
 for (const level of ['full', 'lean', 'minimal'] as const) {
   test(level + ' keeps the protocol stable and completion optional', () => {
     const text = composeProtocolText({level});
     assert.equal(createHash('sha256').update(text).digest('hex'), snapshots[level]);
     assert.match(text, /可选结束标记 <tf-final/);
-    assert.match(text, /普通正文/);
+    assert.match(text, /正文回答/);
     assert.match(text, /可选任务清单/);
     assert.doesNotMatch(text, /tf-yield|验收|交付|收束|收尾|未验证|必须写|批处理与边界/);
     assert.doesNotMatch(composeProtocolText({level, enablePlan:false}), /tf-plan/);

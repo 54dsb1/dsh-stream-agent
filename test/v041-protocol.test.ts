@@ -91,9 +91,9 @@ test('C8. 字符数回归护栏：full/lean/minimal 实测值钉死（改文本�
   //   + tf-bash 段补属性转义契约（cmd 可含换行/内嵌双引号）→ full 4765 / lean 3748 / minimal 1886（R54：一次性聚合给 python -c 出路，外层单引号）。
   // 0.7.3：lean/minimal 的 tf-bash 提示改为「单行 python -c / 多行 .py + depends_on」，
   //   不再主动宣传 cmd 可含换行/内嵌双引号（bad-attribute 事故根因）→ lean 2126 / minimal 1456。
-  assert.equal(composeProtocolText().length, 3744);
-  assert.equal(composeProtocolText({ level: 'lean' }).length, 2126);
-  assert.equal(composeProtocolText({ level: 'minimal' }).length, 1456);
+  assert.equal(composeProtocolText().length, 3725);
+  assert.equal(composeProtocolText({ level: 'lean' }).length, 2118);
+  assert.equal(composeProtocolText({ level: 'minimal' }).length, 1437);
   assert.ok(!composeProtocolText().includes('PowerShell'), '协议不得硬编码 Windows/PowerShell 平台提示');
   assert.ok(!composeProtocolText({ level: 'lean' }).includes('PowerShell'), 'lean 档同样不得硬编码平台提示');
   // 关键语义锚点在三个档位里都必须存活
@@ -114,8 +114,8 @@ test('C9. asProtocolLevel：未知值归一 full（fail-open）；lean/minimal �
 
 test('C10. protocolPreview：逐段统计与来源如实标注（同文段标 full）', () => {
   const preview = protocolPreview({ level: 'minimal' });
-  assert.equal(preview.chars, 1456);
-  assert.equal(preview.fullChars, 3744);
+  assert.equal(preview.chars, 1437);
+  assert.equal(preview.fullChars, 3725);
   assert.equal(preview.savedChars, 2288);
   assert.equal(preview.sections.length, PROTOCOL_SECTION_IDS.length);
   const plan = preview.sections.find((s) => s.id === 'plan');
@@ -315,13 +315,13 @@ test('E2. protocolCommand：stats 与 --json；--stats-only 不含组装全文',
   assert.equal(zh.code, 0);
   // 0.6.3（R54）：results 段与 tf-bash 示例补"输出完整回灌 + 属性转义契约"后，
   // minimal 基座+call 段合计 2421，对 full 基准 4192 省 2900 / 54.5%。
-  // 0.7.3：lean/minimal 的 tf-bash 提示缩短 12 字符 → 合计 1978，省 2214 / 52.8%。
-  assert.ok(zh.lines.some((l) => l.includes('合计 1978 字符')), 'minimal 基座 + call 段（含连接符）');
-  assert.ok(zh.lines.some((l) => l.includes('省 2214 / 52.8%')), '对 full 缺省装配基准（4192，含 call 段）的节省实测');
+  // 0.7.3：lean/minimal 的 tf-bash 提示缩短 12 字符 → 合计 1959；v0.7.6-r3 selfread 回执提示 +33 → full 4173，省 2214 / 53.1%。
+  assert.ok(zh.lines.some((l) => l.includes('合计 1959 字符')), 'minimal 基座 + call 段（含连接符）');
+  assert.ok(zh.lines.some((l) => l.includes('省 2214 / 53.1%')), '对 full 缺省装配基准（4173，含 call 段）的节省实测');
   assert.ok(!zh.lines.some((l) => l.includes('—— 组装全文 ——')), 'stats-only 不出全文');
 
   const noPlan = protocolCommand(['--level', 'minimal', '--no-plan', '--stats-only'], 'zh');
-  assert.ok(noPlan.lines.some((l) => l.includes('合计 1896 字符')), '再联动 enablePlan=false（去 plan 段）实测');
+  assert.ok(noPlan.lines.some((l) => l.includes('合计 1877 字符')), '再联动 enablePlan=false（去 plan 段）实测');
 
   const json = protocolCommand(['--level', 'lean', '--stats-only', '--json'], 'zh');
   const payload = JSON.parse(json.lines[0]!) as { level: string; sections: unknown[]; totalChars: number; savedChars: number };
@@ -333,7 +333,7 @@ test('E2. protocolCommand：stats 与 --json；--stats-only 不含组装全文',
   // 0.5.4-P8 批次二（H2-⑨）：新增 notes 段（默认不进档位），13 → 14。
   assert.equal(payload.sections.length, 14);
   // 0.5.4-P8 批次二（H2-⑤）/ 0.5.4 调整批次：lean flow 段纯追加要点（3163 → 3376 → 3508）。
-  assert.equal(payload.totalChars, 2597, 'lean 协议和 call 段');
+  assert.equal(payload.totalChars, 2589, 'lean 协议和 call 段');
 });
 
 test('E3. protocolCommand：错误档位/错误段开关 → code=2', () => {

@@ -22,7 +22,7 @@ compaction, segmentation and channel switches reset the cache explicitly and are
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
 | License | Apache-2.0 (third-party notices in [NOTICE](./NOTICE)) |
 | Build | `dist/` 56 files |
-| Unit tests | 1317 cases / 1317 passed (including the DSH 0.2.2-rc.1 session validator) |
+| Unit tests | 1323 cases / 1322 passed (including the DSH 0.2.2-rc.1 session validator; 1 skipped) |
 
 ---
 

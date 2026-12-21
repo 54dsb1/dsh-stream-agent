@@ -1118,6 +1118,13 @@ function fenceTailKeep(buf        , fence            )         {
 // 头部扫描与属性解析
 // ---------------------------------------------------------------------------
 
+function headerQuoteCloses(buf        , at        )          {
+  const after = buf.slice(at + 1);
+  return /^\s+[a-zA-Z][a-zA-Z0-9_-]*\s*=/.test(after)
+    || /^\s*\/?>/.test(after)
+    || after.trim() === '';
+}
+
 /**
  * 引号感知地找头部结束 '>'。
  * 属性值（如 cmd="a > b"）里的 '>' 不终止头部。返回 null 表示需要更多数据。
@@ -1131,7 +1138,7 @@ function scanHeaderClose(buf        )                                           
     const ch = buf[i];
     if (quote) {
       if (ch === '\\' && buf[i+1] === quote && buf[i+2] !== '>' && buf[i+2] !== '/') { i++; continue; }
-      if (ch === quote) quote = '';
+      if (ch === quote && headerQuoteCloses(buf, i)) quote = '';
       continue;
     }
     if (ch === '"' || (ch === "'" && /=\s*$/.test(buf.slice(0,i)))) {
@@ -1949,7 +1956,7 @@ function parseHeader(raw        )              {
     let scanned                                         = null;
     for (let q = rest.indexOf(quote, valueStart); q !== -1; q = rest.indexOf(quote, q + 1)) {
       const after = rest.slice(q + 1);
-      if (/^\s+[a-zA-Z][a-zA-Z0-9_-]*\s*=/.test(after) || /^\/?>/.test(after) || after.trim() === '') {
+      if (/^\s+[a-zA-Z][a-zA-Z0-9_-]*\s*=/.test(after) || /^\s*\/?>/.test(after) || after.trim() === '') {
         scanned = { value: rest.slice(valueStart, q), next: q + 1 };
         break;
       }
