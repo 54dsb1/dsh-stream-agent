@@ -268,41 +268,6 @@ function clampHeadTail(text        , maxChars        , tailRatio        )       
 }
 
 // ---------------------------------------------------------------------------
-// 语义状态摘要（§5.6(2)）：一行 ~30 token，替代模型重读测试输出自行判断
-// ---------------------------------------------------------------------------
-
-                                   
-                                   
-                 
-             
-                    
-                      
-                                                     
-              
-                  
- 
-
-/**
- * 一行语义状态（[tf-stream:state]）：目标 N 项 · 已验证 x · 未验证 y（ids）· 失败 z。
- * 标准通道经回灌注入；代码通道经 S5 快照注入（systemPrompt.context，替换旧快照）。
- */
-export function renderStateDigest(input                  )                {
-  if (input.goals === undefined && input.verified === undefined && input.failed === undefined) return null;
-  const goals = input.goals ?? 0;
-  const verified = input.verified ?? 0;
-  const open = input.open ?? [];
-  const failed = input.failed ?? 0;
-  const openIds = open.map((o) => o.id).join(', ');
-  const parts = [
-    `目标 ${goals} 项`,
-    `已验证 ${verified}`,
-    open.length > 0 ? `未验证 ${open.length}（${openIds}）` : '未验证 0',
-    `失败 ${failed}`,
-  ];
-  return `[tf-stream:state] ${parts.join(' · ')}`;
-}
-
-// ---------------------------------------------------------------------------
 // 效果压缩（§5.6(1)）：动作生效且验证通过后，程序体 + 原始输出折叠为一行
 // ---------------------------------------------------------------------------
 
@@ -319,8 +284,6 @@ export function renderStateDigest(input                  )                {
                     
                                       
                                          
-                           
-                    
                        
                   
                                      
@@ -329,10 +292,10 @@ export function renderStateDigest(input                  )                {
 
 /**
  * 效果行（§5.6 形态）：
- *   [applied p7] edit src/app.ts → v3 (+42/−8) · verify a1 pass · handle=obs:edit:p7@v3
+ *   [applied p7] edit src/app.ts → v3 (+42/−8) · handle=obs:edit:p7@v3
  * 代码通道折叠单元是 run_code 整次调用：
  *   [applied p7] run_code → 3 calls · fs.edit src/app.ts → v3 (+42/−8) · pwsh test pass
- * 保留：目标、版本、diffstat、验证状态、句柄。丢弃：程序文本、原始 stdout。
+ * 保留：目标、版本、diffstat、句柄。丢弃：程序文本、原始 stdout。
  */
 export function renderEffectLine(input                   )         {
   const head = `[applied ${input.effectId}]`;
@@ -346,9 +309,8 @@ export function renderEffectLine(input                   )         {
     ? input.target
     : `${input.target} → v${input.version}`;
   const stat = input.diffstat !== undefined && input.diffstat !== '' ? ` (${input.diffstat})` : '';
-  const verify = input.acceptId !== undefined ? `verify ${input.acceptId} ${input.verify}` : `verify ${input.verify}`;
   const handle = input.handle !== undefined && input.handle !== '' ? ` · handle=${input.handle}` : '';
-  return `${head} ${input.action} ${target}${stat} · ${verify}${handle}`;
+  return `${head} ${input.action} ${target}${stat}${handle}`;
 }
 
 /**

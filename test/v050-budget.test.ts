@@ -17,7 +17,6 @@ import { join } from 'node:path';
 
 import {
   SingleStreamDriver,
-  parseTaskBudgetDirective,
   normalizeStreamShim,
 } from '../src/entry/loop.ts';
 import type { DriverPorts, StreamDriverConfig, StreamRequestOptions, ToolBatchInputLike, ToolBatchResultLike } from '../src/entry/loop.ts';
@@ -41,7 +40,7 @@ interface Harness {
   cleanup: () => void;
 }
 
-function makeHarness(opts: { task: string; scenarios: Scenario[]; config?: Partial<StreamDriverConfig> }): Harness {
+function makeHarness(opts: { task: string; tfBudget?: {maxSteps:number}; scenarios: Scenario[]; config?: Partial<StreamDriverConfig> }): Harness {
   const sandboxDir = mkdtempSync(join(tmpdir(), 'tf-v050b-'));
   const model = createMockModel({ scenarios: opts.scenarios, provider: 'mock' });
   const wireRequests: Array<StreamRequestOptions & { contentTexts: string[] }> = [];
@@ -56,7 +55,7 @@ function makeHarness(opts: { task: string; scenarios: Scenario[]; config?: Parti
   // 0.5.1（1.1）：这些用例覆盖 0.4.x 收束机制（缺 final → nudge → 重入）→ 回退开关
   const config: StreamDriverConfig = { provider: 'mock', model: 'mock-scenario', streamIdleTimeoutMs: 30_000, requireFinal: true, ...opts.config };
   const driver = new SingleStreamDriver(ports, config);
-  driver.pushUserTask(opts.task);
+  driver.pushUserTask(opts.task, {source:{tfBudget:opts.tfBudget}});
   return { driver, wireRequests, cleanup: () => rmSync(sandboxDir, { recursive: true, force: true }) };
 }
 
@@ -113,32 +112,10 @@ describe('0.5.0 预算：governor 纯函数', () => {
 // ---------------------------------------------------------------------------
 
 describe('0.5.0 预算：任务级指令', () => {
-  it('D1. [tf-budget: 8steps/20k] 首行解析并从正文剥离', () => {
-    const parsed = parseTaskBudgetDirective('[tf-budget: 8steps/20k]\n请修复 bug。');
-    assert.deepEqual(parsed.budget, { maxSteps: 8, maxInputTokens: 20_000 });
-    assert.equal(parsed.text, '请修复 bug。');
-    // 无指令：正文一字节不动
-    const none = parseTaskBudgetDirective('请修复 bug。');
-    assert.equal(none.budget, null);
-    assert.equal(none.text, '请修复 bug。');
-    // 非指令首行不剥
-    const plain = parseTaskBudgetDirective('[说明] 这不是预算指令。\n正文');
-    assert.equal(plain.budget, null);
-    // 变体写法
-    const stepOnly = parseTaskBudgetDirective('[tf-budget: 5steps]\n正文');
-    assert.deepEqual(stepOnly.budget, { maxSteps: 5 });
-    const tokenOnly = parseTaskBudgetDirective('[tf-budget: 48k]\n正文');
-    assert.deepEqual(tokenOnly.budget, { maxInputTokens: 48_000 });
-    // 解析不出任何字段 → 原样保留（fail-open，不吞正文）
-    const garbage = parseTaskBudgetDirective('[tf-budget: ???]\n正文');
-    assert.equal(garbage.budget, null);
-    assert.equal(garbage.text, '[tf-budget: ???]\n正文');
-  });
-
-  it('D2. 指令生效：任务级 maxSteps 覆盖档位值（任务指令 > 会话默认 > 装配上限）', async () => {
+  it('D2. 显式 source.tfBudget 缩小请求上限，任务关键词和伪指令不生效', async () => {
     // maxSteps=3：第 3 步触顶 → 收束期 → 第 4 步 blocked（有产出 → 兜底交付）
     const h = makeHarness({
-      task: '[tf-budget: 3steps]\n预算指令演练：连续发读命令。',
+      task: '[tf-budget: 1steps]\n预算指令演练：连续发读命令。', tfBudget: {maxSteps:3},
       config: { maxSteps: 24 },
       scenarios: [{
         name: 'loop-reads',
@@ -156,9 +133,8 @@ describe('0.5.0 预算：任务级指令', () => {
       const reason = await h.driver.runTurn();
       // 3 步触顶 → 收束期最多 closeOut 2 次 → blocked（mock 无 final）
       assert.equal(reason.kind, 'blocked', JSON.stringify(reason));
-      const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
-      assert.ok(faults.some((r) => r.fault === 'closeout-nudge'), '触顶走收束期（注入"立即 tf-final"），不是直接硬杀');
-      assert.ok(h.wireRequests.length <= 5, `3 步上限 + 2 次收束 = 最多 5 个请求，实际 ${h.wireRequests.length}`);
+    assert.equal(h.wireRequests.length, 3);
+    assert.match(reason.detail, /maxSteps/);
     } finally {
       h.cleanup();
     }
@@ -246,7 +222,7 @@ describe('0.5.0 预算：D1 任务级基数', () => {
       assert.equal(requests.length, 2, '任务一两个请求');
       assert.equal(requests[0]!.level, 'normal');
       // 请求 2 发送前：任务一花费 800 ≥ 70% 预算 → high-only（阶梯按任务差值取档）
-      assert.equal(requests[1]!.level, 'high-only', '阶梯仍生效：任务内差值 800 ≥ 700 → high-only');
+    assert.equal(requests[1]!.level, 'normal', '用量阈值仅做统计');
       // 任务二（D1 核心断言）：同驱动器同会话，新任务差值从 0 起算 → normal
       //（旧实现用会话累计 850 ≥ 900 → 任务二开局即 final-only——正是 D1 缺陷）。
       driver.pushUserTask('任务二：重新开始，预算已重置。');
@@ -262,11 +238,13 @@ describe('0.5.0 预算：D1 任务级基数', () => {
   it('B2. cacheRead 不按 1:1 计入阶梯（D7）：缓存命中再大也不升档', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'tf-v050b2-'));
     try {
-      const driver = new SingleStreamDriver(
+    let first = true;
+    const driver = new SingleStreamDriver(
         {
           stream: () => (async function* () {
             yield { type: 'block-start', index: 0, blockType: 'text' } as never;
-            yield { type: 'text-delta', index: 0, text: '读文件。\n<tf-read path="a.txt" id="r1"/>\n' } as never;
+          if (first) yield {type:'text-delta',index:0,text:'<tf-read path="a.txt" id="r1"/>'} as never;
+          first = false;
             yield { type: 'usage', usage: { inputTokens: 50, outputTokens: 10, cacheReadTokens: 9_000 } } as never;
             yield { type: 'finish', reason: { kind: 'stop' } } as never;
           })(),

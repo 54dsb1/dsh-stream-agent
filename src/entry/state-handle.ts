@@ -16,7 +16,7 @@ import type { PutRef } from '../kernel/state.ts';
 import { makeWarn, EntryLedger, DurableBlobSink, bytesToB64, b64ToBytes, hydrateFromUnit, openKvUnit } from './adapter-kit.ts';
 import { asPluginEffect, getService } from './cordis-compat.ts';
 import type { HostCtxLike, StorageLike, KvUnitLike } from './adapter-kit.ts';
-import { JsonFileKvUnit, resolveStateDir, safeFileName } from './json-persistence.ts';
+import { JsonFileKvUnit, resolveStateDir } from './json-persistence.ts';
 
 export interface HandleSnapshotEntry {
   /** 形如 file:src/app.ts@v3（formatHandle 产物）。 */

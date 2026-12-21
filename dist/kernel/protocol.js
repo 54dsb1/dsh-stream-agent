@@ -15,10 +15,7 @@
 //     不能复活——命令级失败兜底仍在驱动器里，构成防御纵深）。
 //   - 某段在某档没有专属文本时回退用 full 文本（如 lean/minimal 的 plan、lean 的 finalSummary）。
 //
-// 0.5.4（P3）：新增 `flow` 段（同批声明纪律：批处理与边界）。它是**行为性**段落——
-//   写类成功不回执（P1 delayed）、读类同批一次反馈、barrier 单独声明。默认对 full/lean 开启
-//   （minimal 是"语法铁律面"、解释性散文一律落选，故不含；需 `sections: { flow: true }` 显式加回）。
-//   回退面：`sections: { flow: false }` 的输出与 0.5.3 逐字节一致（见 test/v076-protocol-flow.test.ts）。
+// flow 只提供可选的批量操作、投影和分支语法。
 
 export const PROTOCOL_SECTION_IDS = ['syntax', 'plan', 'results', 'selfread', 'timing', 'finalSummary', 'rules', 'peek', 'v11', 'v12', 'v14', 'v15', 'flow', 'notes']         ;
                                                                       
@@ -43,13 +40,13 @@ export const LEVEL_SECTIONS                                                     
 // 改前先跑 test/v041-protocol.test.ts 金样测试，确认是有意变更并更新金样）
 // ---------------------------------------------------------------------------
 
-/** full.syntax：语法表 + 改写/搜索/offset/收尾纪律（协议成本大头）。 */
+/** full.syntax：语法表与改写、搜索、读取范围说明（协议成本大头）。 */
 const FULL_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 
-<tf-write path="相对/绝对路径" id="w1" depends_on="r1">
+<tf-write path="相对/绝对路径" id="w1">
 文件正文原文（原样输出，直到闭合标签）
 </tf-write>
-<tf-read path="相对/绝对路径" id="r1" depends_on="w1,w2" offset="100" limit="50"/>
+<tf-read path="相对/绝对路径" id="r1" offset="100" limit="50"/>
 <tf-edit path="src/app.ts" id="e1" depends_on="r1">
 <<<<<<< OLD
 被替换的原文（精确字面量，全文唯一；不做模糊匹配）
@@ -64,7 +61,6 @@ const FULL_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 <tf-glob pattern="**/*.md" id="gl1"/>
 <tf-bash cmd="命令行" id="b1"/>
 <tf-peek handle="obs:read:c3@v1" from_line="10" to_line="20" id="p1"/>
-<tf-final id="f1" summary="一句话完成说明"/>
 
 （改既有文件用 tf-edit（精确替换）或 tf-append（只追加），不要整文件重写；
 找内容用 tf-grep（回匹配行）/tf-glob（回路径），不要用 tf-bash 调 shell 搜索，
@@ -72,42 +68,23 @@ const FULL_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 
 （tf-read 可选 offset/limit：1 基行号起点与行数，大文件按行段取，省 token。）
 
-（收尾纪律：命令全部闭合后，本流必须以 tf-final 结束；写完文件、执行完命令不等于任务结束。）`;
+（命令闭合后执行，后续请求可查看实际结果。普通正文可以自然结束。）`;
 
-/** full.plan：计划与验收（enablePlan=false 时整段落选）。 */
-const FULL_PLAN = `## 计划与验收（复合任务推荐）
-<tf-plan id="p1">
-- [a1] 验收项描述
-- [a2] 验收项描述
-</tf-plan>
-- 计划只声明一次；修订时重发 tf-plan（新计划整体替换旧计划，请求里只注差分）。
-- 完成某验收项对应的命令时，在该命令上加 accepts 属性，如 <tf-write path="out.md" id="w1" accepts="a1">...</tf-write>。
-- 全部验收项都有命令成功回执后 tf-final 才会通过；缺项/未验证会被判为过早并注入提示——
-  模型自述"已完成"不构成验收证据。`;
+const FULL_PLAN = `## 可选任务清单\n<tf-plan id="p1">\n- [a1] 事项说明\n- [a2] 另一事项\n</tf-plan>\n新清单替换旧清单，不影响停止时机。`;
 
 /** full.results：结果获取与句柄语义。 */
 const FULL_RESULTS = `## 结果获取（关键）
 tf-read 首次/内容变化的结果会完整注入下一请求（超长文件截断为中段省略，用 tf-peek 精确取回）；
 tf-write / tf-edit / tf-append 成功只记台账（回执），不回灌正文；
 tf-bash 的输出与 tf-read 一样**完整回灌**（内容未变时去重成一行，不再重发）。
-失败一律以 [tf-stream:error] 注入，没有错误注入就是成功了。
+工具失败通过 [tf-stream:error] 返回。以实际回执为准。
 需要回看已去重的旧输出时，用 tf-peek 按句柄取回——handle 从 [tf-stream:observation]
 与句柄目录增量中取。不要为了"确认输出是否回来了"额外 peek：输出已经回来了。
 已压缩/退役的旧输出不知道句柄时，用 tf-history queries="报错关键词,文件路径" 回查
 （BM25F、零模型；命中行带 [L#]，再按 handle + 行号读原文）。`;
 
-/** full.selfread：自写文件回验纪律（与默认 selfReadFeedback='full' 对齐）。
- *  0.6.2（第四轮）：旧文案断言"tf-read 自写路径只会得到回执、不回灌全文"——那是
- *  selfReadFeedback='receipt' 回退点的行为，0.5.2 起默认已是全文回灌。真机反馈里模型
- *  照抄这句，以为读不回自己写的文件，于是凭记忆整文件重写（reasoning 与输出双膨胀）。
- *  现在只说事实：别为"确认"而读；但上下文丢失后读回是允许且有效的。 */
-const FULL_SELFREAD = `## 回验纪律（省 token 的关键）
-- 你 tf-write 的正文当时就在上下文里：不要为了"确认写成功"立刻 tf-read 自己刚写的路径——
-  写失败一定会有 [tf-stream:error] 注入；没有错误注入就是写成功了。
-- 但"别急着回验"不等于"不能读回"：上下文被压缩、或改动跨了多步之后，tf-read 自己写的
-  路径与读其它文件一样回灌全文——需要原文时直接读回，不要凭记忆整文件重写。
-- tf-read 留给读不是你写的文件（任务要求读的既有文件、命令产出的文件）；
-  确需局部比对时用 tf-peek 按行段取回。`;
+const FULL_SELFREAD = `## 读取已写入的文件
+tf-read 读取自写文件时默认也会回灌全文。上下文压缩后可以重新读取原文，局部内容可用 tf-peek 按行取回。不要凭记忆整文件重写。`;
 
 /** full.timing：幂等/写序/peek 延迟/平台注意。 */
 const FULL_TIMING = `## 时序与重发规则
@@ -118,29 +95,20 @@ const FULL_TIMING = `## 时序与重发规则
   要么给 peek 加 depends_on 挂到产出命令上（如 <tf-peek ... depends_on="r1"/>），
   要么等下一请求（句柄会出现在句柄目录增量里）再 peek。`;
 
-/** full.finalSummary：tf-final 答案原文纪律。
- *  0.6.2（第五轮）：旧文案写"不得写'已完成/占位'式描述"——把两个可被照抄的词直接递给了
- *  模型。真机 TF-FINAL=ON 回合里模型最终就交了 summary="占位"：它记住了禁令里的词，却没
- *  有答案可写。改为**正面说明该写什么**（问答类写答案、文件类写产物路径 + 校验结果），
- *  并明确"没答案先继续工作"，不再列举禁词。 */
-const FULL_FINALSUMMARY = `tf-final 的 summary 必须包含任务要求的最终答案原文：
-- 问答/计算类：数字、行内容或结论；
-- 文件类：产物路径 + 关键校验结果（例如“solution.py 已写入，样例输出 42”）。
-不能只写完成状态；还没拿到答案就不要输出 tf-final，先继续工作或取回必需结果。`;
+const FULL_FINALSUMMARY = '可选结束标记 <tf-final id="f1" summary="回答内容"/>。普通正文同样可以结束，无需固定格式。';
 
 /** full.rules：规则 1-7（含 DSML/原生格式禁令）。 */
 const FULL_RULES = `规则：
-1. 写文件一律用 tf-write（正文在标签体内原样输出）；不要用原生工具写文件。
+1. tf-write 的文件正文原样放在标签体内，局部更新可用 tf-edit 或 tf-append。
 2. id 建议显式给出且全任务唯一；depends_on 是逗号分隔的依赖 id 列表，可省略。
    依赖只能指向本任务里已出现或将要出现的命令 id。
-3. 命令闭合即开始执行（独立命令并行，上限 3 个），不必等流结束再发后续命令。
+3. 命令闭合即开始执行（独立命令可并行），不必等流结束再发后续命令。
 4. tf-read 首次/变化结果完整注入下一请求；其余成功产出只句柄化（见"结果获取"）。
    需要某句柄的细节时发 tf-peek（handle 用句柄目录里的值，行段 1-based 闭区间）。
    tf-edit 匹配失败（原文不唯一/不存在）会以结构化错误注入：核对后修正 OLD 段重发，
    不要扩大替换范围改全文。tf-grep/tf-glob 只回匹配行/路径，超长会截断并提示 tf-peek。
-5. 上一请求若报告 [tf-stream:error]，先修复或改道该命令（换路径/换命令），再继续其余任务。
-6. 全部命令成功且无需更多信息时输出 tf-final；收到 tf-final 后本任务收敛，不再有下一请求。
-7. 调用工具只允许上表的 tf-* 标记：不要输出 <｜｜DSML｜｜…>、<think> 包裹、JSON tool_call
+5. [tf-stream:error] 表示调用失败，可以参考错误详情调整参数或改用其他工具。
+6. 调用工具只允许上表的 tf-* 标记：不要输出 <｜｜DSML｜｜…>、<think> 包裹、JSON tool_call
    等任何原生调用格式——它们不会被解析成命令，只会浪费输出 token 并在界面显示为乱码。`;
 
 // ---------------------------------------------------------------------------
@@ -149,10 +117,10 @@ const FULL_RULES = `规则：
 
 const LEAN_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 
-<tf-write path="相对/绝对路径" id="w1" depends_on="r1">
+<tf-write path="相对/绝对路径" id="w1">
 文件正文原文（原样输出，直到闭合标签）
 </tf-write>
-<tf-read path="相对/绝对路径" id="r1" depends_on="w1,w2" offset="100" limit="50"/>
+<tf-read path="相对/绝对路径" id="r1" offset="100" limit="50"/>
 <tf-edit path="src/app.ts" id="e1" depends_on="r1">
 <<<<<<< OLD
 被替换的原文（精确字面量，全文唯一；不做模糊匹配）
@@ -167,33 +135,28 @@ const LEAN_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 <tf-glob pattern="**/*.md" id="gl1"/>
 <tf-bash cmd="命令行" id="b1"/>
 <tf-peek handle="obs:read:c3@v1" from_line="10" to_line="20" id="p1"/>
-<tf-final id="f1" summary="一句话完成说明"/>
 
-（单行用 python -c 'print(&quot;ok&quot;)'；多行写 .py 并同流用 depends_on 运行。独立查询并发，证据充分就交付，避免重复验证；关键词未命中时查同义表达。）
 （改既有文件用 tf-edit/tf-append，不整文件重写；找内容用 tf-grep/tf-glob，不要用 tf-bash 调 shell 搜索，也不要把搜索当"读文件"——grep 结果超长会截断并提示 tf-peek。）
-（tf-read 可选 offset/limit，大文件按行段取，省 token。收尾纪律：命令全部闭合后，本流必须以 tf-final 结束。）`;
+（命令闭合后执行，后续请求可查看实际结果。普通正文可以自然结束。）`;
 
 const LEAN_RESULTS = `## 结果获取（关键）
-tf-read 首次/内容变化的结果完整注入下一请求；tf-bash 的输出同样完整回灌（未变化时去重一行）；tf-write / tf-edit / tf-append 成功只记台账（回执）不回灌正文；失败一律以 [tf-stream:error] 注入——没有错误注入就是成功。
+tf-read 首次/内容变化的结果完整注入下一请求；tf-bash 的输出同样完整回灌（未变化时去重一行）；tf-write / tf-edit / tf-append 成功只记台账（回执）不回灌正文；以实际回执和 [tf-stream:error] 为准。
 回看已去重的旧输出才用 tf-peek 按句柄取回（handle 从 [tf-stream:observation] 与句柄目录增量取）；不要为确认而 peek。`;
 
-const LEAN_SELFREAD = `## 回验纪律（省 token 的关键）
-- tf-write 的正文当时就在上下文里：不要为"确认写成功"立刻 tf-read 自己刚写的路径——没有 [tf-stream:error] 注入就是写成功了。
-- 但上下文被压缩、或跨了多步后需要原文时，tf-read 自己写的路径与其它文件一样回灌全文，直接读回、不要整文件重写。
-- tf-read 留给"读不是你写的文件"；局部比对用 tf-peek 按行段取回。`;
+const LEAN_SELFREAD = `## 读取已写入的文件
+tf-read 读取自写文件时默认也会回灌全文，局部内容可用 tf-peek 按行取回。`;
 
 const LEAN_TIMING = `## 时序与重发规则
 - 同 id 同内容重复声明 = 幂等（返回原回执不重复执行）；同 id 不同内容被拒（换新 id）；被拒的命令可用原 id 修正后重发。
 - 后续命令自动等待先闭合的 tf-write（先写后读不会读到旧内容）；提前 tf-peek 会自动延迟到句柄产出，或加 depends_on 挂到产出命令上。`;
 
 const LEAN_RULES = `规则：
-1. 写文件一律用 tf-write（正文在标签体内原样输出）；不要用原生工具写文件。
+1. tf-write 的文件正文原样放在标签体内，局部更新可用 tf-edit 或 tf-append。
 2. id 全任务唯一；depends_on 是逗号分隔的依赖 id 列表，可省略，指向本任务内的命令 id。
-3. 命令闭合即开始执行（独立命令并行，上限 3 个），不必等流结束再发后续命令。
+3. 命令闭合即开始执行（独立命令可并行），不必等流结束再发后续命令。
 4. tf-read 首次/变化结果完整注入；其余产出只句柄化，细节用 tf-peek（行段 1-based 闭区间）。
    tf-edit 匹配失败会以结构化错误注入：核对后修正 OLD 段重发，不要扩大范围改全文。
-5. 见 [tf-stream:error] 先修复或改道该命令，再继续其余任务；全部命令成功且无需更多信息时输出 tf-final。
-6. 只允许上表的 tf-* 标记：不要输出 <｜｜DSML｜｜…>、<think> 包裹、JSON tool_call 等原生调用格式——不会解析成命令，浪费输出 token 且界面显示为乱码。`;
+5. 只允许上表的 tf-* 标记：不要输出 <｜｜DSML｜｜…>、<think> 包裹、JSON tool_call 等原生调用格式——不会解析成命令，浪费输出 token 且界面显示为乱码。`;
 
 // ---------------------------------------------------------------------------
 // minimal 段文本（语法铁律面；解释性散文落选，harness 才是权威）
@@ -201,10 +164,10 @@ const LEAN_RULES = `规则：
 
 const MINIMAL_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 
-<tf-write path="相对/绝对路径" id="w1" depends_on="r1">
+<tf-write path="相对/绝对路径" id="w1">
 文件正文原文（原样输出，直到闭合标签）
 </tf-write>
-<tf-read path="相对/绝对路径" id="r1" depends_on="w1,w2" offset="100" limit="50"/>
+<tf-read path="相对/绝对路径" id="r1" offset="100" limit="50"/>
 <tf-edit path="src/app.ts" id="e1" depends_on="r1">
 <<<<<<< OLD
 被替换的原文（精确字面量，全文唯一；不做模糊匹配）
@@ -219,20 +182,18 @@ const MINIMAL_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 <tf-glob pattern="**/*.md" id="gl1"/>
 <tf-bash cmd="命令行" id="b1"/>
 <tf-peek handle="obs:read:c3@v1" from_line="10" to_line="20" id="p1"/>
-<tf-final id="f1" summary="一句话完成说明"/>
 
-（单行用 python -c 'print(&quot;ok&quot;)'；多行写 .py 并同流用 depends_on 运行。独立查询并发，证据充分就交付，避免重复验证；关键词未命中时查同义表达。）
 （改既有文件用 tf-edit/tf-append，不整文件重写；找内容用 tf-grep/tf-glob，不要用 tf-bash 搜。）
-（收尾纪律：命令全部闭合后，本流必须以 tf-final 结束。）`;
+（命令闭合后执行，后续请求可查看实际结果。普通正文可以自然结束。）`;
 
 const MINIMAL_RESULTS = `## 结果获取（关键）
-tf-read 首次/变化结果完整注入；tf-bash 输出同样完整回灌（未变化去重一行）；tf-write / tf-edit / tf-append 成功只记台账（回执）不回灌正文；失败以 [tf-stream:error] 注入——没有错误注入就是成功。
+tf-read 首次/变化结果完整注入；tf-bash 输出同样完整回灌（未变化去重一行）；tf-write / tf-edit / tf-append 成功只记台账（回执）不回灌正文；以实际回执和 [tf-stream:error] 为准。
 回看已去重的旧输出才用 tf-peek 按句柄取回。`;
 
-const MINIMAL_FINALSUMMARY = `tf-final 的 summary 必须包含任务要求的最终答案原文（问答类：数字/行内容/结论；文件类：产物路径 + 校验结果）；没拿到答案就不要输出 tf-final。`;
+const MINIMAL_FINALSUMMARY = FULL_FINALSUMMARY;
 
 const MINIMAL_RULES = `规则：
-1. 写文件一律用 tf-write；不要用原生工具写文件。
+1. tf-write 的文件正文原样放在标签体内。
 2. id 全任务唯一；depends_on 可省略。
 3. 命令闭合即开始执行；见 [tf-stream:error] 先修复或改道。
 4. 只允许上表的 tf-* 标记：不要输出 <｜｜DSML｜｜…>、<think>、JSON tool_call 等原生调用格式。`;
@@ -251,16 +212,13 @@ const FULL_PEEK = `## 取回纪律（分页取回的真实成本）
 /**
  * v11 段（v1.1.0 新语法）：默认不进任何档位（LEVEL_SECTIONS 不含它），故金样逐字节不变、
  * 旧会话前缀缓存零回归。需显式 `sections: { v11: true }` 或装配 `protocolSections` 开启。
- * 内容为本轮四项新能力的模型可见语法（字符级取回 / 机器验收谓词 / 活动项 / 文件版本守卫）。
+ * 内容为本轮四项新能力的模型可见语法（字符级取回 / 活动项 / 文件版本守卫）。
  */
 const FULL_V11 = `## v1.1 增强语法（显式开启；未开启时这些能力不对模型可见）
 
 - 字符级取回：<tf-peek handle="..." offset="N" query="字面串" id="p1"/>。
   offset 为字符起点；query 从 offset 起找首次出现并从该处返回（带 next offset=N 续搜提示）。
   未命中是正常结果（正文一行"query 未命中"，先 tf-grep 定位或改 offset）；优先级高于 symbol/行段。
-- 机器验收谓词：tf-plan 验收项行尾写 " :: 谓词(...)"：
-  exists(path) / sha256(path, 64位hex) / bytes(path, min|max|eq, n) / regex(path, /pattern/flags)。
-  收束前机器判定，通过即验证；失败会在 final 拒绝里列出原因。
 - 活动项：tf-plan 正文里单独一行 "> [id]" 声明当前唯一活动项（重复声明只认第一条）。
 - 文件版本守卫：改文件前须先 tf-read；文件被外部改动会收到 revision_conflict（重新读）；
   范围读后编辑请用 tf-edit offset="起始行" 声明目标行，未覆盖会收到 read_required。`;
@@ -310,36 +268,12 @@ const FULL_V15 = `## v1.5 变更回执与守卫回滚（显式开启；对齐 th
 - 新建文件（before 不存在）不可回滚删除（new_file_requires_manual_recovery）；
   超大/二进制/含密钥内容的变更只存元数据（快照不可用原因如实给出）。`;
 
-/**
- * flow 段（0.5.4 / P3）：同批声明纪律——"工具边界最小化"的**模型可见面**。
- *
- * 与 kernel/tool-flow.ts 的 `TOOL_FLOW_TABLE` 是同一事实的两面（权威在表，文本在这里）；
- * 漂移由 test/v076-protocol-flow.test.ts 的 C 组（表驱动一致性断言）挡住。
- * 三条纪律对应三态：写类 delayed（成功不回执）/ 读类 blocking（同批、批次结束一次反馈）/
- * tf-bash、tf-code、tf-ask 为 barrier（单独声明，自成边界）。
- * barrier 里另外两条（tf-final / tf-plan）**不在这里点名**：tf-plan 会被 enablePlan=false 拒绝，
- * 协议不得声明一个会被拒的命令（同一口径见 file 头"enablePlan 硬联动"）；tf-final 由 rules 段负责。
- *
- * 与旧段的边界（不改旧段，避免破坏"关段即 0.5.3 逐字节"的回退面）：
- * "结果获取"说"成功只记台账（回执）不回灌"——本段把它讲清楚：连回执块也不会有；
- * "回验纪律"禁止"为确认写成功而 tf-read 自己刚写的路径"——本段给出**为什么**（不回执）。
- */
-const FULL_FLOW = `## 批处理与边界（关键）
-
-- 判据：参数已知、且不依赖其它调用的结果 → **同一段里连续声明**；
-  某条命令的结果决定下一步 → 单独声明，等回执再继续。
-- 写类（tf-write / tf-edit / tf-append / tf-revert）成功**不回执**：写完直接继续，
-  不要为"确认写入"再读一遍；写失败会以 [tf-stream:error] 明确告知。
-- 读类（tf-read / tf-grep / tf-glob / tf-peek / tf-changes / tf-diff）可同批声明，
-  结果在批次结束后一次性给回。
-- 需要结果才能决定下一步（tf-bash / tf-code / tf-ask）→ 单独声明，等回执再继续。
-- 反例：先读 a.ts、再按内容改 a.ts（依赖）→ 必须分成两次声明。
-- 正例：同时读 a.ts / b.ts / c.ts；或同时写 3 个互不依赖的文件 → 一次声明。
+const FULL_FLOW = `## 工具结果与可选投影
 - 大批量独立读取用 tf-batch（读类可同批声明的批量形态）：N 个只读操作合成 **1 次调用**，
   只回投影结果——如 <tf-batch id="b1">{"ops":[{"tool":"tf-read","path":"a.ts","select":"ERROR"},{"tool":"tf-grep","pattern":"TODO","path":"src"}],"head":40}</tf-batch>；
   逐操作投影 select（命中行）/ head（前 N 行）/ lines（行段）/ count（计数），
   {"tool":"tf-read","forEach":{"glob":"src/**/*.ts"},"select":"ERROR","head":5} 一个声明覆盖一批文件；
-  写类与需单独声明的命令不得进批（进批的 op 报错，其余照常）。
+  仅支持只读操作，其他 op 会单独报错。
   单条读命令也支持投影属性（与 tf-batch 同一算子、同一固定次序，P7c）：
   <tf-read path="a.ts" select="ERROR" head="20" count="true"/>、<tf-peek handle="obs:read:c3@v1" select="re:ERROR"/>——
   select（字面子串或 re: 前缀正则，只回命中行）/ head（前 N 行）/ count（只回命中数）；
@@ -349,22 +283,9 @@ const FULL_FLOW = `## 批处理与边界（关键）
   aggregate（聚合输出：count / csv / json / join:分隔符——把命中行组织成聚合结果而非逐行
   列表，如 <tf-read path="a.log" where="line.matches(re:ERROR|WARN)" aggregate="csv"/>）；
   投影次序固定 lines → where → select → head → aggregate。
-  ≤3 个操作直接用裸命令同批声明（更短）；≥4 个再用 tf-batch。
   barrier 的可选分支预写（expect 命中后由 harness 代跑短命令）：分支体 ≤500 字符，适合短动作；大段写文件请直接声明。
   expect_sha（tf-read / tf-peek 的属性）仅对 ≥2KB 内容有效：小文件直接读更省（不划算的核对会被忽略并记台账）。`;
-
-/** lean 档的 flow 段：六条要点一条不落，只压掉换行与重复措辞（lean 章程：关键语义不减）。 */
-const LEAN_FLOW = `## 批处理与边界（关键）
-- 判据：参数已知且不依赖其它结果 → 同一段里连续声明；结果决定下一步 → 单独声明等回执。
-- 写类（tf-write / tf-edit / tf-append / tf-revert）成功不回执：写完直接继续，别为确认再读；失败以 [tf-stream:error] 告知。
-- 读类（tf-read / tf-grep / tf-glob / tf-peek / tf-changes / tf-diff）同批声明，批次结束一次性给回。
-- 需结果才能定下一步（tf-bash / tf-code / tf-ask）单独声明，等回执再继续。
-- 反例：先读 a.ts 再按内容改 a.ts（依赖）→ 分两次声明。
-- 正例：同时读 a.ts / b.ts / c.ts，或同时写 3 个互不依赖的文件 → 一次声明。
-- 大批独立读取用 tf-batch（读类可同批声明的批量形态）：N 个只读操作合成 1 次调用，只回投影结果（select 命中行 / head 前 N 行 / lines 行段 / count 计数；forEach 一个声明覆盖一批文件）；写类与需单独声明的命令不得进批。
-  单条读命令（tf-read / tf-peek）也支持投影属性 select（字面或 re: 正则）/ head / count（与 tf-batch 同一算子同一固定次序）：只取声明的形状，不整文件回灌。
-  投影另支持 where（单行纯表达式过滤：仅 line.contains / line.startsWith / line.matches(re:...) 三种原子与 && / || 组合，无循环无赋值，非法即被拒）与 aggregate（count / csv / json / join:分隔符——聚合输出而非逐行列表）；次序固定 lines → where → select → head → aggregate。
-  ≤3 个操作用裸命令同批声明更短；≥4 个再用 tf-batch。barrier 的可选分支预写只适合短动作：分支体 ≤500 字符，大段写文件请直接声明。expect_sha（tf-read / tf-peek）仅对 ≥2KB 内容有效，小文件直接读更省。`;
+const LEAN_FLOW = `tf-batch 可合并独立只读操作。tf-read / tf-peek 也支持 select、head、count、where 和 aggregate。可选分支体 ≤500 字符。expect_sha（tf-read / tf-peek）仅对 ≥2KB 内容有效，小文件直接读更省。`;
 
 /**
  * notes 段（0.5.4-P8 批次二 / H2-⑨ Folio L1 顺带笔记）：默认**不进任何档位**
@@ -426,53 +347,12 @@ export const SECTION_TEXTS                                                      
                         
                                                                    
                                                          
-                                                    
-                       
-                                                                   
+                                   
                        
                                                                                
                       
  
 
-/** 无流末验收时的段文本改写：彻底去掉 tf-final 的语法、规则与验收描述。 */
-function noFinalSectionText(id                   , text        )         {
-  if (id === 'syntax') {
-    return text
-      .replace('\n<tf-final id="f1" summary="一句话完成说明"/>', '')
-      .replace(
-        '（收尾纪律：命令全部闭合后，本流必须以 tf-final 结束；写完文件、执行完命令不等于任务结束。）',
-        '（收尾纪律：命令全部闭合后，直接在流末尾写出最终答案正文；写完文件、执行完命令不等于任务结束。）',
-      )
-      .replace(
-        '（tf-read 可选 offset/limit，大文件按行段取，省 token。收尾纪律：命令全部闭合后，本流必须以 tf-final 结束。）',
-        '（tf-read 可选 offset/limit，大文件按行段取，省 token。收尾纪律：命令全部闭合后，直接在流末尾写出最终答案正文。）',
-      )
-      .replace(
-        '（收尾纪律：命令全部闭合后，本流必须以 tf-final 结束。）',
-        '（收尾纪律：命令全部闭合后，直接在流末尾写出最终答案正文。）',
-      );
-  }
-  if (id === 'plan') {
-    return text.replace(
-      '- 全部验收项都有命令成功回执后 tf-final 才会通过；缺项/未验证会被判为过早并注入提示——\n  模型自述"已完成"不构成验收证据。',
-      '- 全部验收项只按命令成功回执判断；模型自述"已完成"不构成验收证据。',
-    );
-  }
-  if (id === 'rules') {
-    return text
-      .replace(
-        '6. 全部命令成功且无需更多信息时输出 tf-final；收到 tf-final 后本任务收敛，不再有下一请求。',
-        '6. 全部命令成功且无需更多信息时，直接在流末尾写出最终答案；写出后本任务收敛。',
-      )
-      .replace(
-        '5. 见 [tf-stream:error] 先修复或改道该命令，再继续其余任务；全部命令成功且无需更多信息时输出 tf-final。',
-        '5. 见 [tf-stream:error] 先修复或改道该命令，再继续其余任务；全部命令成功且无需更多信息时，直接在流末尾写出最终答案。',
-      );
-  }
-  return text;
-}
-
-/** 组装协议文本（段间空行连接，canonical 段序；缺省调用 = 0.4.0-beta.1 原文逐字节）。 */
 export function composeProtocolText(opts                         = {})         {
   const level = opts.level ?? 'full';
   if (!(PROTOCOL_LEVELS                     ).includes(level)) {
@@ -490,12 +370,11 @@ export function composeProtocolText(opts                         = {})         {
     else if (value === false) included.delete(key                     );
   }
   if (opts.enablePlan === false) included.delete('plan');
-  if (opts.finalCheck === false) included.delete('finalSummary');
   const text = PROTOCOL_SECTION_IDS
     .filter((id) => included.has(id))
     .map((id) => {
       const section = SECTION_TEXTS[level][id] ?? SECTION_TEXTS.full[id] ;
-      return opts.finalCheck === false ? noFinalSectionText(id, section) : section;
+      return section;
     })
     .join('\n\n');
   // 0.6.0：contentIdentity 默认关闭时，协议里不再宣传 expect_sha（默认装配省 token）；
@@ -541,14 +420,13 @@ export function protocolPreview(opts                         = {})              
     else if (value === false) baseSet.delete(key                     );
   }
   if (opts.enablePlan === false) baseSet.delete('plan');
-  if (opts.finalCheck === false) baseSet.delete('finalSummary');
   const sections = PROTOCOL_SECTION_IDS.map((id)                         => {
     if (!baseSet.has(id)) return { id, included: false, chars: null, source: level };
     const levelText = SECTION_TEXTS[level][id];
     // 来源如实标注：档位文本缺省回退、或与 full 同文（如 lean/minimal 的 plan）时标 full
     // 0.6.0 审查 P3：levelText 缺失时实际用的是 full 文本，source 不能标成当前档位。
     const sourceText = levelText ?? SECTION_TEXTS.full[id] ;
-    const text = opts.finalCheck === false ? noFinalSectionText(id, sourceText) : sourceText;
+    const text = sourceText;
     return {
       id,
       included: true,
@@ -556,8 +434,8 @@ export function protocolPreview(opts                         = {})              
       source: levelText === undefined || level === 'full' || levelText === SECTION_TEXTS.full[id] ? 'full' : level,
     };
   });
-  // 基准必须与本次预览使用同一 expectSha/finalCheck 口径，否则 savedChars 把开关差异算成节省。
-  const fullChars = composeProtocolText({ expectSha: opts.expectSha, finalCheck: opts.finalCheck }).length;
+  // Keep the preview baseline aligned with the selected content identity setting.
+  const fullChars = composeProtocolText({ expectSha: opts.expectSha }).length;
   return {
     level,
     text,

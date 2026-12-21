@@ -149,24 +149,3 @@ test('R10-3 finalSeen → completed（不因命令步续接规则续跑）', asy
     h.cleanup();
   }
 });
-
-// ---------------------------------------------------------------- 4. 命令步续接上限
-
-test('R10-4 连续命令步超过每回合上限 → blocked（不得 completed）', async () => {
-  const h = harness({
-    config: { maxSteps: 0, maxReentries: 80 },
-    chunks: (n) => {
-      if (n < 41) return [text(`<tf-write path="f${n}.txt" id="w${n}">step ${n}</tf-write>\n`), stop()];
-      return [stop()];
-    },
-  });
-  try {
-    h.driver.pushUserTask('Run the requested steps.');
-    const reason = await h.driver.runTurn();
-    assert.equal(reason.kind, 'blocked', `命令步超过上限必须 blocked：${JSON.stringify(reason)}`);
-    assert.equal(h.requests.length, 41, `上限 40 次续接 + 第 41 次收束（实际 ${h.requests.length} 次请求）`);
-    assert.ok(String(reason.detail ?? '').includes('命令步静默续接达到上限'), '收束事由必须说明命令步上限');
-  } finally {
-    h.cleanup();
-  }
-});

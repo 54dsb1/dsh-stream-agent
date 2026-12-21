@@ -22,8 +22,8 @@
 | 权重 | 不训练、不微调、不加载 LoRA/adapter；插件是纯运行时中间层 |
 | 采样 | 不发送 `temperature` / `top_p` / `top_k` / `presence_penalty` / `frequency_penalty`；这些字段完全由宿主与 provider 决定 |
 | 思考预算 | `thinkingBudget` 默认 `0`（不发字段）、`maxTokens` 默认 `0`（委托 provider）；只有用户显式设置 limits 才发送 |
-| 思考通道 | `reasoning-delta` 只用于显示；插件不解析、不摘要、不改写、不回传思考正文；思考区里出现的命令不会被执行 |
-| 提示词 | 不注入“think less”“be brief”“skip reasoning”“不要想太多”这类压制思考的指令；协议段只描述命令格式与交付规则 |
+| 思考通道 | 支持显示、用量统计和重复推理检测。思考中的命令不执行 |
+| 提示词 | 提供工具语法、观测和安全约束。阶段、结束时机与汇报形式由模型判断 |
 | 评分/惩罚 | 不按思考长度、步数或命令数打分；没有“想得久就催”的机制；轮数上限默认不设 |
 
 ## 2. 插件实际改的东西
@@ -33,7 +33,7 @@
 | 协议面 | `tf-*` 命令格式、闭合即派发、独立命令并行 | 只改 I/O 形态；任务目标、约束与判断仍由模型完成 |
 | 观测面 | 大结果句柄化、结果投影、`observationMaxChars` 头尾裁剪 | 改的是**工具输出**的注入体积；原文始终可按 `tf-peek` / `tf-read` 取回，裁剪有显式标注 |
 | 上下文面 | span 账本去重、`[unchanged]`、确定性压缩、写正文回史 | 改的是**历史表示**；压缩只丢已投递的旧块，保留摘要与原文句柄；摘要由确定性规则生成，不是模型代写 |
-| 交付面 | 产物未落地/空产物/收尾提醒、`read_required` 放行 | 事件触发、一次性、事实性、可忽略；不评价答案质量，不阻断命令，不要求“更少思考” |
+| 回合结束 | 正文结束或显式结束 | 不解析任务里的交付路径，不代跑检查或催促收尾 |
 | 通道隔离 | 思考通道与正文/命令通道分离 | 思考内容不会进入解析器，也不会被插件回写；显示层原样呈现 |
 | 传输面 | 只透传用户显式设置的 `max_tokens` / `thinking` / `stream_options` | 默认不发；插件不做 provider 侧的隐藏改写 |
 
@@ -43,29 +43,23 @@
 模型仍可重新取回。当前回合的思考、正文与未闭合命令不受影响；压缩也不会改写 assistant 的
 推理文本。
 
-**“协议最小化”不是“智力阉割”。** `modeA` 去掉的是 `tf-final` / `tf-plan` / 流末验收一类
-**输出段与流程段**，不是思考规则。模型仍然完整看到任务、工具与上下文；它可以选择想多久、
-写多少命令。
+`modeA` 用精简协议，`modeB` 提供完整说明与可选任务清单。模型均可直接用正文回答。
 
-**“行为提醒”不是“提示词压制”。** 交付提醒只在事实条件成立时出现一次（例如点名产物尚未
-落地），措辞是事实与出路，不含“你不需要思考”“直接给答案”之类指令；模型可以忽略并继续
-原来的路径。`budgetDiscipline` 默认关闭，开启也只提示、不拦截。
+显著重复的推理会触发提示。仅有思考时可以提示续行。两者都不会向供应商增加预算字段或强制截断推理。
 
 ## 4. 可审查的代码边界
 
-- 思考通道只显示、不执行：`src/entry/loop.ts` 的 reasoning-channel 边界处理。
+- 思考通道处理见 `src/entry/loop.ts`，重复信号检测见 `src/kernel/progress.ts`。
 - 传输默认值：`src/kernel/limits.ts` 中 `maxTokens=0`、`thinkingBudget=0`、`thinkingMode=disabled`。
 - 无采样字段：传输装配只组装 `max_tokens` / `thinking` / `stream_options` / 重试，不写
   `temperature` / `top_p`。
-- `modeA` 的协议裁剪：只移除 `finalSummary` / `flow` 段并补一条“写后不要立刻自读”的格式
-  规则，不改写思考规则。
+- 提示词见 `src/kernel/protocol.ts`。
 - 观测裁剪：`observationMaxChars` 只作用于工具结果投影文本，不作用于 assistant 正文或思考。
 
 ## 5. 只有用户显式设置才生效
 
 - `maxTokens` / `thinkingBudget` / `thinkingMode`（传输预算）
 - `maxSteps` / 压缩水位 / `observationMaxChars` / 各类上限
-- `budgetDiscipline`（默认关，只提示不拦截）
 - `modeA` / `modeB` / `modeC`（模式是用户选择；默认仍是复核行为）
 
 ## 6. 诚实边界

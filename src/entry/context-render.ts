@@ -21,7 +21,7 @@
 import { assertPrefixStable, PrefixBrokenError, renderHash, ContextRenderer } from '../kernel/render.ts';
 import type { RenderMessage, DynamicPlacement } from '../kernel/render.ts';
 import { makeWarn, EntryLedger, wireMessageText } from './adapter-kit.ts';
-import type { HostCtxLike, Warn } from './adapter-kit.ts';
+import type { HostCtxLike } from './adapter-kit.ts';
 import { asPluginEffect } from './cordis-compat.ts';
 import { consumePlannedRebase } from './rebase-registry.ts';
 

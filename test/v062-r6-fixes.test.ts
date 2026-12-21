@@ -50,7 +50,7 @@ function harness(opts: {
   const ports: DriverPorts = {
     stream: (options) => {
       requests.push(options);
-      const list = opts.chunks(call++);
+      const list = call ? [text('done'), stop()] : opts.chunks(call++);
       return normalizeStreamShim((async function* () { for (const c of list) yield c; })());
     },
     executeTools: async (input: ToolBatchInputLike): Promise<ToolBatchResultLike> => ({
@@ -128,15 +128,14 @@ test('A2. finalCheck=false：tf-final status="partial" 同样收束为 completed
   }
 });
 
-test('A3. finalCheck=true：tf-yield 仍保持 blocked（既有语义不回退）', async () => {
+test('A3. 旧 finalCheck 配置不影响主动结束', async () => {
   const h = harness({
     config: { finalCheck: true },
     chunks: () => [text('<tf-yield id="y1" summary="still working"/>\n'), stop()],
   });
   try {
     const reason = await h.driver.runTurn();
-    assert.equal(reason.kind, 'blocked', JSON.stringify(reason));
-    assert.match(reason.kind === 'blocked' ? (reason.detail ?? '') : '', /yielded/);
+    assert.equal(reason.kind, 'completed');
   } finally {
     h.cleanup();
   }

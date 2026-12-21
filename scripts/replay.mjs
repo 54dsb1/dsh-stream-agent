@@ -6,8 +6,9 @@ const source=resolve(process.argv[2]||'.');
 const {SingleStreamDriver,estimatePromptTokens}=await import(pathToFileURL(join(source,'dist/entry/loop.js')));
 const cwd=process.cwd(),work=fs.mkdtempSync(join(tmpdir(),'dsh-bench-'));
 process.chdir(work);
-async function run(kind,n,limit){
- const steps=[],events=[],requests=[];
+async function run(kind,n){
+ const limit=1_000_000;
+ const events=[],requests=[];
  let calls=0,tool=0,final='';
  const driver=new SingleStreamDriver({
    async *stream(o){
@@ -22,17 +23,20 @@ async function run(kind,n,limit){
    async executeTools({calls:[c]}) {
      ++tool;
      const clue=tool===1?'ALPHA_QUOTA = 7319 (locked)':tool===4?'BETA_PATH = assets/blue.db':'stage '+tool;
-     const fill=kind==='varied'?Array.from({length:110},(_,i)=>'event '+tool+'.'+i+' metric='+((i*37+tool)%991)+' status=normal\n').join(''):kind==='large'?'line log payload 0123456789\n'.repeat(280):kind==='mixed'?'条目 观察 0123456789\n'.repeat(70+tool%7*22):'count=0\n'.repeat(210);
+     const fill=kind==='varied'||kind==='stress'?Array.from({length:kind==='stress'?2600:110},(_,i)=>'event '+tool+'.'+i+' metric='+((i*37+tool)%991)+' status=normal\n').join(''):kind==='large'?'line log payload 0123456789\n'.repeat(280):kind==='mixed'?'条目 观察 0123456789\n'.repeat(70+tool%7*22):'count=0\n'.repeat(210);
      return {results:[{callId:c.id,result:{isError:false,content:'data-'+tool+'\n'+fill+clue+'\n'+fill+'latest-'+tool}}]};
    }
- },{mode:'a',provider:'mock',model:'test',maxSteps:n+5,maxInputTokens:limit,stallReentries:0,toolResultChars:0,observationMaxChars:0});
+ },{mode:'a',...(kind==='stress'?{resultProjection:false}:{}),provider:'mock',model:'test',stallReentries:0,toolResultChars:0,observationMaxChars:0});
+ if(driver.effectiveLimits().maxInputTokens!==limit) throw Error('Expected native 1M context');
  driver.setIdentity('bench-'+kind,'bench');
  driver.attachLedger({record:(k,v)=>{if(v.event==='stage1-mask'||v.cause==='compaction'&&v.droppedBlocks)events.push([calls,v.estimatedBefore,v.estimatedAfter]);}});
  driver.pushUserTask('Compare ALPHA_QUOTA and BETA_PATH. Never change the primary store. Keep TASK-837.');
  const result=await driver.runTurn();
  const sorted=requests.slice().sort((a,b)=>a-b);
- console.log(JSON.stringify({kind,n,limit,status:result.kind,calls,input:requests.reduce((a,b)=>a+b,0),p95:sorted[Math.ceil(sorted.length*.95)-1],max:sorted.at(-1),compactions:events.length,immediate:events.filter(([i],j)=>j>0&&i===events[j-1][0]+1).length,compact:events.slice(0,4),retained:['TASK-837','7319','assets/blue.db','latest-'+n].map(k=>final.includes(k))}));
+ const retained = ['TASK-837','7319','assets/blue.db','latest-'+n].map(k=>final.includes(k));
+ console.log(JSON.stringify({kind,n,limit,status:result.kind,calls,input:requests.reduce((a,b)=>a+b,0),p95:sorted[Math.ceil(sorted.length*.95)-1],max:sorted.at(-1),compactions:events.length,immediate:events.filter(([i],j)=>j>0&&i===events[j-1][0]+1).length,compact:events.slice(0,4),retained}));
+ if(result.kind!=='completed' || calls!==n+1 || !retained.every(Boolean) || sorted.at(-1)>limit || (kind==='stress' && !events.length)) process.exitCode=1;
  await driver.dispose();
 }
-try{for(const scenario of [['small',80,16000],['mixed',80,32000],['large',60,48000],['varied',55,24000]])await run(...scenario)}
+try{for(const scenario of [['small',80],['mixed',80],['large',60],['varied',55],['stress',29]])await run(...scenario)}
 finally{process.chdir(cwd);fs.rmSync(work,{force:true,recursive:true})}

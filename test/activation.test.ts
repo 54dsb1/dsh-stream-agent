@@ -16,7 +16,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -272,4 +272,22 @@ test('版本常量与 package.json 一致（发版口径唯一）', () => {
   const source = readFileSync(new URL('../src/version.ts', import.meta.url), 'utf8');
   assert.match(source, new RegExp(`VERSION = '${pkg.version.replace(/\./g, '\\.')}'`), 'src/version.ts 必须与 package.json 同版本');
   assert.ok(pkg.bin?.['dsh-stream-agent'] !== undefined, 'package.json 必须暴露 dsh-stream-agent 命令');
+});
+
+test('控制面在驱动器接管前也显示原生窗口和显式配置', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tf-window-'));
+  try {
+    for (const window of [undefined, 456_789]) {
+      const { services } = makeServices();
+      const ctx = strictCtx(services, ['llm', 'tools', 'agents', 'sessions']);
+      let runtime: { status(): { effective: { maxInputTokens: number; maxSteps: number } } } | undefined;
+      ctx.provide = (key: string, value: typeof runtime) => { if (key === 'streamAgentRuntime') runtime = value; };
+      const handle = applyLoop(ctx as never, { stateDir, maxInputTokens: window, maxSteps: 7 });
+      try {
+        const p = runtime!.status().effective;
+        assert.equal(p.maxInputTokens, window ?? 1_000_000);
+        assert.equal(p.maxSteps, 7);
+      } finally { handle.dispose(); }
+    }
+  } finally { rmSync(stateDir, { recursive: true, force: true }); }
 });

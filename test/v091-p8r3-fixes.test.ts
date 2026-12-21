@@ -22,7 +22,6 @@ import { SingleStreamDriver, normalizeStreamShim } from '../src/entry/loop.ts';
 import { createCodeExecutor } from '../src/entry/ptc-bridge.ts';
 import { isSecretPath } from '../src/kernel/security.ts';
 import { classifyTool } from '../src/kernel/obs.ts';
-import { isReadonlyShellCommand } from '../src/kernel/shell-readonly.ts';
 import { testTextBudgeted } from '../src/kernel/regex-budget.ts';
 import { projectOutput, type ProjectionSpec } from '../src/kernel/tool-batch.ts';
 import type { DriverPorts, StreamChunkLike, StreamDriverConfig, ToolBatchInputLike, ToolBatchResultLike } from '../src/entry/loop.ts';
@@ -271,56 +270,6 @@ describe('S2-2 shell 密钥闸：引号拼接 / 数组 / 字段数组 / -Encoded
 });
 
 // ---------------------------------------------------------------------------
-// S2-3：run 谓词时钟只对"确有变化"的 barrier 推进
-// ---------------------------------------------------------------------------
-
-describe('S2-3 只读 shell 不推进 run 谓词时钟', () => {
-  const clock = (h: Harness): Array<Record<string, unknown>> =>
-    ledgerOf(h, 'plugin:tf-agent/cache').filter((d) => d['cause'] === 'run-predicate-clock');
-
-  it('S2-3a. 同一回合 `ls` + `npm test` → 只有一次推进（ls 不推进）', async () => {
-    const h = makeHarness({
-      task: '只读命令演练。',
-      script: (call) => {
-        if (call === 0) return say('<tf-bash cmd="ls" id="b1"/>');
-        if (call === 1) return say('<tf-bash cmd="npm test" id="b2"/>');
-        return say('<tf-final id="f9" summary="只读演练完成"/>');
-      },
-    });
-    try {
-      await h.driver.runTurn();
-      assert.ok(h.executedBash.includes('ls') && h.executedBash.includes('npm test'), '前置：两条命令都真的执行');
-      const entries = clock(h).filter((d) => d['cmd'] === 'tf-bash');
-      assert.equal(entries.length, 1, `只有 npm test 那一次推进（ls 不得作废缓存）：${JSON.stringify(entries)}`);
-      assert.equal(entries[0]!['why'], 'shell');
-    } finally { h.cleanup(); }
-  });
-
-  it('S2-3b. `npm test` 成功 → 必须推进（台账 why=shell）', async () => {
-    const h = makeHarness({
-      task: '测试命令演练。',
-      script: (call) => (call === 0 ? say('<tf-bash cmd="npm test" id="b1"/>') : say('<tf-final id="f9" summary="测试演练完成"/>')),
-    });
-    try {
-      await h.driver.runTurn();
-      const entries = clock(h).filter((d) => d['cmd'] === 'tf-bash');
-      assert.equal(entries.length, 1, '改代码的命令必须推进时钟');
-      assert.equal(entries[0]!['why'], 'shell');
-    } finally { h.cleanup(); }
-  });
-
-  it('S2-3c. 纯函数表：只读/写入判定方向保守', () => {
-    for (const cmd of ['ls', 'ls -la', 'git status', 'git log --oneline -5', 'cat a.txt', 'pwd', 'grep -o TODO src']) {
-      assert.equal(isReadonlyShellCommand(cmd), true, `应判只读：${cmd}`);
-    }
-    for (const cmd of ['npm test', 'rm -rf dist', 'git checkout .', 'ls > out.txt', 'ls | xargs rm', 'find . -name x -delete',
-      'sort -o out.txt in.txt', 'node script.js', 'echo hi && rm a', 'cat a | tee b', 'sed -i s/a/b/ f', '']) {
-      assert.equal(isReadonlyShellCommand(cmd), false, `应判非只读（保守方向）：${cmd}`);
-    }
-  });
-});
-
-// ---------------------------------------------------------------------------
 // S2-4：CRLF 文件 select 正则
 // ---------------------------------------------------------------------------
 
@@ -493,7 +442,7 @@ describe('结构件 A：compactionCount + 估算比值（resultLifecycle 关也�
 describe('结构件 A：noteLog capture / section 两轴', () => {
   const STREAMS = [
     say('<tf-read path="f-a.txt" id="r1"/>'),
-    say('读完了 b。\n[note: 关键事实：a 文件有 200 行，状态：继续读 c]'),
+    say('<tf-read path="f-b.txt" id="r2"/>\n[note: 关键事实：a 文件有 200 行，状态：继续读 c]'),
     say('<tf-read path="f-c.txt" id="r3"/>'),
     say('<tf-final id="f9" summary="done"/>'),
   ];

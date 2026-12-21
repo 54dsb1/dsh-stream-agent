@@ -71,16 +71,10 @@ async function* emit(items: readonly Chunk[], gap?: { before?: number; after?: n
   }
 }
 
-test('v075① 提示词：任务/用户说明定义阶段边界，tf-yield 是正常让出，不写死批次数', () => {
-  assert.ok(!DEFAULT_SYSTEM_PROMPT.includes('one continuous response stream'), '删除与阶段交付冲突的绝对措辞');
-  assert.ok(DEFAULT_SYSTEM_PROMPT.includes('Task and user instructions—not this prompt—define scope, batch size, milestones, pause points'),
-    '阶段/批次/暂停点必须由任务说明定义');
-  assert.ok(DEFAULT_SYSTEM_PROMPT.includes('`tf-yield`'), '任务要求阶段汇报并结束回合时用协议让出机制');
-  assert.ok(DEFAULT_SYSTEM_PROMPT.includes('Do not treat a task-requested boundary as a conflict'),
-    '明确禁止把任务边界当成规则冲突反复纠结');
-  assert.ok(DEFAULT_SYSTEM_PROMPT.includes('Unless task instructions define a pause/yield boundary, keep working until complete'),
-    '连续做到完成的口径加上任务边界例外');
-  assert.ok(!/\b3\s*[-–—]\s*4\b.*task/i.test(DEFAULT_SYSTEM_PROMPT), '严禁写死 3-4 任务批次');
+test('提示词保留自主判断与基于观测回答', () => {
+  assert.match(DEFAULT_SYSTEM_PROMPT,/when to stop and whether to report progress/);
+  assert.match(DEFAULT_SYSTEM_PROMPT,/actual observations/);
+  assert.doesNotMatch(DEFAULT_SYSTEM_PROMPT,/tf-yield|tf-final|batch|must deliver/);
 });
 
 test('v075② 会话事件：request/context 去重、空 attempt 保留有效 usage、全零 usage 不落盘', () => {

@@ -166,7 +166,7 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
         toolLog: () => undefined,
         finalAnswer: () => {},
       },
-    }, { provider: 'mock', model: 'ra0-u1', requireFinal: true, assemblyPolicy: 'plan' });
+    }, { provider: 'mock', model: 'ra0-u1', maxInputTokens: 1_000_000, assemblyPolicy: 'plan' });
     driver.pushUserTask('读两个文件后收尾。');
     await driver.runTurn();
 
@@ -238,7 +238,7 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
         toolLog: () => undefined,
         finalAnswer: () => {},
       },
-    }, { provider: 'mock', model: 'ra0-u2', requireFinal: true, assemblyPolicy: 'plan', nativeTools: true });
+    }, { provider: 'mock', model: 'ra0-u2', maxInputTokens: 1_000_000, assemblyPolicy: 'plan', nativeTools: true });
     driver.pushUserTask('读两个文件后收尾。');
     await driver.runTurn();
 
@@ -321,7 +321,7 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
         toolLog: () => undefined,
         finalAnswer: () => {},
       },
-    }, { provider: 'mock', model: 'ra0-u4', requireFinal: true, assemblyPolicy: 'plan' });
+    }, { provider: 'mock', model: 'ra0-u4', maxInputTokens: 1_000_000, assemblyPolicy: 'plan' });
     driver.pushUserTask('读两个文件后收尾。');
     await driver.runTurn();
     const snaps = wires.map((o, i) => snapshot(o, i));
@@ -407,12 +407,12 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
         toolLog: () => undefined,
         finalAnswer: () => {},
       },
-    }, { provider: 'mock', model: 'ra0-u6', requireFinal: true });
+    }, { provider: 'mock', model: 'ra0-u6', maxInputTokens: 1_000_000 });
     driver.pushUserTask('读两个文件后收尾。');
     await driver.runTurn();
 
     const snaps = wires.map((o, i) => snapshot(o, i));
-    const requests = (driver.snapshot().records as Array<{ kind: string; providerInputTokens?: number; cacheRead?: number; cacheWrite?: number }>)
+    const requests = (driver.snapshot().records as ReadonlyArray<{ kind: string; providerInputTokens?: number; cacheRead?: number; cacheWrite?: number }>)
       .filter((r) => r.kind === 'request');
     const all = requests.length >= 3 && requests.slice(0, 3).every((r) => typeof r.cacheRead === 'number' && typeof r.cacheWrite === 'number' && typeof r.providerInputTokens === 'number');
     results.push({

@@ -99,13 +99,6 @@ export class ControlSession {
     this.#saveSwitch('fold', next);
   }
 
-  /** 0.6.0：切换流末验收开关并落盘（区块 D）。 */
-  toggleFinalCheck()       {
-    const next = this.state.finalCheck === false;
-    this.state = { ...this.state, finalCheck: next };
-    this.#saveSwitch('final', next);
-  }
-
   /** 0.6.0 正式版：切换上下文"完全不处理"（区块 D）。开启时折叠在生效面强制关。 */
   toggleContextRaw()       {
     const next = this.state.contextRaw !== true;
@@ -114,7 +107,7 @@ export class ControlSession {
     this.#saveSwitch('raw', next);
   }
 
-  #saveSwitch(label                          , on         )       {
+  #saveSwitch(label                , on         )       {
     const lang = this.state.lang;
     try {
       const file = this.#deps.save(this.state);
@@ -138,14 +131,13 @@ export class ControlSession {
   /** 重置：通道/档位回默认，语言保持不变（语言是阅读偏好，不该被"重置"带走）。
    *  0.5.3：用户上限也一起清空——"重置"的语义是回到插件初始状态，而初始状态就是"一项上限都没有"。 */
   reset()       {
-    // 开关不是"上限"，重置保留（用户关掉折叠/验收是有意的行为选择，不该被 r 键抹掉）。
+    // 重置上限时保留上下文开关。
     // 预设标记清除：limits 已清空，不再等于任何预设的数值面。
     this.state = {
       channel: DEFAULT_CHANNEL,
       tier: DEFAULT_TIER,
       lang: this.state.lang,
       ...(this.state.contextFold === undefined ? {} : { contextFold: this.state.contextFold }),
-      ...(this.state.finalCheck === undefined ? {} : { finalCheck: this.state.finalCheck }),
       ...(this.state.contextRaw === undefined ? {} : { contextRaw: this.state.contextRaw }),
     };
     this.focus = { kind: 'channel', id: this.state.channel };
@@ -171,7 +163,6 @@ export class ControlSession {
         tier: this.state.tier,
         lang,
         ...(this.state.contextFold === undefined ? {} : { contextFold: this.state.contextFold }),
-        ...(this.state.finalCheck === undefined ? {} : { finalCheck: this.state.finalCheck }),
         ...(this.state.contextRaw === undefined ? {} : { contextRaw: this.state.contextRaw }),
       };
       try {
@@ -208,7 +199,7 @@ export class ControlSession {
     if (key === '\r' || key === '\n') {
       const input = this.limitsBuffer;
       this.limitsBuffer = null;
-      this.applyLimits(input);
+      if (input !== null) this.applyLimits(input);
       return { quit: false, changed: true };
     }
     if (key === '\x7f' || key === '\b') {
@@ -254,9 +245,6 @@ export class ControlSession {
         return { quit: false, changed: true };
       case 'toggle-context-fold':
         this.toggleContextFold();
-        return { quit: false, changed: true };
-      case 'toggle-final-check':
-        this.toggleFinalCheck();
         return { quit: false, changed: true };
       case 'toggle-context-raw':
         this.toggleContextRaw();

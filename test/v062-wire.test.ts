@@ -251,14 +251,13 @@ test('W5b. 驱动器装配 config.reasoningStrategy=drop-stale → 线上 assist
 
 // ---------------------------------------------------------------- W6 建立重试
 
-test('W6. 建连失败在 maxRetries 预算内重试后成功；耗尽如实报错（不静默）', async () => {
+test('W6. 同步建连异常也只在回合内恢复一次', async () => {
   // 预设 maxRetries=2：两次失败后第三次成功
-  const retry = makeWireHarness({}, { streamThrows: 2 });
+  const retry = makeWireHarness({}, { streamThrows: 1 });
   try {
     const reason = await retry.driver.runTurn();
     assert.equal(reason.kind, 'completed', `预算内重试后完成：${JSON.stringify(reason)}`);
-    assert.ok(retry.warnings.some((w) => w.includes('请求建立失败')), '重试过程有可诊断告警');
-    assert.equal(retry.wire.length, 3, '每次尝试都计一次 ports.stream 调用');
+    assert.equal(retry.wire.length, 2);
   } finally {
     retry.cleanup();
   }
@@ -267,11 +266,7 @@ test('W6. 建连失败在 maxRetries 预算内重试后成功；耗尽如实报�
     const reason = await exhausted.driver.runTurn();
     // 收场不静默：重试耗尽后回合以 blocked 收场（错误进了告警，不重试到无限）
     assert.notEqual(reason.kind, 'completed', `耗尽后不得假装完成：${JSON.stringify(reason)}`);
-    // 重试预算是**每请求**的（xuxiang: max_retries 是 HTTP 请求级语义）：首个请求耗尽
-    // 预算 → error finish → requireFinal 收束 nudge 一次 → 第二请求同样耗尽 → blocked。
-    // 总调用 = 2 请求 × (1 + 1 重试) = 4，重试不会跨请求累积。
-    assert.equal(exhausted.wire.length, 4, '每请求各自耗尽自身预算（首次+1 重试）×2 请求');
-    assert.ok(exhausted.warnings.some((w) => w.includes('请求建立失败')), '重试过程有可诊断告警');
+    assert.equal(exhausted.wire.length, 2);
   } finally {
     exhausted.cleanup();
   }

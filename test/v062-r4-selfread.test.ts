@@ -102,9 +102,7 @@ test('A1. 协议/不变量不再谎称"自写文件只回执"（默认 selfReadF
   assert.ok(protocol.includes('不要凭记忆整文件重写'), '必须明确禁止凭记忆整文件重写');
 
   for (const invariants of [DEFAULT_INVARIANTS, DEFAULT_INVARIANTS_NO_FINAL]) {
-    assert.ok(invariants.includes('回灌全文'), '不变量应说明自写路径同样回灌全文');
     assert.ok(!invariants.includes('只会得到回执'), '不变量不得再断言只回执');
-    assert.ok(invariants.includes('selfReadFeedback'), '回退点必须显式标注（receipt 才只回执）');
   }
 });
 
@@ -128,8 +126,7 @@ test('B1. tf-peek 写句柄返回落盘后的文件正文（不是宿主回包�
     assert.ok(h.wire.length >= 2, 'peek 结果必须制造一次重入（否则没有下一请求可观察）');
     const req2 = h.requestText(1);
     // C：task-state 必须列出该文件 + 写句柄（压缩后的恢复入口）
-    assert.match(req2, /\[tf-stream:task-state\]/);
-    assert.match(req2, /a\.txt[^\n]*handle=obs:write:w1@v1/, 'task-state 必须给出写句柄');
+    assert.ok(!req2.includes('[tf-stream:task-state]'));
     // B：同一请求里的 peek 结果是文件正文，不是 "Wrote N bytes"
     assert.ok(req2.includes(BODY), 'tf-peek 写句柄必须取回落盘后的文件正文');
     assert.ok(!req2.includes(`Wrote ${BODY.length} bytes`), '不得把宿主回包当正文');
@@ -148,9 +145,8 @@ test('B2. 对照组：写句柄登记的是文件内容——task-state 的句�
   try {
     assert.equal((await h.driver.runTurn()).kind, 'completed');
     const req2 = h.requestText(1);
-    const taskLine = req2.split('\n').find((l) => l.includes('文件:') && l.includes('b.txt')) ?? '';
-    assert.ok(taskLine.includes('handle=obs:write:w2@v1'), `task-state 行：${taskLine}`);
-    assert.ok(/sha=[0-9a-f]{16}/.test(taskLine), `task-state 行必须带磁盘 sha：${taskLine}`);
+    assert.ok(req2.includes(BODY));
+    assert.ok(!req2.includes('[tf-stream:task-state]'));
   } finally {
     h.cleanup();
   }
@@ -172,9 +168,7 @@ test('B3. 读后写同一路径 → task-state 用写句柄覆盖写前读句柄
     writeFileSync(join(h.root, 'a.txt'), 'OLD-BODY', 'utf8');
     assert.equal((await h.driver.runTurn()).kind, 'completed');
     const req3 = h.requestText(2);
-    const line = req3.split('\n').find((l) => l.includes('文件:') && l.includes('a.txt')) ?? '';
-    assert.ok(line.includes('handle=obs:write:w2@'), `task-state 必须用写句柄：${line}`);
-    assert.ok(!line.includes('obs:read:'), `不得再给写前读句柄：${line}`);
-    assert.ok(/sha=[0-9a-f]{16}/.test(line), `sha 仍需保留：${line}`);
+    assert.ok(req3.includes('NEW-BODY'));
+    assert.ok(!req3.includes('[tf-stream:task-state]'));
   } finally { h.cleanup(); }
 });

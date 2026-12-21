@@ -33,7 +33,6 @@ import { createCodeExecutor } from '../src/entry/ptc-bridge.ts';
 import { isSecretPath } from '../src/kernel/security.ts';
 import { ObservationLedger } from '../src/kernel/obs.ts';
 import { testTextBudgeted } from '../src/kernel/regex-budget.ts';
-import { parseAcceptancePredicate } from '../src/kernel/delivery.ts';
 import type { DriverPorts, StreamChunkLike, StreamDriverConfig, ToolBatchInputLike, ToolBatchResultLike } from '../src/entry/loop.ts';
 import type { CodeExecutor, PtcRunResultLike } from '../src/entry/ptc-bridge.ts';
 
@@ -343,70 +342,6 @@ describe('S1-2 tf-code 失败路径脱敏（不变量 6）', () => {
 });
 
 // ---------------------------------------------------------------------------
-// S2-1：run 谓词不被文件谓词循环误评
-// ---------------------------------------------------------------------------
-
-describe('S2-1 run 谓词只由代跑段评估（零 predicate-failed 误账）', () => {
-  it('S2-1a. run 谓词场景零 acceptance-predicate-failed', async () => {
-    const h = makeHarness({
-      task: 'run 谓词误评演练。',
-      config: RUN_CFG,
-      // 文件谓词面在位（否则 HEAD 的误评循环根本不跑，对照不红）。
-      deliveryFacts: { stat: () => null },
-      bashOutput: (command) => {
-        const m = /__TF_EXIT_([0-9a-f]+)=/.exec(command);
-        return m === null ? 'ok\n__TF_EXIT=0' : `ok\n__TF_EXIT_${m[1]}=0`;
-      },
-      script: (call) => (call === 0
-        ? say('<tf-plan id="p1">\n- [c1] 测试通过 :: run(npm test, exit=0)\n</tf-plan>')
-        : say('<tf-final id="f1" summary="run 谓词演练完成"/>')),
-    });
-    try {
-      const reason = await h.driver.runTurn();
-      assert.equal(reason.kind, 'completed');
-      const planRecords = ledgerOf(h, 'plugin:tf-agent/plan');
-      assert.equal(planRecords.filter((d) => d['reason'] === 'predicate-failed').length, 0, '零 predicate-failed 误账（不再对 run 谓词调 evaluatePredicate）');
-      assert.ok(ledgerOf(h, 'plugin:tf-agent/plan').some((d) => d['verified'] === 'c1' && d['by'] === 'run-predicate'), '代跑通过 → verified');
-    } finally { h.cleanup(); }
-  });
-});
-
-// ---------------------------------------------------------------------------
-// S2-2：barrier 成功 → run 谓词缓存失效
-// ---------------------------------------------------------------------------
-
-describe('S2-2 barrier 成功 → run 谓词缓存失效（必须重跑）', () => {
-  it('S2-2a. 代跑失败 → tf-bash 改动 → 再收尾必须重跑代跑（不复用旧结论）', async () => {
-    let predicateRuns = 0;
-    const h = makeHarness({
-      task: '缓存失效演练。',
-      config: RUN_CFG,
-      bashOutput: (command) => {
-        if (command.includes('__TF_EXIT_')) {
-          predicateRuns += 1;
-          const m = /__TF_EXIT_([0-9a-f]+)=/.exec(command);
-          const marker = m === null ? '__TF_EXIT' : `__TF_EXIT_${m[1]}`;
-          // 第一次代跑失败，tf-bash 之后第二次通过。
-          return predicateRuns === 1 ? `FAILED\n${marker}=1` : `All tests passed\n${marker}=0`;
-        }
-        return 'modified code\n__TF_EXIT=0';
-      },
-      script: (call) => {
-        if (call === 0) return say('<tf-plan id="p1">\n- [c1] 测试通过 :: run(npm test, exit=0)\n</tf-plan>');
-        if (call === 1) return say('<tf-final id="f1" summary="第一次收尾（应被代跑失败拒绝）"/>');
-        if (call === 2) return say('<tf-bash cmd="npm test" id="b1"/>');
-        return say('<tf-final id="f3" summary="缓存失效演练完成"/>');
-      },
-    });
-    try {
-      const reason = await h.driver.runTurn();
-      assert.equal(reason.kind, 'completed', `应最终收敛：${JSON.stringify(reason)}`);
-      assert.equal(predicateRuns, 2, `barrier 成功后代跑必须重跑（实际 ${predicateRuns} 次）`);
-    } finally { h.cleanup(); }
-  });
-});
-
-// ---------------------------------------------------------------------------
 // S2-3 + ReDoS 残留：正则截断哨兵 / 风险源输入上限
 // ---------------------------------------------------------------------------
 
@@ -581,15 +516,15 @@ describe('S3-2 冷行 sha 取磁盘 sha（不拿旧正文指纹冒充）', () =>
     // v0.6.6：协议前缀 +tf-history 后最小预算升至 ~7.6k；7.2k 会触发 task-budget-floor。
     maxInputTokens: 8_000,
     // 0.5.4 调整批次：显式沿用旧水位（0.7/0.56）。
-    compaction: { highWater: 0.7, lowWater: 0.56 },
+    compaction: { mode: "fixed" as const, highWater: 0.6, lowWater: 0.42 },
     compactAggressiveness: 'balanced' as const,
-    keepRecent: 3,
+    keepRecent: 5,
     maxSummaryChars: 4_000,
     surfaceCompaction: true,
     effectElision: false,
     stateDigest: false,
     observeBudgetTokens: 0,
-    resultLifecycle: { enabled: true, coldAfterCompactions: 1 },
+    resultLifecycle: { enabled: true, coldAfterCompactions: 1, minClearChars: 0 },
   };
 
   it('S3-2a. 外部改写后冷行 sha = 磁盘现状（非句柄旧文指纹）', async () => {
@@ -602,11 +537,11 @@ describe('S3-2 冷行 sha 取磁盘 sha（不拿旧正文指纹冒充）', () =>
       files: { 'a.txt': big, 'b.txt': big },
       config: COMPACT,
       script: (call) => {
-        if (call === 0) return say('<tf-read path="a.txt" id="r1"/>');
+        if (call === 0) return say('prelude '.repeat(450) + '<tf-read path="a.txt" id="r1"/>');
         if (call === 1) {
           // 外部改写 a.txt（与句柄正文不同、与登记时 mtime 无关）——冷行必须给出磁盘现状 sha。
           writeFileSync(join(h.root, 'a.txt'), 'EXTERNAL-CONTENT\n', 'utf8');
-          return say('<tf-read path="b.txt" id="r2"/>');
+          return say('padding '.repeat(1100) + '<tf-read path="b.txt" id="r2"/>');
         }
         return say('<tf-final id="f9" summary="冷行 sha 演练完成"/>');
       },
@@ -660,19 +595,6 @@ describe('S3-3 minClearChars 连续推迟上限（超限强制清理）', () => 
       assert.ok(cache.filter((d) => d['event'] === 'deferred-below-threshold').length <= 3, '推迟次数有上限（≤3）');
       assert.ok(allPrompts(h).includes('[cleared tool-result'), '强制清理后冷行出现');
     } finally { h.cleanup(); }
-  });
-});
-
-// ---------------------------------------------------------------------------
-// S3-4：run 谓词参数剥引号（解析层）
-// ---------------------------------------------------------------------------
-
-describe('S3-4 run / run_output_contains 参数剥引号', () => {
-  it('S3-4a. run("npm test", exit=0) 与带引号 needle 均去引号', () => {
-    const run = parseAcceptancePredicate('通过 :: run("npm test", exit=0)', { extended: true });
-    assert.deepEqual(run.predicate, { kind: 'run', cmd: 'npm test', exit: 0 });
-    const contains = parseAcceptancePredicate('日志 :: run_output_contains(npm test, "0 failures", exit=0)', { extended: true });
-    assert.deepEqual(contains.predicate, { kind: 'run-output', cmd: 'npm test', needle: '0 failures', exit: 0 });
   });
 });
 

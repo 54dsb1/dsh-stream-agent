@@ -6,7 +6,6 @@
                                      
  
                                                                
-const requirement = /必须|不得|禁止|不要|务必|改为|更正|只允许|约束|验收|\b(?:must|never|unless|only|instead|override|supersedes|do not|required|constraint|acceptance)\b/i;
 const diagnostic = /\b(?:error|failed|failure|exception|fatal|timeout|assertion|traceback|panic|unresolved|blocked|incorrect|regression|rejected|[a-z]+error)\b|失败|异常|未解决|错误|超时/i;
 const state = /\b(?:fixed|verified|decided|completed|pending|TODO|next step|changed|renamed|replaced|removed|updated|rollback|passed|deprecated)\b|已完成|修改|待办|下一步|决定|验证|弃用/i;
 const path = /[\w.-][\\/][\w.-]|\b[\w.-]{1,120}\.(?:py|[cm]?[jt]sx?|rs|go|java|cpp|ya?ml|toml|json|md|log|sql|css|html|sh|vue|csv|xlsx)\b/i;
@@ -76,15 +75,15 @@ function rank(text       ,terms                  ,role       ,width       ,limit
       hits+=word.length>=5||/[_\d.-]/.test(word)?2:1;
       if(hits>=6)break;
     }
-    const error=diagnostic.test(raw), rule=role==='user'&&requirement.test(raw);
-    const score=hits*6+(rule?65:0)+(error?31:0)+(state.test(raw)?11:0)
+    const error=diagnostic.test(raw);
+    const score=hits*6+(error?31:0)+(state.test(raw)?11:0)
       +(literal.test(raw)?76:constant.test(raw)?45:0)+(keyValue.test(raw)?18:0)+(path.test(raw)?14:0)+(codeName.test(raw)?7:0)
       +(i<2||i===lines.length-1?3:0)+(role==='user'?7:0);
     const shape=raw.slice(0,150).replace(/\d+/g,'#');
     const repeats=shapes.get(shape)??0;
     shapes.set(shape,repeats+1);
-    if(repeats>=3&&!error&&!rule&&hits===0)continue;
-    if(center<0)center=raw.search(error?diagnostic:rule?requirement:constant.test(raw)?constant:path);
+    if(repeats>=3&&!error&&role!=='user'&&hits===0)continue;
+    if(center<0)center=raw.search(error?diagnostic:constant.test(raw)?constant:path);
     const body=clipped(raw,width,Math.max(0,center));
     rows.push({text:body,score:score-Math.min(60,repeats*14),pos:i,key:body});
   }

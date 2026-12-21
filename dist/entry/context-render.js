@@ -21,7 +21,7 @@
 import { assertPrefixStable, PrefixBrokenError, renderHash, ContextRenderer } from '../kernel/render.js';
                                                                            
 import { makeWarn, EntryLedger, wireMessageText } from './adapter-kit.js';
-                                                          
+                                                    
 import { asPluginEffect } from './cordis-compat.js';
 import { consumePlannedRebase } from './rebase-registry.js';
 

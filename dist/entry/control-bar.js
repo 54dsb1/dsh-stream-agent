@@ -82,7 +82,6 @@ export default function apply(ctx             , config                   = {})  
     lang: resolved.lang,
     ...(Object.keys(fileLimits).length === 0 ? {} : { limits: fileLimits }),
     contextFold: resolved.contextFold,
-    finalCheck: resolved.finalCheck,
     contextRaw: resolved.contextRaw,
   });
   const file = resolved.file;

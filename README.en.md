@@ -1,10 +1,6 @@
 # dsh-stream-agent
 
-**New in v0.7.5**　Clarifies task-defined stage boundaries and normal `tf-yield` handoffs in the single-stream prompt; defers proactive compaction while reasoning/truncated continuation is in progress; adds TPS, TTFT, context window and cumulative usage to the desktop control page; falls back to unique non-empty tool-call ids for blank ids; keeps plugin receipts and write-body history templates out of persisted assistant prose and live text frames.
-
-**New in v0.7.4**　Streambash 2.1.1 fixes text filtering, in-place editing, child process paths, timeout limits and output truncation. The single-stream system prompt and continuation protocol were tightened against repeated reasoning without adding thinking budgets or truncation.
-
-**New in v0.7.3**　Fixes the desktop takeover missing `systemPrompt` inject authorization (issue #2), and resumes existing session turn numbering so stored logs stay valid. The default input context window is 1,000,000 tokens. Mode A on deepseek-v4.1-flash keeps the full 24,576-token default during initial work and repairs. A verification request may use 5,120 tokens, a helper run or recovery from a silent stall 8,192, and a wrap-up 4,096 or 3,072. Explicit `limits.maxTokens` and `limits.thinkingBudget` take precedence, including zero. `reasoningTarget` is guidance. `requestedMaxTokens` is the combined output ceiling. See `budgetPhase`, `budgetReason` and `budgetReduced` in the request ledger. A passing test summary can prompt a concise wrap-up. All checks still run. Set `adaptiveProgress: false` to disable adaptive budgeting and verification hints. Set `dependencyRecall: false` to omit links between observed source files during compaction. Includes [Streambash 2.1.1](./docs/streambash.md) on Windows.
+**New in v0.7.6** The model chooses when to stop. A normal prose response can end the turn. `tf-final` is optional. When commands run without an explicit end, the next request carries the results. The native input window defaults to **1,000,000 tokens**.
 
 ![ci](https://github.com/54dsb1/dsh-stream-agent/actions/workflows/ci.yml/badge.svg)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
@@ -20,13 +16,13 @@ compaction, segmentation and channel switches reset the cache explicitly and are
 
 | Item | Value |
 | --- | --- |
-| Version | `0.7.5` (protocol spec v1.7.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
+| Version | `0.7.6` (protocol spec v1.8.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | Host | DeepSeek Harness ≥ `0.2.2-rc.1` (includes `0.3.0-alpha.1` / `0.3.0-rc.2`; SessionData architecture and Cordis 4.2 supported) |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
 | License | Apache-2.0 (third-party notices in [NOTICE](./NOTICE)) |
-| Build | `dist/` 60 files |
-| Unit tests | 1470 cases / 1469 passed (1 environmental skip for host validation) |
+| Build | `dist/` 56 files |
+| Unit tests | 1317 cases / 1317 passed (including the DSH 0.2.2-rc.1 session validator) |
 
 ---
 
@@ -75,14 +71,11 @@ exposes just three **working modes** (the axes remain available as explicit asse
 | | `modeA` Minimal | `modeB` Review | `modeC` PTC-compat |
 | --- | --- | --- | --- |
 | Model entry | `tf-*` commands (`minimal` protocol) | `tf-*` commands (full protocol) | a single `run_code` program (or restricted `tf-code`) |
-| Review / acceptance | off (no `tf-final`, no re-entry nudges) | v0.6.3 behavior (`tf-plan` + `accepts` + final gate) | no acceptance gate |
+| Checklist and completion | Prose or optional `tf-final` | Same, with optional `tf-plan` | Native PTC calls and prose |
 | Context governance | handles / dedupe / compaction / write-body replay kept | same, more conservative compaction | same |
-| Best for | cost-sensitive tasks with explicit deliverables | step-by-step verification work | multi-step data work, batch jobs |
+| Best for | Everyday tasks | Full command reference and checklists | Batch data processing |
 
-A mode pins its structural semantics — `channel` / `tier` / `finalCheck` / `review` /
-`protocolLevel` / `enablePlan`. Numeric settings stay overridable: `compactionHighPercent` /
-`compactionLowPercent` take precedence over the mode's default watermarks, and other limits apply
-as usual. `review:false` is part of modeA's semantics.
+Each mode selects `channel`, `tier`, `review`, `protocolLevel` and `enablePlan`. Explicit compaction watermarks override mode defaults.
 
 Code-channel (`modeC`) source selection is explicit-first: `codeChannelSource: 'preset' | 'bridge'`
 pins it; with `'auto'` the plugin probes the host PTC preset surface, then `ctx.ptcRuntime`. Probing
@@ -109,11 +102,7 @@ approved by the host.
   via handle or stored file.
 - **Structured step digests.** Each step commits a factual one-line digest; empty-prose steps commit
   a neutral ACK instead of a system-receipt template the model could imitate.
-- **Delivery and verification.** `tf-plan` acceptance items, premature-`tf-final` intercept,
-  write-receipt re-entry, deliverable-file reminders and `taskState` (constraints, acceptance items,
-  file versions, failure evidence). If a step wrote a read-only `check*/test*/verify*` script that
-  was not run, the plugin may execute it once and inject the real output; if the script contains
-  write/delete/subprocess markers, it skips and falls back to the receipt.
+- **Completion.** A command followed by prose in the same response still returns results to the model unless it explicitly ends the turn. The driver leaves filenames, format requests and test instructions in the user message. It never uses them to infer delivery requirements, run check scripts, append newlines or block a response.
 - **Result projection.** Failed bash/code runs project the failing assertions and key frames;
   grep/glob project matching lines; originals stay behind handles. Projection is adaptive and falls
   back to the existing cap when it would not pay off.
@@ -162,30 +151,18 @@ that channel.
 
 ## Configuration
 
-**Default numeric surface = thinkflow-aligned layer**: `keepRecent=30` / `maxSummaryChars=16000` /
-`maxReadChars=200000` / `maxReentries=8`, plus the five transport keys. **`maxSteps` is never
-preset** — the plugin does not decide how many rounds are “enough”; unset means unlimited, and any
-explicit key overrides the default layer item by item.
+Default settings are `maxInputTokens=1000000`, `keepRecent=30`, `maxSummaryChars=16000` and `maxReadChars=200000`. Commands and result requests have no fixed count limit. Set `maxSteps` to limit requests or `stallReentries` to limit consecutive stalls. `maxReentries` is a legacy alias for the stall setting.
 
 ### Behavior switches
 
-`contextFold` (on by default), `finalCheck` (on by default; disabled in channel B), `contextRaw`
-(off by default; forces compaction/folding/dedup/truncation off). Entry points: terminal `f` / `v` /
-`x`, `dsh-stream-agent fold|final|raw on|off|toggle`, assembly config, desktop page.
+`contextFold` defaults to on and `contextRaw` defaults to off. Use the terminal keys `f` and `x`, CLI commands `fold` and `raw`, the desktop page or the assembly config. `review` controls selected file checks and repeated failure hints.
 
-### Governance switches
-
-- `requireDeliveryFileMutation`: only real file mutations satisfy delivery.
-- `writeReceiptReentry`: write-only, undelivered steps get a receipt and re-entry (on by default).
-- `taskState`: structured task state on every re-entry (on by default when `finalCheck:false`).
-- `resultProjection`: result projection (on by default when `finalCheck:false`).
-- `observationMaxChars`: hard per-observation injection cap (default 0 = unlimited).
-- `budgetDiscipline`: optional budget reminder (off by default; advisory only, never blocks commands).
+`observationMaxChars` limits the size of an injected observation. `observeBudgetTokens` is telemetry only. The driver applies no phase-dependent output or reasoning caps.
 
 ### Experimental switches (off by default)
 
 `contentIdentity` / `speculativePrefetch` / `resultLifecycle` / `toolIndexing` / `branchPrewrite` /
-`codeLoop` / `propheticFinal` / `verifyScript` / `mergeBatchFeedback`; `noteLog` defaults to `auto`
+`codeLoop` / `mergeBatchFeedback`; `noteLog` defaults to `auto`
 (the durable note block turns on after the first compaction).
 
 ### User limits
@@ -207,9 +184,7 @@ transport (`maxTokens` / `thinkingBudget` / `streamUsage` / `maxRetries` / `retr
 `control.json` < `STREAM_AGENT_LIMITS` < assembly `config.limits`, then `limitsByChannel` /
 `limitsByTier`. **Limits and channels never overwrite each other.**
 
-“Unlimited” does not mean endless retries: convergence relies on an information-surface criterion —
-a rejection reason already surfaced, with zero new successful commands since, is not injected again
-and the step closes as `blocked`. New work re-enables the reminder.
+Stream errors and unexpected aborts share one recovery attempt per turn. Invalid DSML or invoke calls get up to three corrections per turn. Further failures are logged and stop the turn. User cancellation is immediate.
 
 ---
 
@@ -229,8 +204,8 @@ The syntax authority is `src/kernel/parser.ts` (`COMMAND_NAMES`); closed-loop se
 | `tf-bash` | run a command (Windows → `streambash`, a self-contained POSIX shell; POSIX → `bash`) | output is reflowed fully (deduped to one line when unchanged) |
 | `tf-peek` | fetch by handle (line range / symbol / `offset` / `query`) | injected on demand; candidates on miss |
 | `tf-history` | search archived/retired context (BM25F; `queries` keywords, or `handle` + `from_line/to_line` for `[L#]` ranges) | hits injected as `[tf-history hits=N]`; zero-model, deterministic |
-| `tf-plan` | declare/revise plan and acceptance items | driver-side state; requests get diffs only |
-| `tf-final` | finish (`summary` carries the answer) | premature if acceptance items are unverified |
+| `tf-plan` | Optional checklist | Updates do not gate completion |
+| `tf-final` | Optional explicit end | `summary` can supply the answer |
 | `tf-code` | programmatic tool calls (off on the standard channel; main entry for `modeC`) | full value within quota; skeleton + handle beyond |
 | `tf-ask` | blocking question | answer injected fully |
 | `tf-skill` | load a skill | skill text injected fully |
@@ -244,11 +219,9 @@ The syntax authority is `src/kernel/parser.ts` (`COMMAND_NAMES`); closed-loop se
 | `tf-rm` | delete file/directory | ledger-only |
 | `tf-mkdir` | create directory | ledger-only |
 | `tf-stat` | path facts | full JSON |
-| `tf-yield` | yield the turn without finishing | reported as blocked, never completed |
+| `tf-yield` | Legacy explicit end | Closes the turn without another request |
 
-Shared attributes: `id` (auto-numbered), `depends_on` (cycles fail loudly), `accepts` (acceptance
-link). Two protocol rules: **do not read a file you just wrote** and **do not use `tf-bash` for
-searching**. Successful `tf-write` / `tf-edit` / `tf-append` register rollback-able change receipts.
+Shared attributes include `id` (automatically assigned if absent) and `depends_on` (cycles fail explicitly). Legacy `accepts` has no effect on completion. Successful file changes retain their rollback receipts.
 
 Protocol tiers `full` / `lean` / `minimal` can be switched in the assembly config or CLI; preview
 and per-section stats:
@@ -266,8 +239,8 @@ Three entry points share one `<stateDir>/control.json` (atomic writes; a corrupt
 falls back to defaults without blocking load):
 
 - **Terminal bar**: `dsh-stream-agent bar` — three-mode switch, `u` limits,
-  `f`/`v`/`x` toggles, `l` language, `?` guide, `r` reset, `q` quit.
-- **CLI**: `mode a|b|c` / `channel` / `tier` / `fold` / `final` / `raw` / `lang` / `limits` /
+  `f`/`x` toggles, `l` language, `?` guide, `r` reset, `q` quit.
+- **CLI**: `mode a|b|c` / `channel` / `tier` / `fold` / `raw` / `lang` / `limits` /
   `intents` / `protocol` / `status --json` / `help`.
 - **Desktop page**: three mode cards; parameters and switches collapsed by default with hints
   behind click-to-open "Details" links; limits editor includes compaction high/low watermarks,
@@ -295,13 +268,7 @@ path check.
 
 ## Design boundary: intelligence-neutral
 
-The plugin does not alter weights or sampling parameters, does not set a thinking budget
-(`maxTokens` / `thinkingBudget` default to `0`, delegated to the provider), and does not inject
-"think less / skip reasoning" instructions. It never reads, rewrites or replays the reasoning
-channel — `reasoning-delta` is display-only, and commands appearing in reasoning are not executed.
-What it changes is context representation and command dispatch: trimmed or handle-ized tool
-results stay retrievable via `tf-peek` / `tf-read`, compaction only touches old message history,
-and delivery reminders are one-shot factual notices that can be ignored and never block commands.
+The plugin preserves model weights and sampling parameters. `maxTokens` and `thinkingBudget` default to zero, leaving both to the provider. Reasoning can be displayed and checked for substantial repetition. A repetition hint never truncates the stream. Commands in reasoning are never executed. Tool data remains available through handles.
 
 The full checklist (reviewable code boundaries and opt-in-only settings) is in
 [docs/intelligence-neutrality.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/intelligence-neutrality.md).
@@ -312,11 +279,10 @@ The full checklist (reviewable code boundaries and opt-in-only settings) is in
 
 | Area | Fact |
 | --- | --- |
-| Execution | In code-channel `preset` mode the plugin does not execute code; the code channel has no acceptance gate; one-shot escalation is optional and off by default; sandboxing covers file effects only (`partial` on Windows) |
+| Execution | The host executes PTC calls in preset mode. Sandbox checks remain active. |
 | Transport | `max_tokens` / `stream_options` / `thinking` pass through the host `llm.stream`; the host writes recognized fields to the HTTP body and ignores the rest. The plugin never talks HTTP directly |
 | Watermarks | Feedback mode depends on provider `usage`; without it (and with `streamUsage=0`) only the safety net compacts. Set `streamUsage=1` and keep `maxInputTokens > 0` |
-| Semantics | `tf-plan` acceptance items live in memory (re-declare on resume); protocol tiers freeze at construction (new session to change); no diff stats (use `tf-bash git diff --stat`) |
-| Delivery | Mode A reminds once about missing named artifacts and can use one task-level recovery after a reasoning-only stop. Missing artifacts can result in a blocked turn. |
+| Completion | A completed turn means the model stopped. File contents, tests and requested formatting are outside this decision. |
 | Display | Live frames carry reasoning only; prose appears once the step is persisted |
 
 Convergence, recovery and long-session semantics:

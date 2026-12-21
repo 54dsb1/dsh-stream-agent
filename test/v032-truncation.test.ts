@@ -270,24 +270,3 @@ test('T4. max-tokens 截断未闭合的 tf-write：强制续写，模型重发�
     harness.cleanup();
   }
 });
-
-// ---------------------------------------------------------------- 计划快照
-
-test('T5. 计划门槛拒绝 tf-final 时，注入里带计划项原文（模型不必凭记忆猜）', async () => {
-  const harness = makeHarness([
-    [
-      textDelta('<tf-plan id="p1">\n- [a1] 写出 receipt_tools/model.py\n</tf-plan>'),
-      textDelta('<tf-final id="f1" summary="做完了"/>'),
-      finish('stop'),
-    ],
-    [textDelta('<tf-final id="f2" summary="真的做完了"/>'), finish('stop')],
-  ], '计划快照任务', { maxReentries: 2 });
-  try {
-    const reason = await harness.driver.runTurn();
-    assert.equal(reason.kind, 'blocked', '验收项未验证不放行');
-    assert.ok(promptOf(harness, 1).includes('写出 receipt_tools/model.py'), '拒绝注入必须带计划项原文');
-    assert.ok(promptOf(harness, 1).includes('当前计划'), '明确标注计划快照');
-  } finally {
-    harness.cleanup();
-  }
-});

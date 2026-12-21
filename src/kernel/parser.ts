@@ -87,7 +87,7 @@ export type TfCommandName =
   | 'tf-verify'
   // 0.6.2：文件系统原语（宿主不保证提供 rename/delete/mkdir/stat 工具）。
   | 'tf-mv' | 'tf-rm' | 'tf-mkdir' | 'tf-stat'
-  // 0.6.2：回合让出（回合结束、任务未完成）——与 tf-final（任务收敛）分离。
+  // 旧会话兼容的结束标记。
   | 'tf-yield'
   // v0.6.6（P1-3）：已压缩区间的 BM25F 回查（queries[] / chronological / [L#] 行号读）。
   | 'tf-history';
@@ -98,8 +98,7 @@ interface CommandSchema {
   hasBody: boolean;
 }
 
-/** id / depends_on / accepts 是所有命令的公共属性，不计入各命令 schema。
- *  accepts（F5）：逗号分隔的验收项 id 列表——命令成功（有回执）时对应验收项记为已验证。 */
+/** 公共属性。accepts 仅兼容旧调用，解析后不参与完成判断。 */
 const COMMON_ATTRS: readonly string[] = ['id', 'depends_on', 'accepts'];
 
 /** S3-12：tf-on 兄弟段缓冲上限（8KB；分支体最多 4 条命令，正常远小于此）。 */
@@ -135,8 +134,7 @@ const COMMAND_SCHEMAS: Readonly<Record<TfCommandName, CommandSchema>> = {
   // 按 [L#] 行号读归档原文；chronological=true 按回合序返回。
   'tf-history': { required: [], optional: ['queries', 'query', 'handle', 'from_line', 'to_line', 'from_col', 'chronological', 'limit'], hasBody: false },
   'tf-final': { required: [], optional: ['summary', 'status'], hasBody: false },
-  // F5：计划与验收——body 按行声明验收项（`- [id] 描述`）；计划状态在驱动器（宿主侧）持有，
-  // 请求只注差分；tf-final 在存在未验证验收项时判定为过早。
+  // 可选清单由驱动器保存，更新时发送差分。
   'tf-plan': { required: [], optional: [], hasBody: true },
   // 程序体 = PTC 的 async TS 函数体（可擦除语法）；description 只进台账，timeout 为毫秒数。
   // v1.2.0（b 通道 PTC 对齐）：format=function-body|repl|script；state=命名状态域；sandbox=策略名。
@@ -171,7 +169,6 @@ const COMMAND_SCHEMAS: Readonly<Record<TfCommandName, CommandSchema>> = {
   'tf-rm': { required: ['path'], optional: ['recursive', 'force'], hasBody: false },
   'tf-mkdir': { required: ['path'], optional: ['recursive'], hasBody: false },
   'tf-stat': { required: ['path'], optional: [], hasBody: false },
-  // 0.6.2：tf-yield = 回合结束但任务未完成（不触发 completed 记账）；tf-final 仍是任务收敛。
   'tf-yield': { required: [], optional: ['summary', 'reason'], hasBody: false },
 };
 
@@ -959,7 +956,7 @@ export class TfStreamParser {
     attrs: Record<string, string>,
     deps: readonly string[],
     body: string | undefined,
-    raw: string,
+    _raw: string,
     on?: { expect: string; body: string },
   ): void {
     const seq = ++this.seqCounter;
@@ -973,7 +970,6 @@ export class TfStreamParser {
     // 重复 id 不在 parser 层拦截（v0.2 起移交驱动器裁决）：同 id 同内容 = 幂等返回原回执，
     // 同 id 不同内容 = 拒绝换新 id，被拒命令可用原 id 修正重发（上游 ThinkFlow 分层语义：
     // "parser 仅在语义校验成功后登记 id"，id 幂等是 context/账本层职责）。
-    const isDuplicate = this.commands.has(id);
     const { id: _ignored, ...rest } = attrs;
     const command: TfCommand = { name, id, attrs: rest, body, depends_on: deps, seq, ...(on === undefined ? {} : { on }) };
     this.commands.set(id, command);
@@ -1056,6 +1052,26 @@ function matchFenceOpen(buf: string): { ch: '`' | '~'; len: number; end: number 
     if (info.includes('`')) return null;
   }
   return { ch, len, end: j };
+}
+
+/** Detect leaked call syntax in prose, respecting the same code fences as the stream parser. */
+export function hasUnparsedInvoke(text: string): boolean {
+  if (!text.includes('<')) return false;
+  let fence: FenceState | null = null;
+  for (const line of text.split('\n')) {
+    if (fence !== null) {
+      if (isFenceCloseLine(line, fence)) fence = null;
+      continue;
+    }
+    const opened = matchFenceOpen(line);
+    if (opened && opened !== 'need-more') {
+      fence = opened;
+      continue;
+    }
+    if (/^\s*<\s*(?:(?:[｜|]+DSML[｜|]*|dsml[_-]?)\s*)?(?:invoke|function_calls|tool_calls?)\b/i.test(line)
+        || /\s<invoke\s+name\s*=/i.test(line)) return true;
+  }
+  return false;
 }
 
 /** 围栏内找闭合行：≤3 空格缩进 + 同标记字符 + 长度 ≥ 开启行 + 行内无其它字符。 */

@@ -60,9 +60,7 @@ function harness(root: string, opts: {
     model: 'mock',
     projectDir: root,
     streamIdleTimeoutMs: 30_000,
-    finalCheck: false,
-    writeReceiptReentry: false,
-    taskState: false,
+    toolsHint: true,
     ...opts.config,
   });
   return { driver, requests };
@@ -82,6 +80,7 @@ function withRoot(fn: (root: string) => Promise<void>): () => Promise<void> {
 test('tf-append 无 anchor 直接写文件（不再映射未知 apply_patch），跨行自动补换行', withRoot(async (root) => {
   const h = harness(root, {
     stream: async function* () {
+      if (h.requests.length > 1) { yield text('done'); yield stop(); return; }
       yield text('<tf-append path="progress.log" id="a1">step 1</tf-append>\n');
       yield text('<tf-append path="progress.log" id="a2">step 2</tf-append>\n');
       yield stop();
@@ -104,6 +103,7 @@ test('tf-edit mode=append / anchor=eof 等价追加', withRoot(async (root) => {
   writeFileSync(join(root, 'log.txt'), 'A\n');
   const h = harness(root, {
     stream: async function* () {
+      if (h.requests.length > 1) { yield text('done'); yield stop(); return; }
       yield text('<tf-edit path="log.txt" id="e1" mode="append">B</tf-edit>\n');
       yield text('<tf-edit path="log.txt" id="e2" anchor="eof">C</tf-edit>\n');
       yield stop();
@@ -120,6 +120,7 @@ test('tf-read offset_chars/limit_chars：2600 字符单行可按字符续读', w
   writeFileSync(join(root, 'task.json'), JSON.stringify({ prompt: long }));
   const h = harness(root, {
     stream: async function* () {
+      if (h.requests.length > 1) { yield text('done'); yield stop(); return; }
       yield text('<tf-read path="task.json" id="r1" select_key="prompt" offset_chars="2000" limit_chars="500"/>\n');
       yield stop();
     },
@@ -152,6 +153,7 @@ test('tf-peek offset_chars/limit_chars：按字符窗口从句柄续读', withRo
         yield stop();
         return;
       }
+      if (n > 2) { yield text('done'); yield stop(); return; }
       yield text('<tf-peek handle="obs:read:r1@v1" id="p1" offset_chars="2000" limit_chars="300"/>\n');
       yield stop();
     },
@@ -167,6 +169,7 @@ test('tf-mkdir / tf-mv / tf-stat / tf-rm 直接操作文件系统', withRoot(asy
   writeFileSync(join(root, 'a.txt'), 'A');
   const h = harness(root, {
     stream: async function* () {
+      if (h.requests.length > 1) { yield text('done'); yield stop(); return; }
       yield text('<tf-mkdir path="sub" id="m1"/>\n');
       yield text('<tf-mv from="a.txt" to="sub/b.txt" id="m2"/>\n');
       yield text('<tf-stat path="sub/b.txt" id="s1"/>\n');
@@ -187,9 +190,7 @@ test('tf-mkdir / tf-mv / tf-stat / tf-rm 直接操作文件系统', withRoot(asy
   assert.deepEqual(['m1', 'm2', 's1', 'd1'].map((id) => cmds.get(id)), ['ok', 'ok', 'ok', 'ok']);
 }));
 
-test('tf-yield：回合结束但上报 blocked/yielded，不记 completed', withRoot(async (root) => {
-  // 0.6.2 修复（Bug A）：blocked 语义只在 finalCheck=true 保留；finalCheck=false 的
-  // 单回合评测臂把 yield 当正常收束（见 v062-r6-fixes.test.ts）。这里显式钉住 true。
+test('tf-yield 兼容旧调用，正常结束回合', withRoot(async (root) => {
   const h = harness(root, {
     config: { finalCheck: true },
     stream: async function* () {
@@ -200,12 +201,11 @@ test('tf-yield：回合结束但上报 blocked/yielded，不记 completed', with
   });
   h.driver.pushUserTask('long task');
   const reason = await h.driver.runTurn();
-  assert.equal(reason.kind, 'blocked', JSON.stringify(reason));
-  assert.match(reason.kind === 'blocked' ? (reason.detail ?? '') : '', /yielded/);
-  assert.ok(h.driver.snapshot().records.some((r) => r.kind === 'fault' && r.fault === 'turn-yielded'));
+  assert.equal(reason.kind, 'completed', JSON.stringify(reason));
+  assert.ok(!h.driver.snapshot().records.some((r) => r.kind === 'fault' && r.fault === 'turn-yielded'));
 }));
 
-test('tf-final status="partial"：不构成收敛（blocked），tf-final 默认仍是 completed', withRoot(async (root) => {
+test('tf-final status=partial 兼容旧调用', withRoot(async (root) => {
   const partial = harness(root, {
     config: { finalCheck: true },
     stream: async function* () {
@@ -215,7 +215,7 @@ test('tf-final status="partial"：不构成收敛（blocked），tf-final 默认
   });
   partial.driver.pushUserTask('partial task');
   const reason = await partial.driver.runTurn();
-  assert.equal(reason.kind, 'blocked', JSON.stringify(reason));
+  assert.equal(reason.kind, 'completed', JSON.stringify(reason));
 
   const done = harness(root, {
     stream: async function* () {
@@ -277,6 +277,7 @@ test('tf-glob recursive="true"：显式递归并标注已显示/总数；false �
 
   const h = harness(root, {
     stream: async function* () {
+      if (h.requests.length > 1) { yield text('done'); yield stop(); return; }
       yield text('<tf-glob pattern="**/*.md" path="." recursive="true" max="1" id="g1"/>\n');
       yield stop();
     },
@@ -289,6 +290,7 @@ test('tf-glob recursive="true"：显式递归并标注已显示/总数；false �
 
   const h2 = harness(root, {
     stream: async function* () {
+      if (h2.requests.length > 1) { yield text('done'); yield stop(); return; }
       yield text('<tf-glob pattern="*.md" path="." recursive="false" max="10" id="g2"/>\n');
       yield stop();
     },
@@ -328,6 +330,7 @@ test('工具失败详情不被截到 217/500 字符（保留诊断尾部）', wi
       })),
     }),
     stream: async function* () {
+      if (h.requests.length > 1) { yield text('done'); yield stop(); return; }
       yield text('<tf-bash cmd="node -v" id="b1"/>\n');
       yield stop();
     },

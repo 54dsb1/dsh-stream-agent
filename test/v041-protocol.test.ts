@@ -49,25 +49,25 @@ test('C3. 显式 level=full === 缺省组装', () => {
 
 test('C4. sections 增删：plan=false 去段，其余段保持 canonical 段序', () => {
   const text = composeProtocolText({ sections: { plan: false } });
-  assert.ok(!text.includes('## 计划与验收'), 'plan 段落选');
+  assert.ok(!text.includes('## 可选任务清单'), 'plan 段落选');
   assert.ok(!text.includes('tf-plan'));
   assert.ok(text.includes('## tf-* 单流协议'), 'syntax 保留');
   assert.ok(text.includes('## 结果获取'), 'results 保留');
-  assert.ok(text.indexOf('## 结果获取') < text.indexOf('## 回验纪律'), 'canonical 段序不因删段改变');
+  assert.ok(text.indexOf('## 结果获取') < text.indexOf('## 读取已写入的文件'), 'canonical 段序不因删段改变');
   // 显式加回：plan 恢复
-  assert.ok(composeProtocolText({ sections: { plan: true } }).includes('## 计划与验收'));
+  assert.ok(composeProtocolText({ sections: { plan: true } }).includes('## 可选任务清单'));
 });
 
 test('C5. 本档未含段显式加回：minimal + timing=true 用 full 文本回退', () => {
   const text = composeProtocolText({ level: 'minimal', sections: { timing: true } });
   assert.ok(text.includes('## 时序与重发规则'), 'timing 加回');
   assert.ok(text.includes('同 id 同内容重复声明'), '回退用 full 文本（minimal 无 timing 专属文本）');
-  assert.ok(text.includes('## 回验纪律') === false, 'selfread 仍落选');
+  assert.ok(text.includes('## 读取已写入的文件') === false, 'selfread 仍落选');
 });
 
 test('C6. enablePlan=false 硬联动去 plan 段；sections.plan=true 不能复活', () => {
   const off = composeProtocolText({ enablePlan: false });
-  assert.ok(!off.includes('## 计划与验收') && !off.includes('tf-plan'));
+  assert.ok(!off.includes('## 可选任务清单') && !off.includes('tf-plan'));
   const conflict = composeProtocolText({ enablePlan: false, sections: { plan: true } });
   assert.ok(!conflict.includes('tf-plan'), '协议不声明一个会被拒的命令（硬联动优先）');
 });
@@ -90,10 +90,10 @@ test('C8. 字符数回归护栏：full/lean/minimal 实测值钉死（改文本�
   // 0.6.3（R54）：结果获取段改为如实（tf-bash 输出与 tf-read 一样完整回灌，不再谎称"不回灌"）
   //   + tf-bash 段补属性转义契约（cmd 可含换行/内嵌双引号）→ full 4765 / lean 3748 / minimal 1886（R54：一次性聚合给 python -c 出路，外层单引号）。
   // 0.7.3：lean/minimal 的 tf-bash 提示改为「单行 python -c / 多行 .py + depends_on」，
-  //   不再主动宣传 cmd 可含换行/内嵌双引号（bad-attribute 事故根因）→ lean 3688 / minimal 1874。
-  assert.equal(composeProtocolText().length, 4860);
-  assert.equal(composeProtocolText({ level: 'lean' }).length, 3688);
-  assert.equal(composeProtocolText({ level: 'minimal' }).length, 1874);
+  //   不再主动宣传 cmd 可含换行/内嵌双引号（bad-attribute 事故根因）→ lean 2126 / minimal 1456。
+  assert.equal(composeProtocolText().length, 3744);
+  assert.equal(composeProtocolText({ level: 'lean' }).length, 2126);
+  assert.equal(composeProtocolText({ level: 'minimal' }).length, 1456);
   assert.ok(!composeProtocolText().includes('PowerShell'), '协议不得硬编码 Windows/PowerShell 平台提示');
   assert.ok(!composeProtocolText({ level: 'lean' }).includes('PowerShell'), 'lean 档同样不得硬编码平台提示');
   // 关键语义锚点在三个档位里都必须存活
@@ -114,9 +114,9 @@ test('C9. asProtocolLevel：未知值归一 full（fail-open）；lean/minimal �
 
 test('C10. protocolPreview：逐段统计与来源如实标注（同文段标 full）', () => {
   const preview = protocolPreview({ level: 'minimal' });
-  assert.equal(preview.chars, 1874);
-  assert.equal(preview.fullChars, 4860);
-  assert.equal(preview.savedChars, 2986);
+  assert.equal(preview.chars, 1456);
+  assert.equal(preview.fullChars, 3744);
+  assert.equal(preview.savedChars, 2288);
   assert.equal(preview.sections.length, PROTOCOL_SECTION_IDS.length);
   const plan = preview.sections.find((s) => s.id === 'plan');
   assert.equal(plan!.source, 'full', 'minimal 的 plan 与 full 同文 → 如实标 full');
@@ -218,12 +218,12 @@ test('D1. E2E：protocolLevel=minimal + enablePlan=false 落进首请求（瘦�
   try {
     assert.equal(cap.reason.kind, 'completed');
     assert.ok(cap.firstSystem.includes('## tf-* 单流协议'), '语法段在');
-    assert.ok(!cap.firstSystem.includes('## 计划与验收'), 'plan 段被硬联动去掉');
+    assert.ok(!cap.firstSystem.includes('## 可选任务清单'), 'plan 段被硬联动去掉');
     assert.ok(!cap.firstSystem.includes('tf-plan'));
-    assert.ok(!cap.firstSystem.includes('## 回验纪律'), 'minimal 档 selfread 落选');
+    assert.ok(!cap.firstSystem.includes('## 读取已写入的文件'), 'minimal 档 selfread 落选');
     assert.ok(!cap.firstSystem.includes('## 时序与重发规则'), 'minimal 档 timing 落选');
     assert.ok(cap.firstSystem.includes('## 结果获取'), 'results 保留');
-    assert.ok(cap.firstSystem.includes('不变量：'), 'invariants 默认仍在（未动）');
+    assert.ok(cap.firstSystem.includes('以实际回执为准'), 'invariants 默认仍在（未动）');
   } finally {
     cap.cleanup();
   }
@@ -248,15 +248,14 @@ test('D2. E2E：protocolAppend 追加在 tf-call 段之后（自定义内容进�
 test('D3. E2E：invariants=false 整段不注入；string 替换生效', async () => {
   const off = await runFirstRequest({ provider: 'mock', model: 'mock-v041', invariants: false });
   try {
-    assert.ok(!off.firstSystem.includes('不变量：'), 'invariants=false 不注入');
     assert.ok(!off.firstSystem.includes(DEFAULT_INVARIANTS.slice(0, 20)));
   } finally {
     off.cleanup();
   }
-  const custom = await runFirstRequest({ provider: 'mock', model: 'mock-v041', invariants: '自定义不变量：只读模式。' });
+  const custom = await runFirstRequest({ provider: 'mock', model: 'mock-v041', invariants: '自定义以实际回执为准只读模式。' });
   try {
-    assert.ok(custom.firstSystem.includes('自定义不变量：只读模式。'));
-    assert.ok(!custom.firstSystem.includes('不变量：历史消息只增不改'), '整段替换不是追加');
+    assert.ok(custom.firstSystem.includes('自定义以实际回执为准只读模式。'));
+    assert.ok(!custom.firstSystem.includes(DEFAULT_INVARIANTS), '整段替换不是追加');
   } finally {
     custom.cleanup();
   }
@@ -270,8 +269,8 @@ test('D4. E2E：sections={timing:false} 落进首请求；其余缺省行为逐�
   });
   try {
     assert.ok(!cap.firstSystem.includes('## 时序与重发规则'), 'timing 落选');
-    assert.ok(cap.firstSystem.includes('## 计划与验收'), 'enablePlan 缺省 true → plan 段在');
-    assert.ok(cap.firstSystem.includes('## 回验纪律'), '其余段不受影响');
+    assert.ok(cap.firstSystem.includes('## 可选任务清单'), 'enablePlan 缺省 true → plan 段在');
+    assert.ok(cap.firstSystem.includes('## 读取已写入的文件'), '其余段不受影响');
     // 缺省装配回归：去掉 timing 后的基座 + call 段 = v040 组装剪掉 timing（无意外增减）
     const expected = GOLDEN.replace('\n\n## 时序与重发规则\n- 同 id 同内容重复声明 = 幂等：直接返回原回执（含句柄），不重复执行；同 id 不同内容会被\n  拒绝（换新 id）；被拒绝（无副作用）的命令可用原 id 修正后重发。', '')
       .replace('\n\n- 同流内后续命令自动等待先闭合的 tf-write 完成（写序保证：先写后读不会读到旧内容）。', '')
@@ -286,7 +285,7 @@ test('D4. E2E：sections={timing:false} 落进首请求；其余缺省行为逐�
 test('D5. E2E：缺省构造的首请求前缀与 PROTOCOL-v1 金样一致（plan/selfread/timing/peek/invariants 全在）', async () => {
   const cap = await runFirstRequest({ provider: 'mock', model: 'mock-v041' });
   try {
-    for (const anchor of ['## 计划与验收', '## 回验纪律', '## 时序与重发规则', '## tf-call 通用调用', '## 取回纪律', '不变量：历史消息只增不改']) {
+    for (const anchor of ['## 可选任务清单', '## 读取已写入的文件', '## 时序与重发规则', '## tf-call 通用调用', '## 取回纪律', '以实际回执为准']) {
       assert.ok(cap.firstSystem.includes(anchor), `缺省回归锚点缺失: ${anchor}`);
     }
     assert.ok(cap.firstSystem.includes(GOLDEN.slice(0, 80)), '协议开头逐字节来自金样原文');
@@ -315,14 +314,14 @@ test('E2. protocolCommand：stats 与 --json；--stats-only 不含组装全文',
   const zh = protocolCommand(['--level', 'minimal', '--stats-only'], 'zh');
   assert.equal(zh.code, 0);
   // 0.6.3（R54）：results 段与 tf-bash 示例补"输出完整回灌 + 属性转义契约"后，
-  // minimal 基座+call 段合计 2421，对 full 基准 5321 省 2900 / 54.5%。
-  // 0.7.3：lean/minimal 的 tf-bash 提示缩短 12 字符 → 合计 2409，省 2912 / 54.7%。
-  assert.ok(zh.lines.some((l) => l.includes('合计 2409 字符')), 'minimal 基座 + call 段（含连接符）');
-  assert.ok(zh.lines.some((l) => l.includes('省 2912 / 54.7%')), '对 full 缺省装配基准（5321，含 call 段）的节省实测');
+  // minimal 基座+call 段合计 2421，对 full 基准 4192 省 2900 / 54.5%。
+  // 0.7.3：lean/minimal 的 tf-bash 提示缩短 12 字符 → 合计 1978，省 2214 / 52.8%。
+  assert.ok(zh.lines.some((l) => l.includes('合计 1978 字符')), 'minimal 基座 + call 段（含连接符）');
+  assert.ok(zh.lines.some((l) => l.includes('省 2214 / 52.8%')), '对 full 缺省装配基准（4192，含 call 段）的节省实测');
   assert.ok(!zh.lines.some((l) => l.includes('—— 组装全文 ——')), 'stats-only 不出全文');
 
   const noPlan = protocolCommand(['--level', 'minimal', '--no-plan', '--stats-only'], 'zh');
-  assert.ok(noPlan.lines.some((l) => l.includes('合计 2124 字符')), '再联动 enablePlan=false（去 plan 段）实测');
+  assert.ok(noPlan.lines.some((l) => l.includes('合计 1896 字符')), '再联动 enablePlan=false（去 plan 段）实测');
 
   const json = protocolCommand(['--level', 'lean', '--stats-only', '--json'], 'zh');
   const payload = JSON.parse(json.lines[0]!) as { level: string; sections: unknown[]; totalChars: number; savedChars: number };
@@ -334,7 +333,7 @@ test('E2. protocolCommand：stats 与 --json；--stats-only 不含组装全文',
   // 0.5.4-P8 批次二（H2-⑨）：新增 notes 段（默认不进档位），13 → 14。
   assert.equal(payload.sections.length, 14);
   // 0.5.4-P8 批次二（H2-⑤）/ 0.5.4 调整批次：lean flow 段纯追加要点（3163 → 3376 → 3508）。
-  assert.equal(payload.totalChars, 4172, 'lean 基座（0.7.3：tf-bash 提示缩短后 3688）+ call 段（含连接符，484）');
+  assert.equal(payload.totalChars, 2597, 'lean 协议和 call 段');
 });
 
 test('E3. protocolCommand：错误档位/错误段开关 → code=2', () => {

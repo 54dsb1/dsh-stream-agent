@@ -47,5 +47,5 @@
       config:
         announceTakeover: true
         maxParallelToolCalls: 3
-        maxReentries: 8
+        # 输入窗口默认 1000000，步数和停滞限制按需配置。
         streamIdleTimeoutMs: 30000

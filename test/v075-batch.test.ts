@@ -209,11 +209,7 @@ describe('T1. 批次台账：同批 3 个只读命令', () => {
     try {
       const reason = await h.driver.runTurn();
       assert.equal(reason.kind, 'completed');
-      // 口径（实测，与计划 §3 P2 验收 1 的措辞对齐方式见报告）：
-      //   请求 1 = 3 条读的**同一次派发**（并发 3，"1 次往返拿三个文件"）；
-      //   请求 2 = 0.5.3 既有的"full 观测 → 重入一次"（P2 删除该重入属于 §5.2 明确的不优化项）。
-      // 串行实现会退化成 4 次请求（每条读一次往返 + 收尾），这里钉住"不退化"。
-      assert.equal(h.driver.snapshot().requestCount, 2, '3 条同批读只允许 1 次派发往返 + 1 次观测重入');
+    assert.equal(h.driver.snapshot().requestCount, 1, '显式结束后无需另开请求');
       assert.ok(h.driver.snapshot().requestCount < 4, '不得退化为"每条命令一次往返"');
       assert.equal(h.toolStarts.length, 3, '3 条命令 → 3 次 executeTools 调用');
       assert.ok(h.toolPeak() >= 2, `executeTools 实测并发峰值必须 ≥ 2，实际 ${h.toolPeak()}`);

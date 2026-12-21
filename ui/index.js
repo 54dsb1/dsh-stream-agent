@@ -56,7 +56,6 @@ function fallbackStatus() {
   // 0.6.1 审计 P3：只有**可解析**的 env 值才算锁定（垃圾值实际不生效，不能报成 env）。
   const switchEnv = {
     contextFold: parseSwitchValue(process.env.STREAM_AGENT_CONTEXT_FOLD) !== undefined,
-    finalCheck: parseSwitchValue(process.env.STREAM_AGENT_FINAL_CHECK) !== undefined,
     contextRaw: parseSwitchValue(process.env.STREAM_AGENT_CONTEXT_RAW) !== undefined,
   };
   const switchSource = (locked) => (locked ? 'env' : (persisted.found ? 'file' : 'default'));
@@ -79,13 +78,11 @@ function fallbackStatus() {
     // 0.6.0：降级视图也要暴露两个开关（否则面板无法显示"关了没有"，写回也拿不到现值）
     // 原样开启时折叠强制关（与 resolveControlState / 驱动器同一口径）。
     contextFold: persisted.state.contextRaw !== true && persisted.state.contextFold !== false,
-    finalCheck: persisted.state.finalCheck !== false,
     // 0.6.0 正式版：原样档（0.6.1：行为预设已移除——默认面 = thinkflow 对齐层）
     contextRaw: persisted.state.contextRaw === true,
     contextFoldSource: switchSource(switchEnv.contextFold),
-    finalCheckSource: switchSource(switchEnv.finalCheck),
     contextRawSource: switchSource(switchEnv.contextRaw),
-    switchesLocked: switchEnv.contextFold || switchEnv.finalCheck || switchEnv.contextRaw,
+    switchesLocked: switchEnv.contextFold || switchEnv.contextRaw,
     switchSummary: switchSummaryLine(persisted.state, persisted.state.lang),
     effective: {
       maxSteps: limitOf(effectiveLimits, 'maxSteps'),
@@ -274,7 +271,7 @@ export async function handleControlRequest(ctx, req, res, peer) {
   const limitsReplace = body.limitsReplace === true || body.limits === null;
   // 0.6.0 正式版：三个行为开关（与终端/CLI 同源）。0.6.1：行为预设已移除。
   const switchPatch = {};
-  for (const key of ['contextFold', 'finalCheck', 'contextRaw']) {
+  for (const key of ['contextFold', 'contextRaw']) {
     if (body[key] !== undefined) switchPatch[key] = body[key];
   }
   const wantsSwitches = Object.keys(switchPatch).length > 0;
@@ -339,9 +336,8 @@ export async function handleControlRequest(ctx, req, res, peer) {
 
   // 锁定判断放在路由层：运行时服务即使实现有出入，也不会绕过装配配置/环境变量。
   // 0.6.1 审计 P2：开关必须**按键**判锁。旧实现把三个来源聚合成 switchesLocked，
-  // 任一开关被锁就拒绝全部开关改动（改未被锁的 finalCheck 也 409）。
   const switchSourceOf = (key) => (key === 'contextFold' ? live.contextFoldSource
-    : key === 'finalCheck' ? live.finalCheckSource : live.contextRawSource);
+    : live.contextRawSource);
   const lockedSwitchKeys = Object.keys(switchPatch).filter((key) => (
     ['env', 'config'].includes(switchSourceOf(key))
     || (switchSourceOf(key) === undefined && live.switchesLocked === true)
@@ -465,7 +461,6 @@ export async function handleControlRequest(ctx, req, res, peer) {
   // 0.6.0：同样的坑在行为开关上——writePersistedControl 对缺字段按默认 true 落盘，
   // 降级分支只写 channel/tier/lang 会把关掉的 contextFold/finalCheck 重置回开。
   if (live.contextFold !== undefined) next.contextFold = live.contextFold;
-  if (live.finalCheck !== undefined) next.finalCheck = live.finalCheck;
   if (live.contextRaw !== undefined) next.contextRaw = live.contextRaw;
   // 0.6.1：行为预设应用分支已移除；开关手工修改直接生效。
   if (wantsSwitches) {

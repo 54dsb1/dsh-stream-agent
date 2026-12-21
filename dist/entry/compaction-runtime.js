@@ -107,10 +107,6 @@ export const GOVERNANCE_DEFAULTS                                        = Object
                      
  
 
-function intOr(raw         , fallback        , min        )         {
-  return typeof raw === 'number' && Number.isFinite(raw) && Number.isInteger(raw) && raw >= min ? raw : fallback;
-}
-
 function boolOr(raw         , fallback         )          {
   return typeof raw === 'boolean' ? raw : fallback;
 }
@@ -405,7 +401,7 @@ function writeAll(fd        , body        )         {
 export function archiveCompactionBlocks(input   
                      
               
-                    
+                     
                
                                         
                       

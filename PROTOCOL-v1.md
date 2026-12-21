@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 文档性质 | 自有协议语义规范（权威来源；实现与本规范冲突时，先修实现，规范变更须走变更记录） |
-| 适用规范版本 | v1.7.0（命令表 25 条：v1.6.0 的 19 条 + 0.6.2 文件原语 tf-mv/tf-rm/tf-mkdir/tf-stat/tf-yield + v0.6.6 tf-history；v1.0 为语义基，后续为可选段与加属性；演进见 §8） |
+| 适用规范版本 | v1.8.0，25 条命令 |
 | 上游关系 | `xuxiang/thinkflow` 0.10.3（PROTOCOL 1.14）为**参考实现**；本规范不跟随上游变更，差异登记于 `docs/upstream-delta.md` |
 | 兼容承诺 | 仅对本规范承诺；`tf-*` 命令名保留以兼容既有装配与习惯 |
 | 迁移窗口 | 宽松解析仅限 §7 所述迁移形态；运行语义以本规范为准 |
@@ -12,13 +12,13 @@
 
 ## 0. 总则
 
-1. **单流**：模型在一次回复流中输出全部命令；命令闭合即执行（不必等流结束），回合以 `tf-final` 收束（标准通道）。
+1. **单流**。一次响应可包含多条命令，闭合后即可执行。普通正文可结束回合，`tf-final` 可选。
 2. **文本即协议**：命令以 XML 风格标签内联在回复文本中；属性值用双引号；正文命令的标签体内是原文（不做转义还原）。
 3. **协议面按通道存在**：标准通道注入完整协议段；代码通道（preset 来源）协议段 0 字符（不声明、不解析）；代码通道（bridge 来源）只声明 `tf-code` 用法（约 200 字符）。
-4. **失败可见**：命令失败一定以结构化错误注入下一请求（`[tf-stream:error]`）；没有错误注入即成功。
-5. **禁止原生调用格式**：`<｜｜DSML｜｜…>`、`<think>` 包裹、JSON tool_call 等原生格式不会被解析为命令——按协议违规丢弃并记账（见 §7）。
+4. **结果回灌**。执行过命令而模型未明确结束时，下一请求带入工具结果。工具错误会记录并通过回执说明。
+5. **格式恢复**。推荐使用 `tf-*`。解析器保留可识别的兼容写法。无法识别的 DSML/invoke 每回合最多纠正三次。超出后记录故障并停止。
 
-## 1. 命令表（25 条；v1.5.0 起 ADR-002，v1.6.0 加 P6/P8 两命令，v0.6.6 加 tf-history）
+## 1. 命令表（25 条）
 
 | 命令 | 必需属性 | 可选属性 | 正文 | 语义 |
 |---|---|---|---|---|
@@ -28,11 +28,11 @@
 | `tf-append` | `path` | `anchor` | 有 | 只追加：`anchor` 给出唯一锚点字面量（在其后插入）；缺省 = EOF 追加 |
 | `tf-grep` | `pattern` | `path`, `include` | 无 | 搜索回匹配行（不回全文） |
 | `tf-glob` | `pattern` | `path` | 无 | 路径匹配回路径列表 |
-| `tf-bash` | `cmd` | — | 无 | 执行命令（Windows 宿主以 PowerShell 执行） |
+| `tf-bash` | `cmd` | — | 无 | 调用当前会话的 shell，方言取决于绑定的工具 |
 | `tf-peek` | `handle` | `from_line`, `to_line`, `symbol`, `offset`, `query` | 无 | 按句柄取回：行段（1 基闭区间）/符号窗口/字符级 `offset`+`query`（§2.3）；handle 支持 `request:N` 别名 |
 | `tf-history` | — | `queries`, `query`, `handle`, `from_line`, `to_line`, `from_col`, `chronological`, `limit` | 无 | 回查压缩、退役和段边界归档。多查询先按相关性选中结果，`chronological=true` 再按回合排序。按句柄分页读取时，可使用响应给出的续读坐标。`from_col` 为从 1 开始的 UTF-16 列号。 |
-| `tf-final` | — | `summary` | 无 | 收束：`summary` 必须携带最终答案原文（数字/行内容/路径/结论） |
-| `tf-plan` | — | — | 有 | 计划与验收：验收项 `- [id] 描述`，可尾部带机器谓词（§2.4）；`> [id]` 声明唯一活动项；修订 = 重发（整体替换） |
+| `tf-final` | — | `summary` | 无 | 可选的显式结束，可用 summary 提供答案 |
+| `tf-plan` | — | — | 有 | 可选清单，`- [id] 描述` 声明条目，`> [id]` 指定活动项 |
 | `tf-code` | — | `timeout`, `description`, `state`, `sandbox`, `release`, `format`, `sandbox_permissions`, `justification` | 有 | 程序化工具调用（可擦除 TS 的 async 函数体）；`state`=命名状态域、`sandbox`=策略名、`release=true` 只释放不执行、`format`=请求形态（实际由宿主 runtime 决定，见 §2.8）；仅在代码通道可用 |
 | `tf-call` | `name` | — | 有 | 通用调用：`name` = 本会话工具面内的宿主工具名，正文 = JSON 参数对象 |
 | `tf-ask` | `q` | `header`, `options` | 无 | 阻塞式提问（选项逗号分隔取标签）；宿主 timed ask 返回 pending 时回合以 `awaiting:user` 收束 |
@@ -42,8 +42,13 @@
 | `tf-revert` | `change`, `expected` | — | 无 | 守卫式回滚（v1.5.0）：expected 必须 == 回执 after_hash 且 == 当前文件哈希；恢复 before + undo 回执；冲突结构化失败 |
 | `tf-batch` | — | `head` | 有 | 声明式批量执行（v1.6.0，P6）：正文 = JSON `{"ops":[...],"head":N}`；N 个只读操作合成 1 次调用，逐操作投影后合成一个观测块；≤3 个操作直接用裸命令更短 |
 | `tf-verify` | `path`, `sha` | — | 无 | 内容寻址校验（v1.6.0，P8 H2-⑥；需 `contentIdentity.enabled: true`）：`sha` = sha256 前 16 位十六进制；只回一行匹配/失配，不回正文 |
+| `tf-mv` | `from`、`to` | `overwrite` | 无 | 移动或重命名 |
+| `tf-rm` | `path` | `recursive` | 无 | 删除文件或目录 |
+| `tf-mkdir` | `path` | — | 无 | 创建目录 |
+| `tf-stat` | `path` | — | 无 | 查询元数据 |
+| `tf-yield` | — | `summary`、`reason` | 无 | 兼容旧会话，主动结束本回合 |
 
-公共属性（所有命令）：`id`（建议显式、全任务唯一；缺省自动编号）、`depends_on`（逗号分隔依赖 id）、`accepts`（逗号分隔验收项 id——命令成功回执即验证对应验收项）。
+各命令可提供 `id` 和逗号分隔的 `depends_on`，缺少 id 时自动编号。兼容旧属性 `accepts`，不触发验收。
 
 ## 2. 语义
 
@@ -81,34 +86,24 @@
 
 **取回纪律（协议引导，成本模型依据）**：每一次取回都是一次新请求（第 k 次取回的额外成本约 `(k−1) × C`）。要找内容：先 `tf-grep` 取行号 → 再 `tf-peek` 取 ±40 行窗口；禁止从 L1 起逐段取回；禁止对同一文件重复取回同一区间。
 
-### 2.4 计划与验收
+### 2.4 清单与结束
 
-- `tf-plan` 声明验收项；请求只注差分（新计划全量一次，此后只注变化）。
-- 验证只能来自命令成功回执（`accepts` 属性）或机器谓词；模型自述"已完成"不构成证据。
-- **机器谓词（v1.1.0）**：验收项文本尾部 `:: <pred>(...)` 支持 `exists(path)`、`sha256(path,hex)`、`bytes(path,min|max|eq,n)`、`regex(path,/pattern/flags)`。收束前用注入的只读文件事实求值：通过 → `verified`（证据 `machine:<pred>`）；失败 → 记 `acceptance-predicate-failed` 并在 final 拒绝中列出原因。文件事实端口缺省时跳过求值。
-- **活动项（v1.1.0）**：`> [id]` 单独一行声明唯一当前活动项，对齐上游 `task_plan` 的单个 `in_progress` 约束；重复声明取第一条并记 `plan-active-duplicate` fault。
-- 存在未验证验收项时 `tf-final` 判过早（拒绝收敛并注入提示）。
-- **同轮交付**：标准通道下，无未验证验收项、无重入事由、且本回合有生产性命令时，
-  流末正文即交付——不强制 `tf-final`（旧行为由 `requireFinal: true` 回退）。零产出回合
-  不适用（不得把空转正文当交付）。
-- **进展分账（v0.5.2）**：只读/新信息进展与实际文件修改分开计数。声明、计划、提问与
-  `tf-peek` 不算推进；重复读取不算新事实；写入/改写/追加/回滚与写入族 `tf-call` 算实际修改。
-- **可选交付文件门槛**：`requireDeliveryFileMutation: true`（默认 `false`）时，本回合至少一次
-  成功文件修改才可交付；只读 `tf-final` 被判过早，只读 prose 不触发同轮交付。
+- `tf-plan` 按条目记录清单，重发可修订。计划文本中的谓词不执行，待办状态不会阻止结束。
+- 正常流没有命令时，普通正文直接结束。执行过命令时，下一请求回灌观测、失败信息或重放结果，即使同一步还有正文。没有隐含的命令次数、批次或回灌上限。
+- 显式 `tf-final` 可以在命令所在步结束。驱动器等待已派发操作落定，优先使用当前步的非空 `summary`，否则取正文。旧的 `tf-yield` 和 `status="partial"` 可主动结束本轮。
+- 用户新插话、主动取消、待答问题、显式步数或停滞上限、协议纠错及异常恢复按各自语义处理。任务原文不驱动文件检查或格式判断。
 
 ### 2.5 效果压缩
 
-动作生效且验证通过后，程序体与原始输出折叠为一行：
+启用效果压缩时，可把已生效的动作折叠到一行，保留句柄。
 
 ```text
-[applied p7] edit src/app.ts → v3 (+42/−8) · verify a1 pass · handle=obs:edit:p7@v3
+[applied p7] edit src/app.ts → v3 (+42/−8) · handle=obs:edit:p7@v3
 ```
 
-保留：目标、版本、diffstat、验证状态、句柄；丢弃：程序文本、原始 stdout（句柄可 `tf-peek` 回取）。不折叠条件：未验证、失败、或最近 `effectElisionKeepRecent`（默认 3）个效果内。折叠发生在两个合法改写点：重复取回的回灌（`[tf-stream:replay]`）与上下文压缩。
+### 2.6 上下文
 
-### 2.6 语义状态摘要
-
-一行 `~30 token`：`[tf-stream:state] 目标 N 项 · 已验证 x · 未验证 y（ids）· 失败 z`。标准通道随回灌注入；代码通道经 S5 快照（`systemPrompt.context`，宿主替换旧快照）注入。
+保留任务原文、工具观测和按句柄取回的能力。驱动器不注入从任务文字提取的约束、文件清单、验收状态或失败证据汇总。
 
 ### 2.7 文件版本守卫（v1.1.0）
 
@@ -120,8 +115,7 @@
 
 `revisionFacts` 端口缺省时全部跳过。
 
-**默认装配**（fs 只读事实）：版本守卫与验收谓词不再是"声明了但永不生效"的端口——装配层缺省接上
-文件事实（`stat`/`sha256`/`bytes`/`text`），`revisionGuard: false` 或显式端口可覆盖。
+默认装配为版本守卫提供只读文件事实。可用 `revisionGuard: false` 或显式端口覆盖。
 同时明确一条边界：**目标文件不存在 + 无读观察 = 新建，放行**（要求"先读一个不存在的文件"会让新建
 文件这条主路径死锁）。
 
@@ -163,7 +157,7 @@
 | 模型可见工具 | `tf-*` + 宿主工具透传 | preset 决定（本插件注册数 0） | 仅 `tf-code` |
 | 协议段 | 本规范全文 | 0 字符 | 约 200 字符（§1 的 `tf-code` 行） |
 | 命令解析 | 全表 | 不解析（`tf-*` 标记账丢弃） | 仅 `tf-code` |
-| 验收闸 | 是 | 否（降级为状态提示） | 否 |
+| 正文结束 | 支持 | 支持 | 支持 |
 | 执行器 | 宿主 native | 宿主 `tool-executor-ptc` | 本插件窄桥（`ctx.ptcRuntime`） |
 
 **让位纪律**：代码通道（preset）下本插件不注册工具、协议段 0 字符、不解析模型输出、不拦截 final——对 `ctx.tools` 注册数为 0、对 session 日志写入 0（只有投影读取）。system prompt 侧保留 3 段常量（通道措辞、工具面说明、不变量，共 263 字符，跨请求固定），用于说明"工具面由 preset 决定、压缩由本插件做"；除此之外不写入。这些面全部可验证（G3）。
@@ -183,8 +177,8 @@
 | `missing-attribute:<k>` | parser malformed | 必需属性缺失 |
 | `bad-integer-attribute:<k>` | parser malformed | 整数属性非法 |
 | `duplicate-id` | 命令拒绝 | 同 id 已被不同内容占用 |
-| `premature-final` | `[tf-stream:error cmd=tf-final]` | 依赖未满足 / 有命令未完成 / 验收项未验证 |
-| final 内容拒绝 | `tf-final 无效：<detail>` | 占位 summary / 过期 final |
+| `invoke-format-exhausted` | 回合停止 | 三次格式纠正后仍无法解析 |
+| `stream-error-exhausted` | 回合中止 | 流错误或意外中断的共享恢复次数耗尽 |
 | `kind=<ptc 八类>` | `[tf-stream:code-error]` | tf-code 失败分类（K3 保真）+ 可重试结论 |
 | `quota-exceeded` | `[tf-stream:code-error]` | 配额硬终止（子调用/输出字节/墙钟） |
 | `no-code-channel` | 命令级失败 | tf-code 未开启（通道关闭） |
@@ -204,13 +198,12 @@
 | `[tf-stream:peek]` | tf-peek 取回结果 |
 | `[tf-stream:replay]` | 重复命令的原结果回灌（或效果折叠行） |
 | `[tf-stream:plan]` / `[tf-stream:plan-diff]` | 计划全量 / 差分 |
-| `[tf-stream:state]` | 语义状态摘要（一行） |
 | `[tf-stream:error]` | 结构化错误 |
 | `[tf-stream:degraded]` | 预算/工具面降级说明 |
 | `[tf-stream:steer]` | 用户插话（运行中 steer） |
 | `[tf-stream:truncated]` | 输出截断续写指令 |
-| `[tf-stream:nudge]` | 收尾提示 |
-| `[tf-stream:closeout]` | 收束期指令（停止探索、立即交付） |
+| `[tf-stream:protocol-error]` | 格式纠正 |
+| `[tf-stream:recovery]` | 异常流恢复，每回合最多一次 |
 | `[tf-stream:context-rebased]` | 换基说明（压缩/通道切换；缓存已重置，行为不变） |
 | `[tf-stream:tool-result]` | 原生 tool_call 结果回灌 |
 | `[unchanged]` | span 账本命中（不重发正文） |
@@ -287,3 +280,5 @@
 | v1.4.0（0.5.3-beta） | 加属性（命令表仍 14 条）：`tf-code` 增 `sandbox_permissions` + `justification`（成对、白名单、宿主 `approveEscalation` 审批、只覆盖本次、提权时忽略 `state`），新增可选 v14 协议段；`limits` 语义定型（23 键、未设/0 = 不限制、三层来源），缺省不再预设 stallReentries / closeOutRequests；收敛改为**结构性**（同一 premature-final 事由 + 零新增产出 → blocked；收束期按撞墙事由去重）。双通道：属性仅 b（bridge）通道生效，v14 段仅显式开启可达。 | 0.5.3 修复轮（V1.3-1/2/3 实抓的无界重入 / 上限 UI）；§8.1 全流程 |
 | v1.5.0（0.5.0 正式版） | **加命令**（ADR-002，命令表 14 → 17）：`tf-changes`（回执目录）/`tf-diff`（快照差分）/`tf-revert`（守卫式回滚，expected 双重校验 + undo 回执），对齐 `[TF]/changes.py:157-272`；新增可选 v15 协议段（默认不进装配，金样逐字节不变）。同轮配套（不加语法）：`request:N` 别名补登记到任务起点与段边界丢弃（原仅压缩路径）；默认密钥文件拒读 + 模型可见输出脱敏（`[TF]/security.py`，装配 `allowSensitivePaths`/`redactOutput` 回退点）；行为预设与上下文"完全不处理"开放选项（控制面，不进协议）。双通道：三命令与 v15 段两通道共用解析器；preset 让位形态下模型可见性由宿主 preset 决定。 | 0.6.0 覆盖核验（changes/security/conversation 缺口）；ADR-002；§8.1 全流程 |
 | v1.6.0（0.6.0） | **加命令**（命令表 17 → 19）：`tf-batch`（P6：声明式批量执行，JSON `ops` 合成一次调用）/ `tf-verify`（P8 H2-⑥：内容寻址校验，只回一行；需 `contentIdentity.enabled: true`）。同轮配套：`tf-read` / `tf-peek` 新增投影属性 `select`/`head`/`count`；`expect_sha` 属性（2KB 门控）；compaction 水位改为模型反馈驱动（协议文本不变）。 |
+| v1.7.0（0.6.6） | 增加 `tf-history` 历史取回 | ADR-004 |
+| v1.8.0（0.7.6） | 正文完成、可选结束与清单，移除交付校验，明确命令回灌和故障恢复 | `test/free-mode.test.ts` |

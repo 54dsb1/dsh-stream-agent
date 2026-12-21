@@ -222,7 +222,7 @@ describe('tf-code：驱动器 E2E', () => {
     chunking: { charsPerChunk: 0, delayMs: 0 },
     steps: [
       { type: 'text', text: '用程序统计。\n' },
-      { type: 'commands', commands: ['<tf-code id="c1" description="统计 ERROR">return { errorCount: 42 }</tf-code>', '<tf-final id="f1" summary="done"/>'] },
+      { type: 'commands', commands: ['<tf-code id="c1" description="统计 ERROR">return { errorCount: 42 }</tf-code>'] },
       { type: 'waitTools', count: 1, timeoutMs: 5000 },
       { type: 'finish', reason: 'stop' },
     ],
@@ -231,7 +231,7 @@ describe('tf-code：驱动器 E2E', () => {
   it('E1. 成功：命令 ok + code 族句柄 + 值注入下一请求；协议文本声明 tf-code（显式开启，K1）', async () => {
     harness = makeHarness({
       task: 'code 演练：统计日志错误。',
-      scenarios: [codeScenario],
+      scenarios: [{ name:'stop-on-result', match:{promptIncludes:'obs:code:c1@v'}, steps:[{type:'text',text:'OK'},{type:'finish',reason:'stop'}] }, codeScenario],
       executeCode: async () => ({ ok: true, valueJson: '{"errorCount":42}' }),
       // K1：通道默认关闭，opt-in 显式开启；F3：值 17 字符 ≤ 4000 上限 → 完整注入
       config: { enableCode: true },

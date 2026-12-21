@@ -1,9 +1,9 @@
 {
   "name": "@hugesb/dsh-stream-agent",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "license": "Apache-2.0",
   "type": "module",
-  "description": "单流协议 DSH 插件：三模式（精简/复核/PTC兼容）× 单插件双通道（标准/PTC兼容）× 上下文档位 · 模型反馈驱动压缩水位（feedback/fixed）· 32 键用户上限（默认值面板显式可见，0 = 不限制）· span 账本去重 · 行锚索引取回 · 确定性压缩与效果折叠 · 计划性换基 · PTC 三来源让位 · 变更回执与守卫式回滚（tf-changes/tf-diff/tf-revert）· tf-batch 批量执行 · 默认密钥保护 · 哈希预测（contentIdentity）默认关闭 · 围栏隔离 / 同轮交付 / 验收证据绑定 / 全文回灌",
+  "description": "DeepSeek Harness 单流工具插件，支持自然结束、命令结果回灌、可选任务清单、PTC 兼容、原生百万上下文、压缩归档、按句柄取回与文件版本保护。",
   "publishConfig": {
     "access": "public"
   },
@@ -37,7 +37,7 @@
     "./streambash": "./dist/entry/streambash.js"
   },
   "scripts": {
-    "test": "node --test \"test/*.test.ts\" \"test/kernel/*.test.ts\"",
+    "test": "node --test \"test/*.test.ts\" \"test/kernel/*.test.ts\" \"test/*.test.mjs\"",
     "build": "node scripts/build.mjs",
     "check": "node scripts/check-consistency.mjs",
     "gate": "node scripts/gate.mjs",
@@ -66,6 +66,8 @@
     "README.md",
     "README.en.md",
     "docs/streambash.md",
+    "docs/limits.md",
+    "CHANGELOG.md",
     "dist/",
     "bin/streambash.exe",
     "bin/streambash.sh",

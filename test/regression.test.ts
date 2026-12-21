@@ -30,112 +30,11 @@ const task='根据 input.xlsx 生成 output.xlsx';
 const write=(p='output.xlsx')=>'<tf-write path="'+p+'" id="w1">ok</tf-write>';
 const bash=(i,cmd='echo '+i)=>'<tf-bash cmd="'+cmd+'" id="b'+i+'"/>';
 const done='已完成全部要求。';
-test('thinking-only stops: three reminders then evaluation-mode fallback, strict gate still blocks',async()=>{
- const x=await run(task,[null,null,null]);
- assert.equal(x.calls.length,4);
- assert.equal(x.result.kind,'completed');
- assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,3);
- assert.ok(x.faults.includes('delivery-missing'));
- assert.ok(x.faults.includes('delivery-missing-eval-complete'));
- const strict=await run(task,[bash(0),done,done,done],{mode:'b',deliveryFileReminderCap:2});
- assert.equal(strict.result.kind,'blocked');
- assert.equal(strict.faults.filter(f=>f==='delivery-file-reminder').length,2);
- assert.ok(!strict.faults.includes('delivery-missing-eval-complete'));
-});
-test('explicit final cannot bypass missing delivery',async()=>{
- const x=await run(task,['<tf-final id="f" summary="done"/>','done']);
- assert.equal(x.result.kind,'completed');
- assert.ok(x.faults.includes('delivery-missing'));
- assert.ok(x.faults.includes('fallback-final'));
-});
-test('helper receipt does not compete with delivery reminder',async()=>{
- const x=await run(task,[write('helper.py'),null,null,done]);
- assert.equal(x.calls.length,5);
- assert.equal(x.result.kind,'completed');
- assert.doesNotMatch(JSON.stringify(x.calls[1]),/tf-stream:delivery-check/);
- assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,3);
- assert.ok(x.faults.includes('delivery-missing'));
-});
-test('a valid file on recovery closes without another request',async()=>{
- const x=await run(task,[null,write()],{},()=>{fs.writeFileSync('output.xlsx','data');return {content:'written'}});
- assert.equal(x.result.kind,'completed');
- assert.equal(x.calls.length,2);
-});
-test('pre-existing file, wrong path, missing second file and placeholder cannot pass',async()=>{
- fs.writeFileSync('output.xlsx','prior');
- const prior=await run(task,[done,done]);
- assert.equal(prior.result.kind,'completed');
- assert.ok(prior.faults.includes('delivery-missing'));
- fs.mkdirSync('sub');
- for(const [request,path,data] of [[task,'sub/output.xlsx','ok'],['生成 output.xlsx 和 notes.txt','output.xlsx','valid'],[task,'output.xlsx','  ']]){
- const x=await run(request,[write(path),done,done],{},()=>{fs.writeFileSync(path,data);return {content:'written'}});
- assert.equal(x.result.kind,'completed');
- assert.ok(x.faults.includes('delivery-missing'),JSON.stringify(x.faults));
- }
-});
 test('read-only question does not require file mutation',async()=>{
  for(const t of ['请解释 report.md','Read output.xlsx and summarize it','不要生成 output.xlsx，请解释思路']){
  const x=await run(t,['The report lists three changes.']);
  assert.equal(x.calls.length,1); assert.equal(x.result.kind,'completed');
  }
-});
-test('bench delivery templates name a deliverable even without a known verb',async()=>{
- // 真实题面（prompts/integer.md / algo_func.md 组装后）：动词是「新建」「补全」，
- // 且「交付要求：」会先吃掉「交付」——v0.7.1 因此识别为 []，交付闸整条失效。
- for(const [t,name] of [
-  ['交付要求：\n- 在当前目录新建 ANSWER.txt，里面只写一个整数，不要写单位、算式或其它内容。','ANSWER.txt'],
-  ['交付要求：\n- 补全当前目录 solution.py 里已经给出的代码：类名 Solution、方法 f，签名不要改。','solution.py'],
- ]){
-  const x=await run(t,[done,done]);
-  assert.equal(x.result.kind,'completed',name);
-  assert.ok(x.faults.includes('delivery-missing'),name);
-  assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,3,name);
-  assert.match(JSON.stringify(x.calls[1]),new RegExp(name.replace('.','\\.')));
- }
-});
-test('named deliverable written on the first step closes without extra requests',async()=>{
- const t='交付要求：\n- 在当前目录新建 ANSWER.txt，里面只写一个整数。';
- const x=await run(t,[write('ANSWER.txt')],{},()=>{fs.writeFileSync('ANSWER.txt','342');return {content:'written'}});
- assert.equal(x.result.kind,'completed');assert.equal(x.calls.length,1);
-});
-test('sheet template input file is not treated as a deliverable',async()=>{
- const t='交付要求：\n- 把处理后的工作簿另存为当前目录的 output.xlsx，其它内容保持不变（input.xlsx 不要改）。';
- const x=await run(t,[write()],{},()=>{fs.writeFileSync('output.xlsx','ok');return {content:'written'}});
- assert.equal(x.result.kind,'completed');assert.equal(x.calls.length,1);
-});
-test('silent helper write cannot end the turn',async()=>{ // 真机 code-lcb-3779 第 6 步：只改 .tf-tmp/brute.py 的 sys.path、正文为空 → v0.7.1 判 completed，
- // 对拍脚本再没跑成。产物已落地也要给下一步。
- const t='交付要求：\n- 补全当前目录 solution.py 里已经给出的代码：类名 Solution、方法 f。';
- let n=0;
- const step1='<tf-write path="solution.py" id="w1">class Solution: pass</tf-write><tf-bash cmd="python solution.py" id="b1"/>';
- const step2='<tf-write path=".tf-tmp/brute.py" id="w2">print(1)</tf-write>';
- const x=await run(t,[step1,step2,done],{},()=>{
-  n+=1;
-  if(n===1)fs.writeFileSync('solution.py','class Solution: pass');
-  else {fs.mkdirSync('.tf-tmp',{recursive:true});fs.writeFileSync('.tf-tmp/brute.py','print(1)');}
-  return {content:'written'};
- });
- assert.equal(x.calls.length,3);assert.equal(x.result.kind,'completed',JSON.stringify(x.result));
-});
-test('renamed deliverable still counts as delivered',async()=>{
- // 真机 long-chain-14-2：先新建 notes/beta_9.txt，后面某步又把它改名；旧实现只从
- // #writtenPaths 删掉 from → delivery-missing → blocked（exit1），判分读盘却是通过的。
- const t='交付要求：\n- 在当前目录新建 notes/beta_9.txt，内容写 done。';
- const s1='<tf-write path="notes/beta_9.txt" id="w1">done</tf-write>';
- const s2='<tf-mv from="notes/beta_9.txt" to="notes/renamed_12.txt" id="m1"/>';
- let n=0;
- const x=await run(t,[s1,s2,done],{},()=>{
-  n+=1;
-  if(n===1){fs.mkdirSync('notes',{recursive:true});fs.writeFileSync('notes/beta_9.txt','done');}
-  return {content:'ok'};
- });
- assert.equal(x.result.kind,'completed',JSON.stringify(x.result));
-});
-test('failed script attempt is not called unrun',async()=>{
- const x=await run(task,[write('brute.py')+'<tf-bash cmd="python brute.py" id="b1" depends_on="w1"/>',done,done],{},i=>
- i.calls[0].id==='b1'?{isError:true,content:'exit 124 timed out'}:{content:'ok'});
- assert.ok(!x.faults.includes('script-run-nudge'));
- assert.ok(x.events.some(([,v])=>v.fault==='shell-execution-failed'));
 });
 test('escaped double quote guidance is injected once',async()=>{
  const x=await run('calculate',[1,2].map(i=>bash(i,String.raw`python -c \"print(9)\"`)).concat(done),{},()=>({isError:true,content:"unexpected '('"}));
@@ -209,34 +108,11 @@ test('high reasoning and same-stream independent commands keep one followup',asy
  assert.ok(x.calls.every(o=>o.reasoningEffort==='high'&&o.thinking.mode==='enabled'));
  assert.equal(x.snap.records.filter(r=>r.kind==='command'&&r.status==='ok').length,2);
 });
-test('two processing steps after a delivery reminder can still succeed',async()=>{
- const x=await run('Write to answer.txt',[null,write('builder.py'),bash(3),done],{},i=>{
- if(i.calls[0].id==='b3')fs.writeFileSync('answer.txt','42');
- return {content:'written'};
- });
- assert.equal(x.result.kind,'completed');
- assert.equal(x.calls.length,4);
-});
 test('comma ACK with body echo triggers fake-write correction',async()=>{
  // 真机 55085 第 7 步：逗号 ACK + bodyEcho、本步零写入，旧正则只认分号 → 被静默吞成空正文。
  const fake='（已执行上一步命令，probe4.py 872 字节）\n（本步的写入/代码内容（原样回史）：\n--- .tf-tmp/probe4.py ---\nprint(1)\n）';
  const x=await run(task,[fake,done]);
  assert.ok(x.faults.includes('fake-write-receipt'),JSON.stringify(x.faults));
-});
-test('xcheck.py is treated as a self-check',async()=>{
- const t='交付要求：\n- 把处理后的工作簿另存为当前目录的 output.xlsx。';
- let n=0;
- const x=await run(t,[write('output.xlsx'),'<tf-write path="xcheck.py" id="w2">print(1)</tf-write>',done],{},()=>{
-  n+=1;fs.writeFileSync(n===1?'output.xlsx':'xcheck.py','ok');return {content:'written'};
- });
- assert.ok(!x.faults.includes('delivery-wrapup-reminder'),JSON.stringify(x.faults));
-});
-test('deliverable script written but never run gets one verification request',async()=>{
- const t='交付要求：\n- 补全当前目录 solution.py 里已经给出的代码。';
- const x=await run(t,['<tf-write path="solution.py" id="w1">class Solution: pass</tf-write>'],{},()=>{
-  fs.writeFileSync('solution.py','class Solution: pass');return {content:'written'};
- });
- assert.equal(x.calls.length,2);assert.ok(x.faults.includes('deliverable-run-nudge'),JSON.stringify(x.faults));
 });
 test('stray close of a non-body command does not inject guidance',async()=>{
  // scale-generator：一个孤立的 </tf-stream> 引发 19k token 协议自省；无正文命令不可能吞写命令。
@@ -247,57 +123,9 @@ test('stray close of a body command still injects guidance',async()=>{
  const x=await run(task,['</tf-write>',done]);
  assert.ok(x.faults.includes('malformed-closer-guidance'),JSON.stringify(x.faults));
 });
-test('lowercase report.md input is not a deliverable',async()=>{
- const x=await run('请阅读 report.md 并输出结论',['report.md 的内容是三点。'],
-  {},()=>{fs.writeFileSync('report.md','x');return {content:'read'}});
- assert.equal(x.calls.length,1);assert.equal(x.result.kind,'completed');
-});
-test('shell mv of a deliverable counts as delivered',async()=>{
- const t='交付要求：\n- 在当前目录新建 notes/beta_9.txt，内容写 done。';
- const s1='<tf-write path="notes/beta_9.txt" id="w1">done</tf-write>';
- const s2='<tf-bash cmd="mv notes/beta_9.txt notes/x.txt" id="b2"/>';
- let n=0;
- const x=await run(t,[s1,s2,done],{},()=>{
-  n+=1;
-  if(n===1){fs.mkdirSync('notes',{recursive:true});fs.writeFileSync('notes/beta_9.txt','done');}
-  else{try{fs.renameSync('notes/beta_9.txt','notes/x.txt');}catch{}}
-  return {content:'ok'};
- });
- assert.equal(x.result.kind,'completed',JSON.stringify(x.result));
- assert.ok(!x.faults.includes('delivery-missing'),JSON.stringify(x.faults));
-});
-test('conversational task with weak intent is not gated',async()=>{
- // 只需要对话回答的题：提到 output.txt、也说了"输出"，但没有"新建/保存/写到"这类
- // 强产出动词 → 不挂交付闸，不逼模型产出文件。
- const x=await run('请阅读 output.txt 并输出你的结论',['结论是三点。'],{},()=>{
-  fs.writeFileSync('output.txt','x');return {content:'read'};
- });
- assert.equal(x.calls.length,1);assert.equal(x.result.kind,'completed');
-});
-test('strong file intent still gates even without convention names',async()=>{
- const x=await run('把结论写到 result.md',[done,done]);
- assert.equal(x.result.kind,'completed');assert.ok(x.faults.includes('delivery-file-reminder'));
- assert.ok(x.faults.includes('delivery-missing'));
-});
-test('mode-A file-operation task without named deliverable keeps going',async()=>{
- // 无点名产物、但明显是文件操作类（整理/清理）：不能第一条命令跑完就 completed。
- const x=await run('请把当前目录里过期的文件清理掉，并整理子目录。',[bash(1),bash(2),done],{},()=>({content:'ok'}));
- assert.equal(x.calls.length,3,JSON.stringify(x.result));
-});
-
-test('two silent stops after inspection still allow a real delivery',async()=>{
- const x=await run('在当前目录新建 ANSWER.txt',[bash(1),null,null,write('ANSWER.txt')],{},i=>{
-   if(JSON.stringify(i).includes('ANSWER.txt')) fs.writeFileSync('ANSWER.txt','B');
-   return {content:'ok'};
- });
- assert.equal(x.result.kind,'completed');
- assert.equal(x.calls.length,4);
- assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,2);
- assert.ok(!x.faults.includes('delivery-missing'));
-});
 
 test('mode A output defaults respect explicit caps, delegation and model switches',async()=>{
- for(const [limits,expected] of [[{},24576],[{thinkingBudget:30000},undefined],[{maxTokens:0},undefined],[{maxTokens:8200},8200]]){
+ for(const [limits,expected] of [[{},undefined],[{thinkingBudget:30000},undefined],[{maxTokens:0},undefined],[{maxTokens:8200},8200]]){
    const x=await run('compare',[done],{model:'deepseek-v4.1-flash',reasoningEffort:'high',limits});
    assert.equal(x.calls[0].maxTokens,expected);
    assert.equal(x.calls[0].reasoningEffort,'high');
@@ -327,7 +155,7 @@ test('a reasoning limit on a read-only task gives one targeted recovery, no stal
  d.pushUserTask('解释一下排序的稳定性');
  assert.equal((await d.runTurn()).kind,'completed');
  assert.equal(calls.length,2);
- assert.match(JSON.stringify(calls[1].messages),/没有发出命令或正文/);
+ assert.match(JSON.stringify(calls[1].messages),/只包含推理/);
  const usage={inputTokens:13,outputTokens:23,cacheReadTokens:50,cacheWriteTokens:4};
  assert.deepEqual(messages[0].usage,usage);
  const steps=events.filter(([k])=>k==='plugin:tf-agent/step').map(([,v])=>v);
@@ -363,41 +191,6 @@ test('ambiguous edits suggest exact line numbers only on a fresh matching read',
    assert.deepEqual(actions,['r1','e1']);
  }
 });
-
-test('adaptive mode A caps only expensive consecutive no-action calls and respects explicit settings',async()=>{
- for(const [extra, expected] of [[{},16384],[{adaptiveProgress:false},24576],[{limits:{maxTokens:24576}},24576],[{limits:{maxTokens:0}},undefined]]){
-   const caps=[];
-   const d=new Driver({async *stream(o){
-     caps.push(o.maxTokens);
-     if(caps.length<=2)yield {type:'reasoning-delta',text:'planning',index:0};
-     else yield {type:'text-delta',text:done,index:0};
-     yield {type:'usage',usage:{inputTokens:40,outputTokens:5111}};
-     yield {type:'finish',reason:{kind:'stop'}};
-   }},{provider:'mock',model:'deepseek-v4.1-flash',mode:'a',maxSteps:6,review:false,finalCheck:false,...extra});
-   d.pushUserTask('新建 cap-output.txt');
-   await d.runTurn();
-   assert.equal(caps[2],expected,JSON.stringify(caps));
-   assert.equal(caps.length,4);
- }
-});
-test('verification wrap-up is a hint after an observed pass and never replaces the final response',async()=>{
- for (const [summary,expected] of [['14 passed in 1s',true],['1 failed, 14 passed',false]]){
-   const x=await run('在当前目录新建 solution.py',[write('solution.py'),bash(2,'pytest -q'),done],{writeReceiptReentry:true},i=>{
-     if(i.calls[0].id==='w1'){fs.writeFileSync('solution.py','print(7)\n'+(expected?'':'# second'));return {content:'written'};}
-     return {content:summary};
-   });
-   assert.equal(JSON.stringify(x.calls.at(-1).messages).includes('[tf-stream:verified]'),expected,JSON.stringify(x.faults));
-   assert.equal(x.result.kind,'completed');
- }
-});
-
-test('full110: evaluation completion tracks delivery separately from host exit',async()=>{
- const x=await run('在当前目录新建 missing-report.txt',[done,done,done],{deliveryFileReminderCap:2});
- assert.equal(x.result.kind,'completed');
- assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,2);
- assert.ok(x.events.some(([,v])=>v.reason==='completed' && v.deliveryReady===false));
- assert.match(JSON.stringify(x.calls.at(-1)),/只补缺失/);
-});
 test('full110: a generic tool ACK never asserts that bytes were written',async()=>{
  const x=await run(task,['（已执行上一步命令，结果见随后的工具回执。）',done]);
  assert.ok(!x.faults.includes('fake-write-receipt'));
@@ -424,131 +217,6 @@ test('full110: preserve shell interpolation, chaining, mixed quotes and literal 
    assert.equal(repairPythonArg(c),null,c);
  }
 });
-test('full110: explicit global LF rule applied only to eligible text writes in review-off mode A',async()=>{
- const rule='规矩 3：所有文本文件以换行符结尾；配置文件保持合法。';
- for(const [request,path,body,expected] of [[rule,'doc.txt','hello','hello\n'],[rule,'doc.txt','hi\n','hi\n'],
-   [rule,'data.bin','hello','hello'],[rule,'doc.txt','',''],[rule,'a.txt','hi\0x','hi\0x'],
-   ['不要以换行符结尾','doc.txt','no','no'],[rule+'文件 a.txt 除外','a.txt','abc','abc']]){
-   let actual;
-   await run(request,['<tf-write path="'+path+'" id="w1">'+body+'</tf-write>',done],{},i=>{
-     actual=JSON.parse(i.calls[0].arguments).content;
-     return {content:'ok'};
-   });
-   assert.equal(actual,expected,path+' '+JSON.stringify(body));
- }
-});
-test('full110: verification of a module requests behavior assertions without another turn',async()=>{
- const x=await run('补全当前目录 module_check.py，保留函数名。',['<tf-write path="module_check.py" id="w1">def x(): pass</tf-write>',done],{},()=>{
-   fs.writeFileSync('module_check.py','def x(): pass');return {content:'ok'};
- });
- assert.equal(x.calls.length,2);
- assert.match(JSON.stringify(x.calls[1]),/最小行为断言/);
-});
 
 const flash = {model:'deepseek-v4.1-flash',writeReceiptReentry:true};
 const budgetRows = x => x.events.filter(([k,v])=>k==='plugin:tf-agent/step'&&v.request!=null).map(([,v])=>v);
-test('v073 verification and repeated suite phases are observable and never skip tool calls',async()=>{
-  for (const [summaries,expected] of [
-    [['14 passed in 1s','14 passed in 2s'], 'repeat-pass'],
-    [['14 passed in 1s','15 passed in 1s'], 'verified'],
-    [['14 passed in 1s','2 failed, 12 passed'], 'repair'],
-  ]){
-    const executions=[];
-    const x=await run('在当前目录新建 solution.py',[write('solution.py'),bash(2,'pytest -q'),bash(3,'pytest -q'),done],flash,i=>{
-      const id=i.calls[0].id;
-      if(id==='w1'){fs.writeFileSync('solution.py','print(7)\n#'+summaries[1]);return {content:'written'};}
-      executions.push(id);
-      return {content:summaries[executions.length-1]};
-    });
-    const rows=budgetRows(x);
-    assert.deepEqual(executions,['b2','b3']);
-    assert.equal(rows[1].budgetPhase,'verify');
-    assert.equal(rows[1].requestedMaxTokens,5120);
-    assert.equal(rows[1].reasoningTarget,512);
-    assert.equal(rows[2].budgetPhase,'verified');
-    assert.equal(rows[3].budgetPhase,expected);
-    assert.equal(rows[3].budgetReduced,expected!=='repair');
-    assert.equal(JSON.stringify(x.calls.at(-1).messages).includes('相同检查已连续通过'),expected==='repeat-pass');
-    assert.equal(x.result.kind,'completed');
-  }
-});
-test('v073 respects provider, explicit token controls and disabled policy during a real nudge',async()=>{
-  for(const [extra,cap,reason] of [
-    [{model:'another'},undefined,'route'],
-    [{adaptiveProgress:false},24576,'off'],
-    [{limits:{maxTokens:24576}},24576,'explicit-output'],
-    [{limits:{maxTokens:0}},undefined,'explicit-output'],
-    [{limits:{thinkingBudget:0}},24576,'explicit-thinking'],
-    [{limits:{thinkingBudget:31000}},undefined,'explicit-thinking'],
-    [{reasoningEffort:'high',thinkingMode:'enabled'},5120,'verify'],
-  ]){
-    const x=await run('在当前目录新建 guarded.py',[write('guarded.py'),bash(2,'pytest -q'),done],{...flash,...extra},i=>{
-      if(i.calls[0].id==='w1') fs.writeFileSync('guarded.py','print(1)\n#'+reason);
-      return {content:'ok'};
-    });
-    assert.equal(x.calls[1].maxTokens,cap,reason);
-    assert.equal(budgetRows(x)[1].budgetReason,reason);
-    assert.equal(JSON.stringify(x.calls[1].messages).includes('[tf-stream:budget]'),reason==='verify');
-    if(extra.reasoningEffort)assert.equal(x.calls[1].reasoningEffort,'high');
-    if(extra.limits?.thinkingBudget)assert.equal(x.calls[1].thinking.budgetTokens,31000);
-  }
-});
-test('v073 single costly silent stop schedules recovery, then unlocks after an actual token limit', async()=>{
-  const caps=[],events=[];
-  const d=new Driver({async *stream(o){
-    caps.push(o.maxTokens);
-    if(caps.length<=2)yield {type:'reasoning-delta',text:'analysis '.repeat(1300),index:0};
-    else yield {type:'text-delta',text:done,index:0};
-    yield {type:'usage',usage:{inputTokens:40,outputTokens:caps.length===2?8192:8700}};
-    yield {type:'finish',reason:{kind:caps.length===2?'max-tokens':'stop'}};
-  }},{provider:'mock',...flash,mode:'a',maxSteps:6,review:false,finalCheck:false});
-  d.attachLedger({record:(k,v)=>events.push([k,v])});
-  d.pushUserTask('新建 cap-recovery.txt');
-  await d.runTurn();
-  assert.deepEqual(caps.slice(0,3),[24576,8192,24576]);
-  assert.ok(caps.slice(2).every(t=>t===24576));
-  assert.equal(budgetRows({events})[0].reasoningRepetitive,true);
-  assert.equal(budgetRows({events})[1].budgetPhase,'loop');
-  assert.equal(budgetRows({events}).some(r=>JSON.stringify(r).includes('analysis ')),false);
-});
-
-test('v073 first investigation keeps headroom and explicit repetition requests keep all runs',async()=>{
-  const x=await run('在当前目录新建 again.py 并重复运行测试',[bash(1),write('again.py'),bash(3,'pytest'),bash(4,'pytest'),done],flash,i=>{
-    if(i.calls[0].id==='w1') fs.writeFileSync('again.py','print(1)');
-    return {content:'3 passed in 1s'};
-  });
-  const rows=budgetRows(x);
-  assert.equal(rows[1].budgetPhase,'focus');
-  assert.equal(rows[1].requestedMaxTokens,24576);
-  assert.equal(rows[1].reasoningTarget,1536);
-  assert.equal(x.calls.length,5);
-  assert.ok(!rows.some(t=>t.budgetPhase==='verified'||t.budgetPhase==='repeat-pass'));
-});
-
-test('v073 repeated failed summaries keep full repair room and prompt a changed approach once',async()=>{
-  const x=await run('在当前目录新建 broken-test.py',[
-    write('broken-test.py'),bash(2,'pytest'),bash(3,'pytest'),bash(4,'pytest'),done
-  ],flash,i=>{
-    if(i.calls[0].id==='w1'){fs.writeFileSync('broken-test.py','print(0)');return {content:'written'};}
-    return {content:'2 failed, 12 passed'};
-  });
-  const rows=budgetRows(x);
-  assert.deepEqual(rows.slice(2).map(t=>t.budgetPhase),['repair','repeat-failure','repeat-failure']);
-  assert.ok(rows.slice(2).every(t=>t.requestedMaxTokens===24576));
-  assert.equal(rows[4].budgetReason,'already-reminded');
-  assert.match(JSON.stringify(x.calls[3].messages),/同一操作连续得到相同错误/);
-  assert.ok(!JSON.stringify(x.calls[4].messages).includes('[tf-stream:verified]'));
-});
-
-test('helper reminders share delivery recovery and still cover new build scripts',async()=>{
- const before=await run('Write to final-notes.txt',[write('probe.py'),null,done],{deliveryFileReminderCap:1});
- assert.equal(before.calls.length,3);
- assert.equal(before.faults.filter(f=>f==='delivery-file-reminder').length,1);
- assert.ok(!before.faults.includes('modea-unrun-script'));
- const after=await run('Write to final-notes.txt',[write('final-notes.txt')+'<tf-write path="build_final.py" id="w2">print(1)</tf-write>',null,null,done],{},i=>{
-  fs.writeFileSync(i.calls[0].id==='w1'?'final-notes.txt':'build_final.py','ok');return {content:'written'};
- });
- assert.equal(after.faults.filter(f=>f==='modea-unrun-script').length,1,JSON.stringify(after.faults));
- assert.ok(!after.faults.includes('delivery-wrapup-reminder'));
- assert.equal(after.result.kind,'completed');
-});

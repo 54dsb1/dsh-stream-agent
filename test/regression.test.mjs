@@ -22,67 +22,17 @@ async function run(task,steps,config={},tool=()=>({content:'ok'})){
  yield {type:t===null?'reasoning-delta':'text-delta',index:0,text:t??'plan'};
  yield {type:'finish',reason:{kind:'stop'}}},
  async executeTools(i){return {results:[{result:await tool(i)}]}}},
- {provider:'mock',model:'test',mode:'a',review:false,finalCheck:false,writeReceiptReentry:false,maxSteps:8,...config});
+ {provider:'mock',model:'test',mode:'a',review:false,maxSteps:8,...config});
  d.attachLedger({record:(k,v)=>events.push([k,v])});
  d.pushUserTask(task);let result=await d.runTurn();let snap=d.snapshot();let faults=snap.records.filter(r=>r.kind==='fault').map(r=>r.fault);return {result,calls,events,snap,faults,d}}
 
-const task='根据 input.xlsx 生成 output.xlsx';
-const write=(p='output.xlsx')=>'<tf-write path="'+p+'" id="w1">ok</tf-write>';
 const bash=(i,cmd='echo '+i)=>'<tf-bash cmd="'+cmd+'" id="b'+i+'"/>';
 const done='已完成全部要求。';
-function assertMissing(x) {
- assert.equal(x.result.kind,'completed');
- for(const fault of ['delivery-missing','fallback-final','delivery-missing-eval-complete']) assert.ok(x.faults.includes(fault),fault);
- assert.ok(x.events.some(([,v])=>v.reason==='completed' && v.deliveryReady===false));
-}
-test('strict mode still blocks missing files',async()=>{
- const x=await run(task,[bash(0),done,done,done],{mode:'b',deliveryFileReminderCap:1});
- assert.equal(x.result.kind,'blocked');
- assert.ok(x.faults.includes('delivery-missing'));
- assert.ok(!x.faults.includes('delivery-missing-eval-complete'));
-});
-test('evaluation mode with cap one records missing after one reminder',async()=>{
- const x=await run(task,[done,done],{deliveryFileReminderCap:1});
- assert.equal(x.calls.length,2);
- assertMissing(x);
- assert.deepEqual(x.faults.slice(0,2),['delivery-file-reminder','delivery-missing']);
-});
-test('explicit final cannot bypass missing delivery',async()=>{
- const x=await run(task,['<tf-final id="f" summary="done"/>','done'],{deliveryFileReminderCap:1});
- assertMissing(x);
-});
-test('helper receipt does not compete with delivery reminder',async()=>{
- const x=await run(task,[write('helper.py'),done,done],{deliveryFileReminderCap:1});
- assert.equal(x.calls.length,3);
- assertMissing(x);
- assert.doesNotMatch(JSON.stringify(x.calls[1]),/tf-stream:delivery-check/);
- assert.equal(x.faults.filter(f=>f==='delivery-file-reminder').length,1);
-});
-test('a valid file on recovery closes without another request',async()=>{
- const x=await run(task,[null,write()],{},()=>{fs.writeFileSync('output.xlsx','data');return {content:'written'}});
- assert.equal(x.result.kind,'completed');
- assert.equal(x.calls.length,2);
-});
-test('pre-existing file, wrong path, missing second file and placeholder cannot pass',async()=>{
- fs.writeFileSync('output.xlsx','prior');
- assertMissing(await run(task,[done,done],{deliveryFileReminderCap:1}));
- fs.mkdirSync('sub');
- for(const [request,path,data] of [[task,'sub/output.xlsx','ok'],['生成 output.xlsx 和 notes.txt','output.xlsx','valid'],[task,'output.xlsx','  ']]){
- const x=await run(request,[write(path),done,done],{deliveryFileReminderCap:1},()=>{fs.writeFileSync(path,data);return {content:'written'}});
- assertMissing(x);
- }
-});
 test('read-only question does not require file mutation',async()=>{
  for(const t of ['请解释 report.md','Read output.xlsx and summarize it','不要生成 output.xlsx，请解释思路']){
  const x=await run(t,['The report lists three changes.']);
  assert.equal(x.calls.length,1); assert.equal(x.result.kind,'completed');
  }
-});
-test('failed script attempt is not called unrun',async()=>{
- const x=await run(task,[write('brute.py')+'<tf-bash cmd="python brute.py" id="b1" depends_on="w1"/>',done,done],{},i=>
- i.calls[0].id==='b1'?{isError:true,content:'exit 124 timed out'}:{content:'ok'});
- assert.ok(!x.faults.includes('script-run-nudge'));
- assert.ok(x.events.some(([,v])=>v.fault==='shell-execution-failed'));
 });
 test('escaped double quote guidance is injected once',async()=>{
  const x=await run('calculate',[1,2].map(i=>bash(i,String.raw`python -c \"print(9)\"`)).concat(done),{},()=>({isError:true,content:"unexpected '('"}));
@@ -155,12 +105,4 @@ test('high reasoning and same-stream independent commands keep one followup',asy
  assert.equal(x.calls.length,2);
  assert.ok(x.calls.every(o=>o.reasoningEffort==='high'&&o.thinking.mode==='enabled'));
  assert.equal(x.snap.records.filter(r=>r.kind==='command'&&r.status==='ok').length,2);
-});
-test('two processing steps after a delivery reminder can still succeed',async()=>{
- const x=await run('Write to answer.txt',[null,write('builder.py'),bash(3),done],{},i=>{
- if(i.calls[0].id==='b3')fs.writeFileSync('answer.txt','42');
- return {content:'written'};
- });
- assert.equal(x.result.kind,'completed');
- assert.equal(x.calls.length,4);
 });

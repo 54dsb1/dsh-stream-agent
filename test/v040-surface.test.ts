@@ -170,8 +170,9 @@ function makeDriverHarness(opts: {
       return { seq: sessionEvents.length + 1 };
     },
   };
+  let emitted = false;
   const ports: DriverPorts = {
-    stream: () => (async function* () { for (const c of opts.chunks) yield c; })(),
+    stream: () => (async function* () { if (!emitted) { emitted = true; yield* opts.chunks; } else yield {type:'finish', reason:{kind:'stop'}} as const; })(),
     executeTools: async (input: ToolBatchInputLike) => {
       for (const call of input.calls) executed.push({ name: call.name, arguments: call.arguments });
       return {
@@ -406,7 +407,7 @@ test('S13. §6.4 高频例外：tf-skill / tf-ask 映射宿主工具（免 JSON 
   try {
     const session = { id: 's-ask', header: { id: 's-ask' }, append() { return { seq: 1 }; } };
     const driver = new SingleStreamDriver({
-      stream: () => (async function* () { for (const c of chunks) yield c; })(),
+      stream: () => (async function* () { if (!executed.length) yield* chunks; else yield {type:'finish', reason:{kind:'stop'}} as const; })(),
       executeTools: async (input: ToolBatchInputLike) => {
         for (const call of input.calls) executed.push({ name: call.name, args: JSON.parse(call.arguments) });
         return {

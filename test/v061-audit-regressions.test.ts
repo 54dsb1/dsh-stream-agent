@@ -10,7 +10,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { TfStreamParser } from '../src/kernel/parser.ts';
-import { checkFinalSummary } from '../src/kernel/final.ts';
 import { testTextBudgeted } from '../src/kernel/regex-budget.ts';
 import { ContextRenderer } from '../src/kernel/render.ts';
 
@@ -65,16 +64,6 @@ test('parser：tf-on 超限后持续吞到闭合，不回 ground 泄漏分支体
   ];
   assert.deepEqual(commands(events), ['after'], '超限分支体不得泄漏为命令；闭合后的命令照常执行');
   assert.ok(events.some((e) => e.type === 'malformed' && e.reason === 'tf-on-too-large'));
-});
-
-test('final：负数值是合法短答案，不被占位词表误杀', () => {
-  assert.equal(checkFinalSummary('-1'), null);
-  assert.equal(checkFinalSummary('-42'), null);
-  assert.equal(checkFinalSummary('—5'), null);
-  // 纯破折号/问号仍是占位
-  assert.equal(checkFinalSummary('---')?.kind, 'placeholder');
-  assert.equal(checkFinalSummary('pending')?.kind, 'placeholder');
-  assert.equal(checkFinalSummary('-')?.kind, 'placeholder');
 });
 
 test('regex-budget：CRLF 文本的行尾锚点与 LF 一致', () => {

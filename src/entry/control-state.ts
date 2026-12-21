@@ -3,8 +3,8 @@
 // state 只有一个文件：<stateDir>/control.json（默认 $DSH_HOME/stream-agent/control.json；
 // 无 DSH_HOME 时 ~/.dsh-stream-agent/control.json；STREAM_AGENT_STATE_DIR 可改）。内容刻意极小，便于用户手改与排障：
 //   { "schema": 4, "channel": "standard", "tier": "standard", "lang": "zh",
-//     "limits": { "maxSteps": 40, "maxInputTokens": 48000 },
-//     "contextFold": true, "finalCheck": true,
+//     "limits": { "maxSteps": 40, "maxInputTokens": 1000000 },
+//     "contextFold": true, "contextRaw": false,
 //     "updatedAt": "2026-11-22T13:00:00.000Z" }
 //
 // 读写纪律：
@@ -36,7 +36,7 @@ import {
   resolveLegacyMode,
 } from '../kernel/modes.ts';
 import type { AgentMode, ChannelId, LegacyModeId, TierId } from '../kernel/modes.ts';
-import { mergeLimits, sanitizeLimitPatch, THINKFLOW_ALIGNED_LIMITS } from '../kernel/limits.ts';
+import { mergeLimits, sanitizeLimitPatch } from '../kernel/limits.ts';
 import type { LimitValues } from '../kernel/limits.ts';
 import { resolveStateDir } from './json-persistence.ts';
 
@@ -56,8 +56,6 @@ export interface PersistedControl {
   limits?: LimitValues;
   /** 0.6.0：上下文折叠总开关（缺省 = true） */
   contextFold?: boolean;
-  /** 0.6.0：流末验收开关（缺省 = true） */
-  finalCheck?: boolean;
   /** 0.6.0 正式版：上下文完全不处理（缺省 = false） */
   contextRaw?: boolean;
   /** 旧字段（0.6.1 起废弃）：行为预设标记已随预设系统移除；读取时忽略，写入时不再产生 */
@@ -80,7 +78,6 @@ export interface ControlStateWithSource extends ControlState {
   /** 0.6.0：两个行为开关的来源诊断（0.6.0 复查修复：运行期 applySwitches 会写 'runtime'——
    *  类型联合此前漏了该值，脏值直通展示层；与 channelSource/tierSource/langSource 对齐） */
   contextFoldSource: 'config' | 'env' | 'file' | 'default' | 'runtime';
-  finalCheckSource: 'config' | 'env' | 'file' | 'default' | 'runtime';
   /** 0.6.0 正式版：原样开关的来源诊断（'runtime' 为运行期写入值） */
   contextRawSource: 'config' | 'env' | 'file' | 'default' | 'runtime';
   /** true = 值来自旧 mode 字段的别名映射（调用方负责输出 warn；红线 5 不静默） */
@@ -161,10 +158,6 @@ export function readPersistedControl(
     if (raw.contextFold !== undefined && contextFold === undefined) {
       onWarning?.(`[control] control.json 的 contextFold=${JSON.stringify(raw.contextFold)} 不是布尔值，已按默认 true 处理`);
     }
-    const finalCheck = parseSwitchValue(raw.finalCheck);
-    if (raw.finalCheck !== undefined && finalCheck === undefined) {
-      onWarning?.(`[control] control.json 的 finalCheck=${JSON.stringify(raw.finalCheck)} 不是布尔值，已按默认 true 处理`);
-    }
     const contextRaw = parseSwitchValue(raw.contextRaw);
     if (raw.contextRaw !== undefined && contextRaw === undefined) {
       onWarning?.(`[control] control.json 的 contextRaw=${JSON.stringify(raw.contextRaw)} 不是布尔值，已按默认 false 处理`);
@@ -179,7 +172,6 @@ export function readPersistedControl(
       lang: isLang(raw.lang) ? raw.lang : fallback.lang,
       ...(Object.keys(sanitized.values).length === 0 ? {} : { limits: sanitized.values }),
       ...(contextFold === undefined ? {} : { contextFold }),
-      ...(finalCheck === undefined ? {} : { finalCheck }),
       ...(contextRaw === undefined ? {} : { contextRaw }),
       ...(agentMode === undefined ? {} : { mode: agentMode }),
     };
@@ -231,7 +223,6 @@ export function writePersistedControl(state: ControlState, stateDir?: string): s
     lang: state.lang,
     ...(state.limits === undefined || Object.keys(state.limits).length === 0 ? {} : { limits: state.limits }),
     contextFold: state.contextRaw !== true && state.contextFold !== false,
-    finalCheck: state.finalCheck !== false,
     contextRaw: state.contextRaw === true,
     ...(legacy === undefined ? {} : { mode: legacy }),
     ...(state.mode === undefined ? {} : { agentMode: state.mode }),
@@ -275,7 +266,7 @@ export function updatePersistedLimits(
 export function resolveControlState(
   explicit: {
     channel?: string; tier?: string; lang?: string; mode?: string; limits?: unknown;
-    contextFold?: unknown; finalCheck?: unknown; contextRaw?: unknown;
+    contextFold?: unknown; contextRaw?: unknown;
     /** 旧装配字段（0.6.1 起无语义）：行为预设已移除，读到即告警 + 忽略（红线 5 不静默） */
     preset?: unknown;
   } = {},
@@ -288,7 +279,6 @@ export function resolveControlState(
   const envLang = process.env.STREAM_AGENT_LANG;
   const envMode = process.env.STREAM_AGENT_MODE;
   const envContextFold = readSwitchEnv('STREAM_AGENT_CONTEXT_FOLD', onWarning);
-  const envFinalCheck = readSwitchEnv('STREAM_AGENT_FINAL_CHECK', onWarning);
   const envContextRaw = readSwitchEnv('STREAM_AGENT_CONTEXT_RAW', onWarning);
   // 0.6.1：行为预设系统已移除（STREAM_AGENT_PRESET 环境变量与 config.preset 不再被读取）；
   // 默认数值面 = THINKFLOW_ALIGNED_LIMITS（kernel/limits.ts），用户 limits 逐层覆盖。
@@ -398,23 +388,6 @@ export function resolveControlState(
     contextFoldSource = 'config';
   }
 
-  let finalCheck = persisted.state.finalCheck ?? true;
-  let finalCheckSource: ControlStateWithSource['finalCheckSource'] = persisted.state.finalCheck === undefined
-    ? 'default'
-    : 'file';
-  if (envFinalCheck !== undefined) {
-    finalCheck = envFinalCheck;
-    finalCheckSource = 'env';
-  }
-  const explicitFinal = parseSwitchValue(explicit.finalCheck);
-  if (explicit.finalCheck !== undefined && parseSwitchValue(explicit.finalCheck) === undefined) {
-    onWarning?.(`[control] 装配 config.finalCheck=${JSON.stringify(explicit.finalCheck)} 不是 on/off，已按落盘值处理`);
-  }
-  if (explicitFinal !== undefined) {
-    finalCheck = explicitFinal;
-    finalCheckSource = 'config';
-  }
-
   // —— 0.6.0 正式版：上下文原样（默认 false）——
   let contextRaw = persisted.state.contextRaw ?? false;
   let contextRawSource: ControlStateWithSource['contextRawSource'] = persisted.state.contextRaw === undefined
@@ -457,14 +430,12 @@ export function resolveControlState(
     lang,
     ...(Object.keys(limits).length === 0 ? {} : { limits }),
     contextFold,
-    finalCheck,
     contextRaw,
     channelSource,
     tierSource,
     langSource,
     limitsSource,
     contextFoldSource,
-    finalCheckSource,
     contextRawSource,
     aliased,
     ...(agentMode === undefined ? {} : { mode: agentMode }),

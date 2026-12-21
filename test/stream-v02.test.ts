@@ -198,19 +198,8 @@ describe('v0.2.0 优化项（上游 xuxiang-thinkflow 语义对齐）', () => {
     }
   });
 
-  it('T5. tf-final 同 id 更新答案：重入流内复用 f1 携带新 summary → 覆盖最终答案（last-wins）', async () => {
+  it('T5. tf-final 同 id 更新答案：同一流内复用 f1 携带新 summary → 覆盖最终答案（last-wins）', async () => {
     harness = makeHarness('final覆盖', [
-      // 顺序敏感：s2（注入文本匹配）在前
-      {
-        name: 'final-update',
-        match: { promptIncludes: 'tf-stream:peek' },
-        chunking: { charsPerChunk: 0, delayMs: 0 },
-        steps: [
-          { type: 'text', text: '细节到手，更新最终答案。\n' },
-          { type: 'commands', commands: ['<tf-final id="f1" summary="answer-L42-zebra-final"/>'] },
-          { type: 'finish', reason: 'stop' },
-        ],
-      },
       {
         name: 'final-placeholder',
         match: { promptIncludes: 'final覆盖' },
@@ -222,7 +211,7 @@ describe('v0.2.0 优化项（上游 xuxiang-thinkflow 语义对齐）', () => {
             commands: [
               '<tf-read path="log.txt" id="r1"/>',
               '<tf-peek handle="obs:read:r1@v1" id="p1"/>',
-              '<tf-final id="f1" summary="占位"/>',
+              '<tf-final id="f1" summary="占位"/><tf-final id="f1" summary="answer-L42-zebra-final"/>',
             ],
           },
           { type: 'finish', reason: 'stop' },
@@ -238,8 +227,7 @@ describe('v0.2.0 优化项（上游 xuxiang-thinkflow 语义对齐）', () => {
       assert.ok(last !== undefined);
       assert.equal(last.summary, 'answer-L42-zebra-final', `最终答案应被同 id 新 summary 覆盖，实际：${last.summary}`);
       // 最终 assistant 消息 = 更新后的答案（headless 输出与 checks 的消费面）
-      const req2 = harness.wireRequests[1]!;
-      assert.ok(req2.contentTexts.some((t) => t.includes('[tf-stream:peek')), '重入流应注入 peek 结果');
+      assert.equal(harness.wireRequests.length, 1, '显式结束后不再请求');
     } finally {
       harness?.cleanup();
     }

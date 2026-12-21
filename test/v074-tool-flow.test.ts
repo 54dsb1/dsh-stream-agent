@@ -302,7 +302,7 @@ describe('B. 驱动：delayed 成功零回执（auto）', () => {
 
       const autoReq2 = auto.prompts[1]!;
       assert.ok(!autoReq2.includes('key=starvation-promoted'), `auto 下不得把写回执升格注入：\n${autoReq2.slice(-800)}`);
-      assert.ok(autoReq2.includes('[tf-stream:nudge]'), 'auto 下由 final 提示（nudge）收场，不是信息真空');
+    assert.ok(!autoReq2.includes('[tf-stream:nudge]'));
 
       const legacyReq2 = legacy.prompts[1]!;
       assert.ok(legacyReq2.includes('key=starvation-promoted'), `barrier-all（0.5.3 语义）必须照旧升格：\n${legacyReq2.slice(-800)}`);

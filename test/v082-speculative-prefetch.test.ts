@@ -122,7 +122,7 @@ const HIT_SCRIPT: Script = (call) => {
 /** 未命中剧本：r1 读 index.ts → 纯 prose（不声明读 helper.ts）→ final。 */
 const MISS_SCRIPT: Script = (call) => {
   if (call === 0) return say('<tf-read path="src/index.ts" id="r1"/>');
-  if (call === 1) return say('看了看结果，不需要读别的文件。\n');
+  if (call === 1) return say('<tf-peek id="p1" handle="obs:read:r1@v1" from_line="1" to_line="1"/>');
   return say('<tf-final id="f1" summary="未命中演练完成"/>');
 };
 

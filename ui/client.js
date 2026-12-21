@@ -48,7 +48,7 @@ window.__ModuleLoader__.load({
 				tierTitle: "② 上下文档位",
 				tierHint: "只改压缩强度与展示参考值；默认数值面 = thinkflow 对齐层。",
 				modeTitle: "工作模式",
-				modeHint: "三选一：精简（不复核、不验收、最省 token）/ 复核（v0.6.3 行为）/ PTC兼容（单一 run_code）。改完对新会话生效。",
+		modeHint: "精简使用短协议，复核保留完整工具说明，PTC 兼容使用代码通道。更改对新会话生效。",
 				paramsHint: "默认收起；展开后可改上限与压缩水位。",
 				showHint: "说明",
 				tierValuesTitle: "实际数值",
@@ -126,11 +126,9 @@ window.__ModuleLoader__.load({
 				limitsGroupExecution: "并行与执行",
 				limitsGroupCode: "tf-code 配额",
 				switchesTitle: "④ 行为开关",
-				switchesHint: "折叠 = 压缩/效果折叠/段边界；验收 = tf-final/accepts；原样 = 上下文完全不处理（不压缩/不折叠/不丢段/不去重/不截断）。开关对新会话生效。",
+		switchesHint: "折叠控制压缩、效果折叠和段边界。原样保留上下文。更改对新会话生效。",
 				foldLabel: "上下文折叠",
-				finalLabel: "流末验收",
 				rawLabel: "上下文原样（完全不处理）",
-				finalInert: "PTC兼容模式无验收闸，不生效",
 				switchOn: "开",
 				switchOff: "关",
 				hostPresetsTitle: "宿主会话预设（DSH 标准 / PTC）",
@@ -184,7 +182,7 @@ window.__ModuleLoader__.load({
 				tierTitle: "(2) Context tier",
 				tierHint: "Compaction strength and display references only; the default numeric face is the thinkflow-aligned layer.",
 				modeTitle: "Working mode",
-				modeHint: "Choose one: Minimal (no review/final gate, cheapest) / Review (v0.6.3 behavior) / PTC-compat (single run_code). Applies to new sessions.",
+		modeHint: "Minimal uses a short protocol. Review includes full tool guidance. PTC uses the code channel. Changes apply to new sessions.",
 				paramsHint: "Collapsed by default; expand to edit limits and compaction watermarks.",
 				showHint: "Details",
 				tierValuesTitle: "Actual values",
@@ -262,11 +260,9 @@ window.__ModuleLoader__.load({
 				limitsGroupExecution: "Parallelism",
 				limitsGroupCode: "tf-code quota",
 				switchesTitle: "(4) Behavior switches",
-				switchesHint: "Fold = compaction/effect fold/segment boundary; Final = tf-final/accepts; Raw = no context processing at all. Switches apply to new sessions.",
+		switchesHint: "Fold controls compaction, effect folding and segment boundaries. Raw keeps the full context. Changes apply to new sessions.",
 				foldLabel: "Context fold",
-				finalLabel: "Final check",
 				rawLabel: "Raw context (no processing)",
-				finalInert: "PTC-compat channel has no final gate; inert",
 				switchOn: "on",
 				switchOff: "off",
 				hostPresetsTitle: "Host session presets (DSH standard / PTC)",
@@ -614,19 +610,16 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		/** 0.6.0 正式版：行为开关（折叠 / 验收 / 原样）。PTC兼容模式验收闸置灰。 */
 		function Switches({ status, t, busy, onToggle }) {
 			const rows = [
 				["contextFold", t.foldLabel, status.contextFold !== false],
-				["finalCheck", t.finalLabel, status.finalCheck !== false],
 				["contextRaw", t.rawLabel, status.contextRaw === true],
 			];
 			return h("div", null,
 				rows.map(([key, label, on]) => {
-					const inert = key === "finalCheck" && status.channel === "code";
 					const source = key === "contextFold"
 						? status.contextFoldSource
-						: key === "finalCheck" ? status.finalCheckSource : status.contextRawSource;
+						: status.contextRawSource;
 					const locked = source === "config" || source === "env";
 					return h("div", { className: "sa-mode-row", key, style: { marginTop: "8px" } },
 						h("span", { className: "sa-mode-row-label" }, label),
@@ -635,19 +628,18 @@ window.__ModuleLoader__.load({
 								h("button", {
 									type: "button",
 									className: `sa-segment-button${on ? " sa-segment-active" : ""}`,
-									disabled: busy || inert || locked,
+									disabled: busy || locked,
 									"aria-pressed": on,
 									onClick: () => onToggle(key, true),
 								}, t.switchOn),
 								h("button", {
 									type: "button",
 									className: `sa-segment-button${!on ? " sa-segment-active" : ""}`,
-									disabled: busy || inert || locked,
+									disabled: busy || locked,
 									"aria-pressed": !on,
 									onClick: () => onToggle(key, false),
 								}, t.switchOff),
 							),
-							inert ? h("div", { className: "sa-hint" }, t.finalInert) : null,
 							locked ? h("div", { className: "sa-hint" }, `${t.locked}：${source === "env" ? t.lockedEnv : t.lockedConfig}`) : null,
 						),
 					);
@@ -846,7 +838,7 @@ window.__ModuleLoader__.load({
 										h("span", { className: "sa-mode-row-label" }, mode.id === "c" ? t.source : t.tier),
 										h("span", null, mode.id === "c"
 											? codeSourceLabel(t, codeSource)
-											: `${mode.channel} · ${mode.finalCheck ? "final" : "no-final"}`),
+								: mode.channel),
 									),
 								);
 							}),

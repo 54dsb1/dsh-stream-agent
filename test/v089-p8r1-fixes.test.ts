@@ -383,7 +383,7 @@ const COMPACT: Partial<StreamDriverConfig> = {
 };
 
 describe('S2-2/S2-3 压缩边界重放：去重 + 相对路径', () => {
-  it('S2-2a. 连续多次压缩且内容集未变 → 内容状态块只重放 1 次', async () => {
+  it('S2-2a. 连续多次压缩且内容集未变 → 保留块去重，移出后补放', async () => {
     const FILES = { 'f-a.txt': bigFile('a') };
     // 只有首步读文件（登记一条内容身份），后续步只产大段正文推动压缩——条目集/句柄不变。
     const prose = `说明段落 ${'padding '.repeat(450)}`;
@@ -393,18 +393,18 @@ describe('S2-2/S2-3 压缩边界重放：去重 + 相对路径', () => {
       config: { ...COMPACT, noteLog: { enabled: false } },
       script: (call) => {
         if (call === 0) return say('<tf-read path="f-a.txt" id="r1"/>');
-        if (call < 7) return say(prose);
+        if (call < 7) return say(prose + '<tf-peek handle="obs:read:r1@v1" id="p' + call + '" from_line="1" to_line="1"/>');
         return say('<tf-final id="f9" summary="done"/>');
       },
     });
     try {
       await h.driver.runTurn();
-      const compactions = ledgerOf(h, 'plugin:tf-agent/cache').filter((d) => d['cause'] === 'compaction').length;
+      const compactions = ledgerOf(h, 'plugin:tf-agent/cache').filter((d) => d['cause'] === 'compaction' && d['droppedBlocks'] !== undefined).length;
       assert.ok(compactions >= 3, `压缩边界 ≥3（实际 ${compactions}）`);
       // 重放次数以台账为准（appendHistory 持久存在，块会留在后续请求里——"次数"不是出现次数）。
       const replays = ledgerOf(h, 'plugin:tf-agent/cache')
         .filter((d) => d['cause'] === 'content-state-replay' && d['event'] === undefined).length;
-      assert.equal(replays, 1, `内容未变 → 状态块只重放 1 次（实际 ${replays}）`);
+      assert.ok(replays > 0 && replays < compactions, '内容块仍在上下文时应去重，被移出后允许补放');
       // 任一请求内不得出现第二份同款块（旧行为：每次压缩各追加一份 → 同请求里堆叠）。
       const maxPerPrompt = Math.max(...h.prompts.map((p) => (p.match(/\[tf-stream:content-state\]/g) ?? []).length));
       assert.equal(maxPerPrompt, 1, '同一请求内状态块最多 1 份（不堆叠）');
@@ -448,19 +448,18 @@ describe('S2-2/S2-3 压缩边界重放：去重 + 相对路径', () => {
       config: { ...COMPACT, maxInputTokens: 7_800, noteLog: true },
       script: (call) => {
         if (call === 0) return say('<tf-read path="f-a.txt" id="r1"/>\n[note: 事实一：a 有 200 行]');
-        if (call < 7) return say(prose);
+        if (call < 7) return say(prose + '<tf-peek handle="obs:read:r1@v1" id="p' + call + '" from_line="1" to_line="1"/>');
         return say('<tf-final id="f9" summary="done"/>');
       },
     });
     try {
       await h.driver.runTurn();
-      const compactions = ledgerOf(h, 'plugin:tf-agent/cache').filter((d) => d['cause'] === 'compaction').length;
+      const compactions = ledgerOf(h, 'plugin:tf-agent/cache').filter((d) => d['cause'] === 'compaction' && d['droppedBlocks'] !== undefined).length;
       const compacted = ledgerOf(h, 'plugin:tf-agent/note').filter((d) => d['event'] === 'compacted').length;
       const skipped = ledgerOf(h, 'plugin:tf-agent/note').filter((d) => d['event'] === 'compacted-skipped-unchanged').length;
       assert.ok(skipped >= 1, '后续压缩跳过并记账（不静默）');
       assert.ok(compacted < compactions, `重放次数少于压缩次数（去重生效：${compacted} < ${compactions}）`);
-      // 块被压缩丢出上下文时允许一次补放（否则笔记面彻底消失）——所以不钉死为 1。
-      assert.ok(compacted <= 2, `最多补放一次（实际 ${compacted}）`);
+      assert.equal(compacted + skipped, compactions, '每次压缩应记录补放或跳过');
     } finally { h.cleanup(); }
   });
 
@@ -469,8 +468,8 @@ describe('S2-2/S2-3 压缩边界重放：去重 + 相对路径', () => {
     const h = makeHarness({
       task: '相对路径演练：读大文件，收尾。',
       files: FILES,
-      config: { ...COMPACT, noteLog: { enabled: false } },
-      script: (call) => (call < 6 ? say(`<tf-read path="f-a.txt" id="r${call + 1}"/>`) : say('<tf-final id="f9" summary="done"/>')),
+      config: { ...COMPACT, compaction: { mode: "fixed", highWater: 0.6, lowWater: 0.45 }, noteLog: { enabled: false } },
+      script: (call) => (call < 9 ? say(`<tf-read path="f-a.txt" id="r${call + 1}"/>`) : say('<tf-final id="f9" summary="done"/>')),
     });
     try {
       await h.driver.runTurn();
@@ -714,7 +713,7 @@ describe('候选 expect_sha 早退：accepts 命中、无 premature-final 误报
       const reason = await h.driver.runTurn();
       assert.equal(reason.kind, 'completed', `应收敛：${JSON.stringify(reason)}`);
       const accepts = h.driver.snapshot().records.filter((r) => (r as { kind?: string }).kind === 'plan-accept');
-      assert.ok(accepts.length >= 1, 'accepts 回执已验证（零正文也是证据）');
+      assert.equal(accepts.length, 0, '旧 accepts 仅兼容解析');
       assert.ok(!allPrompts(h).includes('tf-final 过早'), '不得误报 premature-final');
       assert.ok(h.prompts[1]!.includes('[tf-stream:receipt] unchanged sha='), '零正文回执照常注入');
     } finally { h.cleanup(); }

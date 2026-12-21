@@ -16,7 +16,7 @@ import { StateStore, parseHandle, formatHandle } from '../kernel/state.js';
 import { makeWarn, EntryLedger, DurableBlobSink, bytesToB64, b64ToBytes, hydrateFromUnit, openKvUnit } from './adapter-kit.js';
 import { asPluginEffect, getService } from './cordis-compat.js';
                                                                              
-import { JsonFileKvUnit, resolveStateDir, safeFileName } from './json-persistence.js';
+import { JsonFileKvUnit, resolveStateDir } from './json-persistence.js';
 
                                       
                                                 

@@ -123,48 +123,6 @@ function faultsOf(harness: Harness): string[] {
     .map((r) => String((r as { fault?: string }).fault ?? ''));
 }
 
-// ---------------------------------------------------------------------------
-// 1.1 收尾：同轮交付 / awaiting / 回退开关
-// ---------------------------------------------------------------------------
-
-test('V1.1-1 纯写三文件 + 流末正文（无 tf-final）→ 同轮交付，1 个请求，0 nudge', async () => {
-  const harness = makeHarness([
-    [textDelta(
-      '<tf-write path="a.md" id="w1">A</tf-write>'
-      + '<tf-write path="b.md" id="w2">B</tf-write>'
-      + '<tf-write path="c.md" id="w3">C</tf-write>'
-      + '\n三个文件都写完了：a.md / b.md / c.md。\n',
-    ), finish()],
-  ], '写三个文件。');
-  try {
-    const reason = await harness.driver.runTurn();
-    assert.equal(reason.kind, 'completed', `无验收项时流末正文即交付：${JSON.stringify(reason)}`);
-    assert.equal(harness.requests.length, 1, `同轮交付不得多烧请求，实际 ${harness.requests.length}`);
-    assert.ok(!faultsOf(harness).includes('missing-final-nudge'), '不得再出现"必 nudge"');
-    assert.equal(harness.finalAnswers.length, 1, '必须有一条交付');
-    assert.ok(harness.finalAnswers[0]!.includes('三个文件都写完了'), `交付 = 流末正文，实际：${harness.finalAnswers[0]}`);
-    for (const f of ['a.md', 'b.md', 'c.md']) assert.ok(readFileSync(join(harness.sandboxDir, f), 'utf8').length > 0, `${f} 已落盘`);
-  } finally {
-    harness.cleanup();
-  }
-});
-
-test('V1.1-2 回退开关 requireFinal: true → 0.4.x 语义（缺 final 必 nudge）', async () => {
-  const harness = makeHarness([
-    [textDelta('<tf-write path="a.md" id="w1">A</tf-write>\n写完了。\n'), finish()],
-    [textDelta('仍然不输出 tf-final。\n'), finish()],
-  ], '写一个文件。', { requireFinal: true });
-  try {
-    const reason = await harness.driver.runTurn();
-    assert.equal(reason.kind, 'blocked', `回退点应回到 0.4.x（提示后仍不收尾 → blocked）：${JSON.stringify(reason)}`);
-    assert.ok(harness.requests.length >= 2, `缺 final 必须 nudge（至少 2 请求），实际 ${harness.requests.length}`);
-    assert.ok(faultsOf(harness).includes('missing-final-nudge'), '回退点必须保留 missing-final-nudge');
-    assert.ok(harness.requests[1]!.join('\n').includes('[tf-stream:nudge]'), '第二请求应带 nudge 注入');
-  } finally {
-    harness.cleanup();
-  }
-});
-
 test('V1.1-3 tf-ask 返回 pending → awaiting 收束，0 nudge / 0 额外请求', async () => {
   const harness = makeHarness([
     [textDelta('<tf-ask q="选 A 还是 B？" header="选择" options="A,B" id="q1"/>\n'), finish()],
@@ -181,96 +139,14 @@ test('V1.1-3 tf-ask 返回 pending → awaiting 收束，0 nudge / 0 额外请�
   }
 });
 
-test('V1.1-4 有未验证验收项时不走"正文即交付"：仍按验收闸提示', async () => {
-  const harness = makeHarness([
-    [textDelta('<tf-plan id="p1">- [a1] a.md 已写入</tf-plan><tf-write path="a.md" id="w1">A</tf-write>\n写好了。\n'), finish()],
-    [textDelta('<tf-write path="a.md" id="w2" accepts="a1">A2</tf-write><tf-final id="f1" summary="a.md 已写入（a1 由 w2 回执验证）"/>\n'), finish()],
-  ], '带验收项的任务。');
-  try {
-    const reason = await harness.driver.runTurn();
-    assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-    assert.ok(harness.requests.length >= 2, `验收项存在 → 不接受"流末正文即交付"，实际 ${harness.requests.length}`);
-    // 关键不变量：交付的是模型的 tf-final summary，不是第一段"写好了。"（正文未被当成交付）
-    assert.ok(harness.finalAnswers.length >= 1);
-    assert.ok(harness.finalAnswers[0]!.includes('a1 由 w2 回执验证'), `交付必须是 final summary：${harness.finalAnswers[0]}`);
-    assert.ok(!harness.finalAnswers[0]!.includes('写好了'), '未验证验收项时不得把流末正文当交付');
-  } finally {
-    harness.cleanup();
-  }
-});
-
-// ---------------------------------------------------------------------------
-// 1.3 验收证据绑定
-// ---------------------------------------------------------------------------
-
-test('V1.3-1 计划修订改了验收项文本 → 旧证据作废（回到未验证，final 被判过早）', async () => {
-  const harness = makeHarness([
-    // 回合 1 / 请求 1：声明计划 + 用真实回执验证 a1 + final
-    [textDelta('<tf-plan id="p1">- [a1] a.md 已写入</tf-plan><tf-write path="a.md" id="w1" accepts="a1">A</tf-write><tf-final id="f1" summary="a.md 已写入"/>\n'), finish()],
-    // 回合 1 / 请求 2（计划块注入带来的重入）：final 仍然有效 → 收敛
-    [textDelta('<tf-final id="f2" summary="a.md 已写入（a1 已由 w1 回执验证）"/>\n'), finish()],
-    // 回合 2 / 请求 3：同名 a1 但描述改了（改需求）→ 0.5.1 起旧回执不再证明新要求
-    [textDelta('<tf-plan id="p2">- [a1] a.md 已写入且包含三行内容</tf-plan><tf-final id="f3" summary="已按新口径完成"/>\n'), finish()],
-    // 回合 2 / 请求 4：再发 final 仍被拒（不重复注入 → blocked）
-    [textDelta('<tf-final id="f4" summary="已按新口径完成"/>\n'), finish()],
-  ], '先按旧口径完成，再改口径。');
-  try {
-    const first = await harness.driver.runTurn();
-    assert.equal(first.kind, 'completed', `首回合应完成：${JSON.stringify(first)}`);
-    const second = await harness.driver.runTurn();
-    const faults = faultsOf(harness);
-    assert.ok(faults.includes('plan-evidence-invalidated'), `改文本必须使旧证据失效：${JSON.stringify(faults)}`);
-    assert.ok(faults.includes('premature-final'), '失效后 final 必须被判过早（不得继承旧回执）');
-    assert.equal(second.kind, 'blocked', `屡教不改的 premature final → blocked：${JSON.stringify(second)}`);
-  } finally {
-    harness.cleanup();
-  }
-});
-
-test('V1.3-2 accepts 指向不存在的验收项 → 记台账、不产生验证', async () => {
-  const harness = makeHarness([
-    [textDelta('<tf-plan id="p1">- [a1] a.md 已写入</tf-plan><tf-write path="a.md" id="w1" accepts="aZ">A</tf-write><tf-final id="f1" summary="a.md 已写入"/>\n'), finish()],
-    [textDelta('<tf-final id="f2" summary="a.md 已写入"/>\n'), finish()],
-  ], '错误验收 id 的防伪造探针。');
-  try {
-    const reason = await harness.driver.runTurn();
-    assert.equal(reason.kind, 'blocked', `伪造的 accepts 不得通过验收：${JSON.stringify(reason)}`);
-    const faults = faultsOf(harness);
-    assert.ok(faults.includes('plan-accept-unknown'), `未知验收 id 必须记台账：${JSON.stringify(faults)}`);
-    assert.ok(faults.includes('premature-final'), 'a1 未验证 → final 必须被拒（伪造不通过）');
-    const accepts = harness.driver.snapshot().records.filter((r) => r.kind === 'plan-accept');
-    assert.equal(accepts.length, 0, `不得产生任何 plan-accept 记录：${JSON.stringify(accepts)}`);
-  } finally {
-    harness.cleanup();
-  }
-});
-
-test('V1.3-3 失败回执不产生验证：失败命令的 accepts 不改变验收项', async () => {
-  const harness = makeHarness([
-    [textDelta('<tf-plan id="p1">- [a1] x.md 已写入</tf-plan><tf-write path="x.md" id="w1" accepts="a1">X</tf-write><tf-final id="f1" summary="x.md 已写入"/>\n'), finish()],
-    [textDelta('<tf-final id="f2" summary="x.md 已写入"/>\n'), finish()],
-  ], '失败回执探针。');
-  try {
-    // 让写失败：沙箱目录里放一个同名目录，writeFileSync 抛 EISDIR
-    mkdirSync(join(harness.sandboxDir, 'x.md'), { recursive: true });
-    const reason = await harness.driver.runTurn();
-    assert.equal(reason.kind, 'blocked', `失败写不得验证 a1：${JSON.stringify(reason)}`);
-    const faults = faultsOf(harness);
-    assert.ok(faults.includes('premature-final'), '失败写 → a1 仍 open → final 被判过早');
-    const accepts = harness.driver.snapshot().records.filter((r) => r.kind === 'plan-accept');
-    assert.equal(accepts.length, 0, '失败回执不得产生 plan-accept 记录');
-  } finally {
-    harness.cleanup();
-  }
-});
-
 // ---------------------------------------------------------------------------
 // 2.2 回灌方向（默认 full）与 feedbackBytes 三桶
 // ---------------------------------------------------------------------------
 
 test('V2.2-1 默认 selfReadFeedback=full：写后读回灌全文（不是 receipt），三桶字节可复算', async () => {
   const harness = makeHarness([
-    [textDelta('<tf-write path="a.md" id="w1">UNIQUE-BODY-42</tf-write><tf-read path="a.md" id="r1"/><tf-final id="f1" summary="a.md 内容为 UNIQUE-BODY-42"/>\n'), finish()],
+    [textDelta('<tf-write path="a.md" id="w1">UNIQUE-BODY-42</tf-write><tf-read path="a.md" id="r1"/>\n'), finish()],
+    [textDelta('OK'), finish()],
   ], '写后读回验。');
   try {
     const reason = await harness.driver.runTurn();

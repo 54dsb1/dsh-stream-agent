@@ -19,7 +19,6 @@ import { SingleStreamDriver, normalizeStreamShim, HOST_SHELL_TOOL } from '../src
 import type { DriverPorts, StreamDriverConfig, StreamRequestOptions, ToolBatchInputLike, ToolBatchResultLike } from '../src/entry/loop.ts';
 import {
   compactItems,
-  renderStateDigest,
   renderEffectLine,
   shouldElideEffect,
   renderUnchangedLine,
@@ -136,15 +135,9 @@ describe('0.5.0 压缩：kernel/compaction.ts 纯函数', () => {
     assert.ok(r.summaryText.includes('超出摘要上限') || r.compactedCount === 50, '收敛语义：丢行或标注');
   });
 
-  it('K7. 语义状态摘要 + 效果行 + 跨回合工作集（§5.6(2)(3)）', () => {
-    const digest = renderStateDigest({ goals: 3, verified: 2, open: [{ id: 'a3', text: '类型检查' }], failed: 0 });
-    assert.ok(digest !== null && digest.startsWith('[tf-stream:state]'), digest ?? '');
-    assert.ok(digest!.includes('目标 3 项') && digest!.includes('已验证 2') && digest!.includes('a3'), digest!);
-    assert.ok(digest!.length < 120, `一行 ~30 token（实测 ${digest!.length} 字符）`);
-    assert.equal(renderStateDigest({}), null, '无计划无验证不产生摘要行');
-
-    const effect = renderEffectLine({ effectId: 'p7', action: 'edit', target: 'src/app.ts', version: 3, diffstat: '+42/−8', verify: 'pass', acceptId: 'a1', handle: 'obs:edit:p7@v3' });
-    assert.equal(effect, '[applied p7] edit src/app.ts → v3 (+42/−8) · verify a1 pass · handle=obs:edit:p7@v3');
+  it('K7. 效果行 + 跨回合工作集（§5.6(2)(3)）', () => {
+    const effect = renderEffectLine({ effectId: 'p7', action: 'edit', target: 'src/app.ts', version: 3, diffstat: '+42/−8', verify: 'pass', handle: 'obs:edit:p7@v3' });
+    assert.equal(effect, '[applied p7] edit src/app.ts → v3 (+42/−8) · handle=obs:edit:p7@v3');
 
     const codeEffect = renderEffectLine({ effectId: 'p7', action: 'run_code', target: 'run_code', verify: 'pass', calls: [{ tool: 'fs.edit', target: 'src/app.ts', version: 3, status: 'ok' }, { tool: 'pwsh', target: 'test', status: 'pass' }] });
     assert.ok(codeEffect.includes('run_code → 2 calls'), '代码通道折叠单元 = run_code 整次调用');

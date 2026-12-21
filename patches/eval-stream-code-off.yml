@@ -47,6 +47,6 @@
       config:
         announceTakeover: true
         maxParallelToolCalls: 3
-        maxReentries: 8
+        maxInputTokens: 1000000
         streamIdleTimeoutMs: 60000
         enableCode: false

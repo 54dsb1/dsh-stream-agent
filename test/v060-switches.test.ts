@@ -165,66 +165,6 @@ const planWriteProse = (id: string): ReadonlyArray<readonly Chunk[]> => [
   [text('工作已经做完了，我不再输出结构化交付。\n'), stop()],
 ];
 
-test('A2. enablePlan × finalCheck 2×2：false 时无 final 也正常交付、请求数不增、tf-plan 仍解析；true 时未完成 blocked', async () => {
-  const cases: Array<{ plan: boolean; check: boolean; expect: 'completed' | 'blocked' }> = [
-    { plan: true, check: true, expect: 'blocked' },
-    { plan: true, check: false, expect: 'completed' },
-    { plan: false, check: true, expect: 'blocked' },
-    { plan: false, check: false, expect: 'completed' },
-  ];
-  for (const c of cases) {
-    for (let round = 1; round <= 5; round += 1) {
-    const h = makeHarness(planWriteProse(`${c.plan ? 'p' : 'n'}${c.check ? 'c' : 'x'}`), {
-      enablePlan: c.plan,
-      finalCheck: c.check,
-    });
-    try {
-      h.driver.pushUserTask(`写文件并交付（第 ${round} 回合）。`);
-      const reason = await h.driver.runTurn();
-      assert.equal(
-        reason.kind,
-        c.expect,
-        `enablePlan=${c.plan} finalCheck=${c.check} 第 ${round} 回合 期望 ${c.expect}，实际 ${JSON.stringify(reason)}`,
-      );
-      // finalCheck=false：不得因为"没有 tf-final"而多烧请求（收束 nudge 全部关闭）
-      if (!c.check) {
-        assert.ok(h.prompts.length <= 2, `finalCheck=false 请求数不得增加（实际 ${h.prompts.length}）`);
-        assert.equal(h.faults('closeout-nudge').length, 0, 'finalCheck=false 不得注入收束 nudge（闸门关了不该催收）');
-        assert.equal(h.faults('missing-final-nudge').length, 0, 'finalCheck=false 不得注入"请输出 tf-final"进度提示');
-      }
-      // tf-plan 的解析只受 enablePlan 控制：看命令终态（ok = 解析成功；failed = plan-disabled）
-      const planCmd = (h.driver.snapshot().records as Array<{ kind: string; name?: string; status?: string; detail?: string }>)
-        .filter((r) => r.kind === 'command' && r.name === 'tf-plan' && r.status !== 'pending' && r.status !== 'dispatched')
-        .at(-1);
-      assert.ok(planCmd !== undefined, 'tf-plan 命令必须被处理过');
-      if (c.plan) assert.equal(planCmd.status, 'ok', `enablePlan=true：tf-plan 必须仍被解析（实际 ${planCmd.detail}）`);
-      else assert.equal(planCmd.status, 'failed', 'enablePlan=false：tf-plan 结构化失败');
-      // 无论开关组合，都不得出现"孤立 final"类硬错误
-      assert.equal(h.faults('turn-blocked').length, c.expect === 'blocked' ? 1 : 0, '不允许无记录的硬失败');
-    } finally {
-      h.cleanup();
-    }
-    }
-  }
-});
-
-test('A2-3. finalCheck=false 的静态提示不出现 tf-final；true 时要求（开关不能只关运行期闸门）', async () => {
-  const on = makeHarness([finishLike()], { finalCheck: true });
-  const off = makeHarness([finishLike()], { finalCheck: false });
-  try {
-    on.driver.pushUserTask('直接交付。');
-    await on.driver.runTurn();
-    off.driver.pushUserTask('直接交付。');
-    await off.driver.runTurn();
-    assert.ok(on.prompts[0]!.includes('tf-final'), 'finalCheck=true：系统提示必须要求 tf-final');
-    assert.ok(off.prompts[0]!.includes('write the final answer directly at the end of the stream'), `finalCheck=false：提示必须给出直接收尾要求（实际前 400 字：${off.prompts[0]!.slice(0, 400)}）`);
-    assert.ok(!off.prompts[0]!.includes('tf-final'), 'finalCheck=false：完整系统提示不得出现 tf-final（含协议段与不变量）');
-  } finally {
-    on.cleanup();
-    off.cleanup();
-  }
-});
-
 test('A3-5. 终端重置（r 键）与上限清空都保留两个开关；运行期改并行度生效', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tf-v060-session-'));
   try {
@@ -243,10 +183,8 @@ test('A3-5. 终端重置（r 键）与上限清空都保留两个开关；运行
     );
     session.reset();
     assert.equal(saved.at(-1)!['contextFold'], false, 'r 键重置不得把 contextFold 恢复成开');
-    assert.equal(saved.at(-1)!['finalCheck'], false, 'r 键重置不得把 finalCheck 恢复成开');
     session.applyLimits('reset');
     assert.equal(saved.at(-1)!['contextFold'], false, '上限清空不得把 contextFold 恢复成开');
-    assert.equal(saved.at(-1)!['finalCheck'], false, '上限清空不得把 finalCheck 恢复成开');
 
     // 运行期并行度：setLimits 之后 effectiveParams 必须跟着变（此前只进构造期）
     // 不设装配值（装配 > limits 的优先级是既有语义），运行期用 setLimits 改
@@ -262,11 +200,8 @@ test('A3-5. 终端重置（r 键）与上限清空都保留两个开关；运行
   }
 });
 
-test('A2-2. PTC兼容模式下 finalCheck 置灰：摘要行明确"PTC兼容模式无验收闸，不生效"', () => {
-  const line = switchSummaryLine({ channel: 'code', tier: 'standard', lang: 'zh', contextFold: true, finalCheck: true }, 'zh');
-  assert.ok(line.includes('PTC兼容模式无验收闸，不生效'), `PTC兼容模式必须灰显：${line}`);
-  const std = switchSummaryLine({ channel: 'standard', tier: 'standard', lang: 'zh', contextFold: true, finalCheck: true }, 'zh');
-  assert.ok(!std.includes('无验收闸'), '标准通道不得出现置灰说明');
+test('切换通道不会显示已退役的验收开关', () => {
+  for(const channel of ['code','standard'] as const) assert.doesNotMatch(switchSummaryLine({channel,tier:'standard',lang:'zh'},'zh'), /验收/);
 });
 
 // ================================================================ A3：持久化
@@ -279,15 +214,13 @@ test('A3-1. v3 文件读入 → 两开关默认 true（来源 default）；写�
     }), 'utf8');
     const resolved = resolveControlState({}, dir);
     assert.equal(resolved.contextFold, true, 'v3 缺字段 → 默认 true');
-    assert.equal(resolved.finalCheck, true);
     assert.equal(resolved.contextFoldSource, 'default');
-    assert.equal(resolved.finalCheckSource, 'default');
 
     writePersistedControl({ channel: 'standard', tier: 'standard', lang: 'zh', limits: { maxSteps: 10 }, contextFold: false, finalCheck: true }, dir);
     const raw = JSON.parse(readFileSync(controlFileOf(dir), 'utf8')) as Record<string, unknown>;
     assert.equal(raw['schema'], 5, 'schema 必须升到 5（0.6.0 正式版：contextRaw / preset）');
     assert.equal(raw['contextFold'], false);
-    assert.equal(raw['finalCheck'], true);
+    assert.ok(!('finalCheck' in raw));
     assert.deepEqual(raw['futureField'], { keep: 1 }, '未知字段必须原样保留（回滚兼容）');
     assert.deepEqual(raw['limits'], { maxSteps: 10 }, 'limits 不得被开关写回抹掉');
   } finally {
@@ -303,7 +236,6 @@ test('A3-2. 非法值丢弃并告警；来源优先级 config > env > file > def
     const warnings: string[] = [];
     const fromBadFile = resolveControlState({}, dir, (m) => warnings.push(m));
     assert.equal(fromBadFile.contextFold, true, '非法 contextFold → 默认 true');
-    assert.equal(fromBadFile.finalCheck, true, '数字 0 不是合法开关值 → 默认 true（只接受 boolean 与 on/off/1/0 字符串）');
     assert.ok(warnings.some((w) => w.includes('contextFold')), `非法值必须告警（实际：${warnings.join(' | ')}）`);
 
     process.env['STREAM_AGENT_CONTEXT_FOLD'] = 'off';
@@ -314,8 +246,6 @@ test('A3-2. 非法值丢弃并告警；来源优先级 config > env > file > def
     const fromConfig = resolveControlState({ contextFold: true, finalCheck: false }, dir);
     assert.equal(fromConfig.contextFold, true, '装配 config 压过 env/file');
     assert.equal(fromConfig.contextFoldSource, 'config');
-    assert.equal(fromConfig.finalCheck, false);
-    assert.equal(fromConfig.finalCheckSource, 'config');
   } finally {
     if (savedFold === undefined) delete process.env['STREAM_AGENT_CONTEXT_FOLD'];
     else process.env['STREAM_AGENT_CONTEXT_FOLD'] = savedFold;
@@ -330,8 +260,6 @@ test('A3-3. 落盘往返：写 false 后重读仍 false（开关不被默认值�
     const round = resolveControlState({}, dir);
     assert.equal(round.contextFold, false);
     assert.equal(round.contextFoldSource, 'file');
-    assert.equal(round.finalCheck, false);
-    assert.equal(round.finalCheckSource, 'file');
     assert.equal(readPersistedControl(dir).state.contextFold, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -459,14 +387,14 @@ test('A3-4. 控制栏改通道/改上限后，control.json 里的两开关必须
     service.setChannel('code'); // 触发一次落盘
     const raw = JSON.parse(readFileSync(controlFileOf(dir), 'utf8')) as Record<string, unknown>;
     assert.equal(raw['contextFold'], false, '改通道不得把 contextFold 写回 true');
-    assert.equal(raw['finalCheck'], false, '改通道不得把 finalCheck 写回 true');
+    assert.ok(!('finalCheck' in raw));
     assert.equal(raw['channel'], 'code', '通道本身要写对');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('A4-3. 零产出回合遇前缀失败：同轮续跑耗尽后仍写一条"没有产生交付"的事实消息（用户侧不空白）', async () => {
+test('A4-3. 前缀失败只有一条中性中止说明', async () => {
   // 剧本：第一个请求就失败（无任何 ok 命令）→ 续跑 2 次仍失败 → 收场 blocked
   // 0.6.1：默认策略已改为"接受继续"，本用例钉 fail-closed 面 → 显式 prefixPolicy='fail'。
   const h = makeHarness(
@@ -478,8 +406,7 @@ test('A4-3. 零产出回合遇前缀失败：同轮续跑耗尽后仍写一条"�
     const reason = await h.driver.runTurn();
     assert.equal(reason.kind, 'blocked', JSON.stringify(reason));
     assert.equal(h.finals.length, 1, '零产出失败也必须写一条事实消息');
-    assert.ok(h.finals[0]!.includes('没有产生交付'), `事实消息必须如实说明零产出（实际：${h.finals[0]!.slice(0, 120)}）`);
-    assert.ok(h.finals[0]!.includes('前缀'), '事实消息必须指出失败发生在请求发送前');
+    assert.equal(h.finals[0], '本回合已中止。');
   } finally {
     h.cleanup();
   }

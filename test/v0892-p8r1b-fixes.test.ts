@@ -31,9 +31,7 @@ import { SingleStreamDriver, normalizeStreamShim } from '../src/entry/loop.ts';
 import { createCodeExecutor } from '../src/entry/ptc-bridge.ts';
 import { isSecretPath } from '../src/kernel/security.ts';
 import { TfStreamParser } from '../src/kernel/parser.ts';
-import { evaluatePredicate } from '../src/kernel/delivery.ts';
 import { COLD_MIN_GAIN_CHARS, coldRewriteGain, isColdGainWorthwhile } from '../src/kernel/result-lifecycle.ts';
-import { isRunCommandWhitelisted } from '../src/kernel/delivery.ts';
 import { projectOutput, parseWhereExpr } from '../src/kernel/tool-batch.ts';
 import type { DriverPorts, StreamChunkLike, StreamDriverConfig, ToolBatchInputLike, ToolBatchResultLike } from '../src/entry/loop.ts';
 import type { CodeExecutor, PtcRunResultLike } from '../src/entry/ptc-bridge.ts';
@@ -222,132 +220,6 @@ const COMPACT: Partial<StreamDriverConfig> = {
 const RUN_CFG = { propheticFinal: { enabled: true }, finalCheck: true, enablePlan: true };
 
 // ---------------------------------------------------------------------------
-// S2-12：run 谓词证据面
-// ---------------------------------------------------------------------------
-
-describe('S2-12 run 谓词证据面（nonce / fail-closed / needle / 字符面）', () => {
-  it('S2-12a. 固定标记（无 nonce）→ fail-closed 未通过（旧行为会误判通过）', async () => {
-    const h = makeHarness({
-      task: '伪造标记演练。',
-      config: RUN_CFG,
-      bashOutput: () => 'TEST OK\n__TF_EXIT=0',
-      script: (call) => (call === 0
-        ? say('<tf-plan id="p1">\n- [c1] 测试通过 :: run(npm test, exit=0)\n</tf-plan>')
-        : say('<tf-final id="f1" summary="伪造标记演练完成"/>')),
-    });
-    try {
-      await h.driver.runTurn();
-      assert.equal(h.executedBash.length, 1, '代跑恰好一次');
-      const rejected = ledgerOf(h, 'plugin:tf-agent/plan').find((d) => d['rejected'] === 'c1');
-      assert.ok(rejected !== undefined, '无本次 nonce 标记 → 未通过（fail-closed），不落 verified');
-      assert.equal(ledgerOf(h, 'plugin:tf-agent/plan').filter((d) => d['verified'] === 'c1').length, 0, '无 verified 台账');
-    } finally { h.cleanup(); }
-  });
-
-  it('S2-12b. 真 nonce 标记 → 通过（证据不可伪造但真实回显可读）', async () => {
-    const h = makeHarness({
-      task: '真标记演练。',
-      config: RUN_CFG,
-      script: (call) => (call === 0
-        ? say('<tf-plan id="p1">\n- [c1] 测试通过 :: run(npm test, exit=0)\n</tf-plan>')
-        : say('<tf-final id="f1" summary="真标记演练完成"/>')),
-    });
-    try {
-      const reason = await h.driver.runTurn();
-      assert.equal(reason.kind, 'completed');
-      assert.match(h.executedBash[0]!, /__TF_EXIT_[0-9a-f]{16}=/, '标记带 16-hex nonce');
-      assert.ok(ledgerOf(h, 'plugin:tf-agent/plan').some((d) => d['verified'] === 'c1' && d['by'] === 'run-predicate'));
-    } finally { h.cleanup(); }
-  });
-
-  it('S2-12c. run_output_contains 的 needle 不命中标记行本身（"0" 不算证据）', async () => {
-    const h = makeHarness({
-      task: 'needle 演练。',
-      config: RUN_CFG,
-      bashOutput: (command) => {
-        const m = /__TF_EXIT_([0-9a-f]+)=/.exec(command);
-        return `no digits in real output\n__TF_EXIT_${m?.[1] ?? 'x'}=0`;
-      },
-      script: (call) => (call === 0
-        ? say('<tf-plan id="p1">\n- [c1] 输出含 0 :: run_output_contains(npm test, "0", exit=0)\n</tf-plan>')
-        : say('<tf-final id="f1" summary="needle 演练完成"/>')),
-    });
-    try {
-      await h.driver.runTurn();
-      // 剔除标记行后输出不含 "0" → 未通过（旧实现会命中 `__TF_EXIT=0` 误判通过）
-      assert.ok(ledgerOf(h, 'plugin:tf-agent/plan').some((d) => d['rejected'] === 'c1'), 'needle 不得命中标记行');
-    } finally { h.cleanup(); }
-  });
-
-  it('S2-12d. 白名单字符面：注释/引号/转义/变量注入/换行一律拒', () => {
-    for (const bad of ['npm test # x', 'npm "test"', "npm 'test'", 'npm test\\', 'npm $HOME', 'npm test\n']) {
-      assert.equal(isRunCommandWhitelisted(bad).ok, false, `必须拒绝: ${JSON.stringify(bad)}`);
-    }
-  });
-});
-
-// ---------------------------------------------------------------------------
-// S2-9 / S2-10 / S2-11
-// ---------------------------------------------------------------------------
-
-describe('S2-9/S2-10/S2-11 run 谓词的执行纪律', () => {
-  it('S2-9. 同一 revision 下失败结论被缓存：两次 final 只代跑一次', async () => {
-    const h = makeHarness({
-      task: '缓存演练。',
-      config: RUN_CFG,
-      // 固定标记：新旧实现都判"未通过"（旧：解析到 exit 1；新：无本次 nonce → fail-closed），
-      // 差异只在**代跑次数**（旧实现每个请求边界重跑，新实现按 revision 缓存）。
-      bashOutput: () => 'TEST FAILED\n__TF_EXIT=1',
-      script: (call) => (call === 0
-        ? say('<tf-plan id="p1">\n- [c1] 测试通过 :: run(npm test, exit=0)\n</tf-plan><tf-final id="f1" summary="缓存演练完成"/>')
-        : say('<tf-final id="f2" summary="仍未通过，如实写明未完成项：测试失败"/>')),
-    });
-    try {
-      await h.driver.runTurn();
-      assert.ok(h.prompts.length >= 2, `至少两次请求（实际 ${h.prompts.length}）`);
-      assert.equal(h.executedBash.length, 1, `同一 revision 只代跑一次（实际 ${h.executedBash.length}）`);
-    } finally { h.cleanup(); }
-  });
-
-  it('S2-10. 代跑期间回合取消 → 作废、不落 verified（aborted 台账）', async () => {
-    let harness: Harness | undefined;
-    const h = makeHarness({
-      task: '取消演练。',
-      config: RUN_CFG,
-      onBash: () => {
-        harness!.driver.cancel(new Error('test cancel'));
-        return { throwMessage: 'aborted by test' };
-      },
-      script: (call) => (call === 0
-        ? say('<tf-plan id="p1">\n- [c1] 测试通过 :: run(npm test, exit=0)\n</tf-plan>')
-        : say('<tf-final id="f1" summary="取消演练收尾"/>')),
-    });
-    harness = h;
-    try {
-      await h.driver.runTurn();
-      const plan = ledgerOf(h, 'plugin:tf-agent/plan');
-      assert.ok(plan.some((d) => d['aborted'] === 'c1' && d['reason'] === 'turn-aborted'), '取消落 aborted 台账');
-      assert.equal(plan.filter((d) => d['verified'] === 'c1').length, 0, '取消后不落 verified');
-    } finally { h.cleanup(); }
-  });
-
-  it('S2-11. 代跑参数带 cwd=projectDir（sessionCwd ≠ projectDir 不再跑错目录）', async () => {
-    const h = makeHarness({
-      task: 'cwd 演练。',
-      config: RUN_CFG,
-      script: (call) => (call === 0
-        ? say('<tf-plan id="p1">\n- [c1] 测试通过 :: run(npm test, exit=0)\n</tf-plan>')
-        : say('<tf-final id="f1" summary="cwd 演练完成"/>')),
-    });
-    try {
-      await h.driver.runTurn();
-      assert.equal(h.bashArgs.length, 1);
-      assert.equal(h.bashArgs[0]!['cwd'], h.root, 'cwd = projectDir（与 build 校验同口径）');
-    } finally { h.cleanup(); }
-  });
-});
-
-// ---------------------------------------------------------------------------
 // S2-14 / S3-9：正则预算
 // ---------------------------------------------------------------------------
 
@@ -359,13 +231,6 @@ describe('S2-14/S3-9 模型可控正则预算与 where 扫描器', () => {
     assert.ok('error' in long && long.error.includes('regex-budget-exceeded'), '超长源拒绝');
     const bigRepeat = projectOutput('a\n', { select: 're:a{5000}' }, 40);
     assert.ok('error' in bigRepeat && bigRepeat.error.includes('regex-budget-exceeded'), '超大重复拒绝');
-  });
-
-  it('S2-14b. 验收谓词 regex 过预算 → fail-closed（detail 带 regex-budget-exceeded）', () => {
-    const facts = { stat: () => ({ exists: true, bytes: 4, sha256: 'x', text: 'aaaa\n' }) };
-    const v = evaluatePredicate({ kind: 'regex', path: 'a.txt', pattern: '^(a+)+$', flags: '' }, facts);
-    assert.equal(v.ok, false);
-    assert.ok(v.detail.includes('regex-budget-exceeded'), v.detail);
   });
 
   it('S3-9. where 扫描器跳过 re: 原子内部括号：line.matches(re:^(a|b)$) 可用', () => {

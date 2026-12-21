@@ -118,28 +118,6 @@ function faults(h: ReturnType<typeof harness>, name: string) {
   return h.driver.snapshot().records.filter((r) => r.kind === 'fault' && r.fault === name);
 }
 
-// ---------------------------------------------------------------- A. 空/占位交付守卫
-
-test('A1 零命令 + 点名产物未落地 + 短意图正文 → 注入 continue，不 completed', async () => {
-  const h = harness({
-    chunks: (n) => {
-      if (n === 0) return [text('我先检查工作簿的结构。'), stop()];
-      return [text('B\n'), stop()];
-    },
-  });
-  try {
-    h.driver.pushUserTask('请把结果保存到 output.txt');
-    const reason = await h.driver.runTurn();
-    assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-    assert.equal(h.requests.length, 2, `浅交付必须续跑一次（实际 ${h.requests.length} 次请求）`);
-    assert.equal(faults(h, 'shallow-completion-continue').length, 1, '必须记一条 shallow-completion-continue');
-    assert.ok(requestText(h.requests[1]!).includes(SHALLOW_NUDGE_HEAD), '下一请求必须带 continue 块');
-    assert.deepEqual(h.finalAnswers, ['B'], '交付正文必须是模型的后续输出，而不是第 1 步的意图句');
-  } finally {
-    h.cleanup();
-  }
-});
-
 test('A2 点名产物已落地 + 正文 "B" → 正常 completed，不误伤', async () => {
   const h = harness({
     chunks: (n) => {
@@ -153,25 +131,6 @@ test('A2 点名产物已落地 + 正文 "B" → 正常 completed，不误伤', a
     assert.equal(reason.kind, 'completed', JSON.stringify(reason));
     assert.equal(faults(h, 'shallow-completion-continue').length, 0, '产物已落地时短答案不得被当占位');
     assert.deepEqual(h.finalAnswers, ['B']);
-  } finally {
-    h.cleanup();
-  }
-});
-
-test('A3 正文只有「占位」→ 注入 continue 且只注入一次', async () => {
-  const h = harness({
-    chunks: (n) => {
-      if (n === 0) return [text('占位'), stop()];
-      return [text('完成\n'), stop()];
-    },
-  });
-  try {
-    h.driver.pushUserTask('回答这个问题即可');
-    const reason = await h.driver.runTurn();
-    assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-    assert.equal(h.requests.length, 2, `占位交付必须续跑一次（实际 ${h.requests.length} 次请求）`);
-    assert.equal(faults(h, 'shallow-completion-continue').length, 1);
-    assert.deepEqual(h.finalAnswers, ['完成']);
   } finally {
     h.cleanup();
   }
@@ -222,24 +181,6 @@ test('B2 写脚本后 tf-rm → 不触发 script-run-nudge', async () => {
     const reason = await h.driver.runTurn();
     assert.equal(reason.kind, 'completed', JSON.stringify(reason));
     assert.equal(faults(h, 'script-run-nudge').length, 0, '本回合已删除的脚本不得再被催跑');
-  } finally {
-    h.cleanup();
-  }
-});
-
-test('B3 只删文件不触发写回执（writeOnlyThisStep 用内容口径）', async () => {
-  const h = harness({
-    chunks: (n) => {
-      if (n === 0) return [text('<tf-write path="helper.py" id="w1">print(1)\n</tf-write>\n'), stop()];
-      if (n === 1) return [text('<tf-rm path="helper.py" id="d1"/>\n'), stop()];
-      return [stop()];
-    },
-  });
-  try {
-    h.driver.pushUserTask('写脚本并运行测试');
-    const reason = await h.driver.runTurn();
-    assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-    assert.equal(faults(h, 'write-receipt-reentry').length, 1, '只有真正写入那一步发写回执，tf-rm 不发');
   } finally {
     h.cleanup();
   }

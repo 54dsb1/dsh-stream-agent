@@ -94,13 +94,17 @@
 export class MockScenarioError extends Error {}
 export class MockStreamAbortError extends Error {}
 
-const FAIL_MODES = new Set(['midstream_abort', 'timeout', 'malformed_command', 'saturating_output']);
+                                                                
+const FAIL_MODES                      = new Set          (['midstream_abort', 'timeout', 'malformed_command', 'saturating_output']);
+function isFailMode(value         )                    {
+  return typeof value === 'string' && FAIL_MODES.has(value);
+}
 
 /** 剧本全量校验（fail-fast：任何非法字段立即抛 MockScenarioError，绝不静默修正） */
 export function validateScenario(raw         , source        )           {
-  const fail = (msg        )        => {
+  function fail(msg        )        {
     throw new MockScenarioError(`[mock-provider] 剧本非法（${source}）：${msg}`);
-  };
+  }
   if (typeof raw !== 'object' || raw === null) fail('顶层必须是对象');
   const s = raw                           ;
   if (typeof s.name !== 'string' || s.name.length === 0) fail('name 必须是非空字符串');
@@ -132,7 +136,7 @@ export function validateScenario(raw         , source        )           {
         return { type: 'waitTools', count: st.count, timeoutMs: st.timeoutMs }         ;
       }
       case 'fail': {
-        if (typeof st.mode !== 'string' || !FAIL_MODES.has(st.mode)) {
+        if (!isFailMode(st.mode)) {
           fail(`steps[${i}] fail.mode 必须是 midstream_abort|timeout|malformed_command|saturating_output`);
         }
         if (st.text !== undefined && typeof st.text !== 'string') fail(`steps[${i}] fail.text 必须是字符串`);

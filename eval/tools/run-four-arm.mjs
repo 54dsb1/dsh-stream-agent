@@ -167,6 +167,8 @@ async function runArm(armId, task, streamFactory, config) {
   const sink = { wireRequests: [] };
   const { ports } = makePorts(task, streamFactory, sink);
   const driver = new SingleStreamDriver(ports, config);
+  const maxInputTokens = driver.effectiveLimits().maxInputTokens;
+  if (maxInputTokens !== 1_000_000) throw new Error('Expected native 1M input window');
   driver.pushUserTask(task.prompt);
   const started = Date.now();
   const reason = await driver.runTurn();
@@ -181,6 +183,7 @@ async function runArm(armId, task, streamFactory, config) {
     arm: armId,
     task: task.id,
     channel: snap.channel(),
+    maxInputTokens,
     outcome: reason.kind,
     N: snap.requestCount,
     tokens_total_strict: tokensStrict,
@@ -198,12 +201,12 @@ for (const task of TASKS) {
   // L2 标准通道（离线 mock：无宿主工具面 → 协议独占路径）
   results.push(await runArm('L2', task, task.stream, {
     provider: 'mock', model: 'four-arm', channel: 'standard', tier: 'standard',
-    maxInputTokens: 0, surfaceCompaction: false, observeBudgetTokens: 0,
+    maxInputTokens: 1_000_000,
   }));
   // L3 代码通道（bridge 来源；本插件窄桥执行 run_code 由 mock 原生通道承接）
   results.push(await runArm('L3', task, task.code, {
     provider: 'mock', model: 'four-arm', channel: 'code', codeSource: 'bridge',
-    tier: 'standard', maxInputTokens: 0, surfaceCompaction: false, observeBudgetTokens: 0,
+    tier: 'standard', maxInputTokens: 1_000_000,
   }));
 }
 

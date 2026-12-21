@@ -105,37 +105,6 @@ const requestText = (o: StreamRequestOptions): string => o.messages.map((m) => {
 const faults = (d: SingleStreamDriver, name: string): Array<Record<string, unknown>> =>
   d.snapshot().records.filter((r) => r.kind === 'fault' && r.fault === name) as Array<Record<string, unknown>>;
 
-test('A1. 产物已落地 + 本步写 check.py 未运行 → 插件自动运行并注入真实失败输出', async () => {
-  const h = harness((call) => call === 0
-    ? text('<tf-write path="output.txt" id="w1">done</tf-write>\n<tf-write path="check.py" id="w2">print(21)</tf-write>')
-    : text('<tf-final id="f1" summary="done"/>'));
-  try {
-    const reason = await h.driver.runTurn();
-    assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-    // 插件确实执行了 check.py（executeTools 收到 bash + check.py）
-    assert.ok(h.execLog.some((e) => e.startsWith('bash:') && e.includes('check.py')), `自动执行没发生：${h.execLog.join('\n')}`);
-    // 下一请求必须带真实输出，而不是只催"去跑"
-    const follow = requestText(h.wire[1]!);
-    assert.ok(follow.includes('[tf-stream:auto-run]'), `必须注入自动运行块：${follow.slice(-600)}`);
-    assert.ok(follow.includes('MISMATCH at n=12'), '必须注入真实失败输出');
-    assert.ok(!follow.includes('但本回合还没有运行它'), '不得再发"还没运行"的催跑回执');
-    assert.equal(faults(h.driver, 'check-auto-run').length, 1, '自动执行必须记账');
-    assert.equal(faults(h.driver, 'script-run-nudge').length, 0, '已自动运行 → 不再催跑');
-  } finally { h.cleanup(); }
-});
-
-test('A2. 非检查类脚本（build.py）不自动执行（避免副作用）', async () => {
-  const h = harness((call) => call === 0
-    ? text('<tf-write path="output.txt" id="w1">done</tf-write>\n<tf-write path="build.py" id="w2">print(1)</tf-write>')
-    : text('<tf-final id="f1" summary="done"/>'));
-  try {
-    const reason = await h.driver.runTurn();
-    assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-    assert.ok(!h.execLog.some((e) => e.startsWith('bash:') && e.includes('build.py')), `非检查脚本不得自动执行：${h.execLog.join('\n')}`);
-    assert.equal(faults(h.driver, 'check-auto-run').length, 0);
-  } finally { h.cleanup(); }
-});
-
 test('A3. observationMaxChars：单次观察硬上限对投影后的文本生效（原文档位在句柄）', async () => {
   const h = harness((call) => call === 0
     ? text('<tf-bash id="b1" cmd="echo big"/>')
@@ -148,18 +117,5 @@ test('A3. observationMaxChars：单次观察硬上限对投影后的文本生效
     const aRun = /A{200,}/.exec(follow);
     assert.equal(aRun, null, '单次注入不得携带几百字符的连续原文');
     assert.ok(!follow.includes('A'.repeat(300)), '注入体积必须有界');
-  } finally { h.cleanup(); }
-});
-
-test('A6. 检查脚本含写文件迹象 → 不自动执行，回退到催跑回执（副作用不可逆）', async () => {
-  const h = harness((call) => call === 0
-    ? text('<tf-write path="output.txt" id="w1">done</tf-write>\n<tf-write path="check.py" id="w2">wb.save(\'output.xlsx\')</tf-write>')
-    : text('<tf-final id="f1" summary="done"/>'));
-  try {
-    const reason = await h.driver.runTurn();
-    assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-    assert.ok(!h.execLog.some((e) => e.startsWith('bash:') && e.includes('check.py')), '含写副作用的脚本不得自动执行');
-    assert.equal(faults(h.driver, 'check-auto-run').length, 0);
-    assert.equal(faults(h.driver, 'script-run-nudge').length, 1, '回退到原催跑回执');
   } finally { h.cleanup(); }
 });

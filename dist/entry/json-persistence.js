@@ -104,13 +104,11 @@ function mergeNewKeysFromDisk(file        , cache            )       {
  */
 export class JsonFileKvUnit                       {
            #file        ;
-           #warn      ;
            #cache            ;
   #queue                = Promise.resolve();
   #closed = false;
 
   constructor(dir        , name        , warn      ) {
-    this.#warn = warn;
     mkdirSync(dir, { recursive: true });
     this.#file = join(dir, `${safeFileName(name)}.json`);
     // 可写性探针：文件缺失时落一次空库（rename 原子性同时验证目录可写）
@@ -246,11 +244,11 @@ class JsonlSessionFile {
     // appendFileSync 直写，无需 flush
   }
 
-  get headerValue()          {
+  get header()          {
     return this.#header;
   }
 
-  get inheritedCount()                     {
+  get inheritedEventCount()                     {
     return this.#inheritedEventCount;
   }
 }

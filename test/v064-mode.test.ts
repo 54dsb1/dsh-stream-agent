@@ -60,7 +60,7 @@ function requestText(options: StreamRequestOptions): string {
   }).join('\n');
 }
 
-test('V064-1 mode=a：首请求不带 tf-final/plan 段，纯写步不续接', async () => {
+test('V064-1 mode=a：精简协议，命令后正常回灌', async () => {
   const h = harness({ mode: 'a' });
   try {
     h.driver.pushUserTask('write out.txt');
@@ -68,8 +68,8 @@ test('V064-1 mode=a：首请求不带 tf-final/plan 段，纯写步不续接', a
     assert.equal(reason.kind, 'completed', JSON.stringify(reason));
     const first = requestText(h.requests[0]!);
     assert.ok(!first.includes('计划与验收'), 'A 模式协议不应出现 plan 段');
-    assert.ok(!first.includes('tf-final 的 summary 必须'), 'A 模式协议不应出现 finalSummary 段');
-    assert.equal(h.requests.length, 1, `A 模式纯写步不得续接（实际 ${h.requests.length} 请求）`);
+    assert.ok(first.includes('可选结束标记'));
+    assert.equal(h.requests.length, 2);
     const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
     assert.equal(faults.filter((r) => r.fault === 'write-receipt-reentry').length, 0);
   } finally { h.cleanup(); }

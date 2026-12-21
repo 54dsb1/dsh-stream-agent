@@ -54,9 +54,7 @@ function makeHarness(opts: {
     stream: (options) => {
       const requestIndex = wireRequests.length;
       wireRequests.push({ ...options, contentTexts: options.messages.map((m) => m.content.map((b) => b.text ?? '').join('\n')) });
-      const chunks = opts.chunksByRequest !== undefined
-        ? (opts.chunksByRequest[Math.min(requestIndex, opts.chunksByRequest.length - 1)] ?? opts.chunks)
-        : opts.chunks;
+      const chunks = opts.chunksByRequest?.[requestIndex] ?? (requestIndex === 0 ? opts.chunks : [blockStart, {type:'text-delta',index:0,text:'OK'},stop]);
       return (async function* () { for (const c of chunks) yield c as never; })();
     },
     executeTools: async (input: ToolBatchInputLike) => {

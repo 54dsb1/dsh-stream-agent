@@ -37,6 +37,7 @@ export interface RenderMessageSource {
   kind: 'model';
   provider: string;
   model: string;
+  replayState?: unknown;
 }
 
 export interface RenderMessage {

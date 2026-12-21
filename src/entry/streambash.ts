@@ -821,11 +821,11 @@ export default function apply(ctx: HostCtxLike, config: StreambashConfig = {}): 
       if (typeof a['command'] !== 'string' || a['command'].trim() === '') {
         throw new Error('streambash: command must be a non-empty string');
       }
-      let timeoutMs = a['timeoutMs'] === undefined ? defaultTimeout : a['timeoutMs'];
-      if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      const requestedTimeout = a['timeoutMs'] === undefined ? defaultTimeout : a['timeoutMs'];
+      if (typeof requestedTimeout !== 'number' || !Number.isFinite(requestedTimeout) || requestedTimeout <= 0) {
         throw new Error('streambash: timeoutMs must be a positive number');
       }
-      timeoutMs = Math.min(timeoutValue(timeoutMs, defaultTimeout), maxTimeout);
+      const timeoutMs = Math.min(timeoutValue(requestedTimeout, defaultTimeout), maxTimeout);
       const e = exec as { signal?: AbortSignal; agent?: unknown; cwd?: unknown };
       if (enforceReadOnly) assertNotReadOnly(ctx, exec);
       const base = typeof e.cwd === 'string' && e.cwd !== '' ? e.cwd : (cwdOf(e.agent) ?? defaultCwd);

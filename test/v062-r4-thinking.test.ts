@@ -78,7 +78,7 @@ function harness(opts: {
   const ports: DriverPorts = {
     stream: (options) => {
       wire.push(options);
-      const list = typeof opts.chunks === 'function' ? opts.chunks(call++) : opts.chunks;
+      const list = typeof opts.chunks === 'function' ? opts.chunks(call++) : call++ === 0 ? opts.chunks : [text('done'), stop()];
       return normalizeStreamShim((async function* () { for (const c of list) yield c; })());
     },
     executeTools: async (input: ToolBatchInputLike): Promise<ToolBatchResultLike> => ({
@@ -121,7 +121,6 @@ test('A1. 工具专步（正文为空）：落中性 assistant 正文，下一�
     chunks: [
       reasoning('R1 先读 a.txt。'),
       text('<tf-read path="a.txt" id="r1"/>\n<tf-write path="b.txt" id="w1">B</tf-write>\n'),
-      text('<tf-final id="f1" summary="done"/>\n'),
       stop(),
     ],
   });
@@ -148,7 +147,6 @@ test('A2. 有正文的步：正文 + user 角色动作摘要（保持块数与�
     chunks: [
       reasoning('R1'),
       text('我先读取 a.txt。\n<tf-read path="a.txt" id="r1"/>\n'),
-      text('<tf-final id="f1" summary="done"/>\n'),
       stop(),
     ],
   });

@@ -1,20 +1,5 @@
-// kernel/limits.ts —— 用户自定义行为上限（0.5.2）
-//
-// 设计前提（用户要求）：**插件不预设任何行为上限**。轮数上限、上下文 token 上限、
-// 取回预算、压缩保留、换基次数、重入次数、tf-code 配额等"会截断/终止工作"的数值，
-// 一律由用户显式定义；未定义 = 不限制（0）。
-//
-// 为什么不是"给一组更宽松的默认值"：任何默认值都是插件替用户决定"干到哪算够"，
-// 在长任务上必然表现为"任务干到一半被硬杀"（0.4.x 真机 session-7fbfef8f/2079562e）。
-// 因此这里只有两档语义：
-//   · `0` = 不限制（该项不生效；压缩类阈值不触发，配额类不拦截）；
-//   · `> 0` = 用户设定的硬上限。
-//
-// 三层来源（优先级由低到高，后层覆盖前层）：
-//   参考档位（用户显式启用时） → control.json 的 limits → 装配显式 config.limits。
-// 环境变量 `STREAM_AGENT_LIMITS="maxSteps=40;maxInputTokens=48000"` 插在
-// control.json 之前（便于一次性试跑，不写盘）。
-//
+// 用户配置决定请求数与停滞上限。输入窗口、回灌和传输的默认值见 THINKFLOW_ALIGNED_LIMITS。
+// 未设置的项目继承下层配置。显式 0 的含义取决于键，见 docs/limits.md。
 // 内核层纪律：纯函数、零 IO、无框架依赖。
 
 /** 行为上限的键集合（全部可配；未列出的数值不是"行为上限"，见 §调度常量）。 */
@@ -45,7 +30,6 @@ export const LIMIT_KEYS = [
   'maxRebasesPerSession',
   'maxReentries',
   'stallReentries',
-  'closeOutRequests',
   // —— 并行与执行 ——
   'maxParallelToolCalls',
   'maxParallelBindings',
@@ -97,9 +81,8 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
   { key: 'compactionLowPercent', unit: 'count', group: 'compaction', zh: '压缩低水位（百分比 0–100）', en: 'Compaction low watermark (%)' },
   { key: 'maxRebasesPerTurn', unit: 'count', group: 'rebase', zh: '每回合换基上限', en: 'Rebases per turn' },
   { key: 'maxRebasesPerSession', unit: 'count', group: 'rebase', zh: '每会话换基上限', en: 'Rebases per session' },
-  { key: 'maxReentries', unit: 'count', group: 'rebase', zh: '重入上限', en: 'Max re-entries' },
+  { key: 'maxReentries', unit: 'count', group: 'rebase', zh: '停滞重入上限的旧名', en: 'Legacy alias for stallReentries' },
   { key: 'stallReentries', unit: 'count', group: 'rebase', zh: '停滞重入上限（未设 = 不限制）', en: 'Stall re-entries (unset = no cap)' },
-  { key: 'closeOutRequests', unit: 'count', group: 'rebase', zh: '收束期请求数（未设 = 按事由去重）', en: 'Close-out requests (unset = dedup by reason)' },
   { key: 'maxParallelToolCalls', unit: 'count', group: 'execution', zh: '同批工具并行度', en: 'Parallel tool calls' },
   { key: 'maxParallelBindings', unit: 'count', group: 'execution', zh: 'tf-code 绑定并行度（未设 = 跟随宿主）', en: 'Parallel PTC bindings (unset = host default)' },
   { key: 'maxTokens', unit: 'tokens', group: 'transport', zh: '输出预算 max_tokens（0 = 委托给 provider）', en: 'Output budget max_tokens (0 = provider default)' },
@@ -328,7 +311,6 @@ const LIMIT_NOTES: Partial<Record<LimitKey, { zh: string; en: string }>> = {
   codeMaxSubcalls: { zh: '未设 = 交给宿主 maxPendingCalls（默认 128）', en: 'unset = host maxPendingCalls (default 128)' },
   codeMaxOutputBytes: { zh: '未设 = 交给宿主（默认 64 MiB）', en: 'unset = host (default 64 MiB)' },
   codeMaxWallMs: { zh: '未设 = 跟随宿主 runtime.timeout.maxMs（宿主上限 600000）', en: 'unset = host runtime.timeout.maxMs (cap 600000)' },
-  closeOutRequests: { zh: '未设 = 按撞墙事由去重（不是 0 次）', en: 'unset = dedup by wall reason (not zero)' },
   stallReentries: { zh: '未设 = 不限制（有产出即清零）', en: 'unset = unlimited (any productive step resets)' },
   maxRebasesPerTurn: { zh: '未设 = 不限制；0 = 本回合禁止换基', en: 'unset = unlimited; 0 = no rebase this turn' },
   maxRebasesPerSession: { zh: '未设 = 不限制；0 = 本会话禁止换基', en: 'unset = unlimited; 0 = no rebase this session' },
@@ -383,7 +365,7 @@ export function publicLimitCatalog(
 //   · keepRecent: 30        ← compaction.keep_recent_messages: 30
 //   · maxSummaryChars: 16000 ← compaction.max_summary_chars: 16000
 //   · maxReadChars: 200000  ← max_read_chars: 200000
-//   · maxReentries: 8       ← max_auto_continues: 8（stallReentries 由 deriveLimits 跟随）
+//   · maxReentries: 0       仅兼容显式停滞限制。
 //   —— wire 传输面（provider.py ProviderConfig / output_budget_options / openai_thinking_options）：
 //   · maxTokens: 0          ← max_tokens: null（0 = 委托给 provider，不发 max_tokens 字段）
 //   · thinkingBudget: 0     ← thinking_budget: 0（思考关闭；>0 时按 provider 语义组装 thinking 字段）
@@ -409,7 +391,7 @@ export const THINKFLOW_ALIGNED_LIMITS: LimitValues = {
   toolResultChars: 8_192,
   maxSummaryChars: 16_000,
   maxReadChars: 200_000,
-  maxReentries: 8,
+  maxReentries: 0,
   maxTokens: 0,
   thinkingBudget: 0,
   streamUsage: 0,

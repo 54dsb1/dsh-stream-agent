@@ -288,8 +288,7 @@ test('P2b. prefixPolicy=\'fail\'（显式回退面）：stable 漂移仍 fail-cl
     assert.equal(faultsOf(harness, 'prefix-reset').length, 0, 'fail 策略不放行');
     assert.equal(faultsOf(harness, 'fallback-final').length, 1, '有 ok 命令 → 存在 fallback final（P0-6⑤）');
     assert.equal(harness.finalAnswers.length, 1, '兜底交付落成 assistant 消息');
-    assert.ok(harness.finalAnswers[0]!.includes('[未完成交付]'), '兜底交付明确标注未完成（不伪造模型结论）');
-    assert.ok(harness.finalAnswers[0]!.includes('tf-write'), '兜底交付列出台账事实（写过的文件）');
+    assert.equal(harness.finalAnswers[0], '本回合已中止。');
   } finally {
     harness.cleanup();
   }
@@ -389,7 +388,7 @@ test('P5（探针⑤）. 真实混合尾（error+observation 同步）不篡改�
       textDelta('<tf-read path="ok.txt" id="good"/>\n'),
       finishStop(),
     ],
-    [textDelta('失败的那条改道说明已收到；成功那条的内容已核对：ok.txt 为示例文件。\n'), finishStop()],
+      [textDelta('<tf-read path="ok.txt" id="retry"/>'), finishStop()],
     [textDelta('收尾：bad 已按建议改道（换依赖重发由后续回合处理），good 的 ok.txt 已核对。\n'), textDelta('<tf-final id="f1" summary="ok.txt 已核对（示例文件）；bad 命令依赖未满足已收到改道建议，未阻塞交付。"/>\n'), finishStop()],
   ];
   const harness = makeProbe(responses, ['带失败改道的读取任务。']);

@@ -53,7 +53,7 @@ test('D1-2. 驱动器默认生效面：无轮数上限；thinkflow 数值逐项�
   assert.equal(snap.keepRecent, 30);
   assert.equal(snap.maxSummaryChars, 16_000);
   assert.equal(snap.maxReadChars, 200_000);
-  assert.equal(snap.maxReentries, 8);
+  assert.equal(snap.maxReentries, 0);
 });
 
 // ================================================================ D2：用户覆盖
@@ -299,8 +299,8 @@ test('D7-2. 键位与状态面：p 键已回收；renderJson / renderStatusBar �
   assert.ok(bar.includes('standard'), bar);
 });
 
-test('D7-3. PTC兼容模式无验收闸的文案如实灰显', () => {
+test('D7-3. PTC 兼容模式不显示已删除的验收开关', () => {
   const state = createControlState({ lang: 'zh', channel: 'code' });
   const line = switchSummaryLine(state, 'zh');
-  assert.ok(line.includes('PTC兼容模式无验收闸'), line);
+  assert.doesNotMatch(line, /验收|finalCheck/);
 });

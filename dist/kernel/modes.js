@@ -3,7 +3,7 @@
 // 设计约束（0.5.0 计划书 §4.2/§4.4）：
 //   1. 零框架依赖：不 import 任何 @deepseek-ai/*，也不碰 fs —— 拷出 kernel/ 可单测。
 //   2. 两条正交轴取代旧四档（balanced/lean/compat/power）：
-//        · 执行通道（channel）：standard / code。决定工具面、协议段、命令解析、验收闸、
+//        · 执行通道（channel）：standard / code。决定工具面、协议段、命令解析、
 //          执行器来源；不影响预算、压缩、取回。
 //        · 上下文档位（tier）：light / standard / deep。只改数值（maxSteps、
 //          maxInputTokens、压缩强度、取回预算、保留条数）；不改工具面、不改并行度、
@@ -19,10 +19,7 @@
 // ---------------------------------------------------------------------------
 
 // 0.6.4：三种用户模式（面板只暴露这三个）
-//   A 精简：标准通道 + 关闭一切复核/续接/验收注入（finalCheck=false, review=false），
-//           协议只留 syntax/results/peek（minimal 再去 finalSummary），上下文治理保持。
-//   B 复核：0.6.3 行为（finalCheck=true, review=true, full 协议），压缩更保守。
-//   C PTC兼容：代码通道（来源判定沿用 0.5.0），复核保持。
+// A 和 B 使用不同长度的工具说明，C 使用代码通道。
 export const AGENT_MODES = ['a', 'b', 'c']         ;
                                                      
 
@@ -39,8 +36,7 @@ export function normalizeAgentMode(value         )                        {
                                       
                      
                
-                      
-                                          
+                                                                 
                   
                                              
                       
@@ -51,16 +47,16 @@ export const MODE_SPECS                           = [
   {
     id: 'a', order: 1,
     label: { zh: '精简', en: 'Minimal' },
-    tagline: { zh: '不要求复核与收尾验收，极致省 token；上下文治理不变。', en: 'No review or final gate; minimal tokens, same context governance.' },
-    channel: 'standard', tier: 'light', finalCheck: false, review: false,
+    tagline: { zh: '精简工具说明，使用轻量档。', en: 'Short tool guide with light context settings.' },
+    channel: 'standard', tier: 'light', review: false,
     protocolLevel: 'minimal', enablePlan: false,
     compaction: { mode: 'feedback', highWater: 0.65, lowWater: 0.2 },
   },
   {
     id: 'b', order: 2,
     label: { zh: '复核', en: 'Review' },
-    tagline: { zh: '保留 v0.6.3 的复核与验收行为；压缩更保守。', en: 'v0.6.3 review and acceptance behavior; more conservative compaction.' },
-    channel: 'standard', tier: 'standard', finalCheck: true, review: true,
+    tagline: { zh: '完整工具说明、版本守卫和更保守的压缩。', en: 'Full tool guide, revision guards and conservative compaction.' },
+    channel: 'standard', tier: 'standard', review: true,
     protocolLevel: 'full', enablePlan: true,
     compaction: { mode: 'feedback', highWater: 0.85, lowWater: 0.35 },
   },
@@ -68,7 +64,7 @@ export const MODE_SPECS                           = [
     id: 'c', order: 3,
     label: { zh: 'PTC兼容', en: 'PTC-compat' },
     tagline: { zh: '单一 run_code 入口；复核保持。', en: 'Single run_code entry; review kept.' },
-    channel: 'code', tier: 'standard', finalCheck: false, review: true,
+    channel: 'code', tier: 'standard', review: true,
     protocolLevel: 'full', enablePlan: false,
     compaction: { mode: 'feedback', highWater: 0.75, lowWater: 0.25 },
   },
@@ -81,8 +77,8 @@ export function getAgentMode(id         )                            {
 }
 
 export function publicModeCatalog() {
-  return MODE_SPECS.map(({ id, order, label, tagline, channel, finalCheck, review }) => ({
-    id, order, label, tagline, channel, finalCheck, review,
+  return MODE_SPECS.map(({ id, order, label, tagline, channel, review }) => ({
+    id, order, label, tagline, channel, review,
   }));
 }
 
@@ -110,7 +106,7 @@ export const CHANNEL_SPECS                         = [
     id: 'standard',
     order: 1,
     label: { zh: '标准', en: 'Standard' },
-    tagline: { zh: 'tf-* 原生工具，协议段注入，可验收。', en: 'tf-* native commands, protocol section, acceptance gate.' },
+    tagline: { zh: '使用 tf-* 标签调用工具。', en: 'Use tf-* tags for tools.' },
     useWhen: { zh: '日常读写与查改任务；不依赖宿主 PTC。', en: 'Everyday read/write tasks; no host PTC needed.' },
     tradeoff: { zh: '工具面 = tf-* + 宿主工具透传；命令逐条解析。', en: 'Tool surface = tf-* + host passthrough; commands parsed one by one.' },
   },
@@ -150,7 +146,7 @@ export function isTierId(value         )                  {
  * 档位只是"命名 + 展示"，实际数值由用户定义（见 kernel/limits.ts）。
  * `compactAggressiveness` 不是上限而是压缩强度，缺省 balanced。 */
                              
-                                                
+                                                      
                    
                                                 
                          

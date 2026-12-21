@@ -225,7 +225,7 @@ test('P0-x：行为一句话（可被台账引用）', async () => {
 | 路径 | 用途 |
 | --- | --- |
 | `D:/E1/pkg/config.json` | 当前臂配置（stream + std；lean 关闭） |
-| `D:/E1/pkg/overlays/stream-standard.yml` | 被测臂：modeA/标准通道/finalCheck=false/observationMaxChars=8000 |
+| `D:/E1/pkg/overlays/stream-standard.yml` | 被测臂：modeA/标准通道/原生输入窗口 1,000,000 |
 | `D:/E1/pkg/overlays/stream-wb-max.yml` | 模型 high、wb-proxy |
 | `D:/E1/pkg/overlays/common.patch.yml` | 公共条件（关 web、关会话上传） |
 | `D:/E1/pkg/tasks/<task_id>/task.json` | 题面、判分器、`timeout_s` |

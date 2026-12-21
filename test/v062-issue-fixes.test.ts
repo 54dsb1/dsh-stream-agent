@@ -89,7 +89,7 @@ function requestText(options: StreamRequestOptions): string {
 
 // ================================================================ ISSUE-2
 
-test('ISSUE-2 写后回执不因本步有纠错块而失效（两者并存）', async () => {
+test('写入后可回灌协议纠错，无额外催办', async () => {
   const requests: StreamRequestOptions[] = [];
   let n = 0;
   const h = harness({
@@ -114,45 +114,8 @@ test('ISSUE-2 写后回执不因本步有纠错块而失效（两者并存）', 
   assert.equal(reason.kind, 'completed', JSON.stringify(reason));
   assert.ok(requests.length >= 2, `写后未交付必须续跑（实际 ${requests.length} 次请求）`);
   const second = requestText(requests[1]!);
-  assert.ok(second.includes('[tf-stream:receipt]'), '回执必须注入（即使同一步有纠错块）');
-  assert.ok(second.includes('[tf-stream:error cmd=protocol]'), '纠错块与回执并存，不是二选一');
-  assert.ok(h.driver.snapshot().records.some((r) => r.kind === 'fault' && r.fault === 'write-receipt-reentry'));
-});
-
-// ================================================================ ISSUE-3
-
-test('ISSUE-3 任务点名产物文件、零文件写入 → 收束前提醒一次并续跑', async () => {
-  const requests: StreamRequestOptions[] = [];
-  let n = 0;
-  const h = harness({
-    scenarios: [{ name: 'unused', steps: [{ type: 'finish', reason: 'stop' }] }],
-    requests,
-    config: { finalCheck: false, maxReentries: 4 },
-    stream: async function* () {
-      n += 1;
-      if (n === 1) {
-        // 第一步：有生产性进展（读）→ full 观测本身就会重入一次。
-        yield text('<tf-read path="input.txt" id="r1"/>\n');
-        yield stop();
-        return;
-      }
-      if (n === 2) {
-        // 第二步：只写正文、零命令、零文件——这正是旧实现"提前收工"的形态。
-        yield text('合计是 42。\n');
-        yield stop();
-        return;
-      }
-      yield text('<tf-write path="result.csv" id="w1">42\n</tf-write>\n');
-      yield text('已写入 result.csv。\n');
-      yield stop();
-    },
-  });
-  h.driver.pushUserTask('Compute the total and save it to result.csv');
-  const reason = await h.driver.runTurn();
-    assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-    assert.equal(requests.length, 4, `提醒后续跑 + 写入命令步再静默续接一次（实际 ${requests.length}）`);
-  assert.ok(requestText(requests[2]!).includes('[tf-stream:delivery-check]'), '提醒必须出现在下一次请求');
-  assert.ok(h.driver.snapshot().records.some((r) => r.kind === 'fault' && r.fault === 'delivery-file-reminder'));
+  assert.ok(!second.includes('[tf-stream:receipt]'));
+  assert.ok(second.includes('[tf-stream:error cmd=protocol]'), '保留协议纠错');
 });
 
 test('ISSUE-3 纯问答任务（无产物路径）不触发交付文件提醒', async () => {
@@ -188,7 +151,7 @@ test('ISSUE-1 no-final 模式（评测臂）：win32 稳定前缀写明 shell �
   const h = harness({
     scenarios: [{ name: 'unused', steps: [{ type: 'finish', reason: 'stop' }] }],
     requests,
-    config: { finalCheck: false, maxReentries: 2 },
+    config: { toolsHint: true, maxReentries: 2 },
     stream: async function* () {
       yield text('直接回答。\n');
       yield stop();
@@ -320,40 +283,7 @@ test('ISSUE-6 状态根目录：STREAM_AGENT_STATE_DIR → $DSH_HOME/stream-agen
 
 const reasoning = (t: string): unknown => ({ type: 'reasoning-delta', index: 0, text: t });
 
-test('R2-1 写了 helper 但没写点名产物 → 交付提醒仍触发（不看任意 mutation）', async () => {
-  const requests: StreamRequestOptions[] = [];
-  let n = 0;
-  const h = harness({
-    scenarios: [{ name: 'unused', steps: [{ type: 'finish', reason: 'stop' }] }],
-    requests,
-    config: { finalCheck: false, maxReentries: 6 },
-    stream: async function* () {
-      n += 1;
-      if (n === 1) {
-        yield text('<tf-write path="inspect.py" id="w1">print(1)</tf-write>\n');
-        yield text('我改用脚本文件来处理。\n');
-        yield stop();
-        return;
-      }
-      if (n === 2) {
-        yield text('处理完成。\n');
-        yield stop();
-        return;
-      }
-      yield text('<tf-write path="output.xlsx" id="w2">x</tf-write>\n');
-      yield text('已写入 output.xlsx。\n');
-      yield stop();
-    },
-  });
-  h.driver.pushUserTask('Read input.xlsx and save the result to output.xlsx');
-  const reason = await h.driver.runTurn();
-  assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-  assert.ok(h.driver.snapshot().records.some((r) => r.kind === 'fault' && r.fault === 'delivery-file-reminder'),
-    '点名产物未落地必须提醒（即使已经写过 helper）');
-  assert.ok(requests.some((r) => requestText(r).includes('[tf-stream:delivery-check]')));
-});
-
-test('R2-2 写文件 + 一句正文不再让回执失效（prose 不是门）', async () => {
+test('写文件并输出正文后回灌一次', async () => {
   const requests: StreamRequestOptions[] = [];
   let n = 0;
   const h = harness({
@@ -376,8 +306,7 @@ test('R2-2 写文件 + 一句正文不再让回执失效（prose 不是门）', 
   const reason = await h.driver.runTurn();
   assert.equal(reason.kind, 'completed', JSON.stringify(reason));
   assert.equal(requests.length, 2, `写后必须续跑一次（实际 ${requests.length}）`);
-  assert.ok(requestText(requests[1]!).includes('[tf-stream:receipt]'), '回执不得被正文挡住');
-  assert.ok(h.driver.snapshot().records.some((r) => r.kind === 'fault' && r.fault === 'write-receipt-reentry'));
+  assert.ok(!requestText(requests[1]!).includes('[tf-stream:receipt]'));
 });
 
 test('R2-3 reasoning-only 收束 → 一次 continue nudge', async () => {
@@ -408,42 +337,6 @@ test('R2-3 reasoning-only 收束 → 一次 continue nudge', async () => {
   assert.equal(reason.kind, 'completed', JSON.stringify(reason));
   assert.ok(requests.some((r) => requestText(r).includes('[tf-stream:continue]')), '必须注入继续指令');
   assert.ok(h.driver.snapshot().records.some((r) => r.kind === 'fault' && r.fault === 'reasoning-only-continue'));
-});
-
-test('Change 1 结构化任务状态块：约束/待验收/变更/失败都进下一请求', async () => {
-  const requests: StreamRequestOptions[] = [];
-  let n = 0;
-  const h = harness({
-    scenarios: [{ name: 'unused', steps: [{ type: 'finish', reason: 'stop' }] }],
-    requests,
-    config: { finalCheck: false, taskState: true, maxReentries: 6 },
-    execute: async (input: ToolBatchInputLike): Promise<ToolBatchResultLike> => ({
-      results: input.calls.map((c) => (c.name === 'bash' || c.name === 'pwsh'
-        ? { callId: c.id, result: { content: [{ type: 'text', text: 'boom' }], isError: true } }
-        : { callId: c.id, result: { content: [{ type: 'text', text: 'ok' }], isError: false } })),
-    }),
-    stream: async function* () {
-      n += 1;
-      if (n === 1) {
-        yield text('<tf-plan id="p1">\n- [a1] 输出 output.csv\n</tf-plan>\n');
-        yield text('<tf-write path="helper.py" id="w1">print(1)</tf-write>\n');
-        yield text('<tf-bash cmd="python helper.py" id="b1"/>\n');
-        yield stop();
-        return;
-      }
-      yield text('完成。\n');
-      yield stop();
-    },
-  });
-  h.driver.pushUserTask('必须保留原格式；把结果写入 output.csv');
-  await h.driver.runTurn();
-  const next = requests[1]!;
-  const block = requestText(next);
-  assert.match(block, /\[tf-stream:task-state\]/);
-  assert.match(block, /约束: .*必须保留原格式/);
-  assert.match(block, /待验收: a1=/);
-  assert.match(block, /变更: write helper\.py/);
-  assert.match(block, /失败: b1 tf-bash/);
 });
 
 test('Change 2 大结果投影：失败断言/关键栈保留，原文按句柄取回', async () => {
@@ -494,56 +387,6 @@ const streamError = (code: string, message = code): unknown => ({
   reason: { kind: 'error', message, code },
 });
 
-test('R2-6 交付提醒只在停止动作的步触发，且有新写入落地时重置预算', async () => {
-  // 0.6.2（第七轮）语义变更：提醒触发面 = finalSeen 或「本步零命令且本回合已有生产性产出」。
-  // 有命令的步（如读表）不提醒；提醒预算在本步有新的写入落地时重置为 0。
-  const requests: StreamRequestOptions[] = [];
-  let n = 0;
-  const h = harness({
-    scenarios: [{ name: 'unused', steps: [{ type: 'finish', reason: 'stop' }] }],
-    requests,
-    config: { finalCheck: false, writeReceiptReentry: true, stallReentries: 0, maxReentries: 8 },
-    stream: async function* () {
-      n += 1;
-      if (n === 1) {
-        // 有命令的步：读取本身会因 observation 续接，不得消耗交付提醒预算。
-        yield text('<tf-read path="input.csv" id="r1"/>\n');
-        yield stop();
-        return;
-      }
-      if (n === 2) {
-        // 停止动作（零命令）+ 本回合已有生产性产出 → 第 1 次提醒。
-        yield text('还差输出文件。\n');
-        yield stop();
-        return;
-      }
-      if (n === 3) {
-        // 新的写入落地 → 预算重置；纯写步由写后回执续接（不是交付提醒）。
-        yield text('<tf-write path="inspect.py" id="w1">print(1)</tf-write>\n');
-        yield stop();
-        return;
-      }
-      if (n === 4) {
-        // 再次停止动作：预算已重置 → 仍记为「第 1 次」提醒。
-        yield text('继续。\n');
-        yield stop();
-        return;
-      }
-      yield text('<tf-write path="output.csv" id="w2">42\n</tf-write>\n');
-      yield stop();
-    },
-  });
-  h.driver.pushUserTask('Compute the total and save it to output.csv');
-  const reason = await h.driver.runTurn();
-  assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-    assert.equal(requests.length, 6, `2 次提醒 + 中间写入重置 + 产物写入命令步静默续接（实际 ${requests.length}）`);
-  assert.ok(requestText(requests[2]!).includes('[tf-stream:delivery-check]'), '零命令步第一次提醒');
-  assert.ok(requestText(requests[4]!).includes('[tf-stream:delivery-check]'), '写入落盘后预算重置，仍可再次提醒');
-  const reminders = h.driver.snapshot().records.filter((r) => r.kind === 'fault' && r.fault === 'delivery-file-reminder');
-  assert.equal(reminders.length, 2, '两次提醒');
-  assert.ok(reminders.every((r) => String(r.detail ?? '').includes('第 1 次')), '写入落盘后提醒计数重置为 1');
-});
-
 test('流错误：UNSUPPORTED_REASONING_EFFORT 不可重试 → 立即终止（1 次请求）', async () => {
   let calls = 0;
   const h = harness({
@@ -563,7 +406,7 @@ test('流错误：UNSUPPORTED_REASONING_EFFORT 不可重试 → 立即终止（1
   assert.ok(h.driver.snapshot().records.some((r) => r.kind === 'fault' && r.fault === 'stream-fatal'));
 });
 
-test('流错误：连续 3 次 provider 错误 → 终止回合并上报（不空转）', async () => {
+test('流错误只恢复一次，保留原始错误消息', async () => {
   let calls = 0;
   const h = harness({
     scenarios: [{ name: 'unused', steps: [{ type: 'finish', reason: 'stop' }] }],
@@ -577,8 +420,8 @@ test('流错误：连续 3 次 provider 错误 → 终止回合并上报（不�
   });
   h.driver.pushUserTask('do something');
   const reason = await h.driver.runTurn();
-  assert.equal(calls, 3, `连续 3 次即应终止，实际 ${calls} 次`);
+  assert.equal(calls, 2);
   assert.equal(reason.kind, 'error');
-  assert.match(reason.kind === 'error' ? reason.error.message : '', /连续 3 次流错误/);
+  assert.match(reason.kind === 'error' ? reason.error.message : '', /upstream 503/);
   assert.ok(h.driver.snapshot().records.some((r) => r.kind === 'fault' && r.fault === 'stream-error-exhausted'));
 });

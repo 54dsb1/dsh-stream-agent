@@ -364,48 +364,6 @@ describe('R1 修复 S2-5：tf-batch 批内成功 tf-read op 作预取候选源',
 // ---------------------------------------------------------------------------
 
 describe('R1 修复 S2-6/S3-9：预取窗口不在非 normal 档与收束装配白烧', () => {
-  // R2 S3-2 口径修订：pushUserTask 现已清空 #prefetchHits 并落 dropped task-boundary 台账
-  //（跨任务旧 hits 指针块 = 泄漏）。预算档位单调不回落 → deferred hits 不再有跨任务
-  // normal 交付点，S2-6 的"同任务下一次 normal 发送装配"交付形态随之收敛为"任务边界
-  // 如实落台账丢弃"；本用例验证：非 normal 档零指针注入、收束装配不清窗口、任务边界
-  // 落台账丢弃、新任务零旧指针块。跨任务泄漏专测见 test/v085-r2-fixes.test.ts E2。
-  it('F1. high-only 档命中 → 无指针块 + 台账 deferred；收束装配不清 hits；任务边界落台账丢弃', async () => {
-    const h = makeHarness({
-      task: '预算档演练：读 index 后读 helper。',
-      files: FILES,
-      config: { speculativePrefetch: { enabled: true }, budgetTokens: 1_000 },
-      script: (call) => {
-        if (call === 0) return sayWithUsage('<tf-read path="src/index.ts" id="r1"/>', 800); // 请求 2 前 spent=830 → high-only
-        if (call === 1) return sayWithUsage('<tf-read path="src/helper.ts" id="r2"/>', 50); // high-only 档命中
-        if (call === 2) return say('<tf-final id="f1" summary="任务一完成：helper 已核对。"/>'); // 收束装配（不发请求）
-        if (call === 3) return say('<tf-read path="src/helper.ts" id="r3"/>'); // 任务二 normal
-        return say('<tf-final id="f2" summary="任务二完成：预算已重置。"/>');
-      },
-    });
-    try {
-      const reason1 = await h.driver.runTurn();
-      assert.equal(reason1.kind, 'completed');
-      const records1 = prefetchLedger(h);
-      assert.ok(records1.some((d) => d['event'] === 'deferred' && d['reason'] === 'level'),
-        'high-only 档的装配必须落 deferred 台账（窗口留置）');
-      assert.ok(!h.prompts.some((p) => p.includes('[tf-stream:prefetch')), '非 normal 档零指针块注入');
-      assert.deepEqual(h.executedReads, ['src/index.ts'], 'high-only 档的读取仍被预取服务（不执行宿主工具）');
-      // S3-9：任务一以 final 收束（最后的装配不发请求）——hits 不被白烧
-      assert.ok(!records1.some((d) => d['event'] === 'drop'), '窗口未被消耗（无 drop；S3-9：收束装配不清 hits）');
-      // R2 S3-2：任务边界如实落台账丢弃 deferred hits（不再跨任务滞留/泄漏）
-      h.driver.pushUserTask('任务二：预算已重置，再核对一次 helper。');
-      assert.ok(prefetchLedger(h).some((d) => d['event'] === 'dropped' && d['reason'] === 'task-boundary'),
-        '任务边界必须落 dropped task-boundary 台账');
-      const reason2 = await h.driver.runTurn();
-      assert.equal(reason2.kind, 'completed');
-      assert.ok(!h.prompts.some((p) => p.includes('[tf-stream:prefetch')),
-        '任务二不得出现旧任务的指针块（S3-2：跨任务泄漏已修）');
-      assert.deepEqual(h.executedReads, ['src/index.ts', 'src/helper.ts'],
-        '任务二的 helper 读取正常执行（旧 hits 已在任务边界如实丢弃）');
-    } finally {
-      h.cleanup();
-    }
-  });
 });
 
 // ---------------------------------------------------------------------------

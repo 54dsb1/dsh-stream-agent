@@ -353,36 +353,6 @@ describe('R2 修复 S3-2：任务边界清空预取/去重状态', () => {
       h.cleanup();
     }
   });
-
-  it('E2. 任务一 final-only 档 deferred 的 hits 不泄漏进任务二首请求（无旧指针块）', async () => {
-    const h = makeHarness({
-      task: '预算泄漏演练：读 index，预算击穿后读 helper（命中）。任务二另行读。',
-      files: { ...{ 'src/index.ts': "import { helper } from './helper';\n", 'src/helper.ts': 'HELPER-1\n' }, 'src/other.txt': 'OTHER-1\n' },
-      config: { speculativePrefetch: { enabled: true }, budgetTokens: 50 },
-      script: (call) => {
-        if (call === 0) return sayWithUsage('<tf-read path="src/index.ts" id="r1"/>', 950); // 请求 2 → final-only
-        if (call === 1) return sayWithUsage('<tf-read path="src/helper.ts" id="r2"/>', 10); // final-only 档命中（零注入）
-        if (call === 2) return say('<tf-final id="f1" summary="任务一完成"/>'); // 收束 → hits 留置
-        if (call === 3) return say('<tf-read path="src/other.txt" id="r3"/>'); // 任务二：normal 档重入发送
-        return say('<tf-final id="f2" summary="任务二完成"/>');
-      },
-    });
-    try {
-      const reason1 = await h.driver.runTurn();
-      assert.equal(reason1.kind, 'completed');
-      assert.ok(prefetchLedger(h).some((d) => d['event'] === 'hit'), '任务一确实命中预取');
-      // 任务边界：pushUserTask 清空 hits（R2 S3-2：旧任务指针块 = 泄漏）
-      h.driver.pushUserTask('任务二：读 other 后收束。');
-      const reason2 = await h.driver.runTurn();
-      assert.equal(reason2.kind, 'completed');
-      const pointer = h.prompts.find((p) => p.includes('[tf-stream:prefetch hits='));
-      assert.ok(pointer === undefined,
-        '任务二不得出现旧任务的 deferred 指针块（pushUserTask 已清空 #prefetchHits）');
-      assert.ok(!prefetchLedger(h).some((d) => d['event'] === 'pointer'), '无指针注入台账');
-    } finally {
-      h.cleanup();
-    }
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -467,12 +437,12 @@ describe('R2 修复 S3-5：收束装配不白烧观测状态（跨回合续跑�
     const h = makeHarness({
       task: '步限演练：逐步读 a、b、c。',
       files: { 'a.txt': 'AAA-CONTENT\n', 'b.txt': 'BBB-CONTENT\n', 'c.txt': 'CCC-CONTENT\n' },
-      config: { maxSteps: 2 },
+      config: { maxSteps: 3 },
       script: (call) => {
         if (call === 0) return say('<tf-read path="a.txt" id="r1"/>');
         if (call === 1) return say('<tf-read path="b.txt" id="r2"/>'); // 第 2 步撞墙 → closeOut 一次
         if (call === 2) return say('<tf-read path="c.txt" id="r3"/>'); // closeOut 名额已用 → blocked 收束
-        if (call === 3) return say('<tf-final id="f1" summary="任务二完成"/>'); // 任务二首装配：注入 c 观测 → 重入
+        if (call === 3) return say('<tf-read path="a.txt" id="r4"/>'); // 任务二首装配：注入 c 观测 → 重入
         return say('<tf-final id="f2" summary="任务二完成"/>');
       },
     });

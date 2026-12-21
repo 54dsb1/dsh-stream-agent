@@ -202,10 +202,11 @@ export default function apply(ctx: HostCtxLike, config: ActionGateConfig = {}): 
     }
   };
 
-  if (typeof (ctx.get?.('tools') as { guard?: unknown } | undefined)?.guard !== 'function') {
+  const tools = ctx.get?.('tools') as { guard?(g: typeof guard): () => void } | undefined;
+  if (typeof tools?.guard !== 'function') {
     throw new Error('[action-gate] ctx.tools.guard 不可用：无法接入工具管线（需要 dsh-tools 服务在位）');
   }
-  const unguard = (ctx.get('tools') as { guard(g: typeof guard): () => void }).guard(guard);
+  const unguard = tools.guard(guard);
   if (config.announce === true) console.error(`[action-gate] mounted: guard registered (actions: ${Object.keys(actions).join(',')}; mode=${mode})`);
 
   return asPluginEffect({

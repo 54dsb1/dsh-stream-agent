@@ -83,10 +83,10 @@ function makeF7Harness(opts: { config?: Partial<StreamDriverConfig> }): F7Harnes
     // 完成验收项后收尾。顺序敏感：close 排在 turn 之前。
     scenarios.push({
       name: `f7-close${n}`,
-      match: { model: `mock-turn${n}`, promptIncludes: `未验证（a${n}）` },
+      match: { model: `mock-turn${n}`, promptIncludes: `[a${n}] 写出 t${n}.txt` },
       chunking: { charsPerChunk: 0, delayMs: 0 },
       steps: [
-        { type: 'text', text: `turn${n} 验收回执。\n` },
+        { type: 'text', text: `turn${n} 清单更新。\n` },
         { type: 'commands', commands: [`<tf-write path="t${n}.txt" id="w${n}b" accepts="a${n}">payload-${'x'.repeat(120)}-${n}</tf-write>`, `<tf-final id="f${n}b" summary="turn${n} done"/>`] },
         { type: 'waitTools', count: 1, timeoutMs: 5000 },
         { type: 'finish', reason: 'stop' },
@@ -102,7 +102,6 @@ function makeF7Harness(opts: { config?: Partial<StreamDriverConfig> }): F7Harnes
         { type: 'commands', commands: [
           `<tf-plan id="p${n}">\n- [a${n}] 写出 t${n}.txt\n</tf-plan>`,
           `<tf-write path="t${n}.txt" id="w${n}a">partial-${'x'.repeat(100)}-${n}</tf-write>`,
-          `<tf-final id="f${n}a" summary="占位（会被 F5 拦截）"/>`,
         ] },
         { type: 'waitTools', count: 1, timeoutMs: 5000 },
         { type: 'finish', reason: 'stop' },

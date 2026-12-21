@@ -95,66 +95,6 @@ function requestText(options: StreamRequestOptions): string {
   }).join('\n');
 }
 
-test('V065-1 modeA：写脚本未运行 → 续接一次并催运行', async () => {
-  const h = harness({
-    config: { mode: 'a' },
-    steps: [
-      [text('<tf-write path="sort_dates.py" id="w1">print("done")</tf-write>\n'), stop()],
-      [text('完成'), stop()],
-    ],
-  });
-  try {
-    h.driver.pushUserTask('把当前目录的文件按日期整理到分类子目录，保持原文件名');
-    const reason = await h.driver.runTurn();
-    assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-    assert.equal(h.requests.length, 2, `应续接一次（实际 ${h.requests.length} 请求）`);
-    assert.ok(requestText(h.requests[1]!).includes('sort_dates.py'), '续接回执应点名脚本');
-    assert.ok(/还没有运行它/.test(requestText(h.requests[1]!)), '续接回执应催运行');
-    const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
-    assert.equal(faults.filter((r) => r.fault === 'script-run-nudge').length, 1);
-  } finally { h.cleanup(); }
-});
-
-test('V065-2 modeA：脚本已在同一步运行 → 不催跑', async () => {
-  const h = harness({
-    config: { mode: 'a' },
-    steps: [
-      [text('<tf-write path="sort_dates.py" id="w1">print("done")</tf-write>\n'
-        + '<tf-bash cmd="python sort_dates.py" id="b1"/>\n'), stop()],
-      [text('完成'), stop()],
-    ],
-  });
-  try {
-    h.driver.pushUserTask('把当前目录的文件按日期整理到分类子目录');
-    const reason = await h.driver.runTurn();
-    assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-    // 命令步本身会带工具回执续跑（单流语义），这里只断言**没有**额外催跑回执。
-    for (const req of h.requests.slice(1)) {
-      assert.ok(!/还没有运行它/.test(requestText(req)), '脚本已运行就不得催跑');
-    }
-    const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
-    assert.equal(faults.filter((r) => r.fault === 'script-run-nudge').length, 0);
-  } finally { h.cleanup(); }
-});
-
-test('V065-3 显式 writeReceiptReentry=true 在 modeA 生效（配置不被静默忽略）', async () => {
-  const h = harness({
-    config: { mode: 'a', writeReceiptReentry: true },
-    steps: [
-      [text('<tf-write path="out.txt" id="w1">x</tf-write>\n'), stop()],
-      [text('<tf-final id="f1" summary="done"/>\n'), stop()],
-    ],
-  });
-  try {
-    h.driver.pushUserTask('write out.txt');
-    const reason = await h.driver.runTurn();
-    assert.equal(reason.kind, 'completed', JSON.stringify(reason));
-    assert.ok(h.requests.length >= 2, '显式开启写回执后应续接');
-    const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
-    assert.ok(faults.some((r) => r.fault === 'write-receipt-reentry'), '应记录 write-receipt-reentry');
-  } finally { h.cleanup(); }
-});
-
 test('V065-4 modeA：未读的已存在文件整文件覆盖被放行（read_required 旁路真正生效）', async () => {
   const h = harness({
     config: { mode: 'a' },
@@ -176,46 +116,6 @@ test('V065-4 modeA：未读的已存在文件整文件覆盖被放行（read_req
     const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
     assert.ok(!faults.some((r) => r.fault === 'revision-conflict'));
     assert.ok(reason.kind === 'completed' || reason.kind === 'blocked');
-  } finally { h.cleanup(); }
-});
-
-test('V065-5 点名产物只有占位 `...` → 空/占位交付提醒', async () => {
-  const h = harness({
-    config: { mode: 'a' },
-    steps: [
-      [text('<tf-write path="ANSWER.txt" id="w1">...</tf-write>\n'), stop()],
-      [text('<tf-final id="f1" summary="done"/>\n'), stop()],
-    ],
-  });
-  try {
-    h.driver.pushUserTask('把最终答案写入 ANSWER.txt');
-    const reason = await h.driver.runTurn();
-    // v0.7.2：空占位仍记未交付；finalCheck=false 的评测形态按 completed + 兜底交付收束，
-    // 不再 blocked/exit1，由判分器对空产物判失败。
-    assert.ok(reason.kind === 'completed', JSON.stringify(reason));
-    const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
-    assert.equal(faults.filter((r) => r.fault === 'delivery-empty-reminder').length, 1, '占位产物必须被识别');
-    assert.equal(faults.filter((r) => r.fault === 'delivery-missing').length, 1, '空占位仍按未交付记账');
-    assert.ok(faults.some((r) => r.fault === 'delivery-missing-eval-complete'));
-    assert.ok(h.requests.length >= 2, '应注入提醒并续跑');
-  } finally { h.cleanup(); }
-});
-
-test('V065-6 只落地部分点名产物时不得发"产物已落地，请直接结束"', async () => {
-  const h = harness({
-    config: { mode: 'a' },
-    steps: [
-      [text('<tf-write path="ANSWER.txt" id="w1">42</tf-write>\n'
-        + '<tf-write path="analyze.py" id="w2">print(42)\n</tf-write>\n'), stop()],
-      [text('完成'), stop()],
-    ],
-  });
-  try {
-    h.driver.pushUserTask('把答案写入 ANSWER.txt，并把说明写入 REPORT.md');
-    await h.driver.runTurn();
-    const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
-    assert.equal(faults.filter((r) => r.fault === 'delivery-wrapup-reminder').length, 0,
-      'REPORT.md 还未落地时不得催收尾');
   } finally { h.cleanup(); }
 });
 
@@ -258,7 +158,7 @@ test('V065-9 正文是 <invoke> 伪工具调用 → 纠错续接（命令不得�
     const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
     assert.equal(faults.filter((r) => r.fault === 'invoke-prose-continue').length, 1, '伪工具调用必须被识别');
     assert.ok(h.requests.length >= 2, '应注入纠错并续跑');
-    assert.match(requestText(h.requests[1]!), /只接受 tf-\* 命令标签/);
+    assert.match(requestText(h.requests[1]!), /请用 tf-\* 标签/);
   } finally { h.cleanup(); }
 });
 
@@ -277,13 +177,13 @@ test('V065-10 只回插件 ACK 的空步 → 续接一次，不得当完成', as
     await h.driver.runTurn();
     const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
     // v0.7.2：modeA 默认 3 次交付提醒；预算用尽后按评测形态 completed + 兜底交付收束。
-    assert.equal(faults.filter((r) => r.fault === 'delivery-file-reminder').length, 3, '交付提醒必须按新预算发出');
+    assert.equal(faults.filter(r=>r.fault==='protocol-echo').length,1);
     assert.equal(faults.filter((r) => r.fault === 'empty-step-continue').length, 0, '不重复注入通用续接');
     assert.ok(h.requests.length >= 3, `应多续一次（实际 ${h.requests.length} 请求）`);
   } finally { h.cleanup(); }
 });
 
-test('V065-14 modeA：零命令零正文（只剩 reasoning）收尾 + 产物未落地 → 交付提醒后不得直接完成', async () => {
+test('V065-14 modeA：纯思考触发通用续行', async () => {
   const h = harness({
     config: { mode: 'a' },
     steps: [
@@ -299,11 +199,8 @@ test('V065-14 modeA：零命令零正文（只剩 reasoning）收尾 + 产物未
     h.driver.pushUserTask('把当前目录的文件整理成一份清单，输出到 ANSWER.txt');
     await h.driver.runTurn();
     const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
-    assert.equal(faults.filter((r) => r.fault === 'delivery-file-reminder').length, 3,
-      `reasoning-only 收尾也必须按预算发交付提醒：${JSON.stringify(faults.map((r) => r.fault))}`);
-    assert.equal(faults.filter((r) => r.fault === 'delivery-missing').length, 1);
-    assert.ok(h.requests.length >= 3, `不得在第 2 步直接完成（实际 ${h.requests.length} 请求）`);
-    assert.ok(requestText(h.requests[2]!).includes('ANSWER.txt'), '提醒必须点名产物路径');
+    assert.equal(faults.filter(r=>r.fault==='reasoning-only-continue').length, 1);
+    assert.equal(h.requests.length, 3);
   } finally { h.cleanup(); }
 });
 
@@ -314,7 +211,7 @@ test('V065-11 带字节摘要的 ACK 与写正文回史块也不算正文', () =
   assert.equal(isPluginDigestProse('真正的答案：342'), false);
 });
 
-test('V065-12 空正文写新建脚本 / 点名产物 → 拒绝并提示重发', async () => {
+test('V065-12 新建空文件不依赖文件名或任务关键词', async () => {
   const h = harness({
     config: { mode: 'a' },
     steps: [
@@ -328,10 +225,8 @@ test('V065-12 空正文写新建脚本 / 点名产物 → 拒绝并提示重发'
     await h.driver.runTurn();
     const recs = h.driver.snapshot().records.filter((r) => r.kind === 'command');
     const status = new Map(recs.map((r) => [String(r.id), String(r.status)]));
-    assert.equal(status.get('w1'), 'failed', `空正文脚本必须被拒：${JSON.stringify([...status])}`);
-    assert.equal(status.get('w2'), 'failed', `点名产物空写必须被拒：${JSON.stringify([...status])}`);
-    const faults = h.driver.snapshot().records.filter((r) => r.kind === 'fault');
-    assert.ok(faults.filter((r) => r.fault === 'empty-overwrite-guard').length >= 2);
+    assert.equal(status.get('w1'), 'ok');
+    assert.equal(status.get('w2'), 'ok');
   } finally { h.cleanup(); }
 });
 

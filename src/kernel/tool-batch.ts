@@ -285,7 +285,7 @@ export function parseWhereExpr(expr: string): WhereParse {
       return { quoted: false, value: s };
     };
     if (fn === 'matches') {
-      const { quoted, value } = unquote(rawArg);
+      const { value } = unquote(rawArg);
       if (!value.startsWith('re:')) return { ok: false, error: `line.matches 参数必须以 re: 前缀开头（实际「${value.slice(0, 24)}」）` };
       const compiled = compileBudgetedRegex(value.slice(3), '', regexBudget);
       if (!compiled.ok) {

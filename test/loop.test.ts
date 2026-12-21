@@ -225,7 +225,7 @@ describe('A. mock E2E（验收核心）', () => {
     }
   });
 
-  it('A2. waitTools 挂起-重入：依赖有序、单流内完成；full 观测按重入规则注入', async () => {
+  it('A2. waitTools 挂起-重入：依赖有序、单流内完成；显式结束后不追发请求', async () => {
     // 0.5.1（2.2）：默认 selfReadFeedback='full'；本用例保住 0.4.x receipt 回退点的覆盖
     harness = makeHarness({
       task: '先写两个文件再读回来。',
@@ -237,9 +237,8 @@ describe('A. mock E2E（验收核心）', () => {
       assert.equal(reason.kind, 'completed');
       const snap = harness.driver.snapshot();
       // 请求 1 = 单流（两写一读 + tf-final，waitTools 挂起-重入全部发生在流内）；
-      // 请求 2 = read 的 high 骨架按"三种重入事由"注入（模型永不在信息真空里收尾）
-      assert.equal(snap.requestCount, 2, `1 流内完成 + 1 骨架重入，实际 ${snap.requestCount}`);
-      assert.equal(harness.model.calls.length, 2);
+      assert.equal(snap.requestCount, 1, '同流显式结束');
+      assert.equal(harness.model.calls.length, 1);
 
       const records = snap.records;
       const seqOf = (pred: (r: (typeof records)[number]) => boolean): number => {
@@ -254,18 +253,9 @@ describe('A. mock E2E（验收核心）', () => {
       assert.ok(raDispatched > wbOk && raDispatched > waOk, 'tf-read 必须在两个写完成后才派发（depends_on 语义）');
       assert.ok(finalSeq > raDispatched, 'tf-final 在读之后（waitTools(3) 挂起点证明：挂起-重入发生在同一流内）');
       assert.equal(readFileSync(join(harness.sandboxDir, 'a.txt'), 'utf8'), '内容A');
-
-      // 请求 2 注入自写回验 receipt（修复限制 1：a.txt 由本任务 tf-write 写过，不再回灌全文），
-      // 模型确认后再次 tf-final 收敛
-      // （句柄版本号按 obs key=path 计：a.txt 的写回执是 v1，read 观测是 v2）
-      const req2 = harness.wireRequests[1]!;
-      const receiptBlock = req2.contentTexts.find((t) => t.includes('[tf-stream:receipt') && t.includes('path=a.txt'));
-      assert.ok(receiptBlock !== undefined, `请求 2 应注入自写回验 receipt，实际消息：\n${req2.contentTexts.join('\n---\n').slice(0, 2000)}`);
-      assert.ok(receiptBlock.includes('lines=') && /sha256=[0-9a-f]{16}/.test(receiptBlock), 'receipt 应携带行数与内容指纹');
-      assert.ok(!receiptBlock.includes('内容A'), 'receipt 不得回灌自写文件全文');
       const counters = snap.counters();
       assert.equal(counters.produced, 3);
-      assert.equal(counters.injected, 2, 'receipt 路径计数口径不变：骨架位 + receipt peek 合计 2');
+      assert.equal(counters.injected, 2, '两条写回执在同一流内记账');
       assert.equal(lastReasonOf(snap), 'completed');
     } finally {
       harness.cleanup();
@@ -446,7 +436,7 @@ describe('C. 流故障与重入护栏', () => {
       // 不再是 v0.6.6 的 aborted；恢复路径仍是 missing-final-nudge 重入。
       assert.ok(faultsOf(snap).some((f) => f.fault === 'stream-error' && String(f.detail).includes('idle')),
         '应有 stream-error（idle）fault');
-      assert.ok(faultsOf(snap).some((f) => f.fault === 'missing-final-nudge'), '应有 nudge fault');
+      assert.ok(!faultsOf(snap).some((f) => f.fault === 'missing-final-nudge'));
     } finally {
       harness.cleanup();
     }
@@ -470,37 +460,6 @@ describe('C. 流故障与重入护栏', () => {
     }
   });
 
-  it('C3. 无 tf-final 且无重入事由 → 一次性 nudge；再不收敛 → blocked（护栏）', async () => {
-    const sandboxDir = mkdtempSync(join(tmpdir(), 'tf-loop-'));
-    const model = createMockModel({
-      scenarios: [{
-        name: 'never-final',
-        match: { promptIncludes: '不收敛演练' },
-        chunking: { charsPerChunk: 0, delayMs: 0 },
-        steps: [
-          { type: 'text', text: '我就是不输出 tf-final。\n' },
-          { type: 'finish', reason: 'stop' },
-        ],
-      }],
-      provider: 'mock',
-    });
-    const ports: DriverPorts = {
-      stream: (options) => normalizeStreamShim(model.adapter.stream({ provider: options.provider, model: options.model, messages: options.messages, signal: options.signal })),
-      executeTools: createSandboxExecutor(sandboxDir),
-    };
-    const driver = new SingleStreamDriver(ports, { provider: 'mock', model: 'm' });
-    driver.pushUserTask('不收敛演练。');
-    try {
-      const reason = await driver.runTurn();
-      assert.equal(reason.kind, 'blocked');
-      const snap = driver.snapshot();
-      assert.equal(snap.requestCount, 2, 'nudge 一次后第二次仍无 final → blocked');
-      assert.ok(faultsOf(snap).some((f) => f.fault === 'turn-blocked'));
-    } finally {
-      rmSync(sandboxDir, { recursive: true, force: true });
-    }
-  });
-
   it('C4. maxReentries 护栏：失败永不修复 → blocked', async () => {
     const sandboxDir = mkdtempSync(join(tmpdir(), 'tf-loop-'));
     const model = createMockModel({
@@ -511,9 +470,7 @@ describe('C. 流故障与重入护栏', () => {
         steps: [
           { type: 'text', text: '每次都写同一个失败路径。\n' },
           { type: 'commands', commands: ['<tf-write path="fail.txt" id="wf1">X</tf-write>'] },
-          { type: 'waitTools', count: 1, timeoutMs: 5000 },
           { type: 'commands', commands: ['<tf-write path="fail.txt" id="wf2">X</tf-write>'] },
-          { type: 'waitTools', count: 2, timeoutMs: 5000 },
           { type: 'finish', reason: 'stop' },
         ],
       }],
@@ -543,49 +500,6 @@ describe('C. 流故障与重入护栏', () => {
 describe('D. O5 预算阶梯', () => {
   let harness: Harness | undefined;
   beforeEach(() => { harness?.cleanup(); harness = undefined; });
-
-  it('D1. 预算耗尽 → final-only 档：降级交付通知，不再注入观测，tf-final 后收敛', async () => {
-    // 剧本链：请求1（normal）失败注入 → 请求2（final-only，错误块已注入但不修复、不 final）
-    // → 降级交付通知（degraded 分支）→ 请求3（final-only）tf-final 收敛。
-    harness = makeHarness({
-      task: '预算阶梯演练：写 a.txt 和 fail.txt（fail.txt 会被沙箱拒绝）。',
-      scenarios: loadScenarios('burn-more.json', 'degraded-final.json', {
-        name: 'budget-burn',
-        match: { promptIncludes: '预算阶梯演练' },
-        chunking: { charsPerChunk: 0, delayMs: 0 },
-        steps: [
-          { type: 'text', text: '写文件。\n' },
-          { type: 'commands', commands: ['<tf-write path="fail.txt" id="wf">F</tf-write>'] },
-          { type: 'waitTools', count: 1, timeoutMs: 5000 },
-          { type: 'finish', reason: 'stop' },
-        ],
-      }),
-      sandboxHooks: { failPathsMatching: 'fail' },
-      config: { budgetTokens: 50 }, // 极小预算：请求 1 的 usage 直接击穿 90% 线
-    });
-    try {
-      const reason = await harness.driver.runTurn();
-      assert.equal(reason.kind, 'completed');
-      const snap = harness.driver.snapshot();
-      const requestRecords = snap.records.filter((r): r is Extract<(typeof snap.records)[number], { kind: 'request' }> => r.kind === 'request');
-      assert.equal(requestRecords.length, 3, `剧本链应 3 次请求，实际 ${snap.requestCount}`);
-      assert.equal(requestRecords[0]!.level, 'normal');
-      assert.equal(requestRecords[requestRecords.length - 1]!.level, 'final-only', '预算击穿后应进入 final-only 档');
-      assert.ok(faultsOf(snap).some((f) => f.fault === 'degraded-delivery'), '应有降级交付记录');
-      // 请求 3 的易变尾是降级交付通知（不是常规 nudge），且尾块不再携带观测/错误注入
-      //（断言只看最后一条 user 消息——系统提示的协议文本里含 "[tf-stream:error]" 字样，
-      //  全消息扫描会误报）
-      const req3 = harness.wireRequests[2]!;
-      const tailTexts = req3.contentTexts.slice(req3.contentTexts.length - req3.messages.filter((m) => m.role === 'user').length);
-      assert.ok(
-        tailTexts.some((t) => t.includes('tf-stream:degraded')),
-        'final-only 档应注入降级交付通知',
-      );
-      assert.ok(!tailTexts.some((t) => t.includes('[tf-stream:error')), 'final-only 档不得再注入错误块');
-    } finally {
-      harness.cleanup();
-    }
-  });
 
   it('D2. 阶梯阈值单元：70%/90% 两档', () => {
     const sandboxDir = mkdtempSync(join(tmpdir(), 'tf-loop-'));
@@ -1234,98 +1148,6 @@ describe('K. final 收束闸（v0.3.1 截断修复）', () => {
   let harness: Harness;
   beforeEach(() => { harness?.cleanup(); });
 
-  it('K1. 占位 summary 的 tf-final 不算收敛：结构化拒绝 → 重发真答案才收场', async () => {
-    const scenarios: Scenario[] = [
-      {
-        name: 'real-final',
-        match: { promptIncludes: 'summary 没有包含最终答案' },
-        chunking: fast,
-        steps: [
-          { type: 'text', text: '补上答案。\n' },
-          { type: 'commands', commands: ['<tf-final id="f2" summary="a.txt 共 1 行，内容为 内容A"/>'] },
-          { type: 'finish', reason: 'stop' },
-        ],
-      },
-      {
-        name: 'placeholder-final',
-        match: { promptIncludes: '占位演练' },
-        chunking: fast,
-        steps: [
-          { type: 'text', text: '开始。\n' },
-          { type: 'commands', commands: ['<tf-final id="f1" summary="placeholder"/>'] },
-          { type: 'finish', reason: 'stop' },
-        ],
-      },
-    ];
-    harness = makeHarness({ task: '占位演练：把 a.txt 的内容报出来。', scenarios });
-    try {
-      const reason = await harness.driver.runTurn();
-      assert.equal(reason.kind, 'completed', '占位 final 被拒后应重入并最终收敛');
-      const snap = harness.driver.snapshot();
-      assert.equal(snap.requestCount, 2, `占位 final 必须触发一次重入，实际 ${snap.requestCount}`);
-      const finals = snap.records.filter((r) => r.kind === 'final');
-      const last = finals[finals.length - 1];
-      assert.ok(last !== undefined && last.kind === 'final');
-      assert.ok(last.summary.includes('内容A'), `最终答案必须是真答案，实际 ${last.summary}`);
-      assert.ok(
-        faultsOf(snap).some((f) => f.fault === 'premature-final' && f.detail.includes('没有包含最终答案')),
-        '应记 premature-final fault',
-      );
-      const req2 = harness.wireRequests[1]!.contentTexts.join('\n');
-      assert.ok(req2.includes('[tf-stream:error') && req2.includes('tf-final 无效'), '拒绝理由必须结构化注入给模型');
-    } finally {
-      harness.cleanup();
-    }
-  });
-
-  it('K2. final 之后又发命令 = 答案过期：不得用旧 final 收敛', async () => {
-    const scenarios: Scenario[] = [
-      {
-        name: 'restated-final',
-        match: { promptIncludes: '答案已过期' },
-        chunking: fast,
-        steps: [
-          { type: 'text', text: '重新声明结果。\n' },
-          { type: 'commands', commands: ['<tf-final id="f2" summary="x.txt 已写入，内容 X"/>'] },
-          { type: 'finish', reason: 'stop' },
-        ],
-      },
-      {
-        name: 'final-then-work',
-        match: { promptIncludes: '过期演练' },
-        chunking: fast,
-        steps: [
-          { type: 'text', text: '先声明完成，然后继续干活。\n' },
-          {
-            type: 'commands',
-            commands: [
-              '<tf-final id="f1" summary="done"/>',
-              '<tf-write path="x.txt" id="w1">X</tf-write>',
-            ],
-          },
-          { type: 'finish', reason: 'stop' },
-        ],
-      },
-    ];
-    harness = makeHarness({ task: '过期演练：写 x.txt 并报告结果。', scenarios });
-    try {
-      const reason = await harness.driver.runTurn();
-      assert.equal(reason.kind, 'completed');
-      const snap = harness.driver.snapshot();
-      assert.equal(snap.requestCount, 2, `过期 final 必须触发一次重入，实际 ${snap.requestCount}`);
-      const finals = snap.records.filter((r) => r.kind === 'final');
-      const last = finals[finals.length - 1];
-      assert.ok(last !== undefined && last.kind === 'final');
-      assert.ok(last.summary.includes('x.txt'), `交付的必须是重发后的答案，实际 ${last.summary}`);
-      assert.ok(
-        faultsOf(snap).some((f) => f.detail.includes('答案已过期')),
-        '应记"答案已过期"的拒绝',
-      );
-    } finally {
-      harness.cleanup();
-    }
-  });
-
   it('K3. 重复命令幂等但不空手：原结果回灌给丢失上下文的模型', async () => {
     const scenarios: Scenario[] = [
       {
@@ -1377,59 +1199,6 @@ describe('K. final 收束闸（v0.3.1 截断修复）', () => {
       assert.ok(
         snap.records.some((r) => r.kind === 'observation' && r.reason === 'duplicate-replay'),
         '回灌应记一条 observation',
-      );
-    } finally {
-      harness.cleanup();
-    }
-  });
-
-  it('K4. 屡教不改的占位 final：如实 blocked，绝不把占位当交付', async () => {
-    const scenarios: Scenario[] = [
-      {
-        name: 'still-placeholder',
-        match: { promptIncludes: '[tf-stream:nudge]' },
-        chunking: fast,
-        steps: [
-          { type: 'text', text: '……\n' },
-          { type: 'commands', commands: ['<tf-final id="f3" summary="placeholder"/>'] },
-          { type: 'finish', reason: 'stop' },
-        ],
-      },
-      {
-        name: 'second-placeholder',
-        match: { promptIncludes: 'summary 没有包含最终答案' },
-        chunking: fast,
-        steps: [
-          { type: 'text', text: '再占位一次。\n' },
-          { type: 'commands', commands: ['<tf-final id="f2" summary="TODO"/>'] },
-          { type: 'finish', reason: 'stop' },
-        ],
-      },
-      {
-        name: 'first-placeholder',
-        match: { promptIncludes: '屡教不改' },
-        chunking: fast,
-        steps: [
-          { type: 'text', text: '占位收尾。\n' },
-          { type: 'commands', commands: ['<tf-final id="f1" summary="placeholder"/>'] },
-          { type: 'finish', reason: 'stop' },
-        ],
-      },
-    ];
-    harness = makeHarness({ task: '屡教不改：报出结果。', scenarios });
-    try {
-      const reason = await harness.driver.runTurn();
-      assert.equal(reason.kind, 'blocked', '占位答案不得被当作完成');
-      assert.ok(reason.kind === 'blocked' && reason.detail.includes('final 被拒'), `reason 应说明 final 被拒，实际 ${JSON.stringify(reason)}`);
-      // 同 kind 的拒绝只注入一次：第 2 条占位 final（换了个占位词）不再烧注入。
-      // 0.5.3：上限交给用户后（limits 缺省 0 = 不限制）收敛必须**结构性**——同一拒绝事由
-      // + 零新增产出即收场 blocked，不再借 nudge/停滞预算这类数值护栏兜底，故请求数从 3 降为 2
-      //（旧实现是"去重 → 空尾 → nudge 一次 → 仍无产出 → blocked"，nudge 的措辞与拒绝注入重复，
-      //  信息面零增量，白烧一个请求）。
-      assert.equal(harness.driver.snapshot().requestCount, 2, '拒绝注入一次即收场（结构性收敛，不再补一条同义 nudge）');
-      assert.ok(
-        faultsOf(harness.driver.snapshot()).some((f) => f.fault === 'final-reject-exhausted'),
-        '必须记 final-reject-exhausted（去重命中 = 结构性撞墙）',
       );
     } finally {
       harness.cleanup();

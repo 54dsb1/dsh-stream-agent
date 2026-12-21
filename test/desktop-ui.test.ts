@@ -524,7 +524,7 @@ test('降级分支不再抹掉用户上限：只改通道时 limits 原样保留
   }
 });
 
-test('路由 POST 降级分支：改通道不得把关掉的 contextFold/finalCheck 写回 true', async () => {
+test('路由 POST 降级分支：改通道保留 contextFold，并清除旧 finalCheck', async () => {
   // 0.6.0：writePersistedControl 对缺字段按默认 true 落盘，降级分支若只写
   // channel/tier/lang，就把用户关掉的开关整个抹掉（与 0.5.3 "改通道丢 limits" 同源）。
   const dir = mkdtempSync(join(tmpdir(), 'tf-ui-degrade-'));
@@ -547,7 +547,7 @@ test('路由 POST 降级分支：改通道不得把关掉的 contextFold/finalCh
     const raw = JSON.parse(readFileSync(join(dir, 'control.json'), 'utf8')) as Record<string, unknown>;
     assert.equal(raw['channel'], 'code', '通道要写对');
     assert.equal(raw['contextFold'], false, '降级分支不得把 contextFold 写回 true');
-    assert.equal(raw['finalCheck'], false, '降级分支不得把 finalCheck 写回 true');
+    assert.ok(!('finalCheck' in raw));
   } finally {
     if (saved === undefined) delete process.env['STREAM_AGENT_STATE_DIR'];
     else process.env['STREAM_AGENT_STATE_DIR'] = saved;

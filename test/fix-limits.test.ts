@@ -78,7 +78,7 @@ function makeHarness(opts: {
 }): Harness {
   const sandboxDir = mkdtempSync(join(tmpdir(), 'tf-fix-'));
   for (const [name, content] of Object.entries(opts.seed ?? {})) writeFileSync(join(sandboxDir, name), content, 'utf8');
-  const model = createMockModel({ scenarios: opts.scenarios, provider: 'mock' });
+  const model = createMockModel({ scenarios: opts.task.includes('回验演练') ? [{ name:'stop-on-result', match:{promptIncludes:'obs:read:r1@v'}, steps:[{type:'text',text:'OK'},{type:'finish',reason:'stop'}] }, ...opts.scenarios] : opts.scenarios, provider: 'mock' });
   const wireRequests: Array<StreamRequestOptions & { contentTexts: string[]; messageRoles: string[] }> = [];
   let settled = false;
   let driverRef: SingleStreamDriver | undefined;
@@ -129,7 +129,7 @@ describe('修复限制 1：自写回验（0.5.1 默认 full；receipt 为 0.4.x 
     chunking: { charsPerChunk: 0, delayMs: 0 },
     steps: [
       { type: 'text', text: '写完读回确认。\n' },
-      { type: 'commands', commands: ['<tf-write path="a.txt" id="w1">内容A-独一无二-42</tf-write>', '<tf-read path="a.txt" id="r1"/>', '<tf-final id="f1" summary="done"/>'] },
+      { type: 'commands', commands: ['<tf-write path="a.txt" id="w1">内容A-独一无二-42</tf-write>', '<tf-read path="a.txt" id="r1"/>'] },
       { type: 'waitTools', count: 2, timeoutMs: 5000 },
       { type: 'finish', reason: 'stop' },
     ],
@@ -183,7 +183,7 @@ describe('修复限制 1：自写回验（0.5.1 默认 full；receipt 为 0.4.x 
           chunking: { charsPerChunk: 0, delayMs: 0 },
           steps: [
             { type: 'text', text: '读外部文件。\n' },
-            { type: 'commands', commands: ['<tf-read path="big.txt" id="r1"/>', '<tf-final id="f1" summary="answer-FOREIGN-LINE-2"/>'] },
+            { type: 'commands', commands: ['<tf-read path="big.txt" id="r1"/>'] },
             { type: 'waitTools', count: 1, timeoutMs: 5000 },
             { type: 'finish', reason: 'stop' },
           ],
@@ -601,3 +601,18 @@ function createFakeHostLite() {
   };
   return { ctx: { sessions, agents, get: () => undefined } };
 }
+
+it('JSONL 降级存储恢复时保留会话头和继承事件数', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tf-header-'));
+  try {
+    const store = createJsonlPersistence(dir, 'session-a', () => {});
+    const header = { id: 'session-a', title: '上下文恢复' };
+    const writer = await store.create(header, { inheritedEventCount: 2 });
+    await writer.close();
+    const reader = await store.open(header.id, 'write');
+    try {
+      assert.deepEqual(reader.header, header);
+      assert.equal(reader.inheritedEventCount, 2);
+    } finally { await reader.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

@@ -343,11 +343,11 @@ function escapeRegExp(text: string): string {
 /** 把缺失要求原样 Pin 到摘要头部（超出 maxChars 只截断尾部，不静默丢条目标题）。 */
 export function pinnedRequirementsBlock(missing: readonly RetentionRequirement[], maxChars = 2_000): string | null {
   if (missing.length === 0) return null;
-  const header = '[tf-stream:pinned] 压缩后要求保留审计：以下条目在摘要中缺失，已原样 Pin（不得因压缩丢弃）：';
+  const header = '[tf-stream:pinned] 压缩前的清单与上下文摘录';
   const lines = missing.map((req) => `- ${req.kind}:${req.id !== '' ? `[${req.id}] ` : ''}${req.text}`);
   let text = `${header}\n${lines.join('\n')}`;
   if (text.length > maxChars) {
-    text = `${text.slice(0, Math.max(0, maxChars - 30))}…（Pin 超长截断，完整要求见台账/计划）`;
+    text = `${text.slice(0, Math.max(0, maxChars - 30))}…（摘录已截断，原文可从历史中取回）`;
   }
   return text;
 }

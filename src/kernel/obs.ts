@@ -618,7 +618,7 @@ export class ObservationLedger {
    *  - 无重叠（或账本关闭）→ 正常返回正文；
    *  - 未知句柄 → null（调用方上报，内核不静默吞）。
    */
-  peekWithLedger(handle: string, fromLine: number, toLine: number, requestSeq: number, options?: { countRequest?: boolean }): PeekSpanResult | null {
+  peekWithLedger(handle: string, fromLine: number, toLine: number, _requestSeq: number, options?: { countRequest?: boolean }): PeekSpanResult | null {
     handle = this.resolveHandle(handle);
     const content = this.contentByHandle.get(handle);
     if (content === undefined) return null;
@@ -727,7 +727,7 @@ export class ObservationLedger {
    * unknown-symbol 结构化上报，不静默）。计数口径与 peekWithLedger 一致
    * （countRequest 由调用方决定——模型主动 tf-peek symbol 计入度量）。
    */
-  peekBySymbol(handle: string, symbol: string, requestSeq: number, options?: { window?: number; countRequest?: boolean }): { from: number; to: number; text: string; line: number } | null {
+  peekBySymbol(handle: string, symbol: string, _requestSeq: number, options?: { window?: number; countRequest?: boolean }): { from: number; to: number; text: string; line: number } | null {
     handle = this.resolveHandle(handle);
     const content = this.contentByHandle.get(handle);
     if (content === undefined) return null;

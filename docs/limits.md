@@ -1,45 +1,39 @@
 # 用户自定义行为上限（limits）
 
-本插件**不预设任何"会截断/终止工作"的轮数上限**（`maxSteps` 一律不预设，无论默认层还是
-参考值）。其余数值的默认面 = **thinkflow 对齐层**（映射自 xuxiang-thinkflow 出厂预设：
-`keepRecent=30` / `maxSummaryChars=16000` / `maxReadChars=200000` / `maxReentries=8`，加传输五键）；
-用户显式定义的键逐项覆盖默认层，未定义的键跟随默认层，显式写 `0` = 该项不限制。
+默认输入窗口为 **1,000,000 tokens**。默认保留最近 30 条，摘要最多 16,000 字符，单次读取上限 200,000 字符。请求次数和连续停滞次数均无默认上限。显式配置会逐项覆盖默认值。
 
 **0.6.0 面板显式化**：`dsh-stream-agent limits`、桌面控制页与 `status --json` 的
 `limitCatalog` 现在逐键同时给出「用户值 · 默认值 · 生效值」，不再需要靠文档推断
 "留空等于多少"。控制页输入框的 placeholder 就是默认值，行尾还有一行
 `默认 X · 生效 Y`。
 
-这条纪律的来由：轮数默认值是插件替用户决定"干到哪算够"。在长任务上，它必然表现为
-"任务干到一半被硬杀"。
-
 ---
 
-## 1. 两档语义
+## 1. 数值语义
 
 | 值 | 意义 |
 |----|------|
-| 未定义 | 该项不生效（= 不限制）。装载时会有一条告警提醒"未设置任何行为上限"（不阻断） |
-| `0` | 你**显式选择**不限制（与未定义等效，但会出现在状态面里，表示"我确认过"） |
-| `> 0` | 硬上限 |
+| 未定义 | 继承该项默认值 |
+| `0` | 对步数、停滞和读取等表示不限，其他项按下表解释 |
+| 正数 | 按该项的单位和语义生效 |
 
-例外（唯一一处）：换基计数 `maxRebasesPerTurn` / `maxRebasesPerSession` 的 `0` 是**有意义的取值**
+换基计数 `maxRebasesPerTurn` 和 `maxRebasesPerSession` 允许显式设为 `0`
 ——"本回合/本会话禁止换基"；**未设 = 不限制**（运行时内部初值 -1，但 CLI/面板不接受 -1 输入）。
 要允许换基就留空；要禁止才写 `0`。
 
 ---
 
-## 2. 全部键（32 个）
+## 2. 全部键（31 个）
 
 | 键 | 单位 | 说明 |
 |----|------|------|
 | `maxSteps` | 次 | 单任务请求数上限（轮数）。旧名 `maxRequests` |
-| `maxInputTokens` | token | 单请求上下文上限，触顶触发压缩（默认 1,000,000）。旧名 `budgetTokens` 已改为观测项 |
+| `maxInputTokens` | token | 输入窗口，默认 1,000,000，显式 0 关闭按窗口压缩 |
 | `observeBudgetTokens` | token | 预算观测阈值（只告警，不改行为） |
 | `maxTokens` | token | **输出预算**（请求 `max_tokens`）。`0` = 委托给 provider，不发字段 |
 | `thinkingBudget` | token | **思考预算**（请求 `thinking.budget_tokens`）。`0` = 关闭；`≥1024` 才生效 |
 | `streamUsage` | 0\|1 | **流式用量上报**（请求 `stream_options.include_usage`）。`0` = 关，`1` = 开 |
-| `maxRetries` | 次 | **请求建立重试**上限（只覆盖建连失败；流中途错误不重试）。`0` = 不重试 |
+| `maxRetries` | 次 | 传输层建连重试。驱动器的异常流恢复次数独立计算 |
 | `retryBackoffMs` | 毫秒 | 建连重试退避 |
 | `peekBudgetChars` | 字符 | 每回合取回（tf-peek）总预算 |
 | `peekAnchorEvery` | 行 | 读索引行锚间隔（未设 = 200，可设 100 更密） |
@@ -52,14 +46,13 @@
 | `keepRecent` | 条 | 压缩保留最近条数（不压） |
 | `maxSummaryChars` | 字符 | 压缩摘要总长上限（`0` = 不设上限） |
 | `segmentMaxChars` | 字符 | 追加区段边界阈值（超出在新回合边界整块丢弃） |
-| `effectElisionKeepRecent` | 条 | 已验收效果的折叠门槛（`0` = 不折叠） |
+| `effectElisionKeepRecent` | 条 | 已生效效果的折叠门槛（`0` = 不折叠） |
 | `compactionHighPercent` | % | 压缩触发高水位（`0–100`）；与低水位同设即 fixed（0.6.4） |
 | `compactionLowPercent` | % | 压缩目标低水位（`0–100`，须小于高水位）；0.6.4 |
 | `maxRebasesPerTurn` | 次 | 每回合换基上限（未设 = 不限制，`0` = 禁止） |
 | `maxRebasesPerSession` | 次 | 每会话换基上限（未设 = 不限制，`0` = 禁止） |
-| `maxReentries` | 次 | 重入上限 |
+| `maxReentries` | 次 | 停滞上限的旧名，不限制有进展的命令续跑 |
 | `stallReentries` | 次 | **零产出护栏**：连续"本步无产出"的重入上限（见 §5） |
-| `closeOutRequests` | 次 | 收束期允许的请求数 |
 | `maxParallelToolCalls` | 次 | 同批工具并行度 |
 | `maxParallelBindings` | 次 | tf-code 绑定并行度（未设 = 跟随宿主 `maxParallelSubCalls`，宿主默认 10） |
 | `codeMaxSubcalls` | 次 | tf-code 子调用次数上限（未设 = 交给宿主 `maxPendingCalls` 128） |
@@ -95,8 +88,7 @@ compaction?: {
   - 压缩后首个请求的占用率 → 低水位（压缩效果的真实反馈）；
   - 供应商明确报"上下文溢出" → 立即压缩，并把高水位回退到溢出点之下；
   - 还没有任何 `usage` 反馈（例如 `streamUsage=0`）→ 只有估算到 95% 安全网才压。
-  - 以上全部水位判定都要求 `maxInputTokens > 0`（占用率分母）；未设置时不做预算压缩，
-    水位只用于观测（默认配置即此形态）。
+  - 占用率计算使用 `maxInputTokens`，显式 0 会关闭按窗口压缩。
 - **`fixed`（显式写 `highWater`/`lowWater` 且未写 `mode` 时自动落入）**：0.5.4 语义，
   输入估算 ≥ `highWater × maxInputTokens` 触发，压到 ≤ `lowWater × maxInputTokens`。
   旧配置零迁移。
@@ -113,7 +105,7 @@ compaction?: {
 - `maxTokens > 0` → 请求携带 `max_tokens`；`0` = 委托给 provider（不发字段）。
 - `thinkingBudget > 0` → 请求携带 `thinking.budget_tokens`（Anthropic 语义：≥1024 且 < max_tokens）。
 - `streamUsage = 1` → 请求携带 `stream_options: {include_usage: true}`。
-- `maxRetries / retryBackoffMs` → 连接建立失败按预算重试；流中途错误不重试（半截流重发会重复计费）。
+- `maxRetries` 与 `retryBackoffMs` 控制建连。意外断流时，驱动器每回合最多发一次恢复请求。
 - 原生工具声明在面内 → 请求携带 `tools` + `tool_choice: 'auto'`；未声明 → 两者都不发。
 
 配套的字符串设置（装配 config，不在数字 limits 里）：
@@ -175,16 +167,11 @@ STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...
 
 ---
 
-## 5. 两个"看起来像上限但不是"的常量
+## 5. 请求、停滞与并发
 
-| 常量 | 默认 | 为什么保留 |
-|------|------|-----------|
-| `stallReentries`（零产出护栏） | **未设 = 不限制** | 判据是"**本步没有新增 ok 命令**"，有产出立刻清零。**不设也不会无界打转**：重复的同一条 final 拒绝事由 + 零新增产出会走结构性收敛（见 §7） |
-| `closeOutRequests`（收束期请求数） | **未设 = 按撞墙事由去重** | 收束期是"已经决定结束、只允许补最后几次请求"的窗口。未设时不限次数，但同一撞墙事由（`steps:<原因>` / `stall` / `no-final`）只收束一次——重复的收束指令信息面零增量。设 `>0` 才是硬次数上限 |
-| `maxParallelBindings` | 跟随宿主（10） | 这是**宿主调度器自己的**并发上限（`maxParallelSubCalls`），不是插件加的。显式设 `0` 可由插件侧放开（仍受宿主约束） |
+`maxSteps` 限制请求总数，耗尽时不会额外申请一次收尾机会。`stallReentries` 只限制连续没有新增有效观测或修改的重入，进展会清零。两者未设或设为 0 时不限制。
 
-除此之外，插件不补任何数值。取回预算、压缩保留、回灌截断这些"省 token"的旋钮，
-未设时**不生效**——省 token 的收益由你自己权衡，不由插件替你扣。
+同一响应可以包含多条命令。`maxParallelToolCalls` 和 `maxParallelBindings` 控制同时进行的操作数。工具结果大小、上下文和 PTC 沙箱各有独立设置。任务正文中类似配置的字符串不会修改这些数值。
 
 ---
 
@@ -217,32 +204,17 @@ STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...
 
 ---
 
-## 7. "不预设上限"如何保证不无限打转
+## 7. 正常完成和异常恢复
 
-去掉所有缺省数值后，收敛必须靠**信息面判据**而不是计数：
+普通正文可以直接结束回合。执行命令且未明确结束时，驱动器继续请求，将结果返回模型。`tf-final` 是可选的显式结束。任务关键词、未完成的清单项、文件状态和测试结果都不决定是否结束。
 
-| 场景 | 结构性出口 | 落点 |
-|------|-----------|------|
-| 模型反复发同一条被拒的 `tf-final`（计划未验证 / 命令未完成 / 占位 summary / 答案过期） | 同一拒绝事由**已经提示过**，且此后**没有任何新增 ok 命令** → 不再重复注入，直接收场 | `blocked`，台账 `final-reject-exhausted` + 兜底交付（台账事实，不伪造结论） |
-| 撞墙后仍收不到 `tf-final`（触顶 / 停滞 / 无 final） | 同一撞墙事由只收束一次（收束指令重复注入 = 同一句话再说一遍） | `blocked` + 兜底交付 |
-| 模型做了**新工作**（新 ok 命令）后再次被拒 | 判据不成立 → 照常重新提示（生产性回合不受影响） | 继续重入 |
+流返回 `error` 或 `aborted` 时每回合共用一次恢复机会，主动取消不会重试。无法识别的 DSML/invoke 每回合最多纠正三次。耗尽后记录具体故障，用户侧需要兜底时仅说明本回合已中止。
 
-换句话说："不限制"只是把**次数**交给用户，插件仍然保留"同一句话不说第二遍"的纪律——
-这不是上限，是去重。
+## 8. 上下文开关
 
-## 8. 三个行为开关（不属于 limits）
-
-这些开关**不是上限**，因此不在 §2 的键表里；它们与 limits 一起落 `control.json`。
-
-| 开关 | 默认 | 关掉后 | 设置方式 |
+| 开关 | 默认 | 行为 | 设置方式 |
 |---|---|---|---|
 | `contextFold` | 开 | 压缩 / 效果折叠 / 段边界全部停用：`surfaceCompaction=false`、`effectElisionKeepRecent=0`、`segmentMaxChars=0`（旧内容一律不移出请求） | 终端 `f` 键 · `dsh-stream-agent fold on\|off\|toggle` · `STREAM_AGENT_CONTEXT_FOLD` · 装配 `contextFold` |
-| `finalCheck` | 开 | 不要求 `tf-final`、不判 `accepts`、不拦 premature-final、**不注入收束 nudge**；`tf-plan` **仍解析** | 终端 `v` 键 · `dsh-stream-agent final on\|off\|toggle` · `STREAM_AGENT_FINAL_CHECK` · 装配 `finalCheck` |
 | `contextRaw` | 关 | **开启后**上下文完全不处理：折叠强制关 + span 去重关 + 效果折叠关 + 读取/回灌/原生结果/tf-code 注入截断全部为 0（内容原样进请求）。预算类 limits 仍生效 | 终端 `x` 键 · `dsh-stream-agent raw on\|off\|toggle` · `STREAM_AGENT_CONTEXT_RAW` · 装配 `contextRaw` |
 
-- **面板按有效状态显示**：`contextFold=开（已开启，未设阈值，不触发）`——避免"以为在省 token"；
-  原样档开启时显示"原样开启，折叠强制关"。
-- **PTC兼容模式置灰**：`finalCheck` 在 PTC兼容模式（内部 id `code`）没有验收闸，
-  控制面显示"PTC兼容模式无验收闸，不生效"。
-- **来源可诊断**：`controlStatus()` 的 `contextFoldSource` / `finalCheckSource` / `contextRawSource` 为
-  `config | env | file | default`，优先级 config > env > file > default。
+旧版 `finalCheck` 已移除。控制页、CLI 和预设不再提供交付检查开关。

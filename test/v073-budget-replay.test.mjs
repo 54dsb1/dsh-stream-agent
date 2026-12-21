@@ -5,32 +5,18 @@ import { BudgetReplay } from '../scripts/replay-budget.mjs';
 const request = (step, output, extra={})=>[
   {type:'step/start',data:{step}},
   {type:'plugin:tf-agent/step',data:{step,request:step,requestUsage:{outputTokens:output},
-    finish:'stop',commandCount:0,reasoningChars:0,requestedMaxTokens:24576,...extra}},
+    finish:'stop',commandCount:0,reasoningChars:0,maxInputTokens:1_000_000,...extra}},
 ];
 const usage = (ts, count)=>({model:'deepseek-v4.1-flash',status:200,ts,completion_tokens:count,reasoning_tokens:count-50});
 const prices = {stream:{cost:8},std:{cost:10}};
 
-test('replay separates recorded limits from causal next-step decisions and protects after a would-be clip',()=>{
+test('reports measured usage without simulating phase limits',()=>{
   const replay=new BudgetReplay();
-  const records=[
-    ...request(1,5100,{commandCount:1}),
-    {type:'plugin:tf-agent/command',data:{name:'tf-write',status:'ok'}},
-    {type:'plugin:tf-agent/fault',data:{fault:'deliverable-run-nudge'}},
-    ...request(2,7000),
-    {type:'plugin:tf-agent/fault',data:{fault:'script-run-nudge'}},
-    ...request(3,9500),
-  ];
-  replay.record({rid:'task',pass:true},records,[],[usage(2,7000),usage(3,9500),usage(1,5100)]);
-  const x=replay.summary(prices);
-  assert.equal(x.measured.requests,3);
-  assert.equal(x.measured.reduced,0);
-  assert.equal(x.legacy.adjacent,1);
-  assert.equal(x.simulated.reduced,1);
-  assert.equal(x.simulated.excessTokens,1880);
-  assert.equal(x.simulated.excessReasoningTokens,1830);
-  assert.equal(x.simulated.clippedOnPassedTasks,1);
-  assert.equal(x.simulated.reasons.truncated,1);
-  assert.equal(x.goals[0].additionalOutputTokensAtFixedInput,0);
+  replay.record({},[...request(1,5100),...request(2,7000)],[],[usage(1,5100),usage(2,7000)]);
+  const x = replay.summary(prices);
+  assert.equal(x.measured.outputTokens,12100);
+  assert.deepEqual(x.measured.limits,{provider:2});
+  assert.ok(!('simulated' in x));
 });
 test('replay rejects misaligned proxy usage and never emits captured text',()=>{
   const replay=new BudgetReplay();

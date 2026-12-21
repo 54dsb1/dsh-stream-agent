@@ -32,9 +32,8 @@ import {
   publicChannelCatalog,
   publicTierCatalog,
   publicLegacyModeCatalog,
-  publicModeCatalog,
 } from './modes.ts';
-import type { AgentMode, ChannelId, ChannelSpec, TierId, TierSpec } from './modes.ts';
+import type { AgentMode, ChannelId, TierId } from './modes.ts';
 import type { LimitKey, LimitValues } from './limits.ts';
 import { THINKFLOW_ALIGNED_LIMITS, formatLimitValue, hasLimit, limitSpecOf, mergeLimits, publicLimitCatalog } from './limits.ts';
 
@@ -72,20 +71,13 @@ const TEXT = {
   blockC: { zh: '③ 用户上限', en: '(3) User limits' },
   blockD: { zh: '④ 行为开关', en: '(4) Behavior switches' },
   foldLabel: { zh: '上下文折叠', en: 'Context fold' },
-  finalLabel: { zh: '流末验收', en: 'Final check' },
   switchOn: { zh: '开', en: 'on' },
   switchOff: { zh: '关', en: 'off' },
   foldHint: {
     zh: 'f 切换：关闭后压缩 / 效果折叠 / 段丢弃全部停用，超窗口由预算拒绝而不是静默截断',
     en: 'f toggles: off disables compaction / effect folding / segment drop; over-budget is refused, not silently truncated',
   },
-  finalHint: {
-    zh: 'v 切换：关闭后不要求 tf-final、不判 accepts；tf-plan 仍解析',
-    en: 'v toggles: off removes tf-final / accepts checks; tf-plan is still parsed',
-  },
   foldUnset: { zh: '已开启，未设阈值，不触发', en: 'on, no thresholds, not triggered' },
-  /** 0.6.1 更名：PTC兼容模式（原"代码通道"）没有流末验收闸——开关可写但不生效，控制面必须如实灰显。 */
-  finalInertCode: { zh: 'PTC兼容模式无验收闸，不生效', en: 'PTC-compat channel has no final gate; inert' },
   // —— 0.6.1：行为预设已移除（上限/开关一律用户自定义或走 thinkflow 对齐默认层）——
   // —— 0.6.0 正式版：上下文"完全不处理"开放选项 ——
   rawLabel: { zh: '上下文原样', en: 'Raw context' },
@@ -126,16 +118,16 @@ const TEXT = {
     en: 'Two-block guide (picking the wrong channel costs more than the wrong tier)',
   },
   helpHint: {
-    zh: '1-5 选通道/档位，c 切通道，t 切档位，u 编辑上限，f 折叠，v 验收，x 原样，l 切语言，q 返回',
-    en: '1-5 pick channel/tier, c channel, t tier, u limits, f fold, v final, x raw, l language, q back',
+    zh: '1-5 选通道/档位，c 切通道，t 切档位，u 编辑上限，f 折叠，x 原样，l 切语言，q 返回',
+    en: '1-5 pick channel/tier, c channel, t tier, u limits, f fold, x raw, l language, q back',
   },
   panelHint: {
-    zh: '1-5 选通道/档位 | Up/Down 移动 | Enter 应用 | c 通道 | t 档位 | u 上限 | f 折叠 | v 验收 | x 原样 | l 中/英 | ? 帮助 | r 重置 | q 退出',
-    en: '1-5 pick | Up/Down move | Enter apply | c channel | t tier | u limits | f fold | v final | x raw | l language | ? help | r reset | q quit',
+    zh: '1-5 选通道/档位 | Up/Down 移动 | Enter 应用 | c 通道 | t 档位 | u 上限 | f 折叠 | x 原样 | l 中/英 | ? 帮助 | r 重置 | q 退出',
+    en: '1-5 pick | Up/Down move | Enter apply | c channel | t tier | u limits | f fold | x raw | l language | ? help | r reset | q quit',
   },
   bannerKeys: {
-    zh: '交互栏支持 1-5 选通道/档位、c/t 快切、u 编辑上限、f/v/x 开关、l 切语言、? 看指南',
-    en: 'Interactive bar: 1-5 pick, c/t quick switch, u limits, f/v/x switches, l language, ? guide',
+    zh: '交互栏支持 1-5 选通道/档位、c/t 快切、u 编辑上限、f/x 开关、l 切语言、? 看指南',
+    en: 'Interactive bar: 1-5 pick, c/t quick switch, u limits, f/x switches, l language, ? guide',
   },
   stepTitle: { zh: '上手四步', en: 'Four steps' },
   step1: {
@@ -420,8 +412,6 @@ export interface ControlState {
   limits?: LimitValues;
   /** 0.6.0：上下文折叠总开关（压缩 + 效果折叠 + 段边界）。默认 true。 */
   contextFold?: boolean;
-  /** 0.6.0：流末验收开关（tf-final / accepts / premature-final / 收束 nudge）。默认 true。 */
-  finalCheck?: boolean;
   /** 0.6.0 正式版：上下文"完全不处理"（压缩/折叠/段丢弃/去重抑制/读取与回灌截断全停）。默认 false。 */
   contextRaw?: boolean;
   /** 0.6.4：三模式（a 精简 / b 复核 / c PTC兼容）。 */
@@ -435,7 +425,6 @@ export function createControlState(partial: Partial<ControlState> = {}): Control
     lang: isLang(partial.lang) ? partial.lang : DEFAULT_LANG,
     ...(partial.limits === undefined ? {} : { limits: partial.limits }),
     ...(partial.contextFold === undefined ? {} : { contextFold: partial.contextFold }),
-    ...(partial.finalCheck === undefined ? {} : { finalCheck: partial.finalCheck }),
     ...(partial.contextRaw === undefined ? {} : { contextRaw: partial.contextRaw }),
   };
 }
@@ -470,8 +459,7 @@ export interface ControlStats {
 
 /** 档位数值行（控制栏区块 B）：只展示实际数值，不做定性宣传（§4.2）。
  * 0.5.2：档位不再预设上限——这里展示**生效值**（未设 = 不限制）。
- * 0.6.1：默认数值面 = thinkflow 对齐层（keepRecent 30 / maxSummaryChars 16k / maxReadChars 200k / maxReentries 8），
- * 轮数上限一律不设（maxSteps 已移除）。 */
+ * 输入窗口默认 1,000,000，轮数不设上限。 */
 export function tierValuesLine(lang: Lang, effective?: { maxSteps?: number; maxInputTokens?: number }): string {
   const fmt = (n: number | undefined, suffix = ''): string => {
     if (n === undefined) return lang === 'zh' ? '未设' : 'unset';
@@ -525,7 +513,6 @@ export function switchSummaryLine(
   effective?: { maxInputTokens?: number; effectElisionKeepRecent?: number; segmentMaxChars?: number },
 ): string {
   const foldOn = state.contextFold !== false && state.contextRaw !== true;
-  const finalOn = state.finalCheck !== false;
   const limits = state.limits ?? {};
   const thresholds = [
     effective?.maxInputTokens ?? limits.maxInputTokens,
@@ -534,12 +521,8 @@ export function switchSummaryLine(
   ].some((value) => typeof value === 'number' && value > 0);
   const fold = `${t('foldLabel', lang)}=${foldOn ? t('switchOn', lang) : t('switchOff', lang)}`
     + (state.contextRaw === true ? `（${t('rawForcedFold', lang)}）` : foldOn && !thresholds ? `（${t('foldUnset', lang)}）` : '');
-  // 0.6.0（§0 A2）：代码通道把 finalCheck 置灰（可写但无闸门可关）——不能让它看起来"已生效"。
-  const inertOnCode = state.channel === 'code';
-  const final = `${t('finalLabel', lang)}=${finalOn ? t('switchOn', lang) : t('switchOff', lang)}`
-    + (inertOnCode ? `（${t('finalInertCode', lang)}）` : '');
   const raw = `${t('rawLabel', lang)}=${state.contextRaw === true ? t('switchOn', lang) : t('switchOff', lang)}`;
-  return `${fold} · ${final} · ${raw}`;
+  return [fold, raw].join(" · ");
 }
 
 /** 通道选择条：[1]*标准  [2] PTC兼容模式（* = 已应用，> = 焦点） */
@@ -650,7 +633,6 @@ export function renderStatusBar(state: ControlState, options: RenderOptions): st
   if (status !== undefined) parts.push(status);
   parts.push(`${t('channel', lang)} ${state.channel}`, `${t('tier', lang)} ${state.tier}`);
   parts.push(`fold ${state.contextFold === false || state.contextRaw === true ? t('switchOff', lang) : t('switchOn', lang)}`);
-  parts.push(`final ${state.finalCheck === false ? t('switchOff', lang) : t('switchOn', lang)}`);
   parts.push(`raw ${state.contextRaw === true ? t('switchOn', lang) : t('switchOff', lang)}`);
   const line = parts.join(' | ');
   const limit = options.columns === undefined ? Number.POSITIVE_INFINITY : panelWidth(options.columns);
@@ -695,7 +677,6 @@ export function renderPanel(state: ControlState, options: RenderOptions): string
   const channel = getChannel(state.channel);
   const tier = getTier(state.tier);
   const focusChannel = options.focus?.kind === 'channel' ? getChannel(options.focus.id) : undefined;
-  const focusTier = options.focus?.kind === 'tier' ? getTier(options.focus.id) : undefined;
   const statusLine = options.active === undefined
     ? []
     : [`${t('status', lang)}: ${options.active ? t('active', lang) : t('inactive', lang)}`];
@@ -733,10 +714,9 @@ export function renderPanel(state: ControlState, options: RenderOptions): string
     t('blockD', lang),
     `  ${switchSummaryLine(state, lang)}`,
     ...labeled('f', t('foldHint', lang), width - 4, labelWidth),
-    ...labeled('v', t('finalHint', lang), width - 4, labelWidth),
     ...labeled('x', t('rawHint', lang), width - 4, labelWidth),
     '',
-    ...labeled(t('commands', lang), 'dsh-stream-agent bar | status | channel <standard|code> | tier <light|standard|deep> | fold <on|off> | final <on|off> | raw <on|off> | lang <zh|en> | limits --set k=v', width - 4, labelWidth),
+    ...labeled(t('commands', lang), 'dsh-stream-agent bar | status | channel <standard|code> | tier <light|standard|deep> | fold <on|off> | raw <on|off> | lang <zh|en> | limits --set k=v', width - 4, labelWidth),
     '',
     ...labeled(t('keys', lang), t('panelHint', lang), width - 4, labelWidth),
     statsLine(options.stats, lang),
@@ -797,7 +777,6 @@ export function renderJson(state: ControlState, options: RenderOptions): string 
     limitCatalog: publicLimitCatalog(state.limits, { defaults: THINKFLOW_ALIGNED_LIMITS, effective }),
     /** 0.6.0：行为开关（缺省 = 开；只有显式 false 才是关） */
     contextFold: state.contextFold !== false && state.contextRaw !== true,
-    finalCheck: state.finalCheck !== false,
     /** 0.6.0 正式版：上下文完全不处理（0.6.1：行为预设字段已移除——limits 一律用户自定义） */
     contextRaw: state.contextRaw === true,
     channels: publicChannelCatalog(),
@@ -824,7 +803,6 @@ export type KeyAction =
   | { kind: 'cycle-tier' }
   | { kind: 'edit-limits' }
   | { kind: 'toggle-context-fold' }
-  | { kind: 'toggle-final-check' }
   | { kind: 'toggle-context-raw' }
   | { kind: 'none' };
 
@@ -851,7 +829,6 @@ export function interpretKey(raw: string, context: { helpOpen?: boolean } = {}):
   // 0.5.3：u = 编辑用户上限（区块 C）；会话层进入行内输入模式，键入的 key=value 不进这里
   if (key === 'u' || key === 'U') return { kind: 'edit-limits' };
   if (key === 'f' || key === 'F') return { kind: 'toggle-context-fold' };
-  if (key === 'v' || key === 'V') return { kind: 'toggle-final-check' };
   // 0.6.0 正式版：x = 上下文"完全不处理"（0.6.1：p 键预设循环已随预设系统移除）
   if (key === 'x' || key === 'X') return { kind: 'toggle-context-raw' };
   if (key === 't' || key === 'T') return { kind: 'cycle-tier' };

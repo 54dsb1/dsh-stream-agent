@@ -2,7 +2,7 @@
 
 > **归档说明（0.5.0 起）**：本文是 0.3.x–0.4.x 的实现参考，逐命令的细节行为仍可对照本文；
 > **语义权威已迁至 [PROTOCOL-v1.md](../PROTOCOL-v1.md)**，两者冲突时以 PROTOCOL-v1 为准。
-> 本文不再跟随版本修订（只修正错字与失效链接）；新增能力与通道语义只写进 PROTOCOL-v1。
+> 下文保留早期实现细节。0.7.6 的回合结束、命令回灌和预算配置以当前规范为准。
 > 另：本文中出现的 `power` 模式 / `enableCode` 等旧开关为 0.4.x 口径，0.5.0 由控制栏的
 > 执行通道与上下文档位替代（见 [docs/channel-matrix.md](channel-matrix.md)）。
 
@@ -20,19 +20,19 @@
 | `tf-glob`（0.3.0 F2） | `pattern`，可选 `path`、`recursive`、`max` | 文件名搜索；显式 `recursive="true|false"` 时由驱动器遍历并标注 `已显示 X/Y` | 同上 |
 | `tf-bash` | `command`、`description` | 执行命令（Windows 宿主映射到 `pwsh`） | 失败注入，成功只记 ledger |
 | `tf-peek` | `handle`、`from`/`to`、`offset`/`offset_chars`、`limit_chars` | 从句柄取回行段/字符窗口；同区间重复且未变化回 `[unchanged]` | 按需注入 |
-| `tf-final` | `id`、`summary`、可选 `status="partial"` | 声明任务完成（`partial` = 让出，不收敛） | 触发收束判定；同 id 携带新 summary = 覆盖最终答案（last-wins）；**有未验证验收项时判过早（F5）** |
+| `tf-final` | 可选 `summary` | 显式结束。普通正文也可完成 |
 | `tf-code` | `description`，可选 `timeout`（毫秒）；body = async TS 函数体（可擦除语法） | 程序化工具调用（PTC 桥接）：绑定 `tools.read`（＋只读宿主工具面）与**受限写族**。0.5.4 起实际口径：①写族默认禁入（`tools.write/edit/append/apply_patch` 需 `codeLoop.allowWrite: true`）；②**shell 绑定（pwsh/bash/terminal…）默认 fail-closed**（`code-loop-shell-disabled`／台账 `code-loop-secret-shell`），需 `codeLoop.allowShell: true` 显式开启，开启后命令串仍按词元过 isSecretPath；③`-EncodedCommand/-enc`、数组顶层入参等不可审计形态一律拒绝。**0.3.0 K1：默认关闭**（协议段 0 字符），显式 `enableCode: true` 才启用；内环（codeLoop）另需 `codeLoop.enabled: true` | 成功：上限内值完整注入（F3，缺省 4000 字符；内环开启时只回 head 截断投影），超限骨架+句柄；失败：结构化 `[kind retry 结论]`（K3 八类 + quota-exceeded）。**K5 配额已废**：`DEFAULT_CODE_QUOTA` 三项均为 0 = 不限制（子调用数/输出字节/墙钟由用户 `limits.codeMax*` 显式恢复）；沙箱记账（mode/denied/enforcement，`partial` 显式可见）不变 |
 | `tf-mv`（0.6.2） | `from`、`to`，可选 `overwrite` | 移动/重命名（驱动器 fs） | 成功只记 ledger；目标已存在时结构化失败 |
 | `tf-rm`（0.6.2） | `path`，可选 `recursive`/`force` | 删除文件/目录（驱动器 fs） | 成功只记 ledger |
 | `tf-mkdir`（0.6.2） | `path`，可选 `recursive` | 创建目录（驱动器 fs） | 成功只记 ledger |
 | `tf-stat`（0.6.2） | `path` | 查询路径事实 | JSON 完整注入 |
-| `tf-yield`（0.6.2） | 可选 `summary`/`reason` | 回合让出（结束当前回合但任务未完成） | 以 blocked/yielded 上报，不记 completed |
+| `tf-yield` | 可选 `summary` 或 `reason` | 兼容旧调用，主动结束回合 |
 | `tf-call`（0.4.0 G2） | `name`（本会话工具面内的宿主工具名）；body = JSON 参数对象 | 透传 `ctx.tools.execute`（同一 guard/sandbox 管线）；结果按宿主工具分族（web/skill/agent/ask/job → high 候选，office/goal/todo → 回执）；unknown-tool 注入带前缀匹配建议（不回灌全表）；bad-json-arguments 结构化失败；`toolSurface: off` 或无宿主面时协议段 0 字符（回退点） |
 | `tf-ask`（0.4.0 §6.4） | `q` 必填；`header`/`options`（逗号分隔标签）可选 | 映射宿主 ask_user_question；用户回答完整注入；`id` 作为问题 id 回显 |
 | `tf-skill`（0.4.0 §6.4） | `name`（技能名） | 映射宿主 skill；技能说明完整注入（会话级行为变更） |
-| `tf-plan`（0.3.0 F5） | 无；body = `- [id] 验收项描述` 行 | 声明/修订任务计划与验收项（状态放驱动器=宿主侧；请求只注**差分**） | 命令成功时在命令上加 `accepts="<id>"` 声明回执 → 验收项记已验证；缺项/未验证 → tf-final 判过早。`enablePlan: false` 关闭（回退点） |
+| `tf-plan` | 正文含 `- [id] 描述` | 可选清单 |
 
-tf-call 是通用调用通道（G2：命令表净增 1，上限 14）：对等矩阵见 [docs/capability-parity.md](docs/capability-parity.md)。命令可带 `depends_on` 声明依赖，`accepts` 声明验收关联（F5），驱动器据此决定派发时机与收敛判定。
+`tf-call` 提供通用工具调用。任务文字不会改变命令或完成条件。
 
 ## 驱动器闭环语义
 
@@ -44,13 +44,13 @@ tf-call 是通用调用通道（G2：命令表净增 1，上限 14）：对等�
 | **重复 id 幂等** | 同 id 同内容 = 返回原回执不重执行；同 id 不同内容 = 拒绝并要求换新 id；被拒命令可用原 id 修正重发 | 模型 id 抖动伪造成功 |
 | **乐观 peek 延迟重试** | 同流 peek 未就绪句柄 → 流末 drain 后重试一次，仍无才失败 | 同流内部依赖断链 |
 | **`tf-final` last-wins** | final 无副作用，同 id 携带新 summary 视为更新答案 | 模型从不换 id 却想改答案 |
-| **过早 final 检测** | final 带未满足依赖或未完成命令时，注入引导让模型重发 | 提前收工 |
+| **普通正文** | 本步没有命令时自然结束。有命令且未明确结束时回灌结果 | 避免丢失工具观测 |
 | **错误取因** | 逐层解包 `ToolBatchExecutionError.cause` | 失败 detail 不可定位 |
 | **tf-code 隔离执行（0.2.0；0.3.0 收口；0.5.4 收紧）** | 程序体闭合即派发到宿主 PTC runtime（resolve→run）；返回值无损 JSON 句柄化，中间结果不进上下文；绑定失败对齐 ToolCallError 语义。0.3.0：回合 signal 直通（K4）、cwd 透传与沙箱事实逐次记账（K2）、八类失败 kind + 可重试结论（K3）、默认关闭显式开启（K1）。**0.5.4 行为变更**：写族默认禁入（`codeLoop.allowWrite` 才放行）、shell 绑定默认 fail-closed（`codeLoop.allowShell` 才放行，且仍需通过密钥路径检测）、K5 三项配额默认 0 = 不限制（旧 64 子调用/256KiB/300s 已废） | 重型数据加工只回结论不回过程；取消/超限/沙箱拒绝都有具名失败与账本记录 |
 | **自写回验（O7）** | `tf-read` 命中本任务 `tf-write` 已写过的路径（分隔符规范化后比对）：0.5.2 起默认回灌全文（`selfReadFeedback: 'full'`，对齐上游 `max_content_chars=0`）；`selfReadFeedback: 'receipt'` 为 0.4.x 回退点，命中时注入 `[tf-stream:receipt]`（行数 + sha256） | 写批任务"写 → 读回验"循环：默认让模型看见自己写的原文，需省 token 时切回回执 |
 | **code 结果可见性（F3，0.3.0）** | 仅 tf-code 显式开启时：首成功/变化值 ≤4000 字符完整注入（省一次 tf-peek 往返），超限骨架 + 句柄 | 值可见 ≥95% 而 peek ≤10%；不恢复全量回灌 |
 | **原生通道上限（F4，0.3.0）** | 仅声明 `nativeToolSchemas` 时：原生 tool_call 结果单块 >6000 字符 → 骨架 + 句柄（obs 登记，可 tf-peek） | 原生通道不成为全量回灌后门 |
-| **计划与验收（F5，0.3.0）** | 计划状态在驱动器侧，请求只注差分（新计划全量一次，此后只注变化）；`accepts` 命令回执是唯一验证来源，模型自述不算；有未验证验收项时 tf-final 判过早 | 复合任务"声称完成但无回执"被结构性拦截 |
+| **清单** | 自愿声明和修订条目 | 不执行谓词，不阻止完成 |
 | **恢复意图（F6，0.3.0）** | 变更类命令派发前意图 fsync 落盘、落定即回执；resume 发现"有意图无回执"→ 停机核对（零注入，不自动重放）；`dsh-stream-agent intents` 核对/--ack 闭合 | 强杀后写入状态三态可判定；不重放、不重复写 |
 | **段边界（F7，0.3.0，ADR-001）** | 追加区超 `segmentMaxChars`（0.5.2 起未设 = 不切段；显式设置后在新回合开始处整块丢弃旧段，原文句柄化可回取） | 长会话体积有界；边界只落完整回合，显式记录缓存重置点；前缀违约默认接受继续，仅 `prefixPolicy: 'fail'` 保留 fail-closed |
 
@@ -69,10 +69,7 @@ tf-call 是通用调用通道（G2：命令表净增 1，上限 14）：对等�
 稳定前缀里的协议文本由 `src/kernel/protocol.ts` 组装，7 个具名段按 canonical 段序以
 空行连接：`syntax → plan → results → selfread → timing → finalSummary → rules`。
 
-- **缺省 = 0.4.0-beta.1 原文逐字节**（`composeProtocolText()`，金样
-  `test/golden/v040-protocol.txt` 钉死）——不配置就是老行为，缓存零回归。
-- **档位** `protocolLevel`：`full`（缺省）/ `lean`（全段压缩说明文字，2,324 字符）/
-  `minimal`（只留 syntax/plan/results/finalSummary/rules，1,446 字符）。语法行逐字保留。
+- 协议金样见 `test/golden/v040-protocol.txt`。`full`、`lean` 和 `minimal` 三档均支持自然结束。
 - **段级增删** `protocolSections`：`false` 落选、`true` 加回；未知段 id 抛错（fail-fast）；
   某段在某档没有专属文本时回退 full 文本。
 - **enablePlan 硬联动**：`enablePlan: false` 时 plan 段整段落选——协议不再声明一个会被
@@ -82,17 +79,9 @@ tf-call 是通用调用通道（G2：命令表净增 1，上限 14）：对等�
 - 全部档位/段配置**构造期冻结**（O4：会话内不突变）；实测字符数由
   `test/v041-protocol.test.ts` 钉死；CLI `dsh-stream-agent protocol` 可逐段预览复算。
 
-## 预算分级（O5）
+## 输入窗口与恢复
 
-任务级 token 预算执行三档降级：
-
-| 用量 | 行为 |
-|---|---|
-| < 70% | 正常：按 `info_gain` 注入 |
-| 70–90% | 只注 high 与失败，low / none 一律句柄化 |
-| > 90% | 停止一切注入，只收 `tf-final`，输出降级交付（已完成 / 未完成 / 已排除 / 下一步） |
-
-预算在每步请求前的 preflight 校验，不是事后统计。
+默认输入窗口为 1,000,000 tokens。命令续跑没有内置次数上限，显式 `maxSteps` 和 `stallReentries` 仍然生效。异常流每回合最多恢复一次，格式漂移最多纠正三次。详见[上限说明](limits.md)。
 
 ## 动作准入（gate）
 

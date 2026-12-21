@@ -22,7 +22,6 @@ import { DEFAULT_CODE_PROTOCOL_SECTION, DEFAULT_CALL_PROTOCOL_SECTION } from './
 import {
   createControlState,
   isLang,
-  renderBanner,
   renderHelp,
   renderJson,
   renderPanel,
@@ -75,7 +74,6 @@ function usage(lang: Lang): string[] {
     '  dsh-stream-agent channel <standard|code>    ' + (zh ? '① 执行通道' : 'block A: execution channel'),
     '  dsh-stream-agent tier <light|standard|deep> ' + (zh ? '② 上下文档位（只改数值）' : 'block B: context tier (numbers only)'),
     '  dsh-stream-agent fold <on|off|toggle>        ' + (zh ? '④ 上下文折叠（压缩 / 效果折叠 / 段边界）' : 'block D: context fold (compaction / effects / segment boundary)'),
-    '  dsh-stream-agent final <on|off|toggle>       ' + (zh ? '④ 流末验收（tf-final / accepts）' : 'block D: final check (tf-final / accepts)'),
     '  dsh-stream-agent raw <on|off|toggle>         ' + (zh ? '④ 上下文原样（完全不处理：不压缩/不折叠/不丢段/不去重/不截断）' : 'block D: raw context (no processing at all)'),
     '  dsh-stream-agent lang <zh|en>',
     '  dsh-stream-agent limits [--json]             ' + (zh ? '列出全部可定义上限与当前值（未设 = 不限制）' : 'list every configurable limit and its value (unset = no cap)'),
@@ -439,13 +437,10 @@ function main(argv: readonly string[]): number {
     }
 
     case 'fold':
-    case 'final':
     case 'raw': {
       // 0.6.0 区块 D：布尔开关（on/off/toggle；缺省 = toggle）。手工修改清除预设标记。
       const current = command === 'fold'
         ? state.contextFold !== false
-        : command === 'final'
-          ? state.finalCheck !== false
           : state.contextRaw === true;
       const target = rest[1];
       let next: boolean;
@@ -461,14 +456,10 @@ function main(argv: readonly string[]): number {
       }
       const nextState: ControlState = command === 'fold'
         ? { ...state, contextFold: next }
-        : command === 'final'
-          ? { ...state, finalCheck: next }
           : { ...state, contextRaw: next };
       const file = save(nextState);
       const label = command === 'fold'
         ? t('foldLabel', state.lang)
-        : command === 'final'
-          ? t('finalLabel', state.lang)
           : t('rawLabel', state.lang);
       if (json) {
         process.stdout.write(`${renderJson(nextState, { version: VERSION })}\n`);
@@ -489,10 +480,10 @@ function main(argv: readonly string[]): number {
       const agentMode = normalizeAgentMode(target);
       if (agentMode !== undefined) {
         const spec = getAgentMode(agentMode)!;
-        const next: ControlState = { ...state, channel: spec.channel, tier: spec.tier, mode: agentMode, finalCheck: spec.finalCheck };
+        const next: ControlState = { ...state, channel: spec.channel, tier: spec.tier, mode: agentMode };
         const file = save(next);
         if (json) process.stdout.write(`${renderJson(next, { version: VERSION })}\n`);
-        else print([`mode=${agentMode} (${spec.label[state.lang]}) → channel=${spec.channel} tier=${spec.tier} finalCheck=${spec.finalCheck ? 'on' : 'off'}`, `${t('saved', state.lang)}: ${file}`]);
+        else print([`mode=${agentMode} (${spec.label[state.lang]}) → channel=${spec.channel} tier=${spec.tier}`, `${t('saved', state.lang)}: ${file}`]);
         return 0;
       }
       if (!isLegacyModeId(target)) {
@@ -547,7 +538,7 @@ function main(argv: readonly string[]): number {
         if (matchedSession === undefined) {
           for (const session of sessions) {
             const { records } = loadIntentRecords(intentFileOf(stateRoot, session));
-            if (records.some((r) => r.sessionId === ackTarget)) {
+            if (records.some((r) => r.type === 'intent' && r.sessionId === ackTarget)) {
               matchedSession = session;
               break;
             }
@@ -676,7 +667,7 @@ function main(argv: readonly string[]): number {
     }
 
     default:
-      print([`${t('usage', state.lang)}: dsh-stream-agent [bar|status|channel|tier|fold|final|raw|mode|lang|limits|intents|protocol|help]`]);
+      print([`${t('usage', state.lang)}: dsh-stream-agent [bar|status|channel|tier|fold|raw|mode|lang|limits|intents|protocol|help]`]);
       return 2;
   }
 }

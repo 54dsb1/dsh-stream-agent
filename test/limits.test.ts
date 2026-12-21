@@ -52,7 +52,7 @@ test('L1. 档位不再预设任何行为上限：生效值全为 0（不限制�
     // 属于"省 token 的注入口径"，不是轮数/预算类行为上限，因此与 maxReadChars 同列。
     toolResultChars: 8_192,
     maxReadChars: 200_000,
-    maxReentries: 8,
+    maxReentries: 0,
     maxTokens: 0,
     thinkingBudget: 0,
     streamUsage: 0,
@@ -206,7 +206,7 @@ function makeDriver(config: Partial<StreamDriverConfig>): { driver: SingleStream
   const ports: DriverPorts = {
     stream: () => {
       calls += 1;
-      return streamOf('继续。\n');
+      return streamOf('<tf-read id="r' + calls + '" path="sample.txt"/>');
     },
     executeTools: async () => ({ results: [] }),
   };
@@ -214,14 +214,12 @@ function makeDriver(config: Partial<StreamDriverConfig>): { driver: SingleStream
   return { driver, requests: () => calls };
 }
 
-test('L11. 默认不设轮数上限：反复无产出也不会被 maxSteps 截断（仅零产出护栏兜底）', async () => {
-  const { driver, requests } = makeDriver({ requireFinal: true });
-  driver.pushUserTask('不设上限的探测。');
-  const reason = await driver.runTurn();
-  // 未设 maxSteps → 不会出现 "请求数已达上限"；收束来自零产出护栏
-  assert.notEqual(reason.kind, 'completed');
-  assert.ok(requests() >= 2, `应至少 nudge 一次，实际 ${requests()}`);
-  assert.ok(!JSON.stringify(reason).includes('maxSteps'), JSON.stringify(reason));
+test('L11. 默认没有请求次数上限，普通正文自然结束', async () => {
+  const driver = new SingleStreamDriver({stream: () => streamOf('继续。')}, {provider:'mock', model:'m'});
+  driver.pushUserTask('自然结束');
+  assert.equal(driver.effectiveLimits().maxSteps, 0);
+  assert.equal((await driver.runTurn()).kind, 'completed');
+  assert.equal(driver.snapshot().requestCount, 1);
 });
 
 test('L12. 用户定义 maxSteps 后即生效（通道维度覆盖全局）', async () => {

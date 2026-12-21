@@ -107,10 +107,6 @@ export interface NormalizedGovernance {
   warnings: string[];
 }
 
-function intOr(raw: unknown, fallback: number, min: number): number {
-  return typeof raw === 'number' && Number.isFinite(raw) && Number.isInteger(raw) && raw >= min ? raw : fallback;
-}
-
 function boolOr(raw: unknown, fallback: boolean): boolean {
   return typeof raw === 'boolean' ? raw : fallback;
 }
@@ -405,7 +401,7 @@ function writeAll(fd: number, body: string): number {
 export function archiveCompactionBlocks(input: {
   projectDir: string;
   dir: string;
-  sessionId: string;
+  sessionId?: string;
   turn: number;
   entries: readonly ArchiveEntryInput[];
   summaryHash: string;

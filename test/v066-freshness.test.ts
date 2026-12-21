@@ -118,11 +118,6 @@ test('外部改文件 → peek [stale]；task-state 标 stale=1 且不并列新 
     assert.match(stale, /mtime=\d+/);
     assert.match(stale, /size=\d+/);
     assert.ok(!stale.includes('beta'), '[stale] 行不得夹带旧正文');
-
-    const stateLine = tail.split('\n').find((l) => l.startsWith('文件:')) ?? '';
-    assert.ok(stateLine.includes('g.txt'), `task-state 必须列出 g.txt：${stateLine}`);
-    assert.ok(stateLine.includes('stale=1'), `g.txt 必须标 stale=1：${stateLine}`);
-    assert.ok(!/g\.txt[^；]*sha=/.test(stateLine), `stale 条目不得并列新 sha：${stateLine}`);
   } finally {
     h.cleanup();
   }

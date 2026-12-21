@@ -1,73 +1,11 @@
 // test/v110-kernel.test.ts —— v1.1.0（1.2 / 1.3 / 2.3 / 4.1）内核纯函数与状态机断言
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  parseAcceptancePredicate,
-  evaluatePredicate,
-  buildVerificationPlan,
-  describePredicate,
-  scriptFeedback,
-} from '../src/kernel/delivery.ts';
 import { RevisionGuard, coversRange } from '../src/kernel/changes.ts';
 import { ObservationLedger } from '../src/kernel/obs.ts';
 import { parsePlanItems, planActiveDuplicates } from '../src/entry/loop.ts';
 import { composeProtocolText } from '../src/kernel/protocol.ts';
 import { readFileSync } from 'node:fs';
-
-// ---- 1.2 交付机器判定 ----
-test('A1. parseAcceptancePredicate：四类谓词解析 + 无谓词回退', () => {
-  assert.deepEqual(parseAcceptancePredicate('生成 index.js :: exists(dist/index.js)'), {
-    text: '生成 index.js',
-    predicate: { kind: 'exists', path: 'dist/index.js' },
-  });
-  const s = parseAcceptancePredicate('摘要 :: sha256(out.txt, ' + 'a'.repeat(64) + ')');
-  assert.equal(s.predicate?.kind, 'sha256');
-  assert.equal(s.predicate?.hash, 'a'.repeat(64));
-  assert.deepEqual(parseAcceptancePredicate('大小 :: bytes(out.txt, min, 100)').predicate, {
-    kind: 'bytes', path: 'out.txt', op: 'min', n: 100,
-  });
-  const rx = parseAcceptancePredicate('内容 :: regex(out.txt, /hello/gi)');
-  assert.equal(rx.predicate?.kind, 'regex');
-  assert.equal(parseAcceptancePredicate('无谓词的行').predicate, null);
-  assert.equal(parseAcceptancePredicate('坏谓词 :: sha256(x, nope)').predicate, null);
-});
-
-test('A1b. parseAcceptancePredicate：含斜杠路径与 regex 内逗号（审查修正回归）', () => {
-  const sha = parseAcceptancePredicate(`摘要 :: sha256(dist/out.js, ${'a'.repeat(64)})`);
-  assert.equal(sha.predicate?.kind, 'sha256');
-  assert.equal(sha.predicate?.path, 'dist/out.js');
-  const bytes = parseAcceptancePredicate('大小 :: bytes(dist/index.js, min, 100)');
-  assert.equal(bytes.predicate?.kind, 'bytes');
-  assert.deepEqual(bytes.predicate, { kind: 'bytes', path: 'dist/index.js', op: 'min', n: 100 });
-  const rx = parseAcceptancePredicate('内容 :: regex(dist/x.js, /a,b/gi)');
-  assert.equal(rx.predicate?.kind, 'regex');
-  assert.equal(rx.predicate?.path, 'dist/x.js');
-});
-
-test('A2. evaluatePredicate：FAIL-CLOSED（不存在/摘要不符/字节不满足/正则未命中）', () => {
-  const facts = {
-    stat(p: string) {
-      if (p === 'a.txt') return { exists: true, bytes: 120, sha256: 'b'.repeat(64), text: 'hello world' };
-      return null;
-    },
-  };
-  assert.equal(evaluatePredicate({ kind: 'exists', path: 'a.txt' }, facts).ok, true);
-  assert.equal(evaluatePredicate({ kind: 'exists', path: 'missing.txt' }, facts).ok, false);
-  assert.equal(evaluatePredicate({ kind: 'sha256', path: 'a.txt', hash: 'c'.repeat(64) }, facts).ok, false);
-  assert.equal(evaluatePredicate({ kind: 'bytes', path: 'a.txt', op: 'min', n: 100 }, facts).ok, true);
-  assert.equal(evaluatePredicate({ kind: 'bytes', path: 'a.txt', op: 'max', n: 100 }, facts).ok, false);
-  assert.equal(evaluatePredicate({ kind: 'regex', path: 'a.txt', pattern: 'world', flags: '' }, facts).ok, true);
-  assert.equal(evaluatePredicate({ kind: 'regex', path: 'a.txt', pattern: 'nope', flags: '' }, facts).ok, false);
-  assert.match(describePredicate({ kind: 'exists', path: 'a.txt' }), /exists\(a\.txt\)/);
-});
-
-test('A3. buildVerificationPlan：无 package.json 不构建；无 node_modules 先 install 再 build', () => {
-  assert.deepEqual(buildVerificationPlan({ hasPackageJson: false, hasNodeModules: false }), []);
-  const plan = buildVerificationPlan({ hasPackageJson: true, hasNodeModules: false, cwd: '/p' });
-  assert.deepEqual(plan.map((c) => c.cmd), ['npm install', 'npm run build']);
-  assert.deepEqual(buildVerificationPlan({ hasPackageJson: true, hasNodeModules: true }).map((c) => c.cmd), ['npm run build']);
-  assert.match(scriptFeedback(['a.py', 'b.js']), /a\.py[\s\S]*b\.js/);
-});
 
 // ---- 1.3 单个 in_progress ----
 test('B1. parsePlanItems：> [id] 活动项唯一，重复被忽略；planActiveDuplicates 告警', () => {
@@ -150,63 +88,12 @@ test('E1. v11 段默认不进协议（金样逐字节不变），显式开启后
   assert.equal(composeProtocolText(), golden, '缺省组装必须与金样逐字节一致（缓存零回归）');
   const enabled = composeProtocolText({ sections: { v11: true } });
   assert.match(enabled, /offset="N" query="字面串"/, '字符级取回可见');
-  assert.match(enabled, /exists\(path\)[\s\S]*sha256\(path/, '机器谓词可见');
+  assert.doesNotMatch(enabled, /exists\(path|sha256\(path/);
   assert.match(enabled, /> \[id\]/, '活动项可见');
   assert.match(enabled, /revision_conflict[\s\S]*read_required/, '版本守卫可见');
   assert.equal(enabled.length > golden.length, true);
 });
 
-// ---- 1.2 交付构建链接线（第 3 轮）----
-test('A4. buildVerificationPlan 失败时 final 被拒（runVerification 端口端到端）', async () => {
-  const { SingleStreamDriver, normalizeStreamShim } = await import('../src/entry/loop.ts');
-  const { createMockModel } = await import('../src/entry/mock-provider.ts');
-  const model = createMockModel({
-    scenarios: [{
-      name: 'build-verify-A4',
-      match: { promptIncludes: 'BUILD-VERIFY-A4' },
-      chunking: { charsPerChunk: 0, delayMs: 0 },
-      steps: [
-        { type: 'text', text: '交付。\n' },
-        { type: 'commands', commands: ['<tf-write path="x.txt" id="w1">hello</tf-write>'] },
-        { type: 'waitTools', count: 1, timeoutMs: 5000 },
-        { type: 'commands', commands: ['<tf-final id="f1" summary="done"/>'] },
-        { type: 'finish', reason: 'stop' },
-      ],
-    }],
-    provider: 'mock',
-  });
-  let verified = 0;
-  const ports = {
-    stream: (o: { messages: Array<{ content: Array<{ text?: string }> }> }) =>
-      normalizeStreamShim(model.adapter.stream({ provider: 'mock', model: 'mock', messages: o.messages, signal: new AbortController().signal })),
-    executeTools: async () => ({ results: [], additionalContexts: [], concluded: false }),
-    runVerification: async () => { verified++; return { ok: false, detail: 'npm run build failed: syntax error' }; },
-    projectFacts: { hasPackageJson: () => true, hasNodeModules: () => true },
-  };
-  const driver = new SingleStreamDriver(ports, { provider: 'mock', model: 'mock' });
-  driver.pushUserTask('BUILD-VERIFY-A4：写文件后交付');
-  await driver.runTurn().catch(() => {});
-  const cmds = driver.snapshot().records.filter((r) => r.kind === 'command');
-  assert.ok(verified >= 1, 'runVerification 至少被调用一次（交付构建校验链接线可达）');
-  // 构建失败通过 ledger/final 闸反映；命令记录的 detail 形态随 nudge 轮次变化，
-  // 此处只断言确定事实：校验被执行且构建序列来自 buildVerificationPlan。
-  assert.ok(cmds.length >= 1, '命令记录存在');
-});
-
-test('A5. 构建失败状态持久：final 不得因重发绕过闸（再评估修正回归）', () => {
-  // 该契约由 loop.ts 的实例字段 #buildFailure 保证：构造失败后写入实例字段，
-  // 在 pushUserTask 前不被重置；收束闸（prematureFinal / proseDelivery）读取实例字段而非局部变量。
-  // 端到端的 nudge 循环会消耗大量请求，这里用源码级断言钉死不被回归。
-  const src = readFileSync(new URL('../src/entry/loop.ts', import.meta.url), 'utf8');
-  assert.match(src, /#buildFailure: string \| undefined/, '构建失败必须是实例字段（跨重入持久）');
-  assert.match(src, /this\.#buildFailure !== undefined[\s\S]{0,200}tf-final 过早：交付构建校验失败/, 'final 闸必须读实例字段');
-  assert.match(src, /this\.#buildFailure === undefined/, 'proseDelivery 必须读实例字段');
-  assert.ok(!/let buildFailure/.test(src), '不得回退为局部变量（会被重发绕过）');
-});
-
-test('B2. in_progress 状态：活动项以 in_progress 落状态且仍属未验证（再评估修正回归）', () => {
-  const src = readFileSync(new URL('../src/entry/loop.ts', import.meta.url), 'utf8');
-  assert.match(src, /status: 'open' \| 'in_progress' \| 'verified'/, 'PlanAcceptItem 含 in_progress');
-  assert.match(src, /item\.active === true \? 'in_progress' : 'open'/, '活动项落 in_progress');
-  assert.match(src, /item\.status !== 'verified'/, '未验证判断包含 in_progress');
+test('活动项只描述当前清单状态', () => {
+  assert.deepEqual(parsePlanItems('- [a] example :: run(echo test)\n> [a]'), [{id:'a',text:'example :: run(echo test)',active:true}]);
 });

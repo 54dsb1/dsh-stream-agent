@@ -291,13 +291,13 @@ describe('R3 修复 S3-D：纠错块置空随确认发送延迟（收束 break �
     const h = makeHarness({
       task: '步限演练：逐步读 a、b，最后在思考通道里写命令。',
       files: { 'a.txt': 'AAA-CONTENT\n', 'b.txt': 'BBB-CONTENT\n' },
-      config: { maxSteps: 2 },
+      config: { maxSteps: 3 },
       script: (call) => {
         if (call === 0) return say('<tf-read path="a.txt" id="r1"/>');
         if (call === 1) return say('<tf-read path="b.txt" id="r2"/>'); // closeOut 一次
         // 思考通道命中 <tf- → 一次性纠错块挂起；ending break
         if (call === 2) return [reasoning('<tf-read path="x.ts"/>'), text('在思考里写了命令。\n'), stop()];
-        if (call === 3) return say('继续处理。'); // 任务二：纠错块随本装配 commit
+        if (call === 3) return say('<tf-read path="a.txt" id="r4"/>'); // 任务二：纠错块随本装配 commit
         return say('<tf-final id="f1" summary="任务二完成"/>');
       },
     });
@@ -377,13 +377,13 @@ describe('R3 修复 S3-F：落盘块缓存改小字段引用（重渲染字节�
     const h = makeHarness({
       task: '步限演练：逐步读 a、b，最后跑一条大输出命令。',
       files: { 'a.txt': 'AAA-CONTENT\n', 'b.txt': 'BBB-CONTENT\n' },
-      config: { maxSteps: 2 },
+      config: { maxSteps: 3 },
       bashOutput: () => bigBash(),
       script: (call) => {
         if (call === 0) return say('<tf-read path="a.txt" id="r1"/>');
         if (call === 1) return say('<tf-read path="b.txt" id="r2"/>'); // closeOut 一次
         if (call === 2) return say('<tf-bash cmd="gen" id="x1"/>'); // 大输出落盘；ending break 丢弃块
-        if (call === 3) return say('继续处理。'); // 任务二：缓存命中路径（文件重读重渲染）
+        if (call === 3) return say('<tf-read path="a.txt" id="r4"/>'); // 任务二：缓存命中路径（文件重读重渲染）
         return say('<tf-final id="f1" summary="任务二完成"/>');
       },
     });

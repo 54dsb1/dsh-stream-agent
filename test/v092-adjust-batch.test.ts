@@ -390,7 +390,7 @@ describe('调整①/② E2E：默认水位压缩入账 + 单次无进展不停�
       },
       script: (call) => {
         if (call === 0) return say('<tf-read path="f-a.txt" id="r1"/>');
-        if (call < 7) return say(prose);
+        if (call < 7) return say(prose + '<tf-peek handle="obs:read:r1@v1" id="p' + call + '" from_line="1" to_line="1"/>');
         return say('<tf-final id="f9" summary="done"/>');
       },
     });
@@ -444,7 +444,7 @@ describe('调整③ 无进展护栏两条台账路径', () => {
       files: { 'a.txt': bigFile('a'), 'b.txt': bigFile('b'), 'c.txt': bigFile('c') },
       config: {
         maxInputTokens: 7_500, keepRecent: 1, maxSummaryChars: 16_000,
-        compaction: { mode: 'fixed', highWater: 0.70, lowWater: 0.25 },
+        compaction: { mode: 'fixed', highWater: 0.59, lowWater: 0.25 },
         surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0,
       },
       script: (call) => {
@@ -636,8 +636,7 @@ describe('调整⑦ 协议段新增三条要点（≤3 裸命令 / 分支体 ≤
   it('full 与 lean 都带三条要点（措辞分档）；minimal 不追加（关键语义不减原则）', () => {
     const full = composeProtocolText();
     const lean = composeProtocolText({ level: 'lean' });
-    assert.ok(full.includes('≤3 个操作直接用裸命令同批声明'), 'full：tf-batch ≤3 op 用裸命令要点在');
-    assert.ok(lean.includes('≤3 个操作用裸命令同批声明更短'), 'lean：tf-batch ≤3 op 用裸命令要点在');
+    for(const text of [full,lean]) { assert.ok(text.includes('tf-batch')); assert.doesNotMatch(text,/同批声明更短|≤3 个操作/); }
     for (const t of [full, lean]) {
       assert.ok(t.includes('分支体 ≤500 字符'), '形态 B 分支体限长要点在');
       assert.ok(t.includes('仅对 ≥2KB 内容有效'), 'expect_sha 大小门控要点在');

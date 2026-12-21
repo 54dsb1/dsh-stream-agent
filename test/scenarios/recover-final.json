@@ -1,6 +1,6 @@
 {
   "name": "recover-final",
-  "match": { "promptIncludes": "tf-stream:nudge" },
+  "match": { "promptIncludes": "tf-stream:recovery" },
   "chunking": { "charsPerChunk": 0, "delayMs": 0 },
   "steps": [
     { "type": "text", "text": "收到提醒，任务已完成，收尾。\n" },

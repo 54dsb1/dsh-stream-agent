@@ -217,7 +217,7 @@ describe('H2-⑥(c) 压缩边界内容状态块 + H2-⑨ 笔记折叠', () => {
   const FILES = { 'f-a.txt': bigFile('a'), 'f-b.txt': bigFile('b'), 'f-c.txt': bigFile('c') };
   const STREAMS = [
     say('<tf-read path="f-a.txt" id="r1"/>'),
-    say('读完了 b。\n[note: 关键事实：a 文件有 200 行，状态：继续读 c]'),
+    say('<tf-read path="f-b.txt" id="r2"/>\n[note: 关键事实：a 文件有 200 行，状态：继续读 c]'),
     say('<tf-read path="f-c.txt" id="r3"/>'),
     say('<tf-peek handle="obs:read:r1@v1" from_line="1" to_line="2" id="p1"/>'),
     say('<tf-final id="f9" summary="done"/>'),
@@ -275,7 +275,7 @@ describe('H2-⑥(c) 压缩边界内容状态块 + H2-⑨ 笔记折叠', () => {
       const all = h.wireRequests.map((r) => r.contentTexts.join('\n')).join('\n');
       assert.ok(!all.includes('[tf-stream:notes]'), '关 = 无笔记块');
       assert.ok(h.ledger.every((r) => r.type !== 'plugin:tf-agent/note'), '关 = 不捕获');
-      assert.ok(h.wireRequests[0]!.contentTexts.join('\n').includes('## 批处理与边界'), '协议其余段照常');
+      assert.ok(h.wireRequests[0]!.contentTexts.join('\n').includes('tf-batch'), '协议其余段照常');
       assert.ok(!h.wireRequests[0]!.contentTexts.join('\n').includes('## 顺带笔记'), '关 = 协议段不追加（逐字节现状）');
     } finally { h.cleanup(); }
   });
@@ -459,19 +459,19 @@ describe('H2-⑩ 预言式收尾·形态 B（barrier 分支预写）', () => {
     } finally { h.cleanup(); }
   });
 
-  it('E3. 分支含 tf-final → 结构化拒绝（不执行）；超 4 条 → 拒绝', async () => {
+  it('E3. 匹配的分支允许显式结束，也可以包含五条命令', async () => {
     const h = makeHarness({
-      task: '分支拒绝演练',
+      task: '条件匹配时结束',
       streams: [
-        say(`<tf-bash cmd="npm test" id="b1"><tf-on expect="re:All tests passed"><tf-final id="f7" summary="伪造收尾"/></tf-on></tf-bash>`),
+        say(`<tf-bash cmd="npm test" id="b1"><tf-on expect="re:All tests passed"><tf-final id="f7" summary="测试已通过"/></tf-on></tf-bash>`),
         say('<tf-final id="f9" summary="done"/>'),
       ],
       config: { branchPrewrite: { enabled: true } },
     });
     const h2 = makeHarness({
-      task: '分支超限演练',
+      task: '多个分支命令',
       streams: [
-        say(`<tf-bash cmd="npm test" id="b1"><tf-on expect="re:All tests passed">${BRANCH}${BRANCH}${BRANCH}${BRANCH}${BRANCH}</tf-on></tf-bash>`),
+        say(`<tf-bash cmd="npm test" id="b1"><tf-on expect="re:All tests passed">${Array.from({ length: 5 }, (_, i) => BRANCH.replace('CHANGELOG.md', i + '.md').replace('w1', 'w' + i)).join('')}</tf-on></tf-bash>`),
         say('<tf-final id="f9" summary="done"/>'),
       ],
       config: { branchPrewrite: { enabled: true } },
@@ -479,9 +479,10 @@ describe('H2-⑩ 预言式收尾·形态 B（barrier 分支预写）', () => {
     try {
       await h.driver.runTurn();
       await h2.driver.runTurn();
-      assert.ok(!h.toolCalls.some((c) => c.name === 'write'), '含 tf-final 的分支零执行（不伪造交付，不变量 5 边界）');
-      assert.ok(h.ledger.some((r) => r.type === 'plugin:tf-agent/command' && (r.data as Record<string, unknown>)['kind'] === 'tf-on-refused'), '结构化拒绝落台账');
-      assert.ok(!h2.toolCalls.some((c) => c.name === 'write'), '超 4 条零执行（不部分执行）');
+      assert.equal(h.wireRequests.length, 1);
+      assert.ok(h.driver.snapshot().records.some((r) => r.kind === 'final' && r.summary === '测试已通过'));
+      assert.equal(h2.toolCalls.filter((c) => c.name === 'write').length, 5);
+      assert.equal(h2.wireRequests.length, 2);
     } finally { h.cleanup(); h2.cleanup(); }
   });
 

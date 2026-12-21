@@ -47,7 +47,7 @@ export interface AssemblyMessage {
 export interface AssemblyToolDecl {
   name: string;
   description: string;
-  parameters: unknown;
+  parameters: Record<string, unknown>;
 }
 
 export interface AssemblyBudget {

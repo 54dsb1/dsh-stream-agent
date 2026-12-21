@@ -382,7 +382,7 @@ test('C3. 压缩换基后：reasoning 块不被切成半截；可见轨迹要么
     config: {
       // 0.5.4（P6）：协议 flow 段追加 tf-batch 要点（+399 字符 ≈ +100 tokens/请求前缀），
       // 前缀下限估算随之抬升——5600 已低于 3×前缀（会被预算下限保护拒启动），同步上调。
-      maxInputTokens: 7500, surfaceCompaction: true, keepRecent: 1, maxSummaryChars: 4000,
+      maxInputTokens: 7500, compaction: { mode: "fixed", highWater: 0.63, lowWater: 0.45 }, surfaceCompaction: true, keepRecent: 1, maxSummaryChars: 4000,
       maxReadChars: 8000, peekIndex: false, effectElision: false, stateDigest: false,
     },
   });

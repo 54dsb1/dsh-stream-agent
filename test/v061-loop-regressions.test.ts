@@ -244,7 +244,7 @@ test('取消后的写命令不得以同 id 幂等假成功：failed 重发必须
   assert.equal(writes.length, writeCalls, '同 id 重发不得再次执行写工具');
 });
 
-test('write-only 流末（finalCheck=false）续跑一次回执，且可显式关闭', async () => {
+test('写入只触发常规命令回灌，旧回执开关无效', async () => {
   const run = async (writeReceiptReentry?: boolean): Promise<{ requests: number; completed: boolean; receipts: number }> => {
     let request = 0;
     const textChunk = (text: string): unknown => ({ type: 'text-delta', index: 0, text });
@@ -276,11 +276,11 @@ test('write-only 流末（finalCheck=false）续跑一次回执，且可显式�
   const on = await run();
   assert.equal(on.completed, true);
   assert.ok(on.requests >= 2, `写后未交付必须续跑一次（实际请求 ${on.requests}）`);
-  assert.equal(on.receipts, 1, '续跑回执每回合一次');
+  assert.equal(on.receipts, 0);
 
   const off = await run(false);
   assert.equal(off.completed, true);
-  assert.equal(off.requests, 1, '显式关闭时保持原行为（写后即收束）');
+  assert.equal(off.requests, 2);
   assert.equal(off.receipts, 0);
 });
 
@@ -374,7 +374,7 @@ test('回合边界的延迟 peek 必须落定（不得让后续 final 永久被�
   const first = await h.driver.runTurn();
   assert.equal(first.kind, 'error', JSON.stringify(first));
   const peekAfterFirst = h.driver.snapshot().records.filter((r) => r.kind === 'command' && r.id === 'p1');
-  assert.equal(peekAfterFirst[peekAfterFirst.length - 1]?.status, 'dispatched', '前置条件：延迟 peek 仍未落定');
+    assert.equal(peekAfterFirst.at(-1)?.status, 'failed', '异常回合中也要结算延迟 peek');
 
   h.driver.pushUserTask('deferred-audit-second');
   const second = await h.driver.runTurn();

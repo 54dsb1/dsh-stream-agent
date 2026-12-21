@@ -175,7 +175,7 @@ test('F9. 思考里只出现 `<tf-` 前缀 / 讨论协议写法 → 不算违规
     assert.equal(reason.kind, 'completed', JSON.stringify(reason));
     const faults = driver.snapshot().records.filter((r) => r.kind === 'fault').map((r) => String((r as { fault?: string }).fault));
     assert.ok(!faults.includes('protocol-error:reasoning-channel'), `讨论协议写法不得报违规：${JSON.stringify(faults)}`);
-    assert.ok(!requests[1]!.join('\n').includes('reasoning-channel'), '下一请求不注入思考通道纠正');
+    assert.equal(requests.length, 1, '协议讨论随普通正文结束');
   } finally {
     rmSync(sandboxDir, { recursive: true, force: true });
   }
