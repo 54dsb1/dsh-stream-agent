@@ -1501,3 +1501,26 @@ export function capFeedbackText(text: string, cap: number): { text: string; trun
     omitted,
   };
 }
+
+/** A failed command only travels through the issue block. Preserve stderr and
+ * the final exception even if stdout alone already filled the feedback cap.
+ * Redact before slicing so a cut cannot separate a secret from its key. */
+export function failureDetail(text: string, cap: number): string {
+  const clean = redactSecrets(text);
+  if (clean.length <= cap) return clean;
+  const mark = '\n…（中段省略）…\n';
+  if (cap <= mark.length) return cap > 0 ? clean.slice(-cap) : '';
+  const room = cap - mark.length;
+  const boundary = clean.lastIndexOf('\n[stderr]');
+  if (boundary > 0 && room >= 512) {
+    // When stdout is noisy, leave most of the space for the actual diagnostic.
+    const stdout = clean.slice(0, Math.min(256, boundary));
+    const err = clean.slice(boundary + 1);
+    const left = room - stdout.length;
+    if (err.length <= left) return stdout + mark + err;
+    const start = Math.floor((left - mark.length) / 4);
+    return stdout + mark + err.slice(0, start) + mark + err.slice(-(left - mark.length - start));
+  }
+  const head = Math.floor(room / 4);
+  return clean.slice(0, head) + mark + clean.slice(-(room - head));
+}

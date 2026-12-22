@@ -1,6 +1,12 @@
 # dsh-stream-agent
 
-**New in v0.7.6** The model chooses when to stop. A normal prose response can end the turn. `tf-final` is optional. When commands run without an explicit end, the next request carries the results. The native input window defaults to **1,000,000 tokens**.
+**v0.8.0** The model chooses when to stop. A normal prose response can end the turn. `tf-final` is optional. When commands run without an explicit end, the next request carries the results. The native input window defaults to **1,000,000 tokens**.
+
+**v0.8.0** enables function calling by default in mode A for DeepSeek V4 models. `read_file`, `write_file`, `edit_file`, `shell`, `grep` and `peek` use the existing tf command pipeline. Tool results carry the corresponding call IDs. Set `functionTools: false` for the text protocol. Custom system prompts, custom protocol text or sections, native host tool declarations and plan assembly retain their existing routes.
+
+In text mode, on tool-only steps the assistant history can contain successful calls with explicit IDs. Each tag must parse back to the same call. Long scripts and oversized inputs use separate data blocks. Results are returned separately. Repeated writes to the same file during sustained reasoning can add one note per turn to the next normal request. The note leaves reasoning effort, output limits and stopping decisions unchanged.
+
+R3 preserves stderr and the final exception when a tool fails after producing long output. A prefix such as task_ in .tf-tmp/task_probe.py helps avoid Python standard library name collisions. Mode A can summarize repeated groups of local wall times in an existing request. See the [trigger conditions](./docs/limits.md).
 
 ![ci](https://github.com/54dsb1/dsh-stream-agent/actions/workflows/ci.yml/badge.svg)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
@@ -16,13 +22,13 @@ compaction, segmentation and channel switches reset the cache explicitly and are
 
 | Item | Value |
 | --- | --- |
-| Version | `0.7.7` (protocol spec v1.8.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
+| Version | `0.8.0` (protocol spec v1.8.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | Host | DeepSeek Harness ≥ `0.2.2-rc.1` (includes `0.3.0-alpha.1` / `0.3.0-rc.2`; SessionData architecture and Cordis 4.2 supported) |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |
 | License | Apache-2.0 (third-party notices in [NOTICE](./NOTICE)) |
-| Build | `dist/` 56 files |
-| Unit tests | 1323 cases / 1322 passed (including the DSH 0.2.2-rc.1 session validator; 1 skipped) |
+| Build | `dist/` 57 files |
+| Unit tests | 1357 cases / 1357 passed (including targeted reruns and the DSH 0.2.2-rc.1 session validator) |
 
 ---
 
@@ -70,7 +76,7 @@ exposes just three **working modes** (the axes remain available as explicit asse
 
 | | `modeA` Minimal | `modeB` Review | `modeC` PTC-compat |
 | --- | --- | --- | --- |
-| Model entry | `tf-*` commands (`minimal` protocol) | `tf-*` commands (full protocol) | a single `run_code` program (or restricted `tf-code`) |
+| Model entry | DeepSeek V4 functions or minimal `tf-*` text protocol | `tf-*` commands (full protocol) | a single `run_code` program (or restricted `tf-code`) |
 | Checklist and completion | Prose or optional `tf-final` | Same, with optional `tf-plan` | Native PTC calls and prose |
 | Context governance | handles / dedupe / compaction / write-body replay kept | same, more conservative compaction | same |
 | Best for | Everyday tasks | Full command reference and checklists | Batch data processing |
@@ -131,7 +137,7 @@ overridden at any time):
 | Stream usage | `streamUsage` | `0` | `1` sends `stream_options.include_usage`; also feeds feedback watermarks |
 | Connect retry | `maxRetries` / `retryBackoffMs` | `2` / `1000` | connect failures only; mid-stream errors are not retried |
 
-If native tools are declared in the surface, requests carry `tools` + `tool_choice: 'auto'`;
+With function calling or native host tool declarations, requests carry `tools` + `tool_choice: 'auto'`;
 otherwise neither is sent. Transport values are assembled before every request from the effective
 limits, so panel / `limits --set` / config changes apply to the next request.
 
@@ -139,8 +145,8 @@ limits, so panel / `limits --set` / config changes apply to the next request.
 
 - `provider-required` (default): assistant messages keep the host source (including provider replay
   state).
-- `drop-stale`: keeps the source shell but strips replayState — reasoning/replay state is never sent
-  back; each request is stateless.
+  For function calls, compatible pi-ai OpenAI Completions replay metadata can carry exact reasoning blocks to the same provider and model within a turn. These blocks count toward the input estimate and are excluded from text archives.
+- `drop-stale` omits reasoning and replay state. Function calls remain paired with their results.
 
 **Reasoning channel boundary.** `reasoning-delta` is display-only and never parsed or executed. If a
 real command appears in reasoning, the plugin records one recoverable
@@ -184,7 +190,7 @@ transport (`maxTokens` / `thinkingBudget` / `streamUsage` / `maxRetries` / `retr
 `control.json` < `STREAM_AGENT_LIMITS` < assembly `config.limits`, then `limitsByChannel` /
 `limitsByTier`. **Limits and channels never overwrite each other.**
 
-Stream errors and unexpected aborts share one recovery attempt per turn. Invalid DSML or invoke calls get up to three corrections per turn. Further failures are logged and stop the turn. User cancellation is immediate.
+Stream errors and unexpected aborts share one recovery attempt per turn. Invalid DSML or invoke calls get up to three consecutive corrections. A valid tool result resets the counter, including a nonzero shell exit or a handle lookup. Further failures are logged and stop the turn. User cancellation is immediate.
 
 ---
 

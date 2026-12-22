@@ -116,7 +116,7 @@ function requestText(r: StreamRequestOptions): string {
 
 // ---------------------------------------------------------------- A. 追加区里的 assistant 轮次
 
-test('A1. 工具专步（正文为空）：落中性 assistant 正文，下一请求不再只有 user 回合', async () => {
+test('A1. 工具专步（正文为空）：记录可重放的实际调用，下一请求不再只有 user 回合', async () => {
   const h = harness({
     chunks: [
       reasoning('R1 先读 a.txt。'),
@@ -131,7 +131,7 @@ test('A1. 工具专步（正文为空）：落中性 assistant 正文，下一�
     const roles = req2.messages.map((m) => m.role);
     assert.ok(roles.includes('assistant'), '第二步请求必须带 assistant 历史（旧实现只有 user 角色）');
     const assistantTexts = req2.messages.filter((m) => m.role === 'assistant').map((m) => m.content.map((b) => b.text).join(''));
-    assert.ok(assistantTexts.some((t) => t.includes('（已执行上一步命令')), '空正文步落一条中性 assistant 正文（保住 assistant 轮次）');
+    assert.ok(assistantTexts.some(t => t.startsWith('<tf-read ') && t.includes('<tf-write ') && t.includes('b.txt')), 'assistant 记录实际操作');
     const userStep = req2.messages.filter((m) => m.role === 'user').map((m) => m.content.map((b) => b.text).join(''));
     assert.ok(!requestText(req2).includes('（内部动作记录：第 1 步）'), 'v0.6.3：空正文步不再重复落回执明细（无模板可续写）');
     assert.ok(!userStep.some((t) => t.includes('【系统自动记录 · 第 1 步工具回执')), '动作摘要不得再以 user 角色出现（会造成"没有助手轮次"）');

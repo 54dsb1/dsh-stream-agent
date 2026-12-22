@@ -220,3 +220,157 @@ test('full110: preserve shell interpolation, chaining, mixed quotes and literal 
 
 const flash = {model:'deepseek-v4.1-flash',writeReceiptReentry:true};
 const budgetRows = x => x.events.filter(([k,v])=>k==='plugin:tf-agent/step'&&v.request!=null).map(([,v])=>v);
+
+test('i2: a copied acknowledgement cannot end a tool step, mixed answers remain valid',async()=>{
+ const ack='（已提交命令，结果见工具回执。）';
+ const x=await run('普通问题',[write('probe.py'),ack,bash(2,'python probe.py'),'42'],{maxInputTokens:1_000_000});
+ assert.equal(x.result.kind,'completed');
+ assert.equal(x.calls.length,4);
+ assert.ok(x.faults.includes('protocol-echo'));
+ assert.ok(!x.faults.includes('fake-write-receipt'));
+ const msgs=x.calls[2].messages;
+ const assistant=msgs.filter(m=>m.role==='assistant').flatMap(m=>m.content.map(b=>b.text));
+ assert.deepEqual(assistant,['<tf-write path="probe.py" id="w1">\nok</tf-write>']);
+ assert.ok(!JSON.stringify(msgs).includes('已提交命令'));
+ assert.ok(!JSON.stringify(msgs).includes('已执行上一步命令'));
+ assert.equal(x.d.effectiveLimits().maxInputTokens,1_000_000);
+ for(const answer of [ack+'\n答案 42','（已提交命令，结果见工具回执。共 3 条）','已提交命令。']){
+   const y=await run('test',[answer],{maxInputTokens:1_000_000});
+   assert.equal(y.calls.length,1);
+   assert.equal(y.result.kind,'completed');
+ }
+});
+test('i2: anonymous calls never collide across streams, explicit ids retain replay semantics',async()=>{
+ const calls=[];
+ const x=await run('run',['<tf-bash id="cmd1" cmd="echo 1"/>','<tf-bash cmd="echo 2"/>',
+   '<tf-bash id="" cmd="echo 3"/>','<tf-bash id="cmd1" cmd="echo 1"/>','done'],
+   {maxInputTokens:1_000_000},i=>{calls.push(i.calls[0].id);return {content:'ok'}});
+ assert.deepEqual(calls,['cmd1','cmd2','cmd3']);
+ assert.equal(x.calls.length,5);
+ assert.equal(x.result.kind,'completed');
+});
+test('i2: factual action history includes short commands and keeps results separate',async()=>{
+ const x=await run('probe',[bash(1,'echo x'),'答案'],{maxInputTokens:1_000_000},()=>({content:'actual-stdout'}));
+ const msgs=x.calls[1].messages;
+ const a=msgs.filter(m=>m.role==='assistant').flatMap(m=>m.content.map(b=>b.text));
+ assert.deepEqual(a,['<tf-bash cmd="echo x" id="b1"/>']);
+ assert.match(JSON.stringify(msgs),/actual-stdout/);
+ assert.equal(x.calls.length,2);
+});
+
+test('i2: only sustained reasoning with repeated successful writes adds a one-off context note',async()=>{
+ for(const mode of ['long','short','different','failed','replay']){
+   const reqs=[];
+   let dispatched=0;
+   const d=new Driver({async *stream(o){
+      const n=reqs.push(o);
+      const path=mode==='different'?'script'+n+'.py':'script.py';
+      const id=mode==='replay'?1:n;
+      if(n<=5){
+        yield {type:'reasoning-delta',index:0,text:mode==='short'?'brief':Array.from({length:2200},(_,i)=>'word'+i).join(' ')};
+      }
+      yield {type:'text-delta',index:1,text:n<=5?'<tf-write path="'+path+'" id="w'+id+'">print('+id+')</tf-write>':'done'};
+      yield {type:'finish',reason:{kind:'stop'}};
+    },async executeTools(){
+      dispatched++;
+      return {results:[{result:mode==='failed'?{isError:true,content:'failed'}:{content:'ok'}}]};
+    }},{provider:'mock',model:'test',mode:'a',maxSteps:8,maxInputTokens:1_000_000});
+    d.pushUserTask('test');
+    const end=await d.runTurn();
+    assert.equal(end.kind,'completed',mode);
+    assert.equal(reqs.length,6,mode);
+    const notes=reqs.filter(o=>JSON.stringify(o.messages).includes('最近多步写入同一路径'));
+    assert.equal(notes.length,mode==='long'?1:0,mode+' dispatched='+dispatched);
+    if(mode==='long')assert.equal(notes[0],reqs[3]);
+ }
+});
+
+test('opt: nonzero shell exit and successful peek interrupt an echo streak', async()=>{
+ const echo='[tf-action] "cmd9" tf-bash "pwd"';
+ const cfg={mode:'a',maxInputTokens:1_000_000,maxSteps:12};
+ const err=()=>({isError:true,content:'exit code 1'});
+ const a=await run('diagnose',[echo,echo,echo,bash(5),echo,echo,'answer'],cfg,err);
+ assert.equal(a.calls.length,7);
+ assert.equal(a.result.kind,'completed');
+ assert.ok(a.events.some(([k,v])=>k==='plugin:tf-agent/fault' && v.fault==='shell-execution-failed'));
+ assert.ok(!a.faults.includes('protocol-echo-exhausted'));
+ const b=await run('probe',[bash(1),echo,echo,'<tf-peek handle="obs:bash:b1@v1" id="p1"/>',echo,echo,echo,'answer'],cfg);
+ assert.ok(b.snap.records.some(r=>r.kind==='command' && r.id==='p1' && r.status==='ok'));
+ assert.equal(b.calls.length,8);
+ assert.equal(b.result.kind,'completed');
+ assert.ok(!b.faults.includes('protocol-echo-exhausted'));
+});
+
+import {failureDetail} from '../dist/kernel/obs.js';
+import {shellTimings,TimingWindow} from '../dist/kernel/progress.js';
+
+const r3Config={mode:'a',maxInputTokens:1_000_000,shellTool:'streambash'};
+test('R3 failed shell reveals the import exception following long stdout without leaking secrets',async()=>{
+ const report='password=startValue\n'+'<xml>'.repeat(3800)+'\n[stderr]\nTraceback (most recent call last):\n'
+   +'password=endValue\nModuleNotFoundError: No module named \'xml.etree\'; \'xml\' is not a package\n[exit code: 1]';
+ const steps=[write('.tf-tmp/xml.py'),bash(1,'python .tf-tmp/task_probe.py'),'ack'];
+ const x=await run('diagnose',steps,r3Config,i=>i.calls[0].name==='write'?{content:'ok'}:
+   {content:report,isError:false,meta:{exitCode:1}});
+ assert.equal(x.calls.length,3);
+ assert.equal(x.result.kind,'completed');
+ assert.match(JSON.stringify(x.calls[0].messages),/task_probe\.py/);
+ const wire=JSON.stringify(x.calls[2].messages);
+ assert.match(wire,/本轮曾在 .tf-tmp 下写入 xml\.py/);
+ assert.match(wire,/ModuleNotFoundError.*is not a package/);
+ assert.match(wire,/exit code: 1/);
+ assert.doesNotMatch(wire,/startValue|endValue/);
+ const failure=x.snap.records.find(r=>r.kind==='command'&&r.id==='b1'&&r.status==='failed');
+ assert.ok(failure?.detail?.length<=4000);
+ assert.equal(x.faults.filter(f=>f==='script-name-stdlib-shadow').length,1);
+});
+
+test('R3 circular import diagnosis requires the matching scratch file in the traceback',async()=>{
+ const err='Traceback (most recent call last):\r\n  File "D:\\work\\.tf-tmp\\inspect.py", line 2\nAttributeError: partially initialized module (circular import)';
+ for(const path of ['.tf-tmp/inspect.py','.tf-tmp/csv.py','inspect.py']){
+   const x=await run('diagnose',[write(path),bash(2),'ack'],r3Config,i=>i.calls[0].name==='write'?
+      {content:'ok'}:{content:err,isError:true});
+   const wire=JSON.stringify(x.calls[2].messages);
+   assert.equal(wire.includes('本轮曾在 .tf-tmp 下写入 inspect.py'),path==='.tf-tmp/inspect.py');
+ }
+});
+
+test('R3 failure bounds preserve both ends and apply redaction before cuts',()=>{
+ const err='header\n'+'x'.repeat(6500)+'\n[stderr]\nTraceback\n'+'z'.repeat(9600)+'\npassword="private value"\nlast line';
+ const detail=failureDetail(err,4000);
+ assert.ok(detail.length<=4000);
+ assert.match(detail,/^header[\s\S]*\[stderr\]\nTraceback[\s\S]*last line$/);
+ assert.doesNotMatch(detail,/private value/);
+ assert.match(failureDetail('start'+'a'.repeat(4500)+'finish',4000),/^start.*\n.*\n.*finish$/);
+ assert.equal(failureDetail('small',4000),'small');
+});
+
+const measured='[stderr]\nreal\t0m3.687s\nreal\t0m3.500s\n';
+const timedCmd='for i in 1 2; do time python app.py; done';
+test('R3 repeated local measurements do not impose an extra request or count duplicate IDs',async()=>{
+ const cmd=i=>bash(i,timedCmd);
+ const x=await run('compare',[cmd(1),cmd(1),cmd(2),cmd(3),cmd(4),'done'],r3Config,()=>({content:measured}));
+ assert.equal(x.result.kind,'completed');
+ assert.equal(x.calls.length,6);
+ const notes=x.events.filter(([k,v])=>k==='plugin:tf-agent/note'&&v.note==='repeated-timing-context');
+ assert.equal(notes.length,1);
+ assert.equal(notes[0][1].step,4);
+ assert.match(JSON.stringify(x.calls[4].messages),/3\.500–3\.687s/);
+ const bad=await run('compare',[cmd(1),cmd(2),cmd(3),'done'],r3Config,()=>({content:measured,isError:true}));
+ assert.ok(!bad.events.some(([,v])=>v.note==='repeated-timing-context'));
+});
+
+test('R3 timing window expires and ignores invalid pipeline samples and unmeasured text',()=>{
+ const good=shellTimings(timedCmd,measured);
+ assert.deepEqual(good,{count:2,low:3.5,high:3.687});
+ assert.equal(shellTimings('cat report.txt',measured),null);
+ assert.equal(shellTimings(timedCmd,measured.slice(9)),null);
+ assert.equal(shellTimings(timedCmd,measured+'streambash: missing: cannot open for redirection\n'),null);
+ assert.equal(shellTimings(timedCmd,'[stderr]\nreal\t0m0.000s\nreal\t0m0.000s\n'),null);
+ const w=new TimingWindow();
+ assert.equal(w.observe(good),null);
+ for(let i=0;i<9;i++)assert.equal(w.observe(null),null);
+ assert.equal(w.observe(good),null);
+ assert.equal(w.observe(good),null);
+ assert.match(w.observe(good),/本机计时/);
+ assert.equal(w.observe(good),null);
+});

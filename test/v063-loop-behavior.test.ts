@@ -34,7 +34,6 @@ const text = (t: string): Chunk => ({ type: 'text-delta', index: 0, text: t }) a
 const stop = (): Chunk => ({ type: 'finish', reason: { kind: 'stop' } }) as Chunk;
 
 const SHALLOW_NUDGE_HEAD = '[tf-stream:continue] 你在流末只给了意图/占位';
-const STEP_DIGEST_ACK = '（已执行上一步命令，结果见随后的工具回执。）';
 
 function harness(opts: {
   chunks: (call: number) => Chunk[];
@@ -220,7 +219,7 @@ test('C1 写命令落盘摘要口径：UTF-8 字节数 + CRLF 末字节是 LF', 
 
 // ---------------------------------------------------------------- D. digest 结构隔离 + 回显前缀
 
-test('D1 空正文工具步：只落 STEP_DIGEST_ACK assistant，不落回执明细（无模板可续写）', async () => {
+test('D1 空正文工具步：assistant 只记操作，不落模板回执', async () => {
   const h = harness({
     chunks: (n) => {
       if (n === 0) return [text('<tf-write path="a.txt" id="w1">x\n</tf-write>\n'), stop()];
@@ -234,7 +233,7 @@ test('D1 空正文工具步：只落 STEP_DIGEST_ACK assistant，不落回执明
     const messages = requestMessages(h, 1);
     const assistant = messages.filter((m) => m.role === 'assistant').map((m) => m.text);
     const all = messages.map((m) => m.text);
-    assert.ok(assistant.some((t) => t.includes('（已执行上一步命令')), '空正文步必须落一条中性 assistant 正文');
+    assert.deepEqual(assistant, ['<tf-write path="a.txt" id="w1">\nx\n</tf-write>']);
     assert.ok(!all.some((t) => t.includes('（内部动作记录：第 1 步）')), '空正文步不再重复落回执明细');
     assert.ok(!assistant.some((t) => t.includes('tf-write a.txt → ok')), 'assistant 里不得出现工具回执行');
   } finally {

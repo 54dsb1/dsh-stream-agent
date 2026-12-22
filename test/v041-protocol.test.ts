@@ -93,7 +93,7 @@ test('C8. 字符数回归护栏：full/lean/minimal 实测值钉死（改文本�
   //   不再主动宣传 cmd 可含换行/内嵌双引号（bad-attribute 事故根因）→ lean 2126 / minimal 1456。
   assert.equal(composeProtocolText().length, 3567);
   assert.equal(composeProtocolText({ level: 'lean' }).length, 2007);
-  assert.equal(composeProtocolText({ level: 'minimal' }).length, 1404);
+  assert.equal(composeProtocolText({ level: 'minimal' }).length, 968);
   assert.ok(!composeProtocolText().includes('PowerShell'), '协议不得硬编码 Windows/PowerShell 平台提示');
   assert.ok(!composeProtocolText({ level: 'lean' }).includes('PowerShell'), 'lean 档同样不得硬编码平台提示');
   // 关键语义锚点在三个档位里都必须存活
@@ -114,9 +114,9 @@ test('C9. asProtocolLevel：未知值归一 full（fail-open）；lean/minimal �
 
 test('C10. protocolPreview：逐段统计与来源如实标注（同文段标 full）', () => {
   const preview = protocolPreview({ level: 'minimal' });
-  assert.equal(preview.chars, 1404);
+  assert.equal(preview.chars, 968);
   assert.equal(preview.fullChars, 3567);
-  assert.equal(preview.savedChars, 2163);
+  assert.equal(preview.savedChars, 2599);
   assert.equal(preview.sections.length, PROTOCOL_SECTION_IDS.length);
   const plan = preview.sections.find((s) => s.id === 'plan');
   assert.equal(plan!.source, 'full', 'minimal 的 plan 与 full 同文 → 如实标 full');
@@ -315,13 +315,13 @@ test('E2. protocolCommand：stats 与 --json；--stats-only 不含组装全文',
   assert.equal(zh.code, 0);
   // 0.6.3（R54）：results 段与 tf-bash 示例补"输出完整回灌 + 属性转义契约"后，
   // minimal 基座+call 段合计 2421，对 full 基准 4192 省 2900 / 54.5%。
-  // 0.7.7：去掉行为引导措辞后 minimal 基座 + call 段合计 1926，省 2089 / 52.0%。
-  assert.ok(zh.lines.some((l) => l.includes('合计 1926 字符')), 'minimal 基座 + call 段（含连接符）');
-  assert.ok(zh.lines.some((l) => l.includes('省 2089 / 52.0%')), '对 full 缺省装配基准（4015，含 call 段）的节省实测');
+  // 0.7.7：精简调用示例和取回段后 minimal 基座 + call 段合计 1490，省 2525 / 62.9%。
+  assert.ok(zh.lines.some((l) => l.includes('合计 1490 字符')), 'minimal 基座 + call 段（含连接符）');
+  assert.ok(zh.lines.some((l) => l.includes('省 2525 / 62.9%')), '对 full 缺省装配基准（4015，含 call 段）的节省实测');
   assert.ok(!zh.lines.some((l) => l.includes('—— 组装全文 ——')), 'stats-only 不出全文');
 
   const noPlan = protocolCommand(['--level', 'minimal', '--no-plan', '--stats-only'], 'zh');
-  assert.ok(noPlan.lines.some((l) => l.includes('合计 1844 字符')), '再联动 enablePlan=false（去 plan 段）实测');
+  assert.ok(noPlan.lines.some((l) => l.includes('合计 1408 字符')), '再联动 enablePlan=false（去 plan 段）实测');
 
   const json = protocolCommand(['--level', 'lean', '--stats-only', '--json'], 'zh');
   const payload = JSON.parse(json.lines[0]!) as { level: string; sections: unknown[]; totalChars: number; savedChars: number };

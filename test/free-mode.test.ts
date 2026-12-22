@@ -224,3 +224,73 @@ test('malformed DSML invoke with attributes triggers protocol correction instead
   assert.equal(x.end.kind, 'completed');
   assert.equal(x.tools.length, 0);
 });
+
+test('opt: old action wrappers cannot leak payload into answers or dispatch nested calls', async () => {
+  for (const bad of [
+    '<tf-action>"w_dump3" tf-write ".tf-tmp/dump3.py">\nprint(0)</tf-write></tf-action>',
+    '<tf-action id="cmd9" command=\'tf-bash\'>bash -lc "echo test"</tf-action>',
+    '<tf-action>"wt" tf-write "temp.py"\n"bt" tf-bash "python temp.py"</tf-action>',
+    '<tf-action id="w6">tf-write path="demo.js"\n（等待工具结果）</tf-action>',
+    '<tf-action><tf-bash cmd="pwd"/></tf-action>',
+    '<tf-action><tf-action>one</tf-action><tf-bash cmd="pwd"/>',
+  ]) {
+    const x = await play([bad, read(1), 'answer'], { mode:'a' });
+    assert.equal(x.end.kind,'completed');
+    assert.deepEqual(x.answers,['answer']);
+    assert.equal(x.tools.length,1);
+    assert.ok(x.faults.includes('invoke-prose-continue'));
+    assert.doesNotMatch(JSON.stringify(x.calls[1].messages),/w_dump3|tf-action|temp\.py|等待工具结果/);
+  }
+  const sample = '~~~xml\n<tf-action>example</tf-action>\n~~~';
+  assert.deepEqual((await play([sample])).answers,[sample]);
+});
+
+test('opt: bad DSML write parameters are not empty successful turns', async () => {
+  for (const part of [
+    '<parameter name="id">a</parameter>',
+    '<parameter name="path">a</parameter>',
+    '<parameter name="path">a</parameter><parameter name="content">x</parameter><parameter name="body">y</parameter>',
+    '<parameter name="path">a</parameter><parameter name="content">partial',
+  ]) {
+    const bad = '<｜DSML｜ invoke name="tf-write">'+part+'</｜DSML｜ invoke>';
+    const x = await play([bad, 'recovered'], {mode:'a'});
+    assert.equal(x.tools.length,0);
+    assert.equal(x.calls.length,2);
+    assert.deepEqual(x.answers,['recovered']);
+    assert.ok(x.faults.includes('invoke-prose-continue'));
+  }
+});
+
+test('opt: repeated malformed action wrappers have bounded recovery', async () => {
+  const x = await play(Array(4).fill('<tf-action>not a tool</tf-action>'), {mode:'a'});
+  assert.equal(x.end.kind,'blocked');
+  assert.equal(x.calls.length,4);
+  assert.ok(x.faults.includes('invoke-format-exhausted'));
+  assert.equal(x.tools.length,0);
+});
+
+test('opt: model-visible call history round-trips with the same id and no duplicate mutation', async () => {
+  const write = '<tf-write path="probe.py" id="w1">\nprint(42)\n</tf-write>';
+  const call = '<tf-bash cmd="echo &quot;a&amp;b&quot;" id="b1" depends_on="w1"/>';
+  for (const content of [write,call.replace(' depends_on="w1"','')]) {
+    const x = await play([content, 'answer'],{mode:'a'});
+    const ms = x.calls[1].messages;
+    assert.doesNotMatch(JSON.stringify(ms),/tf-action|tf-stream:input|已执行上一步命令/);
+    const history = ms.filter((m:any)=>m.role==='assistant').flatMap((m:any)=>m.content.map((b:any)=>b.text));
+    assert.deepEqual(history,[content]);
+    const y = await play([content,history[0],'answer'],{mode:'a'});
+    assert.equal(y.tools.length,1);
+    assert.deepEqual(y.answers,['answer']);
+  }
+});
+
+test('opt: long or omitted writes never appear as clipped commands in assistant history',async()=>{
+  for (const policy of ['full','receipt']) {
+    const body = 'LARGE-INPUT'.repeat(1000);
+    const x = await play(['<tf-write path="large-file" id="w1">'+body+'</tf-write>','answer'],
+      {mode:'a',selfReadFeedback:policy});
+    const ms = x.calls[1].messages;
+    assert.doesNotMatch(JSON.stringify(ms.filter((m:any)=>m.role==='assistant')),/tf-write|LARGE-INPUT/);
+    assert.equal(JSON.stringify(ms).includes('LARGE-INPUT'),policy==='full');
+  }
+});

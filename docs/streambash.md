@@ -73,6 +73,8 @@ bin/streambash.exe  构建产物（MinGW，-Os -s，无 MinGW DLL）
 | 索引数组、[[ … ]]、(( … ))、算术 for、花括号展开、time | 原生 |
 | select、coproc、read -u、wait PID、管道合并 stderr、进程替换重定向 | 原生，见下方边界 |
 
+Windows 原生 time 使用高分辨率计时器，按毫秒显示 real 经过时间，保留被测命令的退出码。计时包含进程启动和输入输出。若高分辨率计时器不可用则使用系统毫秒时钟。原生实现无法准确汇总所有子进程的 CPU 时间，R3 移除了此前固定为零的 user 和 sys 行。外部 Bash 的输出格式由对应 shell 决定。
+
 回退时 stderr 先打印一行 `[streambash] … delegating to Git Bash: <path>`，模型仍只看到
 `[stderr]` 块；`--no-fallback`（或 entry 配置 `fallback: false`）可完全关闭回退，此时不支持
 的语法以退出码 2 明确失败。

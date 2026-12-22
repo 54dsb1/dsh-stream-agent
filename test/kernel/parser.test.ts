@@ -482,3 +482,26 @@ test('单引号属性值含换行（多行 python -c）不判 malformed', () => 
   assert.equal(cmds.length, 1, JSON.stringify(events.map((e) => e.type)));
   assert.ok(cmds[0].attrs['cmd']!.includes('import openpyxl'));
 });
+
+test('R3 reads a standalone joined DSML parameter across every split', () => {
+  const raw = '<｜DSML｜ parameter name="tf-read path="lib/test case.js" id="r2"/>';
+  for (let split = 0; split <= raw.length; split++) {
+    const events = feedAll(new TfStreamParser(), [raw.slice(0, split), raw.slice(split), '<tf-read path="b" id="r3"/>']);
+    assert.deepEqual(commandsOf(events).map(c => [c.name, c.attrs.path, c.id]),
+      [['tf-read','lib/test case.js','r2'], ['tf-read','b','r3']], String(split));
+    assert.ok(!events.some(e => e.type === 'malformed'));
+  }
+});
+
+test('R3 does not interpret partial, ambiguous or effectful parameters as commands', () => {
+  for (const attrs of ['tf-read path="x"', 'tf-read path="a" path="b" id="r"',
+    'tf-read path="" id="r"', 'tf-write path="x" id="w"', 'tf-bash cmd="pwd" id="b"',
+    'tf-rm path="x" id="d"', 'tf-read path="a" id="r" depends_on="b"']) {
+    const events = feedAll(new TfStreamParser(), ['<｜DSML｜ parameter name="' + attrs + '/>']);
+    assert.equal(commandsOf(events).length, 0, attrs);
+  }
+  const read = '<｜DSML｜ parameter name="tf-read path="x" id="r"/>';
+  for (const raw of ['```xml\n'+read+'\n```\n', '<tf-action>'+read+'</tf-action>',read.slice(0,-1)]) {
+    assert.equal(commandsOf(feedAll(new TfStreamParser(), [raw])).length, 0);
+  }
+});

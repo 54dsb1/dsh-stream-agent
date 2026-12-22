@@ -186,3 +186,53 @@ test('full110: parser leaves assignments inside python payload and quoted redire
   const c=commandsOf(feedAll(new TfStreamParser(),Array.from("<tf-bash cmd='echo x > out' id='b1'/>")));
   assert.equal(c[0].attrs.cmd,'echo x > out');
 });
+
+test('i2: accept complete DSML string calls and host parameter names inside tf invokes', () => {
+  const close = '</｜DSML｜ invoke>';
+  const cases = [
+    ['<｜DSML｜ invoke name="tf-bash cmd" string="true">\necho ok\n', 'cmd', 'echo ok'],
+    ['<｜DSML｜ invoke name="tf-bash"><parameter name="command">echo ok</parameter>', 'cmd', 'echo ok'],
+    ['<｜DSML｜ invoke name="tf-read"><parameter name="file_path">src/a.ts</parameter>', 'path', 'src/a.ts'],
+  ] as const;
+  for (const [head, attr, value] of cases) {
+    for (const parts of [[head + close],Array.from(head + close)]) {
+      const events = feedAll(new TfStreamParser(), parts);
+      assert.deepEqual(reasonsOf(events), []);
+      const commands = commandsOf(events);
+      assert.equal(commands.length, 1);
+      assert.equal(commands[0]!.attrs[attr], value);
+    }
+    assert.equal(commandsOf(feedAll(new TfStreamParser(), [head])).length, 0);
+  }
+});
+test('i2: malformed DSML, mixed arguments and fenced examples stay inert', () => {
+  const str = '<｜DSML｜ invoke name="tf-bash cmd" string="true">';
+  const close = '</｜DSML｜ invoke>';
+  const param = '<parameter name="command">echo ok</parameter>';
+  for (const raw of [str+'echo a</tf-bash>', str+param+close, str+'echo a</｜｜DSML｜｜ invoke>',
+    '<｜DSML｜ invoke name="tf-bash" cmd="echo b">'+param+close,
+    '<｜DSML｜ invoke name="tf-bash">'+param+param+close,
+    '<｜DSML｜ invoke name="tf-bash" cwd="elsewhere">'+param+close,
+    '~~~xml\n'+str+'echo a'+close+'\n~~~\n']) {
+    assert.equal(commandsOf(feedAll(new TfStreamParser(), Array.from(raw))).length, 0, raw);
+  }
+});
+
+test('opt: paired DSML host write preserves a single explicit payload under chunk splits', () => {
+  const tag = '<｜DSML｜ invoke name="tf-write"><parameter name="file_path">demo.py</parameter>'
+    + '<parameter name="content">print(42)</parameter></｜DSML｜ invoke>';
+  for (const parts of [[tag], Array.from(tag)]) {
+    const events = feedAll(new TfStreamParser(), parts);
+    assert.deepEqual(reasonsOf(events),[]);
+    assert.equal(commandsOf(events).length,1);
+    assert.equal(commandsOf(events)[0]!.body,'print(42)');
+    assert.equal(commandsOf(events)[0]!.attrs.path,'demo.py');
+  }
+});
+test('opt: broken history wrappers in a fragmented stream cannot execute embedded tags', () => {
+  const tag = '<tf-action id="w"><tf-action>nested</tf-action>abc<tf-write path="x">bad</tf-write></tf-action>';
+  const events = feedAll(new TfStreamParser(), Array.from(tag+'<tf-read path="x"/>'));
+  assert.deepEqual(reasonsOf(events),['invalid-action-wrapper']);
+  assert.deepEqual(commandsOf(events).map(c=>c.name),['tf-read']);
+  assert.equal(events.filter(e=>e.type==='text').length,0);
+});

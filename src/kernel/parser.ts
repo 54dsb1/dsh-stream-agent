@@ -208,7 +208,7 @@ export type ParserEvent =
 // 流式解析器
 // ---------------------------------------------------------------------------
 
-type Mode = 'ground' | 'header' | 'body' | 'dsml' | 'fence' | 'on';
+type Mode = 'ground' | 'header' | 'body' | 'dsml' | 'fence' | 'on' | 'invalid-action';
 type TagProbe = 'tag' | 'prose' | 'tf-unknown' | 'close-tag' | 'need-more' | 'dsml';
 
 /** 围栏状态（0.5.1 / 2.1）：marker 字符 + 开启行长度（闭合行长度必须 ≥ 它）。 */
@@ -219,6 +219,7 @@ interface FenceState {
 
 export class TfStreamParser {
   private buf = '';
+  private invalidActionDepth = 0;
   private mode: Mode = 'ground';
   private ended = false;
 
@@ -232,8 +233,11 @@ export class TfStreamParser {
    */
   private readonly branchPrewrite: boolean;
 
-  constructor(options: { branchPrewrite?: boolean } = {}) {
+  private readonly nextAutoId?: () => string;
+
+  constructor(options: { branchPrewrite?: boolean; nextAutoId?: () => string } = {}) {
     this.branchPrewrite = options.branchPrewrite !== false;
+    this.nextAutoId = options.nextAutoId;
   }
 
   /** 0.5.1（2.1）：围栏状态；null = 不在围栏内。 */
@@ -309,7 +313,11 @@ export class TfStreamParser {
     if (this.ended) return [];
     this.ended = true;
     const events: ParserEvent[] = [];
-    if (this.mode === 'dsml') {
+    if (this.mode === 'invalid-action') {
+      // The unsupported opener already emitted a malformed event. Never flush
+      // any unfinished payload into the answer or the command dispatcher.
+      this.buf = '';
+    } else if (this.mode === 'dsml') {
       // v0.3.2：DSML 参数式块未闭合即流终止。非正文命令只要属性齐全就照常发（能救则救）；
       // 正文命令（tf-write/tf-edit/tf-append/tf-code）不写半截内容——按 truncated 上报。
       const block = this.dsmlBuf + this.buf;
@@ -438,6 +446,7 @@ export class TfStreamParser {
   /** 状态机推进一步；有进展返回 true（events 可能追加 0..n 条）。 */
   private step(events: ParserEvent[]): boolean {
     if (this.mode === 'ground') return this.stepGround(events);
+    if (this.mode === 'invalid-action') return this.skipInvalidAction();
     if (this.mode === 'header') return this.stepHeader(events);
     if (this.mode === 'dsml') return this.stepDsml(events);
     if (this.mode === 'fence') return this.stepFence(events);
@@ -654,6 +663,24 @@ export class TfStreamParser {
     this.atLineStart = true;
     return true;
   }
+  // Former history metadata sometimes reappears as an invented XML wrapper.
+  // Discard the whole block, including nested commands. Keep only a partial
+  // delimiter between chunks, never the (potentially large) discarded body.
+  private skipInvalidAction(): boolean {
+    const marker = /<\/?tf-action(?=[\s/>])/g.exec(this.buf);
+    if (!marker) {
+      this.buf = this.buf.slice(-'</tf-action'.length);
+      return false;
+    }
+    this.buf = this.buf.slice(marker.index);
+    const close = scanHeaderClose(this.buf);
+    if (!close) return false;
+    if (this.buf.startsWith('</')) this.invalidActionDepth--;
+    else if (!close.selfClosing) this.invalidActionDepth++;
+    this.buf = this.buf.slice(close.end + 1);
+    if (!this.invalidActionDepth) this.mode = 'ground';
+    return true;
+  }
 
   private stepHeader(events: ParserEvent[]): boolean {
     const close = scanHeaderClose(this.buf);
@@ -661,6 +688,14 @@ export class TfStreamParser {
     const raw = this.buf.slice(0, close.end + 1);
     this.buf = this.buf.slice(close.end + 1);
     this.mode = 'ground';
+    if (/^<tf-action(?=[\s/>])/.test(raw)) {
+      events.push({ type: 'malformed', raw, reason: 'invalid-action-wrapper' });
+      if (!close.selfClosing) {
+        this.mode = 'invalid-action';
+        this.invalidActionDepth = 1;
+      }
+      return true;
+    }
 
     // DSML 噪声（v0.3.1）：先于普通解析处理——`invoke name="tf-xxx" ...` 形态改写回
     // 等价 tf-* 头部（命令不丢）；其余包装行按 malformed 上报后丢弃（不进 prose）。
@@ -959,13 +994,21 @@ export class TfStreamParser {
     _raw: string,
     on?: { expect: string; body: string },
   ): void {
+    // A standalone, unmatched DSML terminator sometimes leaks into an XML
+    // write. Reject the ambiguous payload rather than silently editing it.
+    // Native function arguments never pass through this text parser.
+    if (name==='tf-write' && body && /(?:^|\n)[ \t]*<\/[｜|]+DSML[｜|]+\s+parameter\s*>\s*$/i.test(body)
+        && !/<[｜|]+DSML[｜|]+\s+parameter\b/i.test(body)) {
+      events.push({ type:'malformed',raw:'</DSML parameter>',reason:'dsml-invoke:unmatched-write-parameter' });
+      return;
+    }
     const seq = ++this.seqCounter;
     // v0.7.5：空/纯空白 id 必须回退自动 id。宿主 v4 校验要求 toolCallId/source.callId 非空；
     // 模型写 `id=""`（或仅空白）曾让空 id 直达 advertiseToolCalls/tool-call/tool/result，
     // 整条会话日志在下一步被判 corrupt，回合被 3 次流错误终止。
     let id = attrs['id'] ?? '';
     if (id.trim() === '') {
-      do { id = `cmd${++this.autoIdCounter}`; } while (this.commands.has(id));
+      do { id = this.nextAutoId?.() ?? `cmd${++this.autoIdCounter}`; } while (this.commands.has(id));
     }
     // 重复 id 不在 parser 层拦截（v0.2 起移交驱动器裁决）：同 id 同内容 = 幂等返回原回执，
     // 同 id 不同内容 = 拒绝换新 id，被拒命令可用原 id 修正重发（上游 ThinkFlow 分层语义：
@@ -1295,6 +1338,13 @@ function parseDsmlHeader(raw: string, selfClosing: boolean): { synthetic: string
   const stripped = stripDsmlPrefix(inner);
   if (!stripped.ok) return null;
   const rest = stripped.rest.trim();
+  // Some streams put an entire self-closing read in a top-level parameter.
+  // Only accept the exact joined form. A real nested parameter, a missing ID
+  // or any extra field stays on the regular DSML validation path.
+  if (selfClosing && /^<[｜|]+DSML[｜|]+\s/.test(raw)) {
+    const read = /^parameter\s+name="tf-read\s+path="([^"<>\r\n]+)"\s+id="([\w.:-]+)"$/.exec(rest);
+    if (read && read[1]!.trim()) return { synthetic: `<tf-read path="${read[1]}" id="${read[2]}"/>` };
+  }
   const invoke = /^invoke\b([\s\S]*)$/i.exec(rest);
   if (invoke === null) return null;
   const attrsPart = normalizeDsmlAttrs(invoke[1]!);
@@ -1571,17 +1621,20 @@ function findDsmlInvokeEnd(buf: string, name: TfCommandName | null): { end: numb
 }
 
 // Some models combine the tool name and its only argument in name="tf-bash cmd".
-// Accept one complete, unambiguous text call only. Never salvage an open stream,
-// embedded protocol, conflicting attributes, missing id or mixed parameter form.
-const RAW_BASH_HEAD = /^<([｜|]+DSML[｜|]+)\s+invoke\s+name="tf-bash cmd"\s+id="([\w.:-]{1,128})"(?:\s+depends_on="([\w.,: -]{1,512})")?\s*>/;
+// Only complete, explicitly marked raw text calls. A bare name without id and
+// without the DSML string marker is ambiguous. Never repair a partial stream.
+const RAW_BASH_HEAD = /^<([｜|]+DSML[｜|]+)\s+invoke\s+name="tf-bash cmd"\s+(?:id="([\w.:-]{1,128})"(?:\s+depends_on="([\w.,: -]{1,512})")?|string="true")\s*>/;
 function explicitBashBody(block: string): DsmlCommand | null {
   const head = RAW_BASH_HEAD.exec(block);
   if (!head) return null;
   const close = /(?:<\/([｜|]+DSML[｜|]+)\s+invoke\s*>|<\/tf-bash>)$/.exec(block);
   if (!close || (close[1] && close[1] !== head[1])) return null;
-  const cmd = trimParamValue(block.slice(head[0].length,close.index));
+  // A marker-only call has no explicit id. Require the exact paired DSML closer.
+  if (!head[2] && !close[1]) return null;
+  const cmd = trimParamValue(block.slice(head[0].length, close.index));
   if (!cmd.trim() || /[\u0000]|<\/?\s*(?:[｜|]+DSML|dsml[_-]|tf-|invoke\b|parameter\b|calls\b)/i.test(cmd)) return null;
-  const attrs:Record<string,string> = {id:head[2]!,cmd};
+  const attrs: Record<string, string> = { cmd };
+  if (head[2]) attrs['id'] = head[2];
   if (head[3]) attrs['depends_on'] = head[3];
   const checked = validateCommandAttrs('tf-bash',attrs);
   return 'error' in checked ? null : {name:'tf-bash',...checked,raw:block};
@@ -1690,6 +1743,7 @@ function parseDsmlBlock(
     attrs: Record<string, string>;
     text: string;
     params: Record<string, string>;
+    ambiguousParam: boolean;
     paramName: string | null;
     paramValue: string;
     raw: string;
@@ -1710,6 +1764,21 @@ function parseDsmlBlock(
     const attrs: Record<string, string> = { ...item.attrs };
     const bodyKeys = ['content', 'body', 'code', 'text'];
     let bodyFromParam: string | undefined;
+    if (name === 'tf-write') {
+      // A host-style write may use file_path and content. Do not silently drop
+      // payloads, accept duplicate sources, or invent an empty file from a path.
+      const inline = bodyKeys.filter(key => Object.hasOwn(attrs, key));
+      const params = bodyKeys.filter(key => Object.hasOwn(item.params, key));
+      if (item.ambiguousParam || item.paramName !== null || inline.length + params.length > 1
+        || (inline.length + params.length > 0 && item.text.replace(/<\/tf-write\s*>\s*$/, '').trim() !== '')) {
+        malformed.push({ raw: item.raw, reason: 'dsml-invoke:ambiguous-write' });
+        return;
+      }
+      if (inline.length === 1) {
+        bodyFromParam = attrs[inline[0]!];
+        delete attrs[inline[0]!];
+      }
+    }
     for (const key of bodyKeys) {
       if (item.params[key] !== undefined) {
         bodyFromParam = item.params[key];
@@ -1717,6 +1786,22 @@ function parseDsmlBlock(
       }
     }
     for (const [k, v] of Object.entries(item.params)) attrs[k] = v;
+    // DeepSeek occasionally uses the host parameter name in a tf-* invoke.
+    // Normalize only complete, unambiguous calls, before normal schema validation.
+    const alias = name === 'tf-bash' ? ['command', 'cmd'] as const
+      : name === 'tf-read' || name === 'tf-write' ? ['file_path', 'path'] as const : null;
+    if (alias && Object.hasOwn(attrs, alias[0])) {
+      const [from, to] = alias;
+      const allowed = new Set([...COMMON_ATTRS, ...schema.required, ...schema.optional, from]);
+      if (!complete || item.ambiguousParam || Object.keys(attrs).some(key => !allowed.has(key))
+        || !attrs[from]?.trim() || (attrs[to] !== undefined && attrs[to] !== attrs[from])
+        || item.paramName !== null || (name !== 'tf-write' && (bodyFromParam !== undefined || item.text.trim() !== ''))) {
+        malformed.push({ raw: item.raw, reason: 'dsml-invoke:ambiguous-' + to });
+        return;
+      }
+      attrs[to] = attrs[from];
+      delete attrs[from];
+    }
     if (!complete && schema.hasBody && !opts.allowIncompleteBody) {
       malformed.push({ raw: item.raw + item.text, reason: 'unclosed-dsml-body' });
       return;
@@ -1732,6 +1817,10 @@ function parseDsmlBlock(
         if (tailClose !== null) text = text.slice(0, tailClose.index);
       }
       body = bodyFromParam ?? text.replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+      if (name === 'tf-write' && bodyFromParam === undefined && !body.trim()) {
+        malformed.push({ raw: item.raw, reason: 'dsml-invoke:missing-write-body' });
+        return;
+      }
     } else {
       // v0.6.3（成本轮）：非正文命令的尾闭合可能已被 findDsmlInvokeEnd 包含进块
       //（DSML invoke + `</tf-peek>`）——先剥掉，避免误报 unexpected-body。
@@ -1780,7 +1869,8 @@ function parseDsmlBlock(
         name: tag.commandName,
         attrs: rest,
         text: '',
-        params: {},
+        params: Object.create(null),
+        ambiguousParam: false,
         paramName: null,
         paramValue: '',
         raw: token.raw,
@@ -1806,6 +1896,9 @@ function parseDsmlBlock(
       if (key === undefined) {
         malformed.push({ raw: token.raw, reason: 'dsml-parameter-without-name' });
         continue;
+      }
+      if (cur.paramName !== null || Object.hasOwn(cur.params, key) || Object.hasOwn(cur.attrs, key)) {
+        cur.ambiguousParam = true;
       }
       cur.paramName = key;
       cur.paramValue = '';
@@ -1972,6 +2065,11 @@ function parseHeader(raw: string): HeaderParse {
   const dependsOn = buildDependsOn(attrs);
 
   if (known === null) return { name: null, attrs, dependsOn };
+  // Inline content belongs in the body of a tf-write tag. Unknown attributes
+  // would otherwise be discarded, turning a nonempty payload into a blank write.
+  if (known === 'tf-write' && ['content', 'body', 'code', 'text'].some(k => Object.hasOwn(attrs, k))) {
+    return { error: 'invalid-write-body' };
+  }
 
   const validated = validateCommandAttrs(known, attrs);
   if ('error' in validated) return { error: validated.error };

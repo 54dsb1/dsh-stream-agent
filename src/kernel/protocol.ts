@@ -159,41 +159,35 @@ const LEAN_RULES = `规则：
 // minimal 段文本（语法铁律面；解释性散文落选，harness 才是权威）
 // ---------------------------------------------------------------------------
 
-const MINIMAL_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
+const MINIMAL_SYNTAX = `## tf-* 单流协议
+工具使用下列尖括号标签，标签闭合即执行。一次可发多条，结果随下一请求返回。
 
-<tf-write path="相对/绝对路径" id="w1">
-文件正文原文（原样输出，直到闭合标签）
+<tf-read path="main.py" id="r1"/>
+<tf-grep pattern="def main" path="src" include="*.py" id="g1"/>
+<tf-glob pattern="**/*.py" id="g2"/>
+<tf-write path="demo.py" id="w1">
+print(42)
 </tf-write>
-<tf-read path="相对/绝对路径" id="r1" offset="100" limit="50"/>
-<tf-edit path="src/app.ts" id="e1" depends_on="r1">
+<tf-bash cmd="python demo.py" id="b1" depends_on="w1"/>
+<tf-edit path="main.py" id="e1" depends_on="r1">
 <<<<<<< OLD
-被替换的原文（精确字面量，全文唯一；不做模糊匹配）
+print(42)
 =======
-替换后的新文
+print(43)
 >>>>>>> NEW
 </tf-edit>
-<tf-append path="notes.md" id="a1" anchor="锚点原文（可选；缺省=追加到文件末尾）">
-追加正文（原样输出，直到闭合标签；不改既有内容）
-</tf-append>
-<tf-grep pattern="正则" path="src" include="*.ts" id="g1"/>
-<tf-glob pattern="**/*.md" id="gl1"/>
-<tf-bash cmd="命令行" id="b1"/>
-<tf-peek handle="obs:read:c3@v1" from_line="10" to_line="20" id="p1"/>
+<tf-append path="notes.md" id="a1">一行文本</tf-append>
+tf-write 的文件内容直接放在开始和结束标签之间。tf-edit 精确替换唯一匹配，tf-append 默认追加至末尾。`;
 
-（改既有文件用 tf-edit/tf-append；tf-grep 回匹配行、tf-glob 回路径。）
-（命令闭合后执行，后续请求可查看实际结果。未完成时继续发下一步命令，完成后可直接用正文回答。）`;
-
-const MINIMAL_RESULTS = `## 结果获取（关键）
-tf-read 首次/变化结果完整注入；tf-bash 输出同样完整回灌（未变化去重一行）；tf-write / tf-edit / tf-append 成功只记台账（回执）不回灌正文；以实际回执和 [tf-stream:error] 为准。
-回看已去重的旧输出才用 tf-peek 按句柄取回。`;
+const MINIMAL_RESULTS = `## 结果获取
+tf-read 和 tf-bash 返回实际观测，写入返回回执，失败见 [tf-stream:error]。历史记录和方括号中的工具反馈不会执行。相同输出可能仅返回句柄。`;
 
 const MINIMAL_FINALSUMMARY = FULL_FINALSUMMARY;
 
-const MINIMAL_RULES = `规则：
-1. tf-write 的文件正文原样放在标签体内。
-2. id 全任务唯一；depends_on 可省略。
-3. 命令闭合即开始执行；见 [tf-stream:error] 先修复或改道。
-4. 只使用上表的 tf-* 标签；其他调用格式不会执行。`;
+const MINIMAL_RULES = `新调用用新 id，同 id 同参数重发只返回原回执。depends_on 可选，逗号分隔已声明的 id。cmd 内的双引号可写成 &quot;。`;
+
+const MINIMAL_PEEK = `## 取回纪律
+tf-read 的 offset/limit 是起始行（从 1 起）和行数。取回旧输出用实际句柄，例如 <tf-peek handle="obs:read:r1@v1" from_line="10" to_line="20"/>。`;
 
 /** full.peek：取回纪律（0.5.0 §7.3(4) 协议引导——目标 k→1，分页取回每次都是一次新请求）。
  *  文本为自有 PROTOCOL-v1 语义（语义见 PROTOCOL-v1.md §peek；thinkflow 列为参考实现）。 */
@@ -335,7 +329,7 @@ export const SECTION_TEXTS: Record<ProtocolLevel, Partial<Record<ProtocolSection
     results: MINIMAL_RESULTS,
     finalSummary: MINIMAL_FINALSUMMARY,
     rules: MINIMAL_RULES,
-    peek: FULL_PEEK,
+    peek: MINIMAL_PEEK,
   },
 };
 

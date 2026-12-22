@@ -6,7 +6,7 @@ import { composeProtocolText } from '../src/kernel/protocol.ts';
 const snapshots = {
   full: 'f3d369abba4216e482adb1132a7191b32d208eae795a040c10faa1f954c2f315',
   lean: '5901f5381358aecf68ff113a172291565f8efec78f9ecc4ff6a4519f7cc3d4ec',
-  minimal: '534848b9d2451259fbc3270f0de6636e04752b44f1f16103496b00444c16cb06',
+  minimal: 'fec4b464ce47fcc5b283a2b43b04e806d26971321fde111cfbe60e6e7962d3d4',
 };
 for (const level of ['full', 'lean', 'minimal'] as const) {
   test(level + ' keeps the protocol stable and completion optional', () => {

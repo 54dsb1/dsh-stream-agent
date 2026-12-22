@@ -45,6 +45,8 @@ import { createHash } from 'node:crypto';
                   
                                                     
                                
+                                                                                          
+                                
  
 
 /** 与 03 号分派 obs.ts 的 directoryDelta(sinceSeq) 返回结构兼容（结构化类型，不 import）。 */
@@ -295,6 +297,8 @@ export function renderHash(messages                          )         {
                   
                                                              
                                
+                                                                                          
+                                
  
 
                      
@@ -316,7 +320,7 @@ export function renderHash(messages                          )         {
                                                        
  
 
-function renderHandleDelta(delta                      )                {
+export function renderHandleDelta(delta                      )                {
   const lines           = [];
   for (const e of delta.added) {
     lines.push(`+ ${e.handle}${e.note ? ` — ${e.note}` : ''}`);
@@ -385,7 +389,9 @@ export class ContextRenderer {
       throw new Error('appendHistory 不接受 system 消息：system 属于稳定前缀');
     }
     // v0.4.2：source 必须保留（assistant 块不带 source = 请求在宿主 forAdapter 崩溃）。
-    this.#appendBlocks.push({ kind: 'history', role: msg.role, content: msg.content, ...(msg.source === undefined ? {} : { source: msg.source }) });
+    this.#appendBlocks.push({ kind: 'history', role: msg.role, content: msg.content,
+      ...(msg.source === undefined ? {} : { source: msg.source }),
+      ...(msg.exchange === undefined ? {} : { exchange: msg.exchange }) });
   }
 
   /**
@@ -471,9 +477,9 @@ export class ContextRenderer {
     return [
       ...this.#prefix,
       ...this.#appendBlocks.map((b) => (
-        b.source === undefined
-          ? { role: b.role, content: b.content }
-          : { role: b.role, content: b.content, source: b.source }
+        { role: b.role, content: b.content,
+          ...(b.source === undefined ? {} : { source: b.source }),
+          ...(b.exchange === undefined ? {} : { exchange: b.exchange }) }
       )),
     ];
   }

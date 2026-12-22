@@ -17,6 +17,31 @@ export function repetitiveReasoning(text        )          {
   return repeats >= total * 0.18;
 }
 
+/** A turn-local signal based only on actual writes and reasoning length.
+ * No generated text, task classification, extra requests or stop decisions. */
+export class RewriteWindow {
+  #recent                                                        = [];
+  #reported = false;
+
+  observe(reasoningChars        , writes                                     )                  {
+    if (this.#reported) return null;
+    const current = new Map(writes);
+    this.#recent.push({ long: reasoningChars >= 8192, writes: current });
+    if (this.#recent.length > 10) this.#recent.shift();
+    if (this.#recent.filter(step => step.long).length < 2) return null;
+    // At most one observation per turn. Multiple writes in one step count once.
+    for (const path of current.keys()) {
+      if (!path) continue;
+      const ids = this.#recent.flatMap(step => step.writes.get(path) ?? []);
+      if (new Set(ids).size < 3) continue;
+      this.#reported = true;
+      this.#recent = [];
+      return ids.slice(-3);
+    }
+    return null;
+  }
+}
+
                                                                               
 
 // Edges are hints only. Resolve relative references against observed files, never disk.
@@ -60,4 +85,45 @@ export function dependencyHints(files                           )         {
     if (lines.size === 5) break;
   }
   return lines.size ? '[tf-stream:dependencies] 已观察的引用候选，按需 tf-peek\n' + [...lines].join('\n') : '';
+}
+
+/** Observe explicit shell timings, never task text. Each group is one actual
+ * successful shell result. Keep only the numeric bounds, not command lines.
+ * Different inputs, programs and redirections need not be comparable. */
+                                                                         
+
+export function shellTimings(command        , output        )                     {
+  if (!/(?:^|[;&|\n])[ \t]*(?:do[ \t]+)?time[ \t]+/m.test(command)) return null;
+  const stderr = /^(?:\[stderr\])\r?\n/m.exec(output);
+  if (!stderr) return null;
+  const body = output.slice(stderr.index + stderr[0].length);
+  // A pipeline may exit successfully after an earlier redirection failed.
+  if (/^streambash:|cannot open for redirection/m.test(body)) return null;
+  let count = 0, low = Infinity, high = 0;
+  for (const match of body.matchAll(/^real[ \t]+(\d{1,6})m([0-5]?\d\.\d{1,6})s\r?$/gm)) {
+    const seconds = Number(match[1]) * 60 + Number(match[2]);
+    if (seconds <= 0) continue;
+    count++;
+    low = Math.min(low, seconds);
+    high = Math.max(high, seconds);
+  }
+  return count >= 2 ? { count, low, high } : null;
+}
+
+export class TimingWindow {
+  #recent                            = [];
+  #reported = false;
+
+  observe(group                    )                {
+    if (this.#reported) return null;
+    this.#recent.push(group);
+    if (this.#recent.length > 10) this.#recent.shift();
+    if (!group) return null;
+    const batches = this.#recent.filter(g => g !== null);
+    if (batches.length < 3) return null;
+    this.#reported = true;
+    const ranges = batches.map(g => `${g.count} 次 ${g.low.toFixed(3)}–${g.high.toFixed(3)}s`);
+    return '最近三组本机计时（real）分别为 ' + ranges.join('、')
+      + '。输入、启动和输出重定向会影响耗时。可复用测量，结合最大规模下的算法和 I/O 成本判断性能余量。';
+  }
 }

@@ -62,7 +62,7 @@ test('A1. 空正文步：写正文带回下一请求（不再只剩一句 ACK）
     assert.equal(reason.kind, 'completed', JSON.stringify(reason));
     assert.ok(h.wire[1]!.includes('print(42)'), `写正文必须回史：${h.wire[1]!.slice(-500)}`);
     assert.ok(h.wire[1]!.includes('scan.py'), '正文块带路径标注');
-    assert.ok(h.wire[1]!.includes('已执行上一步命令'), '中性 ACK 仍保留（每步一个 assistant 块）');
+    assert.ok(h.wire[1]!.includes('<tf-write path="scan.py" id="w1">'), '保留操作和 assistant 轮次');
   } finally { h.cleanup(); }
 });
 

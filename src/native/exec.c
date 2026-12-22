@@ -1545,13 +1545,17 @@ static int exec_n_inner(Shell *sh, Node *n, IO *io) {
       return 0;
     }
     case N_TIME: {
-      ULONGLONG t0 = GetTickCount64();
+      /* Wall time only. Shell CPU counters would exclude child processes. */
+      LARGE_INTEGER freq, start, end;
+      ULONGLONG ticks = GetTickCount64();
+      int precise = QueryPerformanceFrequency(&freq) && freq.QuadPart > 0 &&
+                    QueryPerformanceCounter(&start);
       int st = exec_n(sh, n->u.grp.body, io);
-      ULONGLONG t1 = GetTickCount64();
-      double sec = (double)(t1 - t0) / 1000.0;
-      int mins = (int)(sec / 60.0);
-      double rem = sec - (double)mins * 60.0;
-      io_eprintf(io, "real\t%dm%.3fs\nuser\t0m0.000s\nsys\t0m0.000s\n", mins, rem);
+      ULONGLONG ms = GetTickCount64() - ticks;
+      if (precise && QueryPerformanceCounter(&end) && end.QuadPart >= start.QuadPart)
+        ms = (ULONGLONG)((end.QuadPart - start.QuadPart) * 1000.0 / freq.QuadPart + 0.5);
+      io_eprintf(io, "real\t%dm%d.%03ds\n", (int)(ms / 60000),
+                 (int)((ms / 1000) % 60), (int)(ms % 1000));
       return st;
     }
     case N_CASE: {

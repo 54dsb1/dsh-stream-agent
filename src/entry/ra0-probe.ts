@@ -90,7 +90,7 @@ function createMockHost(chunksOf: (index: number) => readonly StreamChunkLike[])
   async function* run(options: StreamRequestOptions): AsyncGenerator<StreamChunkLike, void, undefined> {
     recording.requests.push(options);
     const system = (options.messages ?? []).filter((m) => m.role === 'system');
-    const systemChars = system.reduce((n, m) => n + m.content.map((b) => b.text ?? '').join('').length, 0);
+    const systemChars = system.reduce((n, m) => n + m.content.map((b) => b.type === 'text' ? b.text : '').join('').length, 0);
     recording.headers.push({ tools: (options as { tools?: unknown }).tools ?? null, systemChars });
     const chunks = chunksOf(index);
     index += 1;
@@ -111,18 +111,18 @@ const toWire = (texts: readonly string[]): StreamRequestOptions['messages'] =>
   })) as unknown as StreamRequestOptions['messages'];
 
 const flatten = (options: StreamRequestOptions): string =>
-  (options.messages ?? []).map((m) => m.content.map((b) => b.text ?? '').join('')).join('\n');
+  (options.messages ?? []).map((m) => m.content.map((b) => b.type === 'text' ? b.text : '').join('')).join('\n');
 
 function snapshot(options: StreamRequestOptions, index: number): Ra0RequestSnapshot {
   const messages = options.messages ?? [];
   return {
     index,
     messages: messages.map((m) => {
-      const text = m.content.map((b) => b.text ?? '').join('');
+      const text = m.content.map((b) => b.type === 'text' ? b.text : '').join('');
       return { role: m.role, chars: text.length, head: text.slice(0, 40) };
     }),
     tools: Array.isArray((options as { tools?: unknown }).tools) ? ((options as { tools?: unknown[] }).tools ?? []).length : 0,
-    systemChars: messages.filter((m) => m.role === 'system').reduce((n, m) => n + m.content.map((b) => b.text ?? '').join('').length, 0),
+    systemChars: messages.filter((m) => m.role === 'system').reduce((n, m) => n + m.content.map((b) => b.type === 'text' ? b.text : '').join('').length, 0),
     hasReasoningBlocks: messages.some((m) => m.content.some((b) => (b as { type?: string }).type === 'reasoning')),
   };
 }
@@ -173,7 +173,7 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
     const snaps = wires.map((o, i) => snapshot(o, i));
     const lastWire = wires.at(-1)!;
     const plan = driver.lastAssemblyPlan();
-    const wireTexts = lastWire.messages.map((m) => m.content.map((b) => b.text ?? '').join(''));
+    const wireTexts = lastWire.messages.map((m) => m.content.map((b) => b.type === 'text' ? b.text : '').join(''));
     const planTexts = plan === null ? [] : plan.messages.map((m) => m.content);
     const identical = plan !== null && wireTexts.length === planTexts.length && wireTexts.every((t, i) => t === planTexts[i]);
     const pluginMarkers = snaps.filter((x) => x.messages.some((m) => m.head.startsWith('[tf-stream:'))).length;
@@ -195,7 +195,7 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
       ],
       evidence: [
         findEvidence('entry/loop.ts', 'stream(options: StreamRequestOptions): AsyncIterable<StreamChunkLike>'),
-        findEvidence('entry/loop.ts', 'toWireMessages(messages, this.#cfg.reasoningStrategy)'),
+        findEvidence('entry/loop.ts', 'toWireMessages(messages, this.#cfg.reasoningStrategy,'),
       ],
     });
   }
@@ -348,7 +348,7 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
       ],
       evidence: [
         findEvidence('kernel/render.ts', 'stableMessages(): RenderMessage[]'),
-        findEvidence('entry/loop.ts', 'toWireMessages(messages, this.#cfg.reasoningStrategy)'),
+        findEvidence('entry/loop.ts', 'toWireMessages(messages, this.#cfg.reasoningStrategy,'),
       ],
     });
   }

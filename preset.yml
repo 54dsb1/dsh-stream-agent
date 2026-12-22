@@ -111,6 +111,7 @@
         # 0.6.2 第三轮：
         # shellTool: auto | bash | pwsh | cmd | streambash   # streambash = 本插件真 Git Bash（默认优先）；cmd = cmd.exe /d /s /c 包装
         # shellSandbox: inherit | off           # off 或 DSH_SANDBOX=off = tf-bash 预请求 danger-full-access
+        # functionTools: false   # A 模式下 DeepSeek V4 默认用原生函数。false 改回文本协议，true 为其他兼容模型启用
         # toolsHint: auto | true | false   # 首请求的工具和 shell 提示
         #
         # 默认密钥保护（默认开）：tf-read 拒读 .env/*.pem/id_rsa 等（allowSensitivePaths: true

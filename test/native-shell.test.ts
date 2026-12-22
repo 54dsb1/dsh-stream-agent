@@ -339,7 +339,8 @@ test('process substitution and time', { skip }, () => {
   assert.equal(run('cat <(echo hi)', noFallback).stdout, 'hi\n');
   const t = run('time echo hi', noFallback);
   assert.equal(t.stdout, 'hi\n');
-  assert.match(t.stderr, /real\t\d+m\d+\.\d{3}s/);
+  assert.match(t.stderr, /^real\t\d+m\d+\.\d{3}s\s*$/);
+  assert.equal(run('time false', noFallback).status, 1);
 });
 
 test('printf hex/octal escapes feed wc -m correctly', { skip }, () => {

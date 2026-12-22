@@ -164,8 +164,9 @@ test('v075c③ 驱动回环：模型抄回 ACK/写正文回史块时，assistant
     const afterEchoStep = wire[2]!;
     assert.ok(!afterEchoStep.includes('SECRET_ECHO_BODY'), '模型抄回的模板载荷不得回史进入下一请求');
     assert.ok(!afterEchoStep.includes('ghost.txt'), '模型伪造的模板文件名不得回史进入下一请求');
-    assert.ok(afterEchoStep.includes('--- b.txt ---\nHELLO'), '插件应按真实写入重新生成正文回史');
-    assert.ok(afterEchoStep.includes('已执行上一步命令'), '空正文步仍应落插件中性 ACK');
+    assert.ok(afterEchoStep.includes('<tf-write path="b.txt" id="w2">\nHELLO</tf-write>'), '插件应按真实写入重新生成正文回史');
+    assert.ok(!afterEchoStep.includes('已执行上一步命令'), '不再向助手历史写入伪回执');
+    assert.ok(!afterEchoStep.includes('[tf-action]') && !afterEchoStep.includes('[tf-stream:input]'));
     assert.ok(wire[2]!.includes('HELLO'), '真实写入正文仍应回史');
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -181,6 +182,7 @@ test('v075c④ 实时帧过滤：插件回执/正文模板回显不闪现，普�
     stream: () => {
       const scripts: Chunk[][] = [
         [text('（已执'), text('行上一步命令，结果见随后的工具回执。）'), stop()],
+        [text('（已提'), text('交命令，结果见工具回执。）'), stop()],
         [
           text('（本步的写入'),
           text('/代码内容（原样回史，供后续修改或重跑；不必 tf-read 回看）：\n--- ghost.txt ---\nSECRET_BODY\n）'),
@@ -219,6 +221,7 @@ test('v075c④ 实时帧过滤：插件回执/正文模板回显不闪现，普�
       .filter((f) => f.type === 'chunk' && f.chunk?.type === 'text-delta')
       .map((f) => f.chunk?.text ?? '')
       .join('');
+    assert.ok(!liveText.includes('已提交命令'));
     assert.ok(!liveText.includes('已执行上一步命令'), `ACK 回显不得进入实时帧：${JSON.stringify(liveText.slice(0, 120))}`);
     assert.ok(!liveText.includes('本步的写入/代码内容'), `正文回史模板不得进入实时帧：${JSON.stringify(liveText.slice(0, 120))}`);
     assert.ok(!liveText.includes('SECRET_BODY'), '模板载荷不得进入实时帧');

@@ -1,6 +1,6 @@
 {
   "name": "@hugesb/dsh-stream-agent",
-  "version": "0.7.7",
+  "version": "0.8.0",
   "license": "Apache-2.0",
   "type": "module",
   "description": "DeepSeek Harness 单流工具插件，支持自然结束、命令结果回灌、可选任务清单、PTC 兼容、原生百万上下文、压缩归档、按句柄取回与文件版本保护。",
