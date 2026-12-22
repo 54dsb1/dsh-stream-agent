@@ -4,9 +4,9 @@ import { createHash } from 'node:crypto';
 import { composeProtocolText } from '../src/kernel/protocol.ts';
 
 const snapshots = {
-  full: '8aa9cb76b32cd82caaeb0c02e9efae37be7225adb3a952644a261fe16db6744d',
-  lean: '292bd88c041bf1ab3fc96f87dfceff964381402a3cf5ce7b4424e08f5cfe853e',
-  minimal: 'c2b084a7b2c509534dedb6891d938559c0cfcd8df47bb04cf53871bc8cf2031a',
+  full: 'f3d369abba4216e482adb1132a7191b32d208eae795a040c10faa1f954c2f315',
+  lean: '5901f5381358aecf68ff113a172291565f8efec78f9ecc4ff6a4519f7cc3d4ec',
+  minimal: '534848b9d2451259fbc3270f0de6636e04752b44f1f16103496b00444c16cb06',
 };
 for (const level of ['full', 'lean', 'minimal'] as const) {
   test(level + ' keeps the protocol stable and completion optional', () => {

@@ -215,3 +215,12 @@ test('duplicate id with different content is reported and not replayed as succes
   assert.match(last, /w1 tf-write a\.py → rejected/);
   assert.equal(last.split('old-body').length - 1, 1, 'rejected step must not re-commit the old body');
 });
+
+test('malformed DSML invoke with attributes triggers protocol correction instead of completing', async () => {
+  const bad = '<｜DSML｜ invoke name="tf-bash cmd="python .tf-tmp/probe3.py 2>&1 | head -c 8000" id="b4"/</｜DSML｜ parameter>\n</｜DSML｜ inv';
+  const x = await play([bad, 'OK']);
+  assert.equal(x.calls.length, 2);
+  assert.ok(x.faults.includes('invoke-prose-continue'), JSON.stringify(x.faults));
+  assert.equal(x.end.kind, 'completed');
+  assert.equal(x.tools.length, 0);
+});

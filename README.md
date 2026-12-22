@@ -14,7 +14,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `0.7.6`（协议规范 v1.8.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
+| 当前版本 | `0.7.7`（协议规范 v1.8.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（含 `0.3.0-alpha.1` / `0.3.0-rc.2`；SessionData 架构与 Cordis 4.2 已适配） |
 | 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |

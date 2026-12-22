@@ -16,7 +16,7 @@ compaction, segmentation and channel switches reset the cache explicitly and are
 
 | Item | Value |
 | --- | --- |
-| Version | `0.7.6` (protocol spec v1.8.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
+| Version | `0.7.7` (protocol spec v1.8.0, see [PROTOCOL-v1.md](./PROTOCOL-v1.md)) |
 | npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
 | Host | DeepSeek Harness ≥ `0.2.2-rc.1` (includes `0.3.0-alpha.1` / `0.3.0-rc.2`; SessionData architecture and Cordis 4.2 supported) |
 | Runtime | Node ≥ 22.18 (native type stripping, zero npm dependencies) |

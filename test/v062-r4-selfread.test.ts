@@ -99,7 +99,7 @@ test('A1. 协议/不变量不再谎称"自写文件只回执"（默认 selfReadF
   const protocol = composeProtocolText();
   assert.ok(protocol.includes('回灌全文'), '协议应说明自写路径同样回灌全文');
   assert.ok(!protocol.includes('只会得到回执'), '旧文案（只回执/不回灌全文）不得残留');
-  assert.ok(protocol.includes('不要凭记忆整文件重写'), '必须明确禁止凭记忆整文件重写');
+  assert.ok(protocol.includes('上下文压缩后可以重新读取原文'), '协议应说明压缩后可重读原文');
 
   for (const invariants of [DEFAULT_INVARIANTS, DEFAULT_INVARIANTS_NO_FINAL]) {
     assert.ok(!invariants.includes('只会得到回执'), '不变量不得再断言只回执');
