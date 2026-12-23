@@ -423,6 +423,7 @@ export function createControlState(partial: Partial<ControlState> = {}): Control
     channel: isChannelId(partial.channel) ? partial.channel : DEFAULT_CHANNEL,
     tier: isTierId(partial.tier) ? partial.tier : DEFAULT_TIER,
     lang: isLang(partial.lang) ? partial.lang : DEFAULT_LANG,
+    ...(partial.mode === undefined ? {} : { mode: partial.mode }),
     ...(partial.limits === undefined ? {} : { limits: partial.limits }),
     ...(partial.contextFold === undefined ? {} : { contextFold: partial.contextFold }),
     ...(partial.contextRaw === undefined ? {} : { contextRaw: partial.contextRaw }),
@@ -758,6 +759,7 @@ export function renderJson(state: ControlState, options: RenderOptions): string 
   const effective = mergeLimits(THINKFLOW_ALIGNED_LIMITS, state.limits);
   return JSON.stringify({
     version: options.version,
+    mode: state.mode ?? null,
     // undefined = 无从得知（CLI 独立进程不臆断）：输出 null，不再谎报 true。
     active: options.active === undefined ? null : options.active,
     channel: { id: state.channel, label: getChannel(state.channel).label[state.lang] },
@@ -848,5 +850,5 @@ export function moveFocus(focus: FocusTarget, delta: 1 | -1): FocusTarget {
 /** "应用焦点"的落点（Enter）：返回焦点选项（未聚焦 = 当前值）。 */
 export function applyFocus(focus: FocusTarget | undefined, state: ControlState): ControlState {
   if (focus === undefined) return state;
-  return focus.kind === 'channel' ? { ...state, channel: focus.id } : { ...state, tier: focus.id };
+  return focus.kind === 'channel' ? { ...state, mode: undefined, channel: focus.id } : { ...state, mode: undefined, tier: focus.id };
 }

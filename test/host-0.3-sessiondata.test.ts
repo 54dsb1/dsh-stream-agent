@@ -282,6 +282,63 @@ describe('0.3.0 宿主：SessionData 会话创建/恢复', () => {
     await handle.dispose();
     assert.equal(data.closed, true, 'createFromData 的 data 由工厂接管并在 dispose 关闭');
   });
+
+  it('C0.4.1 start(create)：0.4.0 宿主统一 factory.start 入口路由到 createAgent', async () => {
+    const { ctx, calls, created } = createHost0_3();
+    const factory = createFactory(ctx);
+    const sessionId = `s-${randomUUID()}`;
+    const handle = await factory.start(ctx, {
+      kind: 'create',
+      sessionId,
+      meta: { cwd: '/tmp/0.4' },
+      agentOptions: { provider: 'mock', model: 'mock-scenario' },
+    });
+    assert.equal(calls.created, 1, 'start(kind=create) 必须经 sessionData.create');
+    assert.equal(calls.prepared.length, 1);
+    assert.equal(calls.prepared[0].mode, 'create');
+    assert.equal(calls.announcedAgent, 1);
+    await handle.dispose();
+    assert.equal(created[0].closed, true);
+  });
+
+  it('C0.4.2 start(resume)：0.4.0 的 sessionId 映射为 resumeSessionId', async () => {
+    const { ctx, calls, created } = createHost0_3();
+    const factory = createFactory(ctx);
+    const sessionId = `s-${randomUUID()}`;
+    const handle = await factory.start(ctx, {
+      kind: 'resume',
+      sessionId,
+      agentOptions: { provider: 'mock', model: 'mock-scenario' },
+    });
+    assert.equal(calls.opened, 1, 'start(kind=resume) 必须经 sessionData.open');
+    assert.equal(calls.created, 0);
+    assert.equal(calls.prepared[0].mode, 'restore');
+    assert.equal(calls.announcedAgent, 1);
+    await handle.dispose();
+    assert.equal(created[0].closed, true);
+  });
+
+  it('C0.4.3 start(data)：0.4.0 的移交数据直接 createFromData，不重复创建', async () => {
+    const { ctx, calls } = createHost0_3();
+    const factory = createFactory(ctx);
+    const sessionId = `s-${randomUUID()}`;
+    const data = makeData(sessionId, [
+      { type: 'session/start', data: { id: sessionId } },
+      { type: 'session/end-seed', data: {} },
+    ]);
+    const handle = await factory.start(ctx, {
+      kind: 'data',
+      data,
+      agentOptions: { provider: 'mock', model: 'mock-scenario' },
+    });
+    assert.equal(calls.created, 0, 'start(kind=data) 不得再创建 SessionData');
+    assert.equal(calls.prepared.length, 1);
+    assert.equal(calls.prepared[0].data, data);
+    assert.equal(calls.prepared[0].mode, 'create');
+    assert.equal(calls.announcedAgent, 1);
+    await handle.dispose();
+    assert.equal(data.closed, true);
+  });
 });
 
 describe('0.3.0 宿主：工具面（resolve/schemas → getAll）', () => {

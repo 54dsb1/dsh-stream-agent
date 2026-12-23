@@ -9,6 +9,11 @@ const cwd=process.cwd(),work=fs.mkdtempSync(join(tmpdir(),'dsh-bench-'));
 process.chdir(work);
 async function run(kind,n){
  const limit=1_000_000;
+ const turns=kind==='dialogue'?21:1;
+ const long=kind==='slow'||kind==='dialogue';
+ const heavy=kind==='stress'||long;
+ const perTurn=n/turns;
+ const eventRows=long?230:kind==='stress'?2600:110;
  const events=[],requests=[];
  let calls=0,tool=0,final='';
  const driver=new SingleStreamDriver({
@@ -24,28 +29,37 @@ async function run(kind,n){
          if(m.role==='assistant' && m.content.some(c=>c.type==='tool-call'&&c.id!==o.messages[i+1]?.toolCallId)) throw Error('orphan call');
        }
      }
-     if(functions && calls<=n) yield {type:'block-end',index:0,block:{type:'tool-call',name:'shell',id:'b'+calls,arguments:JSON.stringify({command:'echo '+calls})}};
-     else yield {type:'text-delta',index:0,text:calls<=n?'<tf-bash cmd="echo '+calls+'" id="b'+calls+'"/>':'Here are my findings.'};
+     if(functions && calls%(perTurn+1)!==0) yield {type:'block-end',index:0,block:{type:'tool-call',name:'shell',id:'b'+calls,arguments:JSON.stringify({command:'echo '+calls})}};
+     else yield {type:'text-delta',index:0,text:calls%(perTurn+1)!==0?'<tf-bash cmd="echo '+calls+'" id="b'+calls+'"/>':'Here are my findings.'};
      yield {type:'usage',usage:{inputTokens:t,outputTokens:24}};
-     yield {type:'finish',reason:{kind:functions&&calls<=n?'tool-calls':'stop'}};
+     yield {type:'finish',reason:{kind:functions&&calls%(perTurn+1)!==0?'tool-calls':'stop'}};
    },
    async executeTools({calls:[c]}) {
      ++tool;
      const clue=tool===1?'ALPHA_QUOTA = 7319 (locked)':tool===4?'BETA_PATH = assets/blue.db':'stage '+tool;
-     const fill=kind==='varied'||kind==='stress'?Array.from({length:kind==='stress'?2600:110},(_,i)=>'event '+tool+'.'+i+' metric='+((i*37+tool)%991)+' status=normal\n').join(''):kind==='large'?'line log payload 0123456789\n'.repeat(280):kind==='mixed'?'条目 观察 0123456789\n'.repeat(70+tool%7*22):'count=0\n'.repeat(210);
+     const fill=kind==='varied'||heavy?Array.from({length:eventRows},(_,i)=>'event '+tool+'.'+i+' metric='+((i*37+tool)%991)+' status=normal\n').join(''):kind==='large'?'line log payload 0123456789\n'.repeat(280):kind==='mixed'?'条目 观察 0123456789\n'.repeat(70+tool%7*22):'count=0\n'.repeat(210);
      return {results:[{callId:c.id,result:{isError:false,content:'data-'+tool+'\n'+fill+clue+'\n'+fill+'latest-'+tool}}]};
    }
- },{mode:'a',...(kind==='stress'?{resultProjection:false}:{}),provider:'mock',model:functions?'deepseek-v4.1-flash':'test',reasoningEffort:'high',stallReentries:0,toolResultChars:0,observationMaxChars:0});
+ },{mode:'a',...(heavy?{resultProjection:false}:{}),provider:'mock',model:functions?'deepseek-v4.1-flash':'test',reasoningEffort:'high',stallReentries:0,toolResultChars:0,observationMaxChars:0});
  if(driver.effectiveLimits().maxInputTokens!==limit) throw Error('Expected native 1M context');
  driver.setIdentity('bench-'+kind,'bench');
- driver.attachLedger({record:(k,v)=>{if(v.event==='stage1-mask'||v.cause==='compaction'&&v.droppedBlocks)events.push([calls,v.estimatedBefore,v.estimatedAfter]);}});
- driver.pushUserTask('Compare ALPHA_QUOTA and BETA_PATH. Never change the primary store. Keep TASK-837.');
- const result=await driver.runTurn();
+ driver.attachLedger({record:(k,v)=>{if(v.event==='stage1-mask'||v.cause==='compaction'&&v.droppedBlocks)events.push([calls,v.estimatedBefore,v.estimatedAfter,v.highWater]);}});
+ let result;
+ for(let turn=1;turn<=turns;turn++){
+   driver.pushUserTask(turn===1?'Compare ALPHA_QUOTA and BETA_PATH. Never change the primary store. Keep TASK-837.':'Continue the same comparison, preserving the original constraints. Batch '+turn);
+   result=await driver.runTurn();
+   if(result.kind!=='completed')break;
+ }
  const sorted=requests.slice().sort((a,b)=>a-b);
  const retained = ['TASK-837','7319','assets/blue.db','latest-'+n].map(k=>final.includes(k));
- console.log(JSON.stringify({kind,n,limit,...(functions?{functions:true}:{}),status:result.kind,calls,input:requests.reduce((a,b)=>a+b,0),p95:sorted[Math.ceil(sorted.length*.95)-1],max:sorted.at(-1),compactions:events.length,immediate:events.filter(([i],j)=>j>0&&i===events[j-1][0]+1).length,compact:events.slice(0,4),retained}));
- if(result.kind!=='completed' || calls!==n+1 || !retained.every(Boolean) || sorted.at(-1)>limit || (kind==='stress' && !events.length)) process.exitCode=1;
+ console.log(JSON.stringify({kind,n,...(turns>1?{turns}:{}),limit,...(functions?{functions:true}:{}),status:result.kind,calls,input:requests.reduce((a,b)=>a+b,0),p95:sorted[Math.ceil(sorted.length*.95)-1],max:sorted.at(-1),compactions:events.length,immediate:events.filter(([i],j)=>j>0&&i===events[j-1][0]+1).length,compact:events.slice(0,4),retained}));
+ if(result.kind!=='completed' || calls!==n+turns || !retained.every(Boolean) || sorted.at(-1)>limit || (heavy && !events.length)) process.exitCode=1;
+ if(long && (!events.some(e=>e[3]===0.4) || sorted.at(-1)>=500_000)) process.exitCode=1;
  await driver.dispose();
 }
-try{for(const scenario of [['small',80],['mixed',80],['large',60],['varied',55],['stress',29]])await run(...scenario)}
+try{
+ const scenarios=[['small',80],['mixed',80],['large',60],['varied',55],['stress',29]];
+ if(process.argv.includes('--long')) scenarios.push(['slow',126],['dialogue',126]);
+ for(const scenario of scenarios)await run(...scenario);
+}
 finally{process.chdir(cwd);fs.rmSync(work,{force:true,recursive:true})}

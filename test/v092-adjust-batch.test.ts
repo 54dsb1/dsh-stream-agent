@@ -169,9 +169,9 @@ const bigFile = (name: string): string =>
 // ---------------------------------------------------------------------------
 
 describe('调整① 压缩区间归一 normalizeCompactionWatermarks', () => {
-  it('a. 缺省 → feedback 模式安全网 0.95/0.25，无告警', () => {
+  it('a. 缺省 → feedback 0.50/0.20，无告警', () => {
     const n = normalizeCompactionWatermarks(undefined);
-    assert.deepEqual(n.options, { mode: 'feedback', highWater: 0.95, lowWater: 0.25 });
+    assert.deepEqual(n.options, { mode: 'feedback', highWater: 0.5, lowWater: 0.2 });
     assert.deepEqual(n.options, DEFAULT_COMPACTION_WATERMARKS);
     assert.equal(n.warnings.length, 0);
   });
@@ -226,9 +226,9 @@ describe('0.6.0 模型反馈驱动水位（feedback）', () => {
     compaction: { mode: 'feedback' as const, highWater: 0.95, lowWater: 0.25 },
   };
 
-  it('F1. 无反馈：固定高水位不触发；估算到安全网 95% 才压', () => {
+  it('F1. 显式 feedback 高水位 95%，无 usage 时按该值触发', () => {
     const empty = createCompactionFeedback();
-    assert.equal(shouldCompactByFeedback(empty, 7_500, limits).compact, false, '75% 只是配置参考值，不触发');
+    assert.equal(shouldCompactByFeedback(empty, 7_500, limits).compact, false);
     assert.equal(shouldCompactByFeedback(empty, 9_400, limits).compact, false);
     const d = shouldCompactByFeedback(empty, 9_600, limits);
     assert.equal(d.compact, true);
@@ -239,6 +239,7 @@ describe('0.6.0 模型反馈驱动水位（feedback）', () => {
   it('F2. usage 反馈学习高水位：实测 60% → 高水位 70%；预计占用越线才压（校准参与判定）', () => {
     const s = observeCompactionUsage(createCompactionFeedback(), {
       promptTokens: 6_000, estimatedTokens: 5_000, maxInputTokens: 10_000, overflow: false,
+      watermarks: limits.compaction,
     });
     assert.equal(s.samples, 1);
     assert.equal(s.lastRatio, 0.6);
@@ -250,6 +251,7 @@ describe('0.6.0 模型反馈驱动水位（feedback）', () => {
     // 再收一个 71% 样本 → 高水位抬到 81%（71% + 10 个点余量）。
     const s2 = observeCompactionUsage(s, {
       promptTokens: 7_100, estimatedTokens: 7_000, maxInputTokens: 10_000, overflow: false,
+      watermarks: limits.compaction,
     });
     assert.equal(s2.highWater, 0.81);
     assert.equal(shouldCompactByFeedback(s2, 8_100, limits).compact, true);
@@ -258,6 +260,7 @@ describe('0.6.0 模型反馈驱动水位（feedback）', () => {
   it('F3. 溢出（硬信号）→ overflowPending 立即压；压缩后清旗标并等低水位反馈', () => {
     const s = observeCompactionUsage(createCompactionFeedback(), {
       promptTokens: 9_800, estimatedTokens: 9_000, maxInputTokens: 10_000, overflow: true,
+      watermarks: limits.compaction,
     });
     assert.equal(s.overflowPending, true);
     assert.equal(s.highWater, 0.93, '高水位回退到溢出点之下（0.98 - 0.05）');
@@ -271,6 +274,7 @@ describe('0.6.0 模型反馈驱动水位（feedback）', () => {
     assert.equal(shouldCompactByFeedback(after, 2_000, limits).compact, false, '压缩后不因陈旧实测连续 rebase');
     const learned = observeCompactionUsage(after, {
       promptTokens: 3_000, estimatedTokens: 2_800, maxInputTokens: 10_000, overflow: false,
+      watermarks: limits.compaction,
     });
     assert.equal(learned.awaitingPostCompaction, false);
     assert.equal(learned.lowWater, 0.3, '低水位 = 压缩后实际占用率（模型反馈）');
@@ -316,6 +320,7 @@ describe('0.6.0 模型反馈驱动水位（feedback）', () => {
   it('F4. 校准系数 = 实测 / 估算（0.5–2 夹逼）；迟滞比率版', () => {
     const s = observeCompactionUsage(createCompactionFeedback(), {
       promptTokens: 5_000, estimatedTokens: 4_000, maxInputTokens: 10_000, overflow: false,
+      watermarks: limits.compaction,
     });
     assert.equal(feedbackCalibration(s), 1.25);
     assert.equal(compactionArmedRatio(0.2, { mode: 'feedback', highWater: 0.7, lowWater: 0.25 }), true);
@@ -382,6 +387,8 @@ describe('调整①/② E2E：默认水位压缩入账 + 单次无进展不停�
       task: '边际 rebase 演练：读一次大文件后连续产正文，收尾。',
       files: FILES,
       config: {
+        // 固定协议占用，避免生产提示词的长度变化移动小窗口的压缩边界。
+        protocolText: 'pad '.repeat(1580),
         maxInputTokens: 7_500, compactAggressiveness: 'balanced',
         compaction: { highWater: 0.7, lowWater: 0.56 },
         keepRecent: 3, maxSummaryChars: 4_000,
@@ -443,6 +450,8 @@ describe('调整③ 无进展护栏两条台账路径', () => {
       task: '投影护栏演练：三个大观测触顶，但保留块 + 摘要行不比现状小。',
       files: { 'a.txt': bigFile('a'), 'b.txt': bigFile('b'), 'c.txt': bigFile('c') },
       config: {
+        // 固定协议占用，避免生产提示词的长度变化移动小窗口的压缩边界。
+        protocolText: 'pad '.repeat(1650),
         maxInputTokens: 7_500, keepRecent: 1, maxSummaryChars: 16_000,
         compaction: { mode: 'fixed', highWater: 0.59, lowWater: 0.25 },
         surfaceCompaction: true, effectElision: false, stateDigest: false, observeBudgetTokens: 0,
@@ -643,5 +652,77 @@ describe('调整⑦ 协议段新增三条要点（≤3 裸命令 / 分支体 ≤
     }
     const minimal = composeProtocolText({ level: 'minimal' });
     assert.ok(!minimal.includes('≤3 个操作'), 'minimal 不含 flow 追加要点');
+  });
+});
+
+describe('百万窗口的压缩触发', () => {
+  const limits = { maxInputTokens: 1_000_000, maxSteps: 0, aggressiveness: 'balanced' as const };
+  const sample = (state: ReturnType<typeof createCompactionFeedback>, size: number, measured = true) =>
+    observeCompactionUsage(state, {
+      promptTokens: measured ? size : null, estimatedTokens: size, maxInputTokens: 1_000_000, overflow: false,
+    });
+
+  it('固定与动态默认在 500k 触发，目标 200k，显式关闭仍有效', () => {
+    const fixed = { ...limits, compaction: normalizeCompactionWatermarks({ mode: 'fixed' }).options };
+    const state = createCompactionFeedback();
+    for (const decision of [
+      (n: number) => shouldCompactByFeedback(state, n, limits),
+      (n: number) => shouldCompact(n, fixed),
+    ]) {
+      assert.equal(decision(499_999).compact, false);
+      assert.equal(decision(500_000).compact, true);
+      assert.equal(decision(500_000).targetTokens, 200_000);
+    }
+    assert.equal(shouldCompactByFeedback(state, 999_999, { ...limits, maxInputTokens: 0 }).compact, false);
+  });
+
+  it('连续 8 次大请求才提前触发，有无 usage 均有效，压缩后重新计数', () => {
+    for (const measured of [true, false]) {
+      let state = createCompactionFeedback();
+      for (let i = 0; i < 7; i++) state = sample(state, 400_000, measured);
+      assert.equal(shouldCompactByFeedback(state, 450_000, limits).compact, false);
+      state = sample(state, 400_000, measured);
+      assert.equal(state.samples, measured ? 8 : 0);
+      assert.equal(shouldCompactByFeedback(state, 399_999, limits).compact, false);
+      const d = shouldCompactByFeedback(state, 400_000, limits);
+      assert.equal(d.compact, true);
+      assert.equal(d.targetTokens, 200_000);
+      const reset = markCompactionPerformed(state);
+      assert.equal(reset.sustainedRequests, 0);
+      assert.equal(shouldCompactByFeedback(reset, 450_000, limits).compact, false);
+    }
+  });
+
+  it('中途回落、窗口变更与溢出分别重置连续计数，实测校准仍参与下一请求判定', () => {
+    let state = createCompactionFeedback();
+    for (let i = 0; i < 7; i++) state = sample(state, 405_000);
+    assert.equal(sample(state, 399_999).sustainedRequests, 0);
+    const changed = observeCompactionUsage(state, {
+      promptTokens: 210_000, estimatedTokens: 175_000, maxInputTokens: 500_000, overflow: false,
+    });
+    assert.equal(changed.sustainedRequests, 1);
+    assert.equal(shouldCompactByFeedback(changed, 210_000, { ...limits, maxInputTokens: 500_000 }).compact, true);
+    const overflow = observeCompactionUsage(state, {
+      promptTokens: null, estimatedTokens: 425_000, maxInputTokens: 1_000_000, overflow: true,
+    });
+    assert.equal(overflow.sustainedRequests, 0);
+    assert.equal(shouldCompactByFeedback(overflow, 120_000, limits).basedOn, 'overflow');
+  });
+
+  it('自定义动态阈值按比例提前，固定模式不受连续请求影响', () => {
+    for (const mode of ['fixed', 'feedback'] as const) {
+      const compaction = { mode, highWater: 0.35, lowWater: 0.12 };
+      let state = createCompactionFeedback();
+      for (let i = 0; i < 10; i++) {
+        state = observeCompactionUsage(state, {
+          promptTokens: 285_000, estimatedTokens: 285_000, maxInputTokens: 1_000_000, overflow: false,
+          watermarks: compaction,
+        });
+      }
+      assert.equal(feedbackEffectiveWatermarks(state, compaction).highWater, mode === 'fixed' ? 0.35 : 0.28);
+      assert.equal(shouldCompact(285_000, { ...limits, compaction }).compact, false);
+    }
+    assert.equal(normalizeCompactionWatermarks({ highWater: 0.15 }).options.highWater, 0.15);
+    assert.equal(normalizeCompactionWatermarks({ lowWater: 0.55 }).options.lowWater, 0.55);
   });
 });

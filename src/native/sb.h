@@ -20,7 +20,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 
-#define SB_VERSION L"2.1.1"
+#define SB_VERSION L"2.1.2"
 #define SB_MAX_ARGS 8192
 #define SB_READ_CHUNK 65536
 

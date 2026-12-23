@@ -1,264 +1,138 @@
-# dsh-stream-agent
+# DSH Stream Agent
 
-**v0.8.0** 支持直接用正文回答。模型可以自行安排任务阶段、决定何时停止，以及是否使用 `tf-final`。文件名、格式和验收要求保留在用户原文中，插件不会据此追加命令、运行脚本或拦截回答。
+[English](./README.en.md) · [快速开始](#快速开始) · [控制页](#control-bar) · [上下文](./docs/limits.md) · [StreamBash](./docs/streambash.md) · [更新记录](./CHANGELOG.md)
 
-正常响应中有命令且未明确结束时，驱动器会把工具结果带入下一请求。命令续跑没有内置次数上限。原生输入窗口默认为 **1,000,000 tokens**。
+在 DeepSeek Harness 里边生成边调用工具。模型发起操作后，插件把结果送回后续请求。长输出可以按句柄取回，旧对话可以压缩后再查。模型可以直接用正文回答，任务清单和 `tf-final` 都是可选项。
 
-**v0.8.0** 在 A 模式下为 DeepSeek V4 系列默认启用原生函数调用。`read_file`、`write_file`、`edit_file`、`shell`、`grep`、`peek` 统一通过既有 tf 命令执行。模型收到与调用 ID 匹配的工具结果。使用 `functionTools: false` 可恢复纯文本协议。显式自定义提示词、协议正文或分段、宿主原生工具面和 plan 装配保留原入口。详见[传输与上下文](./docs/limits.md)。
-
-A 模式使用文本协议时，纯工具步骤用完整的原协议标签记录成功调用，每条都带 ID。只有能按原样解析的调用才会进入助手历史，长脚本和超长正文保留在独立的数据块中。工具执行结果单独返回。连续多次长推理并改写同一路径时，每回合最多提示一次，提示随正常工具结果返回。思考强度、输出上限和结束时机不受这条提示影响。
-
-R3 在工具失败时优先保留标准错误和末尾异常。Python 辅助脚本建议使用 .tf-tmp/task_probe.py 这类名称，以免遮蔽标准库。A 模式遇到连续多组本机计时时，可在已有请求里汇总各组耗时范围。详见[触发条件](./docs/limits.md)。
-
-![ci](https://github.com/54dsb1/dsh-stream-agent/actions/workflows/ci.yml/badge.svg)
-![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
-[![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/54dsb1/dsh-stream-agent)
-
-简体中文 · [English](./README.en.md)
-
-**DeepSeek Harness 的单流工具插件。** 一次请求可以包含多条命令。命令闭合后即可派发，独立命令可以并行。工具结果以原文、投影或句柄返回，模型可按需取回细节。压缩、切段和通道切换会显式重置缓存并记录原因。
-
-| 项 | 值 |
+| 环境 | 要求 |
 | --- | --- |
-| 当前版本 | `0.8.0`（协议规范 v1.8.0，见 [PROTOCOL-v1.md](./PROTOCOL-v1.md)） |
-| npm | [`@hugesb/dsh-stream-agent`](https://www.npmjs.com/package/@hugesb/dsh-stream-agent) |
-| 宿主 | DeepSeek Harness ≥ `0.2.2-rc.1`（含 `0.3.0-alpha.1` / `0.3.0-rc.2`；SessionData 架构与 Cordis 4.2 已适配） |
-| 运行时 | Node ≥ 22.18（原生类型擦除，零 npm 依赖） |
-| 许可 | Apache-2.0（第三方归属见 [NOTICE](./NOTICE)） |
-| 构建产物 | `dist/` 57 个文件 |
-| 单元测试 | 1357 用例 / 1357 通过（含定向复测，启用 DSH 0.2.2-rc.1 会话校验器） |
+| 当前版本 | `0.8.1` |
+| DeepSeek Harness | `>=0.2.2-rc.1` |
+| Node.js | `>=22.18` |
 
----
+![Stream Agent 中文控制页，显示上下文占用、压缩水位及工作模式](./docs/control-page.png)
 
-## 这个插件适合什么
+*控制页预览使用模拟会话数据。*
 
-上下文治理优先使用本地处理。超预算时先压缩尚未发出的观测，保留诊断和可回读的句柄。明确引用之前文件或诊断的请求可自动附上少量同会话归档证据。可使用 `tf-history` 按句柄和行号继续查看。
+## 快速开始
 
-插件可以处理以下任务，也支持纯文字回答。
+先在 DSH 配好模型和凭据。建议给插件单独准备 `stream` 配置，已有配置的用户可以直接执行下面两条命令。第一次创建配置可参考 [Web 模板](./profiles/stream/README.md) 或 [无界面模板](./profiles/stream-headless/)。
 
-- 多文件读写与重构（配置、脚本、文档、表格）；
-- Excel / CSV / Word / 文本批处理，要求写回指定文件或工作表；
-- 代码修复、补全、跑测试并按失败修正；
-- 仓库级检索、统计、跨文件一致性检查；
-- 长文多步任务：先收集证据，再计算，最后把答案写到指定文件。
-
-实际可用工具由宿主提供。涉及图形界面、浏览器或网络的操作取决于当前会话的工具和权限。
-
-## 合适的工作面
-
-| 面 | 建议 |
-| --- | --- |
-| 宿主 | DSH `headless` / `desktop` / `stream` profile；标准通道不依赖 PTC，代码通道需要宿主 PTC preset 或 bridge |
-| 模式 | 日常任务可选 `modeA`，需要完整协议或任务清单可选 `modeB`，PTC 工作流可选 `modeC` |
-| 工具 | 文件读写、shell、检索、批量执行；插件不接管 GUI、浏览器或外部网络 |
-| Windows shell | `tf-bash` 默认走 `streambash`（自带原生 POSIX shell，零依赖、无登录壳；见 [docs/streambash.md](./docs/streambash.md)）；未实现语法自动回退 Git Bash |
-| 任务粒度 | 可以只问一个问题，也可以在同一任务中组合查询、编辑和计算 |
-| 上下文 | 长任务给仓库/目录边界和关键文件，不要把整库粘进提示词 |
-
-## 建议的提示词写法
-
-说明目标和范围即可。需要特定文件、格式或测试时，可以在任务中写明。插件将这些要求原样交给模型，不从任务文字推断命令、交付路径或结束条件。
-
-```text
-解释这段配置为什么会影响启动速度，只需要文字说明。
-```
-
-```text
-在当前目录修复 solution.py，使 pytest 全绿。只改 solution.py，不要改测试文件；
-完成后运行 pytest，并把失败输出贴出来。
-```
-
-```text
-读取 input.xlsx 的 OUT CAS 工作表，按 B 列编号汇总 E 列金额，写入同表 K 列；
-保留原格式，输出到 output.xlsx。
-```
-
-上述三种请求都可以直接以正文结束。工具调用和最终回答的形式由模型决定。
-
-## 三种工作模式
-
-控制面只暴露三种**工作模式**（底层仍由“执行通道 × 上下文档位”两轴实现，装配里可直接写两轴）：
-
-| | `modeA` 精简 | `modeB` 复核 | `modeC` PTC兼容 |
-| --- | --- | --- | --- |
-| 模型侧入口 | DeepSeek V4 原生函数或 `tf-*` 精简文本协议 | `tf-*` 命令（完整协议） | 单一 `run_code` 程序（或受限 `tf-code`） |
-| 清单与结束 | 可直接回答 | 可选 `tf-plan` 清单，正文和 `tf-final` 均可结束 | 按 PTC 接口调用工具，支持正文结束 |
-| 上下文治理 | 句柄 / 去重 / 压缩 / 写正文回史全保留 | 同左，压缩更保守 | 同左 |
-| 适用 | 成本敏感的日常任务 | 需要完整工具说明的复杂任务 | 多步数据处理 |
-
-模式钉住 `channel` / `tier` / `review` / `protocolLevel` / `enablePlan` 这组结构
-语义；数值项仍可覆盖——`compactionHighPercent` / `compactionLowPercent` 优先于模式默认水位。
-`modeA` 的 `review:false` 是模式语义本身。
-
-## 它如何省 token
-
-- **观测句柄化**：大结果只回句柄 + 摘要；`tf-peek` 按行段/符号/查询取回，未命中给候选。
-- **span 账本去重**：已投递的行区间不重复注入（`[unchanged]`），新读段只回增量。
-- **确定性压缩**：压缩水位由 `usage` 反馈驱动或固定；只丢到低水位所需的最少旧块，摘要 +
-  原文句柄化 + planned-rebase；投影不变时跳过并记 `compaction-no-progress`。
-- **写正文回史**：模型自己写入的文件正文与内联脚本会原样回史，避免下一步“忘记自己写过
-  什么”而读回/重写。
-- **单次观察上限**：`observationMaxChars` 给每次工具结果设硬上限，超限头尾裁剪，原文仍可
-  按句柄取回。
-- **结果回灌**。读、写、执行以及重复命令的回执都能触发下一请求。显式结束后不会补发验证请求。插件不会代跑检查脚本、添加尾换行或执行计划里的验收表达式。
-
-### 失败诊断与成本
-
-- StreamBash 命令失败且输出过长时，可从被裁掉的中段保留完整诊断行。编辑多处匹配时，仅从校验一致的已读快照提示候选行号。
-- 默认由供应商控制输出与思考额度。显式 `limits.maxTokens` 和 `limits.thinkingBudget` 仍然生效。`observeBudgetTokens` 用于观测，不拦截命令。
-- 显著重复推理只产生提示。只有思考、没有动作或正文时，可收到通用续行提示。请求台账记录首段延时、流耗时和用量。
-
-## 控制面
-
-三个入口操作同一份 `<stateDir>/control.json`（原子写盘，坏文件告警回默认、绝不阻断装载）：
-
-- **终端交互栏**：`dsh-stream-agent bar`——三模式快选、`u` 编辑上限、`f/x` 切开关、
-  `l` 中英、`?` 指南、`r` 重置、`q` 退出。
-- **CLI**：`mode a|b|c` / `channel` / `tier` / `fold` / `raw` / `lang` / `limits` /
-  `intents` / `protocol` / `status --json` / `help`。
-- **桌面控制页**：三模式卡片；参数与开关默认折叠；上限编辑区含压缩高/低水位、运行状态、
-  宿主 preset 名册（只读）与中英切换。
-
-**装配里显式写的配置永远压过面板选择。**
-
-## 历史对比（110 题，v0.6.5）
-
-下表保留早期版本的测量结果。v0.7.7 的模型表现需在原生 1,000,000 输入窗口下单独测量。
-
-同一套 110 题、5 分片并发、`deepseek-v4.1-flash`（high）、opencode-go 路由；成本按峰值价
-折算（命中 0.04 / 未命中 2 / 输出 8 元每百万 token），取自 bench 记账代理的逐请求 usage；
-baseline 为无插件同题、同 5 并发口径。
-
-| 臂 | 通过 | 总成本 | 单题均价 | 请求 | 输出 token |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| baseline（无插件） | 92/110（83.6%） | ¥12.7338 | ¥0.1158 | 1263 | 952,367 |
-| v0.6.5（modeA） | **88/110（80.0%）** | **¥8.8004** | **¥0.0800** | **619** | **878,326** |
-
-v0.6.5 相对 baseline：成本 **−30.9%**，请求 **−51.0%**，输出 −7.8%，通过率 −4 题，
-每题解出成本 ¥0.1000（baseline ¥0.1384）。`modeA` 的取舍是“更省请求与输出，少数代码题
-缺少自检”；v0.6.5 补了纯写/脚本续接、只读检查脚本代跑、`read_required` 旁路、inline python
-的 `sys.path`、伪工具调用纠错、回执模板识别与空步续接。
-
-> 上表为同一 build、同一 5 分片、同一模型与路由的一轮完整 110 题测试；全部结果如实计入，
-> 未做结果替换。单轮冒烟的方差较大，不单独引用。
-
-## 安装与快速开始
-
-```bash
-# 1) 从 npm 安装（目标 profile 需已存在）
+```sh
 dsh plugin add @hugesb/dsh-stream-agent --profile stream
-
-# 2) 启动自证：stderr 出现 TAKEOVER-ACTIVE … profile=stream
 dsh --profile stream
-
-# 3) 运行中调整：三模式 / 上限 / 开关
-dsh-stream-agent bar
 ```
 
-仓库内还提供 `profiles/stream`（含 preset bundle）与 `profiles/stream-headless` 模板；
-开发机可按 [profiles/stream/README.md](./profiles/stream/README.md) 用 `file:` 方式引入。
+这会安装 npm 上的已发布版本。启动日志出现 `TAKEOVER-ACTIVE` 表示插件已接管当前会话。可以让模型“列出当前目录的一级子目录，按名称排序”，在运行详情里查看本次请求。
 
-接管说明：`stream-agent` entry 的 `inject` 与宿主内建 `agent-loop` 的必需服务对齐（含
-`systemPrompt` / `sessionProjections`）；0.3.0+ 的 `sessionData` 由 loop 内部在服务可用时通过
-`ctx.inject(['sessionData'], …)` 建授权子作用域，0.2.x 缺失该服务时不阻塞加载。
+**试用本地构建**　从源码构建后或解压本地 `.tgz` 后，进入包含 `dist/` 的包根目录，使用已配置的 `headless` 临时运行。这个补丁只对本次启动生效，工具集合取决于宿主配置。
 
-零安装试跑（`--patch` 临时叠加，不改 profile）：
-
-```bash
-export DEEPSEEK_API_KEY=sk-...
-cd <本包根目录>
-dsh --profile headless --patch ./patches/takeover.yml headless "在当前目录建 hello.txt，写一行 hello，再读回来确认"
+```sh
+dsh --profile headless --patch ./patches/takeover.yml headless "列出当前目录的一级子目录，按名称排序"
 ```
 
-## 命令参考（25 条）
+<a id="control-bar"></a>
 
-语法权威是 `src/kernel/parser.ts`；闭环语义见 [docs/protocol.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/protocol.md)。
+## 控制页
 
-| 命令 | 作用 | 结果去向 |
+打开 DSH 侧栏的 **Stream Agent**。在「会话概览」对照当前占用、橙色触发线和压缩目标，查看首字延迟、生成速度、请求数和缓存命中。指标缺失时先看「运行详情」里的接管状态。
+
+| 工作模式 | 适合的任务 | 工具与上下文 |
 | --- | --- | --- |
-| `tf-write` | 写文件（body = 正文原文） | 成功只记台账；失败注入 `[tf-stream:error]` |
-| `tf-read` | 读文件（可 `offset`/`limit`；投影属性 `select`/`head`/`count`） | 首次/变化完整注入；有投影属性时只注入声明形状 |
-| `tf-edit` | 精确替换（`OLD`/`NEW` 三段式） | 成功只记台账；匹配失败结构化报错 |
-| `tf-append` | 只追加（可选 `anchor`） | 成功只记台账 |
-| `tf-grep` | 内容搜索，只回匹配行（带行号） | 首次/变化完整注入；超限句柄化 |
-| `tf-glob` | 文件名搜索，只回路径 | 同上 |
-| `tf-bash` | 执行命令（Windows → `streambash` 原生 POSIX shell；POSIX → `bash`） | 输出完整回灌（未变化时去重一行） |
-| `tf-peek` | 按句柄取回（行段 / 符号 / `offset` / `query`） | 按需注入；未命中给候选 |
-| `tf-history` | 回查已压缩/退役区间的归档原文（BM25F；`queries` 多关键词，或 `handle` + `from_line/to_line` 按 `[L#]` 行号读） | 命中注入 `[tf-history hits=N]`；零模型、确定性 |
-| `tf-plan` | 可选任务清单 | 记录条目和修订，不影响结束 |
-| `tf-final` | 可选的显式结束 | 可用 `summary` 给出回答，省略时可使用正文 |
-| `tf-code` | 程序化工具调用（标准通道默认关闭；`modeC` 主要入口） | 上限内完整注入；超限骨架 + 句柄 |
-| `tf-ask` | 阻塞式提问 | 回答完整注入 |
-| `tf-skill` | 装载技能 | 技能说明完整注入 |
-| `tf-call` | 通用调用通道：`name` = 宿主工具名，body = JSON 参数 | 按宿主工具分族 |
-| `tf-changes` | 变更回执目录（可加 `path` 过滤） | 结果完整注入 |
-| `tf-diff` | 某次回执的快照 diff | 结果完整注入 |
-| `tf-revert` | 守卫式回滚（`change` + `expected` 双重校验） | 恢复 before 内容；冲突结构化失败 |
-| `tf-batch` | 声明式批量执行（N 个只读操作合成 1 次调用） | 逐操作投影合成一个观测块 |
-| `tf-verify` | 内容寻址校验（`path` 与 `sha` 比对，需 `contentIdentity`） | 只回一行匹配/失配结果 |
-| `tf-mv` | 移动/重命名 | 成功只记台账 |
-| `tf-rm` | 删除文件/目录 | 成功只记台账 |
-| `tf-mkdir` | 创建目录 | 成功只记台账 |
-| `tf-stat` | 查询路径事实 | 完整注入 JSON |
-| `tf-yield` | 兼容旧调用 | 主动结束本回合，不触发额外请求 |
+| A · 精简 | 日常问答、查找、局部修改 | 精简工具说明。DeepSeek V4 默认使用原生函数 |
+| B · 复核 | 跨文件编辑、核对旧版本 | 完整协议、文件版本检查，压缩后多留一些上下文 |
+| C · PTC 兼容 | 用程序组合多次工具调用 | 通过 `run_code` 调用宿主提供的工具，需有 PTC 运行时 |
 
-公共属性包括 `id`（可自动编号）和 `depends_on`（依赖成环会报错）。旧属性 `accepts` 不再触发验收。
+切换模式后新建会话。A 模式原生函数包括 `read_file`、`write_file`、`edit_file`、`shell`、`grep`、`peek`。如需使用文本协议，在插件配置中设置 `functionTools: false`。
 
-## 配置与上限
+「参数设置」可搜索并集中保存修改。切换页签会保留草稿，其他窗口改过同一项时会提示冲突。恢复默认值会清除自定义上限。宿主锁定的配置需在来源处修改。
 
-默认 `maxInputTokens=1000000`、`keepRecent=30`、`maxSummaryChars=16000`、`maxReadChars=200000`。`maxSteps` 和 `stallReentries` 默认无限制，`maxReentries` 仅作为停滞上限的旧名。工具并发数独立于请求次数。
+### 终端操作
 
-```bash
-dsh-stream-agent limits                                   # 全部键 + 默认值 + 生效值
-dsh-stream-agent limits --set maxTokens=8192,maxRetries=3
-dsh-stream-agent limits --set compactionHighPercent=80,compactionLowPercent=30
+```sh
+dsh-stream-agent bar
+dsh-stream-agent status --json
+dsh-stream-agent mode a
+dsh-stream-agent limits --set compactionHighPercent=45,compactionLowPercent=18
 dsh-stream-agent limits --reset
 ```
 
-三级来源（低 → 高）：`control.json` < `STREAM_AGENT_LIMITS` < 装配 `config.limits`，
-再叠 `limitsByChannel` / `limitsByTier`。**改上限不抹通道，改通道不抹上限。**
+逐行按需执行。最后一条会移除全部自定义上限。命令未加入 PATH 时，在包根目录用 `node ./dist/entry/control-bar-cli.js status --json`。独立 CLI 读取 `control.json`，可用 `STREAM_AGENT_STATE_DIR` 指定状态目录。运行中的请求指标由桌面控制页提供。
 
-`contextFold` 默认开启，`contextRaw` 默认关闭。`review` 控制部分文件操作的检查和重复失败提示。详见[上限说明](./docs/limits.md)。
+## 长对话
 
-## 已知边界
+原生窗口保持 **1,000,000 tokens**。默认在 500,000 左右尝试压缩，目标 200,000，B 模式为 240,000。动态模式下，连续 8 次输入达到 400,000 时可提前压缩。近期消息和完整工具调用组可能让压缩结果高于目标。
 
-| 面 | 事实 |
+希望更早压缩时，可在插件配置中显式保留动态模式。仅通过控制页或 CLI 写入百分比且未指定模式时，使用固定水位。
+
+```yaml
+compactionMode: feedback
+compactionHighWater: 0.45
+compactionLowWater: 0.18
+```
+
+压缩会保留可取回的历史。需要旧细节时可让模型按关键词查归档，或按句柄读取原文。开启「原样上下文」会关闭折叠与去重，长对话成本可能上升。[压缩规则与参数优先级](./docs/limits.md)
+
+## 工具速查
+
+Windows 随包提供 StreamBash 2.1.2，支持常见 POSIX 命令和管道，部分语法可交给本机 Git Bash。运行脚本前请确认环境与权限。原生命令可以启动本地进程，具体边界见 [StreamBash 说明](./docs/streambash.md)。
+
+<details>
+<summary>展开文本协议的 25 条命令</summary>
+
+命令可用性取决于模式、插件开关和宿主授权。详见 [协议参考](./PROTOCOL-v1.md)。
+
+| 命令 | 用途 |
 | --- | --- |
-| 执行面 | PTC 的 `preset` 来源由宿主执行。文件沙箱和提权约束继续生效 |
-| 传输面 | `max_tokens` / `stream_options` / `thinking` 经宿主 `llm.stream` 透传；插件不直连 HTTP |
-| 水位面 | feedback 模式依赖模型侧 `usage`；适配器不上报且 `streamUsage=0` 时只有安全网压缩 |
-| 语义面 | 正常结束只表示模型停止。插件不判断回答是否满足用户提出的文件、测试或格式要求 |
-| 异常面 | 流错误或意外中断每回合共用一次恢复机会。错误的 DSML/invoke 调用连续最多纠正三次，工具返回结果后重新计数，包括 Shell 非零退出和句柄取回。耗尽后记录故障并停止，用户主动取消直接生效 |
-| 显示面 | 实时帧只送思考过程，正文在该步落盘后一次性出现 |
+| `tf-read` | 按范围读取文件，可选投影 |
+| `tf-grep` | 按内容搜索，返回匹配行 |
+| `tf-glob` | 按文件名模式搜索路径 |
+| `tf-stat` | 查看路径信息 |
+| `tf-write` | 写入文件正文 |
+| `tf-edit` | 按原文精确替换 |
+| `tf-append` | 追加内容，可指定锚点 |
+| `tf-mkdir` | 建立目录 |
+| `tf-mv` | 移动或重命名 |
+| `tf-rm` | 删除文件或目录 |
+| `tf-bash` | 运行 shell 命令 |
+| `tf-code` | 通过运行时执行程序化工具调用 |
+| `tf-call` | 用 JSON 参数调用指定宿主工具 |
+| `tf-batch` | 组合多个只读操作 |
+| `tf-peek` | 按句柄取回结果片段 |
+| `tf-history` | 搜索或按行读取已归档的历史 |
+| `tf-verify` | 启用内容寻址后比对文件摘要 |
+| `tf-changes` | 列出变更记录 |
+| `tf-diff` | 查看一次变更的快照差异 |
+| `tf-revert` | 校验当前版本后回退指定变更 |
+| `tf-ask` | 向用户提问并等待回答 |
+| `tf-skill` | 加载技能说明 |
+| `tf-plan` | 记录或修订可选的任务清单 |
+| `tf-final` | 可选的显式结束，可附带回答 |
+| `tf-yield` | 兼容旧调用，主动结束本回合 |
 
-## 设计边界：不改变模型智力
+</details>
 
-插件不改模型权重和采样参数。原生函数路径在本回合内可按宿主约定向同一模型续传完整的工具调用和推理块。`reasoningStrategy: drop-stale` 可关闭推理续传。思考通道可用于显示、统计和重复推理检测，其中的命令不会执行。详见
-[docs/intelligence-neutrality.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/intelligence-neutrality.md)。
+## 排障与卸载
 
-## 文档
+- **没看到接管标记**　检查启动时指定的 profile，确认其中加载了该插件。临时补丁与已安装的插件分开使用。
+- **面板和终端设置不同**　确认二者使用相同的 `DSH_HOME` 或 `STREAM_AGENT_STATE_DIR`。检查宿主是否显式指定了对应配置。
+- **卸载**　执行 `dsh plugin remove @hugesb/dsh-stream-agent --profile stream`，然后重启该 profile。
 
-| 文档 | 内容 |
-| --- | --- |
-| [PROTOCOL-v1.md](./PROTOCOL-v1.md) | 协议规范（命令 / 属性 / 增强段） |
-| [docs/protocol.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/protocol.md) | 协议语法与闭环语义 |
-| [docs/limits.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/limits.md) | 上限全表、三级来源、压缩水位 |
-| [docs/architecture.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/architecture.md) | 分层与装配 |
-| [docs/channel-matrix.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/channel-matrix.md) | 通道 × 档位能力矩阵 |
-| [docs/intelligence-neutrality.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/intelligence-neutrality.md) | 设计边界：不改变模型智力 |
-| [docs/limitations.md](https://github.com/54dsb1/dsh-stream-agent/blob/main/docs/limitations.md) | 已知限制长清单 |
-| [docs/testing-playbook.md](./docs/testing-playbook.md) | 测试规范与接手手册（本地用例 / Bench / 口径 / 红线 / SOP） |
+## 开发与验证
 
-## License
+从源码仓库运行以下命令。宿主集成测试需要本地 DSH 的模块环境。
 
-Apache-2.0。第三方归属与派生声明见 [NOTICE](./NOTICE)。
+```sh
+npm run build
+npm test
+npm run check
+node scripts/replay.mjs . --functions --long
+```
 
-## 致谢
+本版构建包含 `dist/` 57 个文件。回归结果为 1375 用例 / 1374 通过（1 项环境跳过）。长对话回放使用合成流，模型正确率和费用需另行实测。
 
-本插件自 [xuxiang/thinkflow](https://github.com/xuxiang/thinkflow) 派生而来（MIT，
-Copyright (c) 2026 沐雪清泽）：`tf-*` 命令族语义基、解析器、压缩与取回策略、单流
-“前缀单调 + 命令闭包即派发”骨架均移植自 thinkflow（Python → TypeScript 语义重写）。
-双通道化、控制面、模型反馈水位与上下文治理增强为本插件自有工作。
+[报告问题](https://github.com/54dsb1/dsh-stream-agent/issues) 时请附带 DSH 版本、操作系统、模式和最短复现步骤，先移除凭据与私有内容。
 
-全量评测的 110 道题来自 **larrye135 的 dsh-bench**，感谢其整理与公开；本文所有通过率与
-成本数字均在该题集上测得。
+## 许可与致谢
+
+[Apache-2.0](./LICENSE) · [第三方声明](./NOTICE)。项目从 [xuxiang/thinkflow](https://github.com/xuxiang/thinkflow) 派生，原作采用 MIT 许可，Copyright (c) 2026 沐雪清泽。感谢 larrye135 提供 dsh-bench 评测集。

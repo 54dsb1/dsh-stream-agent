@@ -1,6 +1,6 @@
 {
   "name": "@hugesb/dsh-stream-agent-ui",
-  "version": "0.7.6",
+  "version": "0.8.1",
   "private": true,
   "type": "module",
   "description": "Desktop control page for @hugesb/dsh-stream-agent: a dsh web-client plugin (main panel + sidebar rail), served by the desktop Host.",

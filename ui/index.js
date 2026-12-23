@@ -65,10 +65,10 @@ function fallbackStatus() {
     degraded: true,
     channel: persisted.state.channel,
     channelSource: persisted.found ? 'file' : 'default',
-    channelLocked: isChannelId(process.env.STREAM_AGENT_CHANNEL) || isLegacyModeId(process.env.STREAM_AGENT_MODE),
+    channelLocked: isChannelId(process.env.STREAM_AGENT_CHANNEL) || isLegacyModeId(process.env.STREAM_AGENT_MODE) || !!normalizeAgentMode(process.env.STREAM_AGENT_MODE),
     tier: persisted.state.tier,
     tierSource: persisted.found ? 'file' : 'default',
-    tierLocked: isTierId(process.env.STREAM_AGENT_TIER) || isLegacyModeId(process.env.STREAM_AGENT_MODE),
+    tierLocked: isTierId(process.env.STREAM_AGENT_TIER) || isLegacyModeId(process.env.STREAM_AGENT_MODE) || !!normalizeAgentMode(process.env.STREAM_AGENT_MODE),
     mode: persisted.state.mode ?? null,
     modes: publicModeCatalog(),
     aliased: persisted.aliased === true,
@@ -319,11 +319,13 @@ export async function handleControlRequest(ctx, req, res, peer) {
     }
     const parsed = sanitizeLimitPatch(body.limits ?? {}, 'control-page');
     limitsWarnings = parsed.warnings;
-    // 0.6.0 审查 P1：清空契约保持“空对象 + limitsReplace”= 清空（30 个输入框全清后提交）；
-    // 只有“给了键但全部校验失败”才 400。此前空对象也被拒，且 message 为空字符串。
-    const providedKeys = body.limits === null ? 0 : Object.keys(body.limits).length;
-    const emptyReplace = limitsReplace && providedKeys === 0;
-    if (!emptyReplace && Object.keys(parsed.values).length === 0 && (limitsReplace || limitsWarnings.length > 0)) {
+    // A replacement is atomic. Invalid fields must never clear a previously valid override.
+    const high = parsed.values.compactionHighPercent ?? (limitsReplace ? undefined : live.limits?.compactionHighPercent);
+    const low = parsed.values.compactionLowPercent ?? (limitsReplace ? undefined : live.limits?.compactionLowPercent);
+    if ((high !== undefined && (high < 1 || high > 100)) || (low !== undefined && (low < 1 || low >= (high ?? 100)))) {
+      limitsWarnings.push('Expected 0 < compactionLowPercent < compactionHighPercent ≤ 100');
+    }
+    if (limitsWarnings.length > 0) {
       sendJson(res, 400, {
         ok: false,
         error: { code: 'invalid-limits', message: limitsWarnings.join('; ') || 'limits 没有可用的键（未识别的键已被忽略）' },
@@ -360,7 +362,15 @@ export async function handleControlRequest(ctx, req, res, peer) {
   }
 
   // 运行时在位：走服务，通道/档位立即对新会话生效并落盘（会话内切换排队到任务边界）。
-  if (runtime !== undefined && (typeof runtime.setChannel === 'function' || typeof runtime.setTier === 'function' || typeof runtime.setLang === 'function')) {
+  if (runtime != null) {
+    const missing = [[wantsMode,'setMode'],[wantsChannel,'setChannel'],[wantsTier,'setTier'],[wantsLang,'setLang'],
+      [wantsBudget,'setBudget'],[wantsSwitches,'setSwitches'],[wantsLimits && (limitsReplace ||
+        Object.keys(limitsPatch).some(k => k !== 'maxSteps' && k !== 'maxInputTokens') || typeof runtime.setBudget !== 'function'),'setLimits']]
+      .find(([needed,key]) => needed && typeof runtime[key] !== 'function');
+    if (missing) {
+      sendJson(res, 400, { ok: false, error: { code: 'unsupported', message: 'Runtime does not support ' + missing[1] }, status: live });
+      return;
+    }
     let result = { ok: true, persisted: true };
     if (wantsMode && typeof runtime.setMode === 'function') result = runtime.setMode(body.mode);
     if (result.ok !== false && wantsChannel) result = runtime.setChannel(body.channel);
@@ -424,7 +434,8 @@ export async function handleControlRequest(ctx, req, res, peer) {
   }
 
   // 降级：loop 没接管（装载失败/headless），只改状态文件，并明确告知需要重启。
-  const agentMode = wantsMode ? normalizeAgentMode(body.mode) : undefined;
+  const agentMode = wantsMode ? normalizeAgentMode(body.mode)
+    : wantsChannel || wantsTier ? undefined : normalizeAgentMode(live.mode);
   const modeSpec = agentMode === undefined ? undefined : getAgentMode(agentMode);
   const next = {
     ...(agentMode === undefined ? {} : { mode: agentMode }),

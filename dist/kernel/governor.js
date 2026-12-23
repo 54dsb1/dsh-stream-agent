@@ -33,11 +33,9 @@
 // ---------------------------------------------------------------------------
 
 /**
- * 压缩水位模式（0.6.0）：
- *  - `feedback`（默认）：水位不写死，由**模型侧反馈**决定——
- *      · 静态 highWater 不再是压缩触发器（"高水位不压缩"）；
- *      · 高水位 = 已观测到的实际占用率 + 余量（usage 反馈学习），越界才压；
- *      · 低水位 = 上一次压缩后首个请求的实际占用率（压缩效果的反馈）；
+ *  - `feedback`（默认）：配置的高水位是上限，按实际用量校准下一请求的估算。
+ *      · 大输入连续出现时提前压缩，避免慢增长会话反复读取大段历史；
+ *      · 压缩后的首个实际占用率参与决定下一次目标；
  *      · 模型侧报告上下文溢出（context_length_exceeded / too many tokens 等）→ 立即压缩，
  *        并把高水位回退到溢出点之下（下次更早压）。
  *  - `fixed`：0.5.4 的固定区间语义（输入估算 ≥ highWater 触发，压到 ≤ lowWater 停）。
@@ -48,9 +46,8 @@
 /**
  * 压缩区间（用户可配，暴露两层：StreamDriverConfig.compaction + 插件入口 LoopConfig.compaction）。
  *  - mode：`feedback`（默认）/ `fixed`；显式 highWater/lowWater 且未写 mode → `fixed`。
- *  - highWater：fixed 模式 = 触发阈值；feedback 模式 = **初始/上限参考值**（不直接触发，
- *    仅在还没有任何模型反馈时作为安全网参考，实际高水位由反馈学习）。
- *  - lowWater：fixed 模式 = 压缩目标；feedback 模式 = 初始目标（之后由压缩后实际占用率学习）。
+ *  - highWater：fixed 的触发阈值，feedback 的触发上限。
+ *  - lowWater：fixed 的压缩目标，feedback 的初始目标及目标上限。
  * 两值均须满足 0 < low < high ≤ 1；非法（low ≥ high / > 1 / 非数）回默认 + 告警。
  */
                                        
@@ -61,16 +58,14 @@
 
 export const DEFAULT_COMPACTION_WATERMARKS                                 = Object.freeze({
   mode: 'feedback',
-  /** feedback 模式没有反馈前的安全网（约 95% 才压，避免硬溢出）。 */
-  highWater: 0.95,
-  lowWater: 0.25,
+  highWater: 0.5,
+  lowWater: 0.2,
 });
 
-/** fixed 模式的旧默认区间（显式 highWater/lowWater 缺省时的回落值）。 */
+/** 只切换模式时沿用同一组默认水位。 */
 export const FIXED_COMPACTION_WATERMARKS                                 = Object.freeze({
+  ...DEFAULT_COMPACTION_WATERMARKS,
   mode: 'fixed',
-  highWater: 0.75,
-  lowWater: 0.25,
 });
 
                                        
@@ -86,7 +81,7 @@ export const FIXED_COMPACTION_WATERMARKS                                 = Objec
  *  - 未写 `mode` 但显式写了 highWater / lowWater → `fixed`（旧配置零迁移，逐字节兼容）；
  *  - 显式 `mode` 优先；非法 mode → 按上述规则推断 + 告警。
  * 非法水位值：fixed 模式回 `FIXED_COMPACTION_WATERMARKS`，feedback 模式回
- * `DEFAULT_COMPACTION_WATERMARKS`（安全网 0.95/0.25）。
+ * `DEFAULT_COMPACTION_WATERMARKS`。
  */
 export function normalizeCompactionWatermarks(raw         )                       {
   const warnings           = [];
@@ -115,6 +110,12 @@ export function normalizeCompactionWatermarks(raw         )                     
     return base[key];
   };
   const out                       = { mode, highWater: read('highWater'), lowWater: read('lowWater') };
+  // 单独配置的合法水位不应因另一端的默认值变化而丢失。双端显式冲突仍告警。
+  if (out.lowWater >= out.highWater && src['lowWater'] === undefined) {
+    out.lowWater = out.highWater * (base.lowWater / base.highWater);
+  } else if (out.lowWater >= out.highWater && src['highWater'] === undefined && out.lowWater < 1) {
+    out.highWater = (1 + out.lowWater) / 2;
+  }
   if (!(out.lowWater < out.highWater)) {
     warnings.push(`compaction 必须满足 0 < lowWater < highWater ≤ 1，实际 lowWater=${out.lowWater} ≥ highWater=${out.highWater}；两值已回${mode}模式默认 ${base.lowWater}/${base.highWater}`);
     return { options: { ...base }, warnings };
@@ -150,7 +151,7 @@ const COMPACT_TRIGGER_RATIO                                        = {
 
 /**
  * 压缩判定（纯函数）：estimatedTokens ≥ highWater × maxInputTokens 时触发，
- * 压缩目标 = lowWater × maxInputTokens（0.5.4 调整批次：压缩区间用户可配，默认 0.75/0.25）。
+ * 压缩目标 = lowWater × maxInputTokens。
  * 未配置 compaction 时沿用 aggressiveness 分档（0.5/0.7/0.9，目标 = 阈值 × 0.8）——
  * 兼容旧调用面与既有单测。
  * maxInputTokens = 0 → 永不压缩（回退点：`maxInputTokens` 取消 = 无上限仅观测）。
@@ -182,20 +183,23 @@ export function shouldCompact(estimatedTokens        , limits                )  
 // 0.6.0：模型反馈驱动水位（feedback 模式）
 // ---------------------------------------------------------------------------
 
-/** feedback 模式没有反馈前的安全网高水位（≈95% 才压，避免硬溢出）。 */
-export const FEEDBACK_SAFETY_HIGH_WATER = 0.95;
-/** feedback 模式无反馈时的初始低水位。 */
-export const FEEDBACK_INITIAL_LOW_WATER = 0.25;
+export const FEEDBACK_SAFETY_HIGH_WATER = DEFAULT_COMPACTION_WATERMARKS.highWater;
+export const FEEDBACK_INITIAL_LOW_WATER = DEFAULT_COMPACTION_WATERMARKS.lowWater;
+/** 仅连续的大请求才提前触发。一次突增仍可用满配置水位。 */
+const SUSTAINED_REQUESTS = 8;
+const SUSTAINED_FRACTION = 0.8;
 /** 实测占用率 → 高水位的余量（实际用到 60% → 高水位 70%，涨满 10 个百分点才压）。 */
 export const FEEDBACK_HIGH_MARGIN = 0.1;
 /** 模型报告溢出后，高水位回退到溢出点之下的幅度。 */
 export const FEEDBACK_OVERFLOW_BACKOFF = 0.05;
 
-/** 模型侧反馈状态（会话级；只由 usage / 溢出错误驱动，纯数据）。 */
+/** 会话级反馈，只维护常数个计数器，不留存历史消息。 */
                                           
                          
                   
-                                            
+                                   
+                            
+                                      
                                   
                                 
                                     
@@ -220,6 +224,7 @@ export const FEEDBACK_OVERFLOW_BACKOFF = 0.05;
 export function createCompactionFeedback()                          {
   return {
     samples: 0,
+    sustainedRequests: 0,
     lastPromptTokens: null,
     lastEstimateTokens: null,
     lastRatio: null,
@@ -239,6 +244,8 @@ export function createCompactionFeedback()                          {
                                       
                                  
                          
+                                        
+                                    
                             
                     
  
@@ -251,13 +258,11 @@ function clamp(n        , lo        , hi        )         {
   return Math.min(hi, Math.max(lo, n));
 }
 
-/**
- * 吸收一次模型侧反馈（纯函数）：
- *  - usage 可用：更新实测占用率；压缩后的首个样本 → 低水位 = 实际占用率；
- *    正常样本 → 高水位 = max(旧高水位, 实际占用率 + 余量)（上限 0.95）；
- *  - 溢出：overflowPending=true（下次装配强制压缩），高水位回退到溢出点之下；
- *  - 无 usage 但有溢出：保守回退 10 个百分点（不知道实际值，只能按经验后退）。
- */
+function sustainedThreshold(high        )         {
+  return round3(high * SUSTAINED_FRACTION);
+}
+
+/** 每个已发出的请求采样一次。仅真实 usage 参与校准及压缩效果学习。 */
 export function observeCompactionUsage(
   state                         ,
   input                      ,
@@ -268,9 +273,12 @@ export function observeCompactionUsage(
     next.overflowPending = true;
   }
   const maxInput = input.maxInputTokens;
+  const watermarks = input.watermarks ?? DEFAULT_COMPACTION_WATERMARKS;
+  const ceiling = Math.min(watermarks.highWater, 0.95);
   // 分母（maxInputTokens）是任务/限额可变的：旧 ratio 不能跨分母复用，否则 0.7 在
   // 10k→100k 时变成"70k 才压"、反向则 2% 就压。分母变了只清水位，保留校准（绝对量）。
   if (maxInput > 0 && next.ratioBasis !== null && next.ratioBasis !== maxInput) {
+    next.sustainedRequests = 0;
     next.highWater = null;
     next.lowWater = null;
     next.lastRatio = null;
@@ -280,10 +288,19 @@ export function observeCompactionUsage(
     next.awaitingPostCompaction = false;
   }
   if (maxInput > 0) next.ratioBasis = maxInput;
-  if (input.promptTokens !== null && input.promptTokens > 0 && maxInput > 0) {
-    const ratio = clamp(input.promptTokens / maxInput, 0, 1.2);
+  // 宿主未上报 usage 时，用同口径的请求估算维持计数，不制造校准样本。
+  const measured = input.promptTokens !== null && input.promptTokens > 0 ? input.promptTokens : null;
+  const fill = measured !== null && maxInput > 0
+    ? measured / maxInput
+    : feedbackFillRatio(next, input.estimatedTokens ?? 0, maxInput);
+  next.sustainedRequests = watermarks.mode === 'feedback' && !input.overflow
+    && fill >= sustainedThreshold(watermarks.highWater)
+    ? Math.min(SUSTAINED_REQUESTS, next.sustainedRequests + 1)
+    : 0;
+  if (measured !== null && maxInput > 0) {
+    const ratio = clamp(fill, 0, 1.2);
     next.samples += 1;
-    next.lastPromptTokens = input.promptTokens;
+    next.lastPromptTokens = measured;
     // 实测与估算必须成对：缺估算时清空旧值，避免把新实测与更早的估算配成假校准系数。
     next.lastEstimateTokens = input.estimatedTokens !== null && input.estimatedTokens > 0
       ? input.estimatedTokens
@@ -293,18 +310,18 @@ export function observeCompactionUsage(
     if (next.awaitingPostCompaction && !input.overflow) {
       // 低水位 = 压缩后首个**成功**请求的真实占用率（这是"压缩效果"的模型侧反馈）。
       // 若该请求本身又溢出，不能把溢出点学成低水位（否则目标=溢出点，压了等于没压）。
-      const high = next.highWater ?? FEEDBACK_SAFETY_HIGH_WATER;
+      const high = next.highWater ?? ceiling;
       next.lowWater = round3(clamp(ratio, 0.1, Math.max(0.15, high - 0.05)));
       next.awaitingPostCompaction = false;
     }
     if (input.overflow) {
       // 溢出只会让水位**更早**触发：取旧高水位与"溢出点 - 余量"的较小值
       // （旧实现直接覆盖，learned 0.5 遇溢出反而抬到 0.95——方向错误）。
-      const prevHigh = next.highWater ?? FEEDBACK_SAFETY_HIGH_WATER;
+      const prevHigh = next.highWater ?? ceiling;
       next.highWater = round3(clamp(
         Math.min(prevHigh, ratio - FEEDBACK_OVERFLOW_BACKOFF),
         0.4,
-        FEEDBACK_SAFETY_HIGH_WATER,
+        ceiling,
       ));
       // 目标至少比溢出点低 40 个点；已有更低的低水位则保留更低者。
       const overflowLow = clamp(ratio - 0.4, 0.1, Math.max(0.15, next.highWater - 0.05));
@@ -312,33 +329,34 @@ export function observeCompactionUsage(
       // 溢出样本已提供"压缩后反馈"（虽然是否定的）：不再等下一个样本改写低水位。
       next.awaitingPostCompaction = false;
     } else {
-      const candidate = clamp(ratio + FEEDBACK_HIGH_MARGIN, 0.5, FEEDBACK_SAFETY_HIGH_WATER);
+      const candidate = clamp(ratio + FEEDBACK_HIGH_MARGIN, FEEDBACK_SAFETY_HIGH_WATER, ceiling);
       next.highWater = next.highWater === null
         ? round3(candidate)
         : round3(Math.max(next.highWater, candidate));
     }
   } else if (input.overflow) {
-    const prev = next.highWater ?? FEEDBACK_SAFETY_HIGH_WATER;
-    next.highWater = round3(clamp(prev - 0.1, 0.4, FEEDBACK_SAFETY_HIGH_WATER));
+    const prev = next.highWater ?? ceiling;
+    next.highWater = round3(clamp(prev - 0.1, 0.4, ceiling));
   }
   return next;
 }
 
 /** 压缩发生后调用：清溢出旗标，并等待"压缩后首个 usage"学习低水位。 */
 export function markCompactionPerformed(state                         )                          {
-  return { ...state, overflowPending: false, awaitingPostCompaction: true };
+  return { ...state, sustainedRequests: 0, overflowPending: false, awaitingPostCompaction: true };
 }
 
-/** 生效水位：学习值优先，没有反馈时回落到配置值（feedback 默认 0.95/0.25）。 */
+/** 持续高占用只降低当前周期的触发点，不把它写成永久的学习值。 */
 export function feedbackEffectiveWatermarks(
   state                         ,
   options                      ,
 )                                          {
-  // high 至少 0.1：否则 high/low 挤在 0.05，迟滞判据恒真、压缩可每装配重跑。
-  const high = clamp(Math.min(options.highWater, state.highWater ?? 1), 0.1, 1);
-  const lowRaw = Math.min(options.lowWater, state.lowWater ?? options.lowWater, high * .48);
-  const low = clamp(lowRaw, 0.05, Math.max(0.05, high - 0.05));
-  return { highWater: round3(high), lowWater: round3(low) };
+  const cap = state.sustainedRequests >= SUSTAINED_REQUESTS
+    ? sustainedThreshold(options.highWater)
+    : options.highWater;
+  const high = Math.min(cap, state.highWater ?? 1);
+  const low = Math.min(options.lowWater, state.lowWater ?? options.lowWater, high / 2);
+  return { highWater: high, lowWater: low };
 }
 
 /** 估算校准系数 = 实际 prompt token / 本地估算（0.5–2 夹逼；无数据 = null）。 */
@@ -363,16 +381,7 @@ export function feedbackFillRatio(
   return calibrated / maxInputTokens;
 }
 
-/**
- * feedback 模式的压缩判定（纯函数）。
- *
- * 与 fixed 模式的关键区别（用户 2026-12-05 要求）：
- *  - **静态高水位不触发压缩**：配置的 highWater 只是安全网/初始参考；真正的触发水位由
- *    模型侧反馈学习（实测占用率 + 余量）。
- *  - 模型明确报告上下文溢出 → 立即压缩（硬信号）。
- *  - 尚无任何 usage 反馈（默认 streamUsage=0 的宿主）→ 只有估算达到安全网 95% 才压，
- *    避免"永远不压 → 硬溢出"。
- */
+/** 按下一请求的校准估算与生效高水位判定。模型明确报告溢出时立即压缩。 */
 export function shouldCompactByFeedback(
   state                         ,
   estimatedTokens        ,
@@ -403,10 +412,10 @@ export function shouldCompactByFeedback(
         ? `模型侧报告上下文溢出（历史 ${state.overflows} 次）→ 立即压缩到 ≤${pct(lowWater)}`
         : basedOn === 'feedback'
           ? `预计占用 ${pct(fillRatio)} ≥ 模型反馈高水位 ${pct(highWater)} → 压缩到 ≤${pct(lowWater)}`
-          : `尚无模型侧反馈，估算占用 ${pct(fillRatio)} ≥ 安全网 ${pct(highWater)} → 压缩到 ≤${pct(lowWater)}`
+          : `估算占用 ${pct(fillRatio)} ≥ 动态高水位 ${pct(highWater)} → 压缩到 ≤${pct(lowWater)}`
       : basedOn === 'feedback'
-        ? `预计占用 ${pct(fillRatio)} < 模型反馈高水位 ${pct(highWater)}（高水位不压缩）`
-        : `尚无模型侧反馈，估算占用 ${pct(fillRatio)} < 安全网 ${pct(highWater)}（高水位不压缩）`,
+        ? `预计占用 ${pct(fillRatio)} < 模型反馈高水位 ${pct(highWater)}`
+        : `估算占用 ${pct(fillRatio)} < 动态高水位 ${pct(highWater)}`,
   };
 }
 

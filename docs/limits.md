@@ -65,8 +65,8 @@ A 模式另有一条计时提示。最近 10 个请求里，如果有 3 步分�
 | `maxSummaryChars` | 字符 | 压缩摘要总长上限（`0` = 不设上限） |
 | `segmentMaxChars` | 字符 | 追加区段边界阈值（超出在新回合边界整块丢弃） |
 | `effectElisionKeepRecent` | 条 | 已生效效果的折叠门槛（`0` = 不折叠） |
-| `compactionHighPercent` | % | 压缩触发高水位（`0–100`）；与低水位同设即 fixed（0.6.4） |
-| `compactionLowPercent` | % | 压缩目标低水位（`0–100`，须小于高水位）；0.6.4 |
+| `compactionHighPercent` | % | 压缩高水位，新会话默认 50。显式写入百分比且未指定模式时启用 fixed |
+| `compactionLowPercent` | % | 压缩目标，默认 20（B 模式预设为 24），须大于 0 且小于高水位 |
 | `maxRebasesPerTurn` | 次 | 每回合换基上限（未设 = 不限制，`0` = 禁止） |
 | `maxRebasesPerSession` | 次 | 每会话换基上限（未设 = 不限制，`0` = 禁止） |
 | `maxReentries` | 次 | 停滞上限的旧名，不限制有进展的命令续跑 |
@@ -83,37 +83,42 @@ A 模式另有一条计时提示。最近 10 个请求里，如果有 3 步分�
 
 ### 2.0 压缩水位（limits 标量键 + 装配 config）
 
-压缩的触发/停止水位有两种写法，**标量 limits 键优先于 `config.compaction` 与模式默认**：
+默认窗口仍为 1,000,000 token。水位按配置与模型可用窗口中较小的值计算。设置 `maxInputTokens: 0` 可关闭按窗口压缩。
 
 ```ts
 compaction?: {
   mode?: 'feedback' | 'fixed';  // 默认 feedback（不写高/低水位键时）
-  highWater?: number;           // fixed = 触发阈值；feedback = 无反馈时的安全网参考
+  highWater?: number;           // fixed 触发阈值，feedback 触发上限
   lowWater?: number;            // fixed = 压缩目标；feedback = 初始目标
 };
 ```
 
-- **limits 标量键（0.6.4，面板/CLI 可调）**：`compactionHighPercent` /
-  `compactionLowPercent`（0–100）。生效顺序：`config.compactionHighWater`（若有）>
-  `compactionHighPercent / 100` > `config.compaction.highWater` > 模式默认。
-  低水位同理。任一项显式给出即进入 fixed（另一项取 fixed 默认 0.75/0.25）；要保留
-  feedback 学习，请显式写 `config.compaction.mode='feedback'`。
-- **`config.compaction`**：装配层对象，适合一次性写死整组语义（含 `mode`）。
+### 触发与目标
 
-- **`feedback`（0.6.0 默认）**：静态高水位**不触发压缩**。插件从模型侧反馈学习水位：
-  - 成功响应的 `usage`（input + cacheRead + cacheWrite）→ 实际占用率；高水位 =
-    观测到的占用率 + 10 个百分点（上限 95%）；
-  - 压缩后首个请求的占用率 → 低水位（压缩效果的真实反馈）；
-  - 供应商明确报"上下文溢出" → 立即压缩，并把高水位回退到溢出点之下；
-  - 还没有任何 `usage` 反馈（例如 `streamUsage=0`）→ 只有估算到 95% 安全网才压。
-  - 占用率计算使用 `maxInputTokens`，显式 0 会关闭按窗口压缩。
-- **`fixed`（显式写 `highWater`/`lowWater` 且未写 `mode` 时自动落入）**：0.5.4 语义，
-  输入估算 ≥ `highWater × maxInputTokens` 触发，压到 ≤ `lowWater × maxInputTokens`。
-  旧配置零迁移。
-- 两值须 `0 < low < high ≤ 1`；非法回对应模式默认 + 告警。
+| 默认模式 | 正常触发 | 持续高占用时触发 | 初始目标 |
+| --- | ---: | ---: | ---: |
+| A、C 或单独指定 `feedback` | 50% | 40% | 20% |
+| B 预设 | 50% | 40% | 24% |
+| `fixed` | 50% | 始终使用设定值 | 20% |
 
-状态面可查阅：`dsh-stream-agent status --json` 的 `runtime.compaction`
-（`mode / highWater / lowWater / samples / lastRatio / overflows / learned*`）。
+- 每次装配前，`feedback` 用最近一次可用的 `usage` 校准下一请求的输入估算。用量含输入和缓存读写。没有用量时使用本地估算，估算不会增加实测样本数。
+- 连续 8 个请求的输入都达到配置高水位的 80% 后，动态触发点暂降至高水位的 80%。例如窗口 100 万、高水位 50% 时，前 8 次分别使用 41 万到 45 万，下一请求预计仍有 45 万，就提前尝试压缩。如果下一请求只有 38 万，则放行。占用回落、完成压缩或切换窗口后重新计数。
+- 动态模式的低水位根据压缩后首个成功请求的占用率调整，最多为设定目标或当前触发点的一半，取较小值。任务、最近消息和完整工具调用组可能让实际输入超过目标。没有可压缩内容或预计无收益时跳过。供应商明确报告上下文溢出时优先处理溢出。
+- `fixed` 直接用本地输入估算与固定水位比较，不根据连续请求提前。两种模式都保留原生输入窗口。
+
+### 覆盖设置
+
+`config.compactionHighWater` 优先于 `limits.compactionHighPercent / 100`，其次是 `config.compaction.highWater`，最后采用模式预设。低水位的顺序相同。数值需满足 `0 < low < high ≤ 1`。同时写入冲突的两个值时会告警并回退到默认值。面板修改或清空百分比会同步到当前会话。
+
+只写水位会启用 `fixed`。希望自定义动态上限时，可在插件的 `config` 下写入以下配置。窗口 100 万时，常规触发上限为 45 万，持续高占用的触发点为 36 万。
+
+```yaml
+compactionMode: feedback
+compactionHighWater: 0.45
+compactionLowWater: 0.18
+```
+
+桌面控制页通过 `GET /stream-agent/control` 读取会话状态。`status.runtime.compaction` 包含生效水位、连续大请求计数 `sustainedRequests`、实测样本与溢出记录。`status.runtime.governance.window.highWaterTokens` 给出对应的 token 数。独立 CLI 的 `dsh-stream-agent status --json` 读取本地设置，无法观测运行中的请求。
 
 ### 2.1 传输组（wire）与思考形态
 
@@ -211,7 +216,7 @@ STREAM_AGENT_LIMITS="maxTokens=8192;keepRecent=50" dsh ...
 | 位置 | 数据来源 | `0` 的显示 |
 |------|----------|-----------|
 | "生效参数"七项 | `runtimeStatus().effective`（运行时按 cfg 如实报账；含 thinkflow 默认层） | 「不限」 |
-| 压缩水位（0.6.0） | `runtimeStatus().compaction`（mode / highWater / lowWater / samples / lastRatio / overflows / learned*） | 「—」（无反馈时 high=0.95 安全网） |
+| 压缩水位 | `runtimeStatus().compaction`（mode / highWater / lowWater / sustainedRequests / samples / lastRatio / overflows / learned*） | 默认高水位 50%，无 usage 时按估算判断 |
 | 档位卡数值行 | thinkflow 对齐默认层说明（轮数不设上限） | 「不限」 |
 | 降级只读视图 | 生效投影 = thinkflow 对齐层 + 用户 `limits`（loop 未接管时无 cfg 可读） | 「不限」 |
 

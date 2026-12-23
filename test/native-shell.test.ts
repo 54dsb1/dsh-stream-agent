@@ -643,3 +643,34 @@ test('review: child PATH handles Windows Path spelling, drive roots and mixed se
   assert.equal(runWithPath("export PATH='"+dir+"'; node -p '2+3' | cat",'Path'),'5');
   assert.equal(runWithPath("'"+slash+"' -p '2+2'",'PATH'),'4');
 });
+
+test('0.8.1 cut handles lists, empty fields, undelimited rows and multiple files', {skip}, () => isolatedShell((cmd,dir)=>{
+  writeFileSync(join(dir,'a'),'one::three:four\nplain\n\n');
+  writeFileSync(join(dir,'b'),':b:c:\ntwo:fields');
+  assert.equal(cmd('cut -d: -f3-,2-3 a b').stdout,':three:four\nplain\n\nb:c:\nfields\n');
+  assert.equal(cmd('cut -sd: -f-2 a b').stdout,'one:\n:b\ntwo:fields\n');
+  assert.equal(cmd('cut -d: -f4 a').stdout,'four\nplain\n\n');
+  for(const arg of ['0','2-1','1,,2','-','2x']) assert.notEqual(cmd('cut -f'+arg+' a').status,0);
+  assert.notEqual(cmd('cut -f1 missing a').status,0);
+}));
+
+test('0.8.1 sort compares decimal prefixes exactly, uniq folds adjacent lines', {skip}, () => isolatedShell((cmd,dir)=>{
+  writeFileSync(join(dir,'ids'),'9007199254740993\n9007199254740992\n-.02\n-2\n1.20 z\n1.2 a\n.0\n-0\n');
+  assert.equal(cmd('sort -nu ids').stdout,'-2\n-.02\n.0\n1.20 z\n9007199254740992\n9007199254740993\n');
+  assert.equal(cmd('sort -n ids').stdout,'-2\n-.02\n-0\n.0\n1.2 a\n1.20 z\n9007199254740992\n9007199254740993\n');
+  assert.notEqual(cmd('sort ids missing').status,0);
+  writeFileSync(join(dir,'plus'),'+2\n1\n+10\n2\n+02\n');
+  assert.equal(cmd('sort -n plus').stdout,'1\n+02\n+2\n2\n+10\n');
+  assert.equal(cmd('sort -nu plus').stdout,'1\n+2\n+10\n');
+  writeFileSync(join(dir,'words'),'One\none\n\n\nTwo\nONE');
+  assert.equal(cmd('uniq -id words').stdout,'One\n\n');
+  assert.equal(cmd('uniq -iu words').stdout,'Two\nONE\n');
+}));
+
+test('0.8.1 buffered output crosses several chunks without dropping lines', {skip}, () => isolatedShell((cmd,dir)=>{
+  const rows='Hello:there:世界\nother:x:y\n'.repeat(8000);
+  writeFileSync(join(dir,'events'),rows);
+  assert.equal(cmd('grep Hello events').stdout,'Hello:there:世界\n'.repeat(8000));
+  assert.equal(cmd('cut -d: -f1,3 events').stdout,'Hello:世界\nother:y\n'.repeat(8000));
+  assert.equal(cmd('grep Hello events | cut -d: -f2 | wc -l').stdout,'8000\n');
+}));

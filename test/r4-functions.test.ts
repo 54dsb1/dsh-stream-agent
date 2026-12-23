@@ -192,3 +192,17 @@ test('unsupported functions use the single recovery attempt, authentication erro
  assert.equal(y.calls.length,1);
  assert.equal(y.end.kind,'error');
 });
+
+test('native instructions match the shell and recover from copied records without recommending text tags',async()=>{
+  const h=await play(['[tf-stream:observation id=a1] old record','done']);
+  const system=JSON.stringify(h.calls[0].messages[0]);
+  assert.match(system,/provided functions/);
+  assert.match(system,/POSIX syntax/);
+  assert.doesNotMatch(system,/<tf-|tf-final|tf-yield/);
+  assert.equal(h.actions.length,0);
+  assert.equal(h.calls.length,2);
+  assert.match(JSON.stringify(h.calls[1].messages.at(-1)),/provided function/);
+  assert.doesNotMatch(JSON.stringify(h.calls[1].messages.at(-1)),/<tf-bash/);
+  const win=await play(['done'],{shellTool:'pwsh'});
+  assert.match(JSON.stringify(win.calls[0].messages[0]),/PowerShell syntax/);
+});

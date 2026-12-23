@@ -998,7 +998,7 @@ static int exec_pipeline(Shell *sh, Node *n, IO *io) {
   HANDLE rd[32] = {0}, wr[32] = {0};
   for (int i = 0; i < count - 1; i++) {
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
-    if (!CreatePipe(&rd[i], &wr[i], &sa, 0)) {
+    if (!CreatePipe(&rd[i], &wr[i], &sa, 65536)) {
       io_eprintf(io, "streambash: cannot create pipe\n");
       for (int j = 0; j < i; j++) { CloseHandle(rd[j]); CloseHandle(wr[j]); }
       return 1;

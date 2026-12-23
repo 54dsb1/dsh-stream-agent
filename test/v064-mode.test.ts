@@ -95,3 +95,34 @@ test('V064-3 压缩水位标量/百分比生效', () => {
     assert.equal(p.compaction.lowWater, 0.2);
   } finally { h.cleanup(); }
 });
+
+test('百万输入窗口保持不变，默认模式、显式 feedback 和 fixed 使用相同的默认高水位', () => {
+  for (const config of [{ mode: 'a' }, { mode: 'b' }, { mode: 'c' }, { compactionMode: 'feedback' },
+    { compactionMode: 'fixed' }, {}] as const) {
+    const h = harness(config);
+    try {
+      assert.equal(h.driver.effectiveLimits().maxInputTokens, 1_000_000);
+      const status = h.driver.runtimeStatus();
+      assert.equal(status.compaction.highWater, 0.5);
+      assert.equal(status.governance.window.highWaterTokens, 500_000);
+    } finally { h.cleanup(); }
+  }
+});
+
+test('面板更新及清空压缩百分比后当前会话立即同步，装配标量仍优先', () => {
+  const h = harness({ mode: 'a' });
+  const explicit = harness({ compactionMode: 'feedback', compactionHighWater: 0.42 });
+  try {
+    for (const driver of [h.driver, explicit.driver]) {
+      driver.setLimits({ compactionHighPercent: 35, compactionLowPercent: 15 });
+      const p = driver.runtimeStatus();
+      assert.equal(p.compaction.mode, driver === h.driver ? 'fixed' : 'feedback');
+      assert.equal(p.compaction.lowWater, 0.15);
+      assert.equal(p.governance.window.highWaterTokens, driver === h.driver ? 350_000 : 420_000);
+    }
+    h.driver.setLimits({}, { replace: true });
+    const restored = h.driver.runtimeStatus();
+    assert.equal(restored.compaction.mode, 'feedback');
+    assert.equal(restored.governance.window.highWaterTokens, 500_000);
+  } finally { h.cleanup(); explicit.cleanup(); }
+});

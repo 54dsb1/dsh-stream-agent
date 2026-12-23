@@ -13,6 +13,9 @@
 //      别名只映射 (channel, tier)，不携带任何工具面/并行度副作用。
 //   4. 预算模型（§4.5）：budgetTokens 降为观测项；控制变量是 maxSteps（N 上限）与
 //      maxInputTokens（C 上限）。档位只提供这两者的数值。
+import { DEFAULT_COMPACTION_WATERMARKS } from './governor.ts';
+
+const defaultCompaction = { ...DEFAULT_COMPACTION_WATERMARKS, mode: 'feedback' as const };
 
 // ---------------------------------------------------------------------------
 // 轴一：执行通道
@@ -50,7 +53,7 @@ export const MODE_SPECS: readonly AgentModeSpec[] = [
     tagline: { zh: '精简工具说明，使用轻量档。', en: 'Short tool guide with light context settings.' },
     channel: 'standard', tier: 'light', review: false,
     protocolLevel: 'minimal', enablePlan: false,
-    compaction: { mode: 'feedback', highWater: 0.65, lowWater: 0.2 },
+    compaction: { ...defaultCompaction },
   },
   {
     id: 'b', order: 2,
@@ -58,7 +61,7 @@ export const MODE_SPECS: readonly AgentModeSpec[] = [
     tagline: { zh: '完整工具说明、版本守卫和更保守的压缩。', en: 'Full tool guide, revision guards and conservative compaction.' },
     channel: 'standard', tier: 'standard', review: true,
     protocolLevel: 'full', enablePlan: true,
-    compaction: { mode: 'feedback', highWater: 0.85, lowWater: 0.35 },
+    compaction: { ...defaultCompaction, lowWater: 0.24 },
   },
   {
     id: 'c', order: 3,
@@ -66,7 +69,7 @@ export const MODE_SPECS: readonly AgentModeSpec[] = [
     tagline: { zh: '单一 run_code 入口；复核保持。', en: 'Single run_code entry; review kept.' },
     channel: 'code', tier: 'standard', review: true,
     protocolLevel: 'full', enablePlan: false,
-    compaction: { mode: 'feedback', highWater: 0.75, lowWater: 0.25 },
+    compaction: { ...defaultCompaction },
   },
 ];
 

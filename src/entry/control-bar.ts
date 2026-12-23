@@ -12,7 +12,7 @@
 
 import { createControlState, renderBanner, renderStatusBar } from '../kernel/control-bar.ts';
 import type { ControlState, Lang } from '../kernel/control-bar.ts';
-import { getChannel, getTier, isChannelId, isLegacyModeId, isTierId, resolveLegacyMode } from '../kernel/modes.ts';
+import { getAgentMode, getChannel, getTier, isChannelId, isLegacyModeId, isTierId, resolveLegacyMode } from '../kernel/modes.ts';
 import type { ChannelId, TierId } from '../kernel/modes.ts';
 import { VERSION } from '../version.ts';
 import { asPluginEffect } from './cordis-compat.ts';
@@ -80,6 +80,7 @@ export default function apply(ctx: HostCtxLike, config: ControlBarConfig = {}): 
     channel: resolved.channel,
     tier: resolved.tier,
     lang: resolved.lang,
+    mode: resolved.mode,
     ...(Object.keys(fileLimits).length === 0 ? {} : { limits: fileLimits }),
     contextFold: resolved.contextFold,
     contextRaw: resolved.contextRaw,
@@ -99,23 +100,29 @@ export default function apply(ctx: HostCtxLike, config: ControlBarConfig = {}): 
     channel: () => getChannel(state.channel),
     tier: () => getTier(state.tier),
     setChannel: (channel, shouldPersist = true) => {
-      state = { ...state, channel: getChannel(channel).id };
+      state = { ...state, mode: undefined, channel: getChannel(channel).id };
       if (shouldPersist) persist();
       return { ...state };
     },
     setTier: (tier, shouldPersist = true) => {
-      state = { ...state, tier: getTier(tier).id };
+      state = { ...state, mode: undefined, tier: getTier(tier).id };
       if (shouldPersist) persist();
       return { ...state };
     },
     setMode: (mode, shouldPersist = true) => {
+      const spec = getAgentMode(mode);
+      if (spec) {
+        state = { ...state, mode: spec.id, channel: spec.channel, tier: spec.tier };
+        if (shouldPersist) persist();
+        return { ...state };
+      }
       if (!isLegacyModeId(mode)) {
         warn(`setMode("${String(mode)}") 不是旧模式值（可用: balanced|lean|compat|power）`);
         return { ...state };
       }
       const mapped = resolveLegacyMode(mode);
       warn(`setMode("${mode}") 是旧模式值，已按别名映射为 channel=${mapped.channel}/tier=${mapped.tier}（0.5.x 保留别名，0.6.0 移除）`);
-      state = { ...state, channel: mapped.channel, tier: mapped.tier };
+      state = { ...state, mode: undefined, channel: mapped.channel, tier: mapped.tier };
       if (shouldPersist) persist();
       return { ...state };
     },

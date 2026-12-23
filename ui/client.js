@@ -1,1132 +1,489 @@
 window.__ModuleLoader__.load({
-	id: "@hugesb/dsh-stream-agent-ui",
-	factory: (require) => {
-		var module = { exports: {} };
-		var exports = module.exports;
-		Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+  id: "@hugesb/dsh-stream-agent-ui",
+  factory: (require) => {
+    const React = require("react");
+    const {createElement: h, useEffect, useRef, useState, useCallback} = React;
+    const ROUTE = "/stream-agent/control";
+    const NS = "stream-agent-ui";
+    const TEXT = {zh:{}, en:{}};
+    const labels = {
+      online:["已接管","Active"], idle:["未接管","Inactive"], offline:["当前仅保存设置。插件接管新会话后生效。","Settings are saved for the next active session."],
+      refresh:["刷新状态","Refresh"], loading:["读取状态中…","Loading…"], retry:["重试","Retry"], stale:["同步中断，显示上次数据","Offline · last snapshot"],
+      lang:["切换语言","Change language"], overview:["会话概览","Overview"], limits:["参数设置","Limits"], details:["运行详情","Details"],
+      perfTitle:["会话表现","Performance"], perfContext:["上下文窗口","Context window"], perfTps:["生成速度","Speed"],
+      ttft:["首字延迟","First token"], requests:["本轮请求","Requests"], hit:["缓存命中","Cache hit"],
+      target:["压缩目标","Target"], trigger:["触发水位","Trigger"], live:["动态压缩","Adaptive"], fixed:["固定水位","Fixed"],
+      pending:["等待首个请求","Awaiting first request"], off:["压缩已关闭","Compaction off"], unavailable:["暂无数据","Unavailable"],
+      modes:["工作模式","Work mode"], next:["新会话使用所选模式","Applies to new sessions"],
+      a:["精简","Minimal"], b:["复核","Review"], c:["PTC 兼容","PTC"],
+      aInfo:["精简工具说明，适合日常任务。","Short tool guide for everyday work."],
+      bInfo:["完整工具说明和文件版本检查。","Full tool guide and file revision checks."],
+      cInfo:["通过 run_code 批量调用工具。","Run tool batches through run_code."],
+      handling:["上下文处理","Context handling"], contextFold:["上下文折叠","Context folding"], contextRaw:["原样上下文","Raw context"],
+      foldInfo:["压缩旧记录，保留摘要和取回句柄。","Summarize older messages and keep retrieval handles."],
+      rawInfo:["保留完整历史，关闭折叠与去重。","Keep full history and disable folding and deduplication."],
+      locked:["已由外部配置锁定","Locked by configuration"], saved:["已保存","Saved"], notSaved:["仅当前进程生效，未能写入磁盘","Applied in memory only. Save to disk failed."],
+      conflict:["设置已在其他窗口更改。请核对最新值后再保存。","Settings changed elsewhere. Review the latest values before saving."],
+      invalid:["请输入非负整数。水位应满足 0 < 低水位 < 高水位 ≤ 100。","Enter whole numbers ≥ 0. Use 0 < low < high ≤ 100 for watermarks."],
+      close:["关闭","Close"], search:["查找参数或键名","Find a setting or key"], all:["全部","All"], edited:["已设置","Custom"],
+      save:["保存更改","Save changes"], saving:["保存中…","Saving…"], undo:["放弃更改","Discard"], clear:["恢复默认值","Reset to defaults"],
+      confirm:["确认清空全部自定义值","Confirm reset of all overrides"], cancel:["取消","Cancel"], inherit:["继承","Inherit"],
+      hint:["留空沿用默认值。百分比水位默认使用固定模式，装配配置优先。","Leave blank to inherit. Explicit percentages select fixed mode unless configured otherwise."],
+      changed:["处更改","changes"], current:["生效值","Effective"], watermark:["压缩水位","Watermarks"], changes:["修改值","Override"], empty:["没有匹配项","No matches"],
+      usage:["用量与速度","Usage & speed"], summary:["上下文统计","Context statistics"], source:["数据来源","Source"], cacheRead:["缓存读取","Cache read"],
+      cacheWrite:["缓存写入","Cache write"], input:["未缓存输入","Uncached input"], output:["输出","Output"], total:["总用量","Total tokens"],
+      avg:["平均速度","Average speed"], compressions:["摘要段数","Summaries"], rebases:["换基次数","Rebases"], repeated:["重复取回","Repeat retrievals"], samples:["用量样本","Usage samples"],
+      overflow:["窗口溢出","Overflows"], streak:["连续大请求","Large request streak"], measured:["供应商","Provider"], estimate:["本地估算","Estimate"],
+      runtime:["运行环境","Runtime"], channel:["执行通道","Channel"], tier:["上下文档位","Context tier"], executor:["执行器","Executor"], surface:["工具面","Tools"],
+      selected:["所选模式","Selected mode"], activeMode:["当前会话模式","Session mode"], file:["状态文件","State file"], time:["设置更新时间","Settings updated"],
+      defaults:["默认","Default"], presets:["宿主预设","Host presets"], broken:["异常","Broken"], cli:["命令行","CLI status"],
+      budget:["预算","Budget"], retrieval:["取回","Retrieval"], compaction:["压缩","Compaction"], rebase:["换基","Rebase"],
+      execution:["执行","Execution"], transport:["传输","Transport"], code:["代码","Code"], config:["生效参数","Active settings"],
+      tokens:["词元","Tokens"], count:["次数","Count"], chars:["字符","Chars"], bytes:["字节","Bytes"], ms:["毫秒","Milliseconds"],
+      service:["控制服务暂时不可用","Control service unavailable"], custom:["自定义","Custom configuration"]
+    };
+    for (const [key,[zh,en]] of Object.entries(labels)) {
+      TEXT.zh[key]=zh;
+      TEXT.en[key]=en;
+    }
+    const paths = {
+      logo:"M3 9 12 4l9 5-9 5-9-5Zm0 5 9 5 9-5",
+      reload:"M20 6v5h-5M4 18v-5h5M5 8a8 8 0 0 1 14.6 2M19 16a8 8 0 0 1-14.6-2",
+      overview:"M3 4h7v7H3zM14 4h7v4h-7zM3 15h7v5H3zM14 12h7v8h-7z",
+      limits:"M3 6h4m4 0h10M3 12h10m4 0h4M3 18h6m4 0h8M7 4h4v4H7zM13 10h4v4h-4zM9 16h4v4H9z",
+      details:"M3 12h4l3-8 4 16 3-8h4", a:"m14 2-11 12h8l-1 8 11-13h-8l1-7Z",
+      b:"M12 3 4 6v6q0 6 8 10 8-4 8-10V6l-8-3ZM8.5 12l2.5 2.5 5-5",
+      c:"m5 6 6 6-6 6m8 0h6", ok:"m5 12 4 4 10-10", close:"M6 6l12 12M6 18 18 6",
+      language:"M3 5h12M9 3v2m3 0c-1 6-4 9-9 11m3-8 5 6m1 7 5-13 5 13m-8-4h6",
+      search:"M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6", arrow:"m9 6 6 6-6 6"
+    };
+    function Icon({name,size=18}) {
+      return h("svg",{viewBox:"0 0 24 24",width:size,height:size,fill:"none",stroke:"currentColor",strokeWidth:1.75,strokeLinecap:"round",strokeLinejoin:"round","aria-hidden":true},h("path",{d:paths[name]}));
+    }
+    const icon=(name,size)=>h(Icon,{name,size});
+    const div=(className,...children)=>h("div",{className},...children);
+    const button=(props,...children)=>h("button",{type:"button",...props},...children);
+    const number=n=>Number.isFinite(n)?n.toLocaleString("en-US"):"—";
+    const pct=n=>Number.isFinite(n)?+(n*100).toFixed(1)+"%":"—";
+    const speed=n=>Number.isFinite(n)?n.toFixed(1):"—";
+    const duration=n=>!Number.isFinite(n)?"—":n>=1000?(n/1000).toFixed(2)+" s":Math.round(n)+" ms";
+    const locked=source=>source==="config" || source==="env";
 
-		const React = require("react");
-		const h = React.createElement;
-		const { useCallback, useEffect, useMemo, useState } = React;
+    async function call(method,body,signal) {
+      const response=await fetch(ROUTE,{method,signal,credentials:"same-origin",cache:"no-store",
+        ...(body?{headers:{"content-type":"application/json"},body:JSON.stringify(body)}:{})});
+      const result=await response.json();
+      if (!response.ok || !result?.ok || !result.status)
+        throw Object.assign(new Error(result?.error?.message || "HTTP "+response.status),{result});
+      return result;
+    }
 
-		/**
-		 * Browser half of the desktop control page.
-		 *
-		 * The page is a dsh web-client plugin: it registers one main panel and one
-		 * sidebar rail icon through ctx.slots, then talks to its own Host half over
-		 * the same-origin route /stream-agent/control. No Electron API, no preload
-		 * bridge, no duplicated state: channel/tier/lang still live in control.json
-		 * and the loop's in-memory control object is the one writer.
-		 *
-		 * 0.5.0 two blocks (计划书 §3.3)：
-	 *   区块 A「执行通道」standard/code——用户选择的是模型看到什么；0.6.1 起第二项
-	 *   命名为「PTC兼容模式」，"依赖 PTC"仍是探测结果（来源行如实显示探测结果）。
-		 *   区块 B「上下文档位」light/standard/deep——只改数值，每档展示实际数值
-		 *   （maxSteps/maxInputTokens/压缩强度），不做定性宣传。
-		 *   两个区块都可回退：A→standard 即 0.4.0 balanced 行为面；B→standard 即 0.4.0 数值面。
-		 */
+    // One read at a time. Invalidate older snapshots before applying a write.
+    function useControl() {
+      const [data,setData]=useState(null), [busy,setBusy]=useState(false), [error,setError]=useState(null);
+      const [notice,setNotice]=useState(null), reading=useRef(null), writing=useRef(false);
+      const refresh=useCallback(async (force=false)=>{
+        if (writing.current || (!force && (reading.current || document.hidden))) return;
+        reading.current?.abort();
+        const ctrl=new AbortController();
+        reading.current=ctrl;
+        const timer=setTimeout(()=>ctrl.abort(),10000);
+        try {
+          const result=await call("GET",undefined,ctrl.signal);
+          if (reading.current===ctrl) { setData(result); setError(null); }
+        } catch(e) {
+          if (reading.current===ctrl) setError(e.message);
+        } finally {
+          clearTimeout(timer);
+          if (reading.current===ctrl) reading.current=null;
+        }
+      },[]);
+      useEffect(()=>{
+        refresh(true);
+        const timer=setInterval(()=>refresh(),2000);
+        const visible=()=>{ if(!document.hidden) refresh(true); };
+        document.addEventListener("visibilitychange",visible);
+        return ()=>{ clearInterval(timer); document.removeEventListener("visibilitychange",visible); reading.current?.abort(); reading.current=null; };
+      },[refresh]);
+      useEffect(()=>{
+        if (!notice?.ok) return;
+        const timer=setTimeout(()=>setNotice(null),3000);
+        return ()=>clearTimeout(timer);
+      },[notice]);
+      const status=data?.status;
+      const t=TEXT[status?.lang] || TEXT.zh;
+      async function mutate(patch,revision=status?.updatedAt??null) {
+        if(writing.current) return false;
+        writing.current=true;
+        reading.current?.abort();
+        reading.current=null;
+        setBusy(true);setNotice(null);
+        const ctrl=new AbortController();
+        const timer=setTimeout(()=>ctrl.abort(),15000);
+        try {
+          const r=await call("POST",{...patch,expectedUpdatedAt:revision},ctrl.signal);
+          setData(d=>({...d,status:r.status}));setError(null);
+          const copy=TEXT[r.status.lang]||t;
+          const warning=r.persisted===false?copy.notSaved:r.warnings?.join(" · ");
+          setNotice({ok:!warning,text:warning||copy.saved});
+          return true;
+        } catch(e) {
+          const r=e.result;
+          if(r?.status) setData(d=>({...d,status:r.status}));
+          setNotice({text:r?.error?.code==="stale"?t.conflict:e.message});
+          return false;
+        } finally {
+          clearTimeout(timer);writing.current=false;setBusy(false);
+        }
+      }
+      return {t,status,lang:status?.lang==="en"?"en":"zh",presets:data?.presets,error,refresh,busy,notice,setNotice,mutate};
+    }
 
-		const ROUTE = "/stream-agent/control";
-		const NS = "stream-agent-ui";
+    function Overview({model,openLimits}) {
+      const {t,status:s,busy,mutate}=model, r=s.runtime, ctx=r?.context, perf=r?.performance;
+      const used=ctx?.tokens, capacity=ctx?.window||r?.governance?.window?.maxInput||s.effective?.maxInputTokens;
+      const ratio=capacity && Number.isFinite(used)?used/capacity:null;
+      const wm=r?.compaction, high=r?.governance?.window?.highWaterTokens;
+      const base=r?.governance?.window?.maxInput || s.effective?.maxInputTokens;
+      const trigger=high??(wm&&base?Math.round(base*wm.highWater):null);
+      const target=wm&&base?Math.floor(base*wm.lowWater):null;
+      const enabled=s.contextFold!==false && !s.contextRaw && s.effective?.maxInputTokens!==0;
+      const active=s.mode??null;
+      const fixed=s.channelLocked||s.tierLocked;
+      const metric=(label,value,unit)=>div("sa-value",h("span",null,label),h("strong",null,value,unit&&value!=="—"?h("small",null,unit):null));
+      return h(React.Fragment,null,
+        div("sa-top",
+          div("sa-panel sa-context",
+            div("sa-line",h("h2",null,t.perfContext),button({className:"sa-link",onClick:openLimits},!enabled?t.off:wm?(wm.mode==="feedback"?t.live:t.fixed):t.watermark,icon("arrow",14))),
+            div("sa-count",h("b",{title:number(used)},number(used)),h("span",null,"/ ",number(capacity)),h("em",null,pct(ratio))),
+            h("div",{className:"sa-track","aria-label":t.perfContext,role:"meter","aria-valuetext":pct(ratio),"aria-valuenow":Math.min(100,Math.max(0,Math.round((ratio??0)*100)))},
+              h("div",{className:"sa-fill",style:{width:Math.min(100,Math.max(0,(ratio??0)*100))+"%"}}),
+              enabled&&trigger>0&&capacity>0?h("i",{style:{left:Math.min(100,100*trigger/capacity)+"%"},title:t.trigger+" "+number(trigger)}):null),
+            div("sa-legend",!r?h("span",null,t.pending):!enabled?h("span",null,t.off):[
+              h("span",{key:"hi"},h("i",{className:"sa-pin"}),t.trigger," ",h("b",null,number(trigger))),
+              h("span",{key:"lo"},h("i",{className:"sa-pin sa-low"}),t.target," ",h("b",null,number(target)))])),
+          h("section",{className:"sa-panel sa-metrics","aria-label":t.perfTitle},
+            metric(t.perfTps,speed(perf?.lastTps),"tok/s"),metric(t.ttft,duration(perf?.ttftMs)),
+            metric(t.requests,number(r?.requests)),metric(t.hit,pct(s.cache?.cacheHitRatio)))),
+        div("sa-heading",h("h2",null,t.modes),h("span",null,fixed?t.locked:t.next)),
+        div("sa-modes",...(s.modes||[]).map(m=>{
+          const on=m.id===active;
+          return button({key:m.id,className:"sa-mode",disabled:!!(busy||fixed),"aria-pressed":on,onClick:()=>!on&&mutate({mode:m.id})},
+            div("sa-line",div("sa-symbol",icon(m.id,21)),div("sa-radio",on?icon("ok",14):null)),
+            h("strong",null,t[m.id]||m.label[model.lang],h("small",null,m.id.toUpperCase())),
+            h("span",null,t[m.id+"Info"]||m.tagline[model.lang]));
+        })),
+        div("sa-heading",h("h2",null,t.handling),button({className:"sa-link",onClick:openLimits},t.watermark,icon("arrow",14))),
+        div("sa-panel sa-switches",...["contextFold","contextRaw"].map((key,i)=>{
+          const on=i?s.contextRaw===true:s.contextFold!==false&&!s.contextRaw;
+          const other=i?"contextFold":"contextRaw";
+          const blocked=locked(s[key+"Source"]) || (s[key+"Source"]===undefined&&s.switchesLocked)
+            || (!on&&s[other]&&locked(s[other+"Source"]));
+          return button({className:"sa-toggle",key,role:"switch","aria-label":t[key],"aria-checked":on,
+            disabled:!!(blocked||busy),onClick:()=>mutate({[key]:!on,...(!on&&s[other]?{[other]:false}:{})})},
+            h("span",null,h("strong",null,t[key]),h("small",null,blocked?t.locked:i?t.rawInfo:t.foldInfo)),h("i",null));
+        })));
+    }
 
-		const TEXT = {
-			zh: {
-				title: "控制栏",
-				subtitle: "执行通道与上下文档位。改完立即对新会话生效，已有会话在下一个任务边界生效；通道切换会重建上下文缓存（换基一次）。",
-				refresh: "刷新",
-				refreshing: "刷新中…",
-				loading: "正在读取控制状态…",
-				loadFailed: "读不到控制状态",
-				retry: "重试",
-				hostUnreachable: "宿主没有响应控制路由。确认插件已装入当前 profile，并重启客户端。",
-				active: "接管生效",
-				inactive: "未接管",
-				inactiveHint: "loop 没有注册 agent factory。通道/档位仍可写入状态文件，但修复装载并重启后才会生效。",
-				statusTitle: "当前状态",
-				channelTitle: "① 执行通道",
-				channelHint: "选模型看到什么：标准 = tf-* 命令；PTC兼容模式 = 单一 run_code 入口。",
-				tierTitle: "② 上下文档位",
-				tierHint: "只改压缩强度与展示参考值；默认数值面 = thinkflow 对齐层。",
-				modeTitle: "工作模式",
-		modeHint: "精简使用短协议，复核保留完整工具说明，PTC 兼容使用代码通道。更改对新会话生效。",
-				paramsHint: "默认收起；展开后可改上限与压缩水位。",
-				showHint: "说明",
-				tierValuesTitle: "实际数值",
-				advancedTitle: "高级",
-				advancedHint: "取回预算 / 前缀策略 / 重复抑制（peekBudgetChars / prefixPolicy / spanLedger）",
-				sourceTitle: "PTC兼容模式来源",
-				sourcePreset: "preset 完整兼容",
-				sourceBridge: "内置窄桥（受限）",
-				sourceNone: "不可用：未检测到 PTC 预设或 ptcRuntime",
-				sourceStandard: "不适用（标准通道）",
-				runtimeTitle: "运行状态",
-				perfTitle: "性能与上下文（补全宿主隐藏统计）",
-				perfHint: "每 2 秒刷新。TPS = provider 回报输出 token ÷ 解码墙钟（首 token 后到流末）；上下文来自最近一次请求的 provider 用量，未上报时退回本地估算。",
-				perfTps: "TPS（最近）",
-				perfTpsAvg: "TPS（平均）",
-				perfTtft: "首 token 延迟",
-				perfContext: "上下文占用",
-				perfContextSource: "口径",
-				perfSourceProvider: "provider 实测",
-				perfSourceEstimate: "本地估算",
-				perfSourceNone: "等待下一次请求",
-				perfTotalTokens: "累计总用量",
-				perfInput: "未缓存输入",
-				perfCacheRead: "缓存读",
-				perfCacheWrite: "缓存写",
-				perfOutput: "输出",
-				perfUnavailable: "暂无数据",
-				taskN: "本任务 N",
-				rebases: "换基",
-				redundant: "重复取回",
-				summaries: "摘要",
-				segments: "段",
-				executor: "执行器",
-				surface: "工具面",
-				langTitle: "控制栏语言",
-				langHint: "只影响控制栏文案与页面，不改模型输出语言。",
-				cacheHit: "缓存命中",
-				version: "版本",
-				channel: "通道",
-				tier: "档位",
-				source: "来源",
-				language: "语言",
-				stateFile: "状态文件",
-				updatedAt: "更新时间",
-				never: "尚未写入",
-				locked: "已锁定",
-				lockedConfig: "装配配置写死了这个值，界面不能改；改 profile patch 后重启。",
-				lockedEnv: "环境变量写死了这个值，界面不能改；改环境变量后重启。",
-				sourceConfig: "装配配置",
-				sourceEnv: "环境变量",
-				sourceFile: "状态文件",
-				sourceDefault: "默认值",
-				sourceRuntime: "本次运行（未落盘）",
-				selected: "当前",
-				apply: "切换",
-				applying: "应用中…",
-				unlimited: "不限",
-				unsetHint: "0 = 不限制。默认数值面 = thinkflow 对齐层（轮数不设上限），你的 limits 逐项覆盖。",
-				limitsTitle: "③ 用户上限",
-				limitsHint: "轮数、上下文、取回预算、重入、tf-code 配额等全部由你定义（0 = 不限制）；留空 = 沿用 thinkflow 对齐默认层。",
-				limitsUnset: "留空 = 默认预设",
-				limitsApply: "写入上限",
-				limitsClear: "清空自定义（回默认）",
-				limitsEmpty: "状态里没有上限目录：请确认插件已正确装载。",
-				limitsWarn: "部分键未被接受",
-				limitsApplied: "上限已写入：新会话立即生效，运行中的会话在下一个任务边界生效。",
-				limitsCleared: "已清空自定义上限（回到 thinkflow 对齐默认预设）。",
-				limitsDegraded: "loop 未接管：上限已写入状态文件，修复装载并重启后生效。",
-				limitsCount: "已定义",
-				limitsGroupBudget: "预算",
-				limitsGroupTransport: "传输（wire）",
-				limitsGroupRetrieval: "取回与回灌",
-				limitsGroupCompaction: "压缩",
-				limitsGroupRebase: "换基与重入",
-				limitsGroupExecution: "并行与执行",
-				limitsGroupCode: "tf-code 配额",
-				switchesTitle: "④ 行为开关",
-		switchesHint: "折叠控制压缩、效果折叠和段边界。原样保留上下文。更改对新会话生效。",
-				foldLabel: "上下文折叠",
-				rawLabel: "上下文原样（完全不处理）",
-				switchOn: "开",
-				switchOff: "关",
-				hostPresetsTitle: "宿主会话预设（DSH 标准 / PTC）",
-				hostPresetsHint: "宿主 agent preset 名册（只读）。新建会话时在宿主会话页选择预设：standard ↔ 本插件 A 通道；ptc ↔ B 通道（PTC兼容模式）。",
-				hostPresetsNone: "宿主未提供预设名册（headless 或旧宿主）。",
-				tierReference: "参考值（未生效）",
-				useWhen: "什么时候选",
-				tradeoff: "代价",
-				saved: "已保存。通道对新会话立即生效，会话内在下一个任务边界生效。",
-				savedNotPersisted: "已在本进程生效，但落盘失败（重启后会丢）。",
-				noticeConflict: "状态已被其他窗口或 CLI 修改，已刷新为最新值。",
-				writeFailed: "写入失败",
-				params: {
-					maxSteps: "步数上限",
-					maxInputTokens: "上下文上限",
-					compactAggressiveness: "压缩强度",
-					peekBudgetChars: "取回预算",
-					keepRecent: "保留条数",
-					maxSummaryChars: "摘要上限",
-					surfacePolicy: "工具面策略",
-				},
-				paramsTitle: "生效参数",
-				limitsDefault: "默认",
-				limitsEffective: "生效",
-				limitsUnlimited: "不限",
-				compactionTitle: "压缩水位（模型反馈驱动）",
-				compactionMode: "模式",
-				compactionWater: "高/低水位",
-				compactionSamples: "反馈样本",
-				compactionOverflow: "溢出",
-				compactionPending: "待压缩",
-				cli: "命令行等价操作",
-				cliHint: "dsh-stream-agent channel <standard|code> · tier <light|standard|deep> · fold/final/raw <on|off> · lang <zh|en> · limits --set k=v · bar",
-				docs: "说明文档：README.md#桌面客户端控制页",
-			},
-			en: {
-				title: "Control bar",
-				subtitle: "Execution channel and context tier. Changes apply to new sessions immediately; running sessions pick them up at the next task boundary; channel switches rebuild the prompt cache once (planned rebase).",
-				refresh: "Refresh",
-				refreshing: "Refreshing…",
-				loading: "Reading control state…",
-				loadFailed: "Cannot read control state",
-				retry: "Retry",
-				hostUnreachable: "The Host did not answer the control route. Confirm the plugin is installed in this profile, then restart the client.",
-				active: "Takeover active",
-				inactive: "Not taking over",
-				inactiveHint: "The loop did not register an agent factory. Channel/tier changes still write the state file, but they only apply after the load failure is fixed and the client restarts.",
-				statusTitle: "Current state",
-				channelTitle: "(1) Execution channel",
-				channelHint: "Pick what the model sees: Standard = tf-* commands; PTC-compat = single run_code entry.",
-				tierTitle: "(2) Context tier",
-				tierHint: "Compaction strength and display references only; the default numeric face is the thinkflow-aligned layer.",
-				modeTitle: "Working mode",
-		modeHint: "Minimal uses a short protocol. Review includes full tool guidance. PTC uses the code channel. Changes apply to new sessions.",
-				paramsHint: "Collapsed by default; expand to edit limits and compaction watermarks.",
-				showHint: "Details",
-				tierValuesTitle: "Actual values",
-				advancedTitle: "Advanced",
-				advancedHint: "peek budget / prefix policy / dup suppression (peekBudgetChars / prefixPolicy / spanLedger)",
-				sourceTitle: "PTC-compat source",
-				sourcePreset: "preset: full compatibility",
-				sourceBridge: "built-in narrow bridge (limited)",
-				sourceNone: "unavailable: no PTC preset or ptcRuntime detected",
-				sourceStandard: "n/a (standard channel)",
-				runtimeTitle: "Runtime status",
-				perfTitle: "Performance and context (replaces hidden host stats)",
-				perfHint: "Refreshes every 2s. TPS = provider-reported output tokens ÷ decode wall time (first token to stream end). Context uses the latest provider prompt usage, falling back to the local estimate.",
-				perfTps: "TPS (last)",
-				perfTpsAvg: "TPS (avg)",
-				perfTtft: "TTFT",
-				perfContext: "Context used",
-				perfContextSource: "Source",
-				perfSourceProvider: "provider usage",
-				perfSourceEstimate: "local estimate",
-				perfSourceNone: "waiting for next request",
-				perfTotalTokens: "Total tokens",
-				perfInput: "Uncached input",
-				perfCacheRead: "Cache read",
-				perfCacheWrite: "Cache write",
-				perfOutput: "Output",
-				perfUnavailable: "No data yet",
-				taskN: "task N",
-				rebases: "rebases",
-				redundant: "redundant peeks",
-				summaries: "summaries",
-				segments: "blocks",
-				executor: "executor",
-				surface: "surface",
-				langTitle: "Control bar language",
-				langHint: "Only the control bar and this page; it does not change the model's output language.",
-				cacheHit: "Cache hit",
-				version: "Version",
-				channel: "Channel",
-				tier: "Tier",
-				source: "Source",
-				language: "Language",
-				stateFile: "State file",
-				updatedAt: "Updated",
-				never: "not written yet",
-				locked: "Locked",
-				lockedConfig: "The composition config pins this value; edit the profile patch and restart.",
-				lockedEnv: "An environment variable pins this value; change it and restart.",
-				sourceConfig: "composition config",
-				sourceEnv: "environment",
-				sourceFile: "state file",
-				sourceDefault: "default",
-				sourceRuntime: "this run (not persisted)",
-				selected: "Current",
-				apply: "Switch",
-				applying: "Applying…",
-				unlimited: "unlimited",
-				unsetHint: "0 = unlimited. The default numeric face is the thinkflow-aligned layer (no round cap); your limits override item by item.",
-				limitsTitle: "(3) User limits",
-				limitsHint: "Rounds, context, retrieval budget, re-entries, tf-code quota: all yours to define (0 = unlimited). Blank = keep the thinkflow-aligned defaults.",
-				limitsUnset: "blank = default preset",
-				limitsApply: "Write limits",
-				limitsClear: "Clear overrides (defaults)",
-				limitsEmpty: "No limit catalog in the status payload: make sure the plugin is properly loaded.",
-				limitsWarn: "some keys rejected",
-				limitsApplied: "Limits written: new sessions pick them up immediately, running sessions at the next task boundary.",
-				limitsCleared: "Custom limits cleared (back to the thinkflow-aligned default preset).",
-				limitsDegraded: "No takeover: limits written to the state file, effective after reload and restart.",
-				limitsCount: "defined",
-				limitsGroupBudget: "Budget",
-				limitsGroupTransport: "Transport (wire)",
-				limitsGroupRetrieval: "Retrieval & feedback",
-				limitsGroupCompaction: "Compaction",
-				limitsGroupRebase: "Rebase & re-entry",
-				limitsGroupExecution: "Parallelism",
-				limitsGroupCode: "tf-code quota",
-				switchesTitle: "(4) Behavior switches",
-		switchesHint: "Fold controls compaction, effect folding and segment boundaries. Raw keeps the full context. Changes apply to new sessions.",
-				foldLabel: "Context fold",
-				rawLabel: "Raw context (no processing)",
-				switchOn: "on",
-				switchOff: "off",
-				hostPresetsTitle: "Host session presets (DSH standard / PTC)",
-				hostPresetsHint: "Host agent preset roster (read-only). Pick a preset when creating a new session in the host session page: standard ↔ channel A; ptc ↔ channel B (PTC-compat).",
-				hostPresetsNone: "Host preset roster unavailable (headless or old host).",
-				tierReference: "reference (not applied)",
-				useWhen: "When to choose",
-				tradeoff: "Trade-off",
-				saved: "Saved. Applies to new sessions immediately; running sessions switch at the next task boundary.",
-				savedNotPersisted: "Applied in this process, but persisting to disk failed (lost after restart).",
-				noticeConflict: "Another window or the CLI changed the state; refreshed to the latest value.",
-				writeFailed: "Write failed",
-				params: {
-					maxSteps: "Step cap",
-					maxInputTokens: "Context cap",
-					compactAggressiveness: "Compaction",
-					peekBudgetChars: "Peek budget",
-					keepRecent: "Keep recent",
-					maxSummaryChars: "Summary cap",
-					surfacePolicy: "Surface policy",
-				},
-				paramsTitle: "Effective parameters",
-				limitsDefault: "default",
-				limitsEffective: "effective",
-				limitsUnlimited: "unlimited",
-				compactionTitle: "Compaction watermarks (model-feedback driven)",
-				compactionMode: "Mode",
-				compactionWater: "High/low",
-				compactionSamples: "Samples",
-				compactionOverflow: "Overflows",
-				compactionPending: "Pending",
-				cli: "CLI equivalents",
-				cliHint: "dsh-stream-agent channel <standard|code> · tier <light|standard|deep> · fold/final/raw <on|off> · lang <zh|en> · limits --set k=v · bar",
-				docs: "Docs: README.en.md#desktop-control-page",
-			},
-		};
+    function Details({model}) {
+      const {status:s,t,presets}=model, r=s.runtime, c=r?.compaction, u=r?.usage;
+      const group=(title,rows)=>div("sa-panel sa-facts",h("h2",null,title),
+        ...rows.map(([key,value],i)=>h("div",{key:i},h("span",null,key),h("b",null,value??"—"))));
+      const fmt=n=>Number.isFinite(n)?number(n):"—";
+      return div("sa-details",
+        group(t.usage,[[t.total,fmt(u?.totalTokens)],[t.input,fmt(u?.inputTokens)],[t.output,fmt(u?.outputTokens)],
+          [t.cacheRead,fmt(u?.cacheReadTokens)],[t.cacheWrite,fmt(u?.cacheWriteTokens)],[t.avg,Number.isFinite(r?.performance?.tps)?speed(r.performance.tps)+" tok/s":"—"]]),
+        group(t.summary,[[t.source,({provider:t.measured,estimate:t.estimate})[r?.context?.source]],
+          [t.watermark,c?pct(c.highWater)+" → "+pct(c.lowWater):null],[t.streak,fmt(c?.sustainedRequests)],
+          [t.samples,fmt(c?.samples)],[t.overflow,fmt(c?.overflows)],[t.compressions,fmt(r?.summaries)],
+          [t.rebases,fmt(r?.rebases)],[t.repeated,r?.redundantPeeks?r.redundantPeeks.hits+" / "+r.redundantPeeks.total:null]]),
+        group(t.runtime,[[t.selected,s.mode?.toUpperCase()||t.custom],[t.activeMode,r?.mode?.toUpperCase()],[t.channel,s.channel],[t.tier,s.tier],
+          [t.executor,r?.executor],[t.surface,r?.surface],["PTC",s.codeSource],[t.time,s.updatedAt?new Date(s.updatedAt).toLocaleString():null],
+          [t.file,s.stateFile],[t.cli,"dsh-stream-agent status --json"]]),
+        div("sa-stack",group(t.presets,presets?.items?.length?presets.items.map(p=>[p.id+(p.id===presets.defaultId?" · "+t.defaults:""),p.broken?t.broken:p.name||p.id]):[[presets?.error||t.unavailable,null]]),
+          group(t.config,Object.entries(s.effective||{}).filter(([,v])=>["number","boolean","string"].includes(typeof v)).map(([k,v])=>[k,String(v)]))));
+    }
 
-		function copyFor(lang) {
-			return TEXT[lang === "en" ? "en" : "zh"];
-		}
+    // Only dirty keys are staged. Untouched fields always come from the newest snapshot.
+    function Limits({model,group,setGroup,changes,setChanges}) {
+      const {status:s,t,busy,lang,mutate}=model;
+      const [query,setQuery]=useState(""), [confirm,setConfirm]=useState(false);
+      const catalog=s.limitCatalog||[], ids=Object.keys(changes);
+      const value=item=>item.value==null?"":String(item.value);
+      const conflict=catalog.some(it=>changes[it.key] && changes[it.key].base!==value(it));
+      const filtered=catalog.filter(it=>{
+        const search=query.trim().toLowerCase();
+        if (search) return [it.key,it.label?.zh,it.label?.en].join(" ").toLowerCase().includes(search);
+        return group==="all" || (group==="edited"?(it.value!=null||changes[it.key]):it.group===group);
+      });
+      const patch={};
+      let invalid=false;
+      for(const it of catalog) {
+        const val=(changes[it.key]?.input??value(it)).trim();
+        if (!val) continue;
+        if(!/^\d+$/.test(val)||!Number.isSafeInteger(+val)) invalid=true;
+        patch[it.key]=Number(val);
+      }
+      const hi=patch.compactionHighPercent,lo=patch.compactionLowPercent;
+      invalid ||= hi!==undefined&&(hi<1||hi>100) || lo!==undefined&&(lo<1||lo>=(hi??100));
+      const update=(item,input)=>{
+        setConfirm(false);
+        model.setNotice(null);
+        setChanges(old=>{
+          const next={...old};
+          if(input===value(item)) delete next[item.key];
+          else next[item.key]={input,base:value(item)};
+          return next;
+        });
+      };
+      const save=async reset=>{
+        if(await mutate(reset?{limits:null}:{limits:patch,limitsReplace:true},reset?confirm.revision:s.updatedAt??null)) setChanges({});
+        setConfirm(false);
+      };
+      const buckets=["all","edited",...new Set(catalog.map(it=>it.group))];
+      return div("sa-edit",
+        div("sa-tools",h("label",{className:"sa-search"},icon("search",16),h("input",{type:"search",value:query,placeholder:t.search,"aria-label":t.search,onChange:e=>setQuery(e.target.value)})),
+          h("select",{value:group,"aria-label":t.limits,onChange:e=>{setQuery("");setGroup(e.target.value);}},...buckets.map(k=>h("option",{key:k,value:k},t[k]||k))),
+          button({className:"sa-link",disabled:busy||!catalog.length,onClick:()=>setConfirm({revision:s.updatedAt??null})},t.clear)),
+        h("p",null,t.hint),
+        div("sa-panel sa-rows",...filtered.map(it=>{
+          const dirty=changes[it.key], label=it.label?.[lang]??it.key;
+          const water=it.key==="compactionHighPercent"?s.runtime?.compaction?.highWater:
+            it.key==="compactionLowPercent"?s.runtime?.compaction?.lowWater:null;
+          const current=Number.isFinite(water)?pct(water):it.effective==null||it.effective===-1?"—":number(it.effective);
+          const placeholder=it.default==null||it.default===-1?t.inherit:String(it.default);
+          return h("label",{className:"sa-field"+(dirty?" sa-dirty":""),key:it.key,title:it.note?.[lang]},
+            h("span",null,h("strong",null,label),h("code",null,it.key)),
+            h("small",null,t.current," ",current),
+            h("input",{type:"text",inputMode:"numeric","aria-label":label,name:it.key,disabled:busy,placeholder,value:dirty?.input??value(it),onChange:e=>update(it,e.target.value)}));
+        }),filtered.length?null:div("sa-empty",t.empty)),
+        div("sa-action",confirm?h(React.Fragment,null,button({className:"sa-btn",onClick:()=>setConfirm(false)},t.cancel),
+            button({className:"sa-btn sa-danger",onClick:()=>save(true),disabled:busy},t.confirm)):
+          h(React.Fragment,null,h("span",{role:"status"},conflict?t.conflict:invalid?t.invalid:ids.length+" "+t.changed),
+            button({className:"sa-btn",disabled:!ids.length||busy,onClick:()=>setChanges({})},t.undo),
+            button({className:"sa-btn sa-primary",disabled:conflict||invalid||!ids.length||busy,onClick:()=>save(false)},busy?t.saving:t.save))));
+    }
 
-		function sourceLabel(t, source) {
-			switch (source) {
-				case "config": return t.sourceConfig;
-				case "env": return t.sourceEnv;
-				case "file": return t.sourceFile;
-				case "runtime": return t.sourceRuntime;
-				default: return t.sourceDefault;
-			}
-		}
+    function ControlPage() {
+      const model=useControl();
+      const {t,status:s,refresh,notice,setNotice,mutate,error,busy,lang}=model;
+      const [tab,setTab]=useState("overview"),[group,setGroup]=useState("all"),[changes,setChanges]=useState({});
+      const reload=()=>refresh(true);
+      const openLimits=()=>{setGroup("compaction");setTab("limits");};
+      const draft=Object.keys(changes).length;
+      if(!s) return div("sa-root",div("sa-empty",error?t.service:t.loading,error?button({className:"sa-btn",onClick:reload},t.retry):null));
+      return div("sa-root",div("sa-shell",
+        h("header",null,div("sa-brand",div("sa-logo",icon("logo",23)),h("h1",null,"Stream Agent"),h("small",null,"v"+s.version)),
+          div("sa-controls",h("span",{title:error?t.stale:s.takeover?t.online:t.idle,className:"sa-status"+(s.takeover&&!error?"":" sa-idle")},error?t.stale:s.takeover?t.online:t.idle),
+            button({className:"sa-btn",title:s.langLocked?t.locked:t.lang,"aria-label":t.lang,disabled:busy||s.langLocked,onClick:()=>mutate({lang:lang==="zh"?"en":"zh"})},icon("language",16),lang==="zh"?"EN":"中文"),
+            button({className:"sa-btn",title:t.refresh,"aria-label":t.refresh,onClick:reload,disabled:busy},icon("reload",17)))),
+        h("nav",null,...["overview","limits","details"].map(key=>button({key,"aria-current":tab===key?"page":undefined,onClick:()=>setTab(key)},
+          icon(key,16),t[key],key==="limits"&&draft?h("b",null,draft):null))),
+        !s.takeover?div("sa-banner",t.offline):null,
+        notice?h("div",{role:"status",className:"sa-toast"+(notice.ok?" sa-ok":"")},notice.ok?icon("ok",17):null,notice.text,
+          button({"aria-label":t.close,onClick:()=>setNotice(null)},icon("close",16))):null,
+        tab==="overview"?h(Overview,{model,openLimits}):tab==="details"?h(Details,{model}):h(Limits,{model,group,setGroup,changes,setChanges})));
+    }
 
-		function codeSourceLabel(t, codeSource) {
-			if (codeSource === "preset") return t.sourcePreset;
-			if (codeSource === "bridge") return t.sourceBridge;
-			if (codeSource === "none") return t.sourceNone;
-			return t.sourceStandard;
-		}
-
-		async function call(method, body) {
-			const response = await fetch(ROUTE, {
-				method,
-				credentials: "same-origin",
-				headers: body === undefined ? {} : { "content-type": "application/json" },
-				body: body === undefined ? undefined : JSON.stringify(body),
-			});
-			let payload = null;
-			try {
-				payload = await response.json();
-			} catch {
-				payload = null;
-			}
-			if (!response.ok) {
-				const error = new Error(payload?.error?.message ?? `HTTP ${response.status}`);
-				error.status = response.status;
-				error.payload = payload;
-				throw error;
-			}
-			return payload;
-		}
-
-		function useControl() {
-			const [phase, setPhase] = useState("loading");
-			const [status, setStatus] = useState(null);
-			const [hostPresets, setHostPresets] = useState(null);
-			const [error, setError] = useState(null);
-			const [notice, setNotice] = useState(null);
-			const [busy, setBusy] = useState(false);
-
-			const load = useCallback(async () => {
-				setPhase((current) => (current === "ready" ? current : "loading"));
-				try {
-					const payload = await call("GET");
-					setStatus(payload.status);
-					setHostPresets(payload.presets ?? null);
-					setError(null);
-					setPhase("ready");
-				} catch (cause) {
-					setError(cause);
-					setPhase("error");
-				}
-			}, []);
-
-			useEffect(() => {
-				load();
-			}, [load]);
-
-			useEffect(() => {
-				let cancelled = false;
-				const timer = setInterval(async () => {
-					try {
-						const payload = await call("GET");
-						if (cancelled || !payload?.status) return;
-						setStatus(payload.status);
-						setHostPresets(payload.presets ?? null);
-					} catch {
-						// Keep the last good snapshot; explicit refresh still reports errors.
-					}
-				}, 2000);
-				return () => { cancelled = true; clearInterval(timer); };
-			}, []);
-
-			const mutate = useCallback(async (patch) => {
-				if (busy) return false;
-				setBusy(true);
-				setNotice(null);
-				try {
-					const body = { ...patch, expectedUpdatedAt: status?.updatedAt ?? null };
-					const payload = await call("POST", body);
-					if (payload?.status) setStatus(payload.status);
-					setPhase("ready");
-					setError(null);
-					const copy = copyFor(payload?.status?.lang ?? status?.lang);
-					const warnings = Array.isArray(payload?.warnings) ? payload.warnings : [];
-					const notPersisted = payload?.persisted === false;
-					setNotice({
-						kind: warnings.length > 0 || notPersisted ? "warn" : "ok",
-						text: `${notPersisted ? copy.savedNotPersisted : (payload?.notice ?? copy.saved)}${warnings.length > 0 ? ` (${copy.limitsWarn}: ${warnings.join("; ")})` : ""}`,
-					});
-					return true;
-				} catch (cause) {
-					if (cause?.status === 409 && cause?.payload?.status) {
-						setStatus(cause.payload.status);
-						setPhase("ready");
-						setError(null);
-						const copy = copyFor(cause.payload.status.lang);
-						setNotice({
-							kind: "warn",
-							text: cause?.payload?.error?.code === "locked"
-								? `${copy.locked}：${copy.lockedConfig}`
-								: copy.noticeConflict,
-						});
-					} else {
-						setError(cause);
-						setPhase((current) => (current === "ready" ? current : "error"));
-						setNotice({ kind: "error", text: `${copyFor(status?.lang).writeFailed}: ${cause?.message ?? cause}` });
-					}
-					return false;
-				} finally {
-					setBusy(false);
-				}
-			}, [busy, status]);
-
-			return { phase, status, hostPresets, error, notice, busy, reload: load, mutate };
-		}
-
-		function Badge({ children, tone }) {
-			return h("span", { className: `sa-badge sa-badge-${tone ?? "neutral"}` }, children);
-		}
-
-		function StatusCell({ label, children, wide }) {
-			return h("div", { className: `sa-cell${wide ? " sa-cell-wide" : ""}` },
-				h("div", { className: "sa-cell-label" }, label),
-				h("div", { className: "sa-cell-value" }, children),
-			);
-		}
-
-		function Params({ status, t }) {
-			const effective = status.effective ?? {};
-			// 0.5.2：0 表示"不限制"（limits 语义），不能原样显示成"上限 0"；
-			// 未定义同样是"不限制"，但那是"没设过"，用破折号区分。
-			const show = (value) => {
-				if (value === null || value === undefined) return "—";
-				if (value === 0) return t.unlimited;
-				return String(value);
-			};
-			const rows = [
-				["maxSteps", effective.maxSteps],
-				["maxInputTokens", effective.maxInputTokens],
-				["compactAggressiveness", effective.compactAggressiveness],
-				["peekBudgetChars", effective.peekBudgetChars],
-				["keepRecent", effective.keepRecent],
-				["maxSummaryChars", effective.maxSummaryChars],
-				["surfacePolicy", effective.surfacePolicy],
-			];
-			return h("div", { className: "sa-params" },
-				rows.map(([key, value]) => h("div", { className: "sa-param", key },
-					h("span", { className: "sa-param-key" }, t.params[key] ?? key),
-					h("span", { className: "sa-param-value" }, show(value)),
-				)),
-				h("div", { className: "sa-param-hint" }, t.unsetHint),
-			);
-		}
-
-		function ChannelCard({ channel, lang, active, locked, busy, source, onSelect }) {
-			const t = copyFor(lang);
-			return h("button", {
-				type: "button",
-				className: `sa-mode${active ? " sa-mode-active" : ""}`,
-				disabled: locked || busy,
-				"aria-pressed": active,
-				onClick: () => onSelect(channel.id),
-				title: active ? t.selected : t.apply,
-			},
-				h("div", { className: "sa-mode-head" },
-					h("span", { className: "sa-mode-order" }, channel.order),
-					h("span", { className: "sa-mode-name" }, channel.label[lang]),
-					active ? h(Badge, { tone: "brand" }, t.selected) : null,
-				),
-				h("div", { className: "sa-mode-tagline" }, channel.tagline[lang]),
-				h("div", { className: "sa-mode-row" },
-					h("span", { className: "sa-mode-row-label" }, t.useWhen),
-					h("span", null, channel.useWhen[lang]),
-				),
-				h("div", { className: "sa-mode-row sa-mode-cost" },
-					h("span", { className: "sa-mode-row-label" }, t.tradeoff),
-					h("span", null, channel.tradeoff[lang]),
-				),
-			);
-		}
-
-		function TierButton({ tier, lang, active, locked, busy, onSelect }) {
-			const t = copyFor(lang);
-			// 0.5.2：档位不再预设上限（values 的数值位恒为 0 = 不限制），
-			// 卡片上能摆的只有**参考值**，并且必须标出来，否则用户会以为已经在生效。
-			const v = tier.reference ?? tier.values;
-			const values = `maxSteps ${v.maxSteps} · maxInputTokens ${Math.round(v.maxInputTokens / 1000)}k · ${t.params.compactAggressiveness} ${v.compactAggressiveness}`;
-			const caption = `${t.tierReference}：${values}`;
-			return h("button", {
-				type: "button",
-				className: `sa-tier${active ? " sa-tier-active" : ""}`,
-				disabled: locked || busy,
-				"aria-pressed": active,
-				onClick: () => onSelect(tier.id),
-				title: `${t.apply}: ${caption}`,
-			},
-				h("div", { className: "sa-tier-head" },
-					h("span", { className: "sa-mode-name" }, tier.label[lang]),
-					active ? h(Badge, { tone: "brand" }, t.selected) : null,
-				),
-				h("div", { className: "sa-tier-values" }, caption),
-				h("div", { className: "sa-tier-when" }, tier.useWhen[lang]),
-			);
-		}
-
-		/**
-		 * ③ 用户上限（0.5.3）。设计口径：**控件本身不预填任何值**——目录来自状态里的
-		 * limitCatalog（key/unit/group/label/value），value 未定义就渲染成空输入框。
-		 * 提交面 = { limits: {k: number}, limitsReplace: true }（整组替换，清空自定义 =
-		 * 回到默认预设），这样"用户删掉一个键"与"用户没设过这个键"在语义上完全一致。
-		 */
-		function LimitsEditor({ status, t, busy, onApply, onClear }) {
-			const catalog = Array.isArray(status.limitCatalog) ? status.limitCatalog : [];
-			const [draft, setDraft] = useState({});
-			const [dirty, setDirty] = useState(false);
-
-			useEffect(() => {
-				// 0.6.0（审查 P1）：有未保存编辑时不要覆盖草稿——否则切换任一开关/刷新
-				// 就会把用户正在输入的上限静默回滚。
-				if (dirty) return;
-				const next = {};
-				for (const item of catalog) next[item.key] = item.value === undefined ? "" : String(item.value);
-				setDraft(next);
-			}, [status.updatedAt, status.lang, dirty]);
-
-			if (catalog.length === 0) return h("div", { className: "sa-hint" }, t.limitsEmpty);
-
-			const configured = catalog.filter((item) => item.value !== undefined).length;
-			const edit = (key, value) => {
-				setDraft((current) => ({ ...current, [key]: value }));
-				setDirty(true);
-			};
-			const commit = async () => {
-				const patch = {};
-				for (const item of catalog) {
-					const raw = draft[item.key];
-					if (raw === undefined || String(raw).trim() === "") continue;
-					patch[item.key] = Number(String(raw).trim());
-				}
-				const ok = await onApply(patch);
-				if (ok !== false) setDirty(false); // 失败保留草稿（此前无条件清 dirty → effect 回填旧值）
-			};
-			const clear = async () => {
-				const ok = await onClear();
-				if (ok !== false) {
-					setDraft({});
-					setDirty(false); // 清空成功后必须落 dirty=false，否则草稿会被旧值重新写回
-				}
-			};
-			const groups = [];
-			for (const item of catalog) {
-				const last = groups[groups.length - 1];
-				if (last !== undefined && last.group === item.group) last.items.push(item);
-				else groups.push({ group: item.group, items: [item] });
-			}
-			const groupLabel = (group) => t[`limitsGroup${group[0].toUpperCase()}${group.slice(1)}`] ?? group;
-			// 0.6.0：默认层/生效值显式展示（undefined = 0 = 不限制，按数字呈现，避免空白歧义）。
-			// undefined = 该键没有数字默认（语义由 note 说明），不能伪造 0（0 常有别的含义）。
-			const fmtLimit = (value) => (value === undefined || value === null ? "—" : String(value));
-
-			return h("div", null,
-				h("div", { className: "sa-limits-head" },
-					h(Badge, { tone: configured > 0 ? "ok" : "neutral" }, `${t.limitsCount} ${configured}/${catalog.length}`),
-					h("button", { type: "button", className: "sa-button", disabled: busy, onClick: commit },
-						busy ? t.applying : t.limitsApply),
-					h("button", { type: "button", className: "sa-button sa-button-ghost", disabled: busy, onClick: clear },
-						t.limitsClear),
-					dirty ? h("span", { className: "sa-limits-dirty" }, "●") : null,
-				),
-				groups.map((section) => h("div", { className: "sa-limits-group", key: section.group },
-					h("div", { className: "sa-limits-group-title" }, groupLabel(section.group)),
-					h("div", { className: "sa-limits-grid" },
-						section.items.map((item) => h("label", { className: "sa-limit", key: item.key },
-							h("span", { className: "sa-limit-label" }, (item.label && item.label[status.lang === "en" ? "en" : "zh"]) ?? item.key),
-							h("input", {
-								className: "sa-limit-input",
-								type: "number",
-								min: 0,
-								step: 1,
-								inputMode: "numeric",
-								// 0.6.0：留空 = 沿用默认层；placeholder 把默认值直接显示出来（不再让用户猜）。
-								placeholder: `${t.limitsDefault} ${fmtLimit(item.default)}`,
-								value: draft[item.key] ?? "",
-								disabled: busy,
-								onChange: (event) => edit(item.key, event.target.value),
-							}),
-							h("span", { className: "sa-limit-key" },
-								`${item.key}${item.unit === "count" ? "" : ` · ${item.unit}`}`,
-								h("span", { className: "sa-limit-meta" },
-									` · ${t.limitsDefault} ${fmtLimit(item.default)} · ${t.limitsEffective} ${fmtLimit(item.effective ?? item.default)}${item.note ? ` · ${item.note[status.lang === "en" ? "en" : "zh"]}` : ""}`,
-								),
-							),
-						)),
-					),
-				)),
-			);
-		}
-
-		function Switches({ status, t, busy, onToggle }) {
-			const rows = [
-				["contextFold", t.foldLabel, status.contextFold !== false],
-				["contextRaw", t.rawLabel, status.contextRaw === true],
-			];
-			return h("div", null,
-				rows.map(([key, label, on]) => {
-					const source = key === "contextFold"
-						? status.contextFoldSource
-						: status.contextRawSource;
-					const locked = source === "config" || source === "env";
-					return h("div", { className: "sa-mode-row", key, style: { marginTop: "8px" } },
-						h("span", { className: "sa-mode-row-label" }, label),
-						h("span", null,
-							h("div", { className: "sa-segment", role: "group", "aria-label": label },
-								h("button", {
-									type: "button",
-									className: `sa-segment-button${on ? " sa-segment-active" : ""}`,
-									disabled: busy || locked,
-									"aria-pressed": on,
-									onClick: () => onToggle(key, true),
-								}, t.switchOn),
-								h("button", {
-									type: "button",
-									className: `sa-segment-button${!on ? " sa-segment-active" : ""}`,
-									disabled: busy || locked,
-									"aria-pressed": !on,
-									onClick: () => onToggle(key, false),
-								}, t.switchOff),
-							),
-							locked ? h("div", { className: "sa-hint" }, `${t.locked}：${source === "env" ? t.lockedEnv : t.lockedConfig}`) : null,
-						),
-					);
-				}),
-			);
-		}
-
-		function fmtCompactNumber(value) {
-			if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-			if (Math.abs(value) >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
-			if (Math.abs(value) >= 1_000) return `${(value / 1_000).toFixed(value >= 100_000 ? 0 : 1)}K`;
-			return String(Math.round(value));
-		}
-
-		function fmtDurationMs(value) {
-			if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-			return value >= 1000 ? `${(value / 1000).toFixed(2)}s` : `${Math.round(value)}ms`;
-		}
-
-		function perfSourceLabel(t, source) {
-			if (source === "provider") return t.perfSourceProvider;
-			if (source === "estimate") return t.perfSourceEstimate;
-			return t.perfSourceNone;
-		}
-
-		function ControlPage() {
-			const { phase, status, hostPresets, error, notice, busy, reload, mutate } = useControl();
-			const lang = status?.lang === "en" ? "en" : "zh";
-			const t = copyFor(lang);
-
-			if (phase === "loading") {
-				return h("div", { className: "sa-root" },
-					h("div", { className: "sa-shell" },
-						h("div", { className: "sa-skeleton sa-skeleton-title" }),
-						h("div", { className: "sa-skeleton" }),
-						h("div", { className: "sa-skeleton" }),
-						h("div", { className: "sa-loading" }, t.loading),
-					),
-				);
-			}
-
-			if (phase === "error" || status === null) {
-				return h("div", { className: "sa-root" },
-					h("div", { className: "sa-shell" },
-						h("div", { className: "sa-fail" },
-							h("div", { className: "sa-fail-title" }, t.loadFailed),
-							h("div", { className: "sa-fail-text" }, t.hostUnreachable),
-							h("div", { className: "sa-fail-detail" }, String(error?.message ?? error ?? "")),
-							h("button", { type: "button", className: "sa-button", onClick: reload }, t.retry),
-						),
-					),
-				);
-			}
-
-			const channelLocked = status.channelLocked === true;
-			const tierLocked = status.tierLocked === true;
-			const langLocked = status.langLocked === true;
-			const channelSourceLabel = sourceLabel(t, status.channelSource);
-			const runtime = status.runtime ?? null;
-			const perf = runtime?.performance ?? null;
-			const usage = runtime?.usage ?? null;
-			const ctx = runtime?.context ?? null;
-			const codeSource = status.channel === "code" ? status.codeSource : undefined;
-
-			return h("div", { className: "sa-root" },
-				h("div", { className: "sa-shell" },
-					h("header", { className: "sa-header" },
-						h("div", null,
-							h("div", { className: "sa-title-row" },
-								h("h1", { className: "sa-title" }, t.title),
-								h(Badge, { tone: "neutral" }, `v${status.version}`),
-								status.takeover ? h(Badge, { tone: "ok" }, t.active) : h(Badge, { tone: "warn" }, t.inactive),
-							),
-							h("p", { className: "sa-subtitle" }, t.subtitle),
-						),
-						h("button", { type: "button", className: "sa-button", onClick: reload, disabled: busy },
-							busy ? t.refreshing : t.refresh,
-						),
-					),
-
-					status.takeover ? null : h("div", { className: "sa-banner sa-banner-warn" }, t.inactiveHint),
-					notice ? h("div", { className: `sa-banner sa-banner-${notice.kind}` }, notice.text) : null,
-
-					h("section", { className: "sa-section" },
-						h("h2", { className: "sa-section-title" }, t.statusTitle),
-						h("div", { className: "sa-grid" },
-							h(StatusCell, { label: t.modeTitle },
-								`${status.mode ?? "-"}`,
-								channelLocked ? h(Badge, { tone: "warn" }, t.locked) : null,
-							),
-							h(StatusCell, { label: t.channel }, `${status.channel}`),
-							h(StatusCell, { label: t.tier }, `${status.tier}`),
-							h(StatusCell, { label: t.source }, channelSourceLabel),
-							h(StatusCell, { label: t.language }, status.lang),
-							h(StatusCell, { label: t.stateFile, wide: true },
-								h("code", { className: "sa-code", title: status.stateFile }, status.stateFile),
-							),
-							h(StatusCell, { label: t.updatedAt }, status.updatedAt ? new Date(status.updatedAt).toLocaleString() : t.never),
-							// v0.4.2：运行时缓存命中率（当前会话有缓存数据才显示；离线/mock 隐藏该行）。
-							status.cache && status.cache.cacheHitRatio !== null && status.cache.cacheHitRatio !== undefined
-								? h(StatusCell, { label: t.cacheHit },
-									h("span", { title: `${t.cacheHit}: cacheRead=${status.cache.cacheReadTokens} / billedInput=${status.cache.billedInput}` },
-										`${Math.round(status.cache.cacheHitRatio * 100)}%`),
-								)
-								: null,
-						),
-						channelLocked ? h("div", { className: "sa-hint" }, status.channelSource === "env" ? t.lockedEnv : t.lockedConfig) : null,
-					),
-
-					// 性能与上下文：插件接管后宿主底部统计隐藏/失真时的补全展示（数据来自同一驱动器）。
-					runtime ? h("section", { className: "sa-section" },
-						h("div", { className: "sa-section-head" },
-							h("h2", { className: "sa-section-title" }, t.perfTitle),
-							h("span", { className: "sa-section-hint" }, t.perfHint),
-						),
-						h("div", { className: "sa-params" },
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.perfTps),
-								h("span", { className: "sa-param-value" },
-									perf?.lastTps !== null && perf?.lastTps !== undefined
-										? `${perf.lastTps.toFixed(1)} tok/s`
-										: t.perfUnavailable),
-							),
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.perfTpsAvg),
-								h("span", { className: "sa-param-value" },
-									perf?.tps !== null && perf?.tps !== undefined
-										? `${perf.tps.toFixed(1)} tok/s`
-										: t.perfUnavailable),
-							),
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.perfTtft),
-								h("span", { className: "sa-param-value" }, fmtDurationMs(perf?.ttftMs ?? null)),
-							),
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.perfContext),
-								h("span", { className: "sa-param-value" },
-									ctx?.tokens !== null && ctx?.tokens !== undefined && ctx?.window > 0
-										? `${fmtCompactNumber(ctx.tokens)} / ${fmtCompactNumber(ctx.window)} (${ctx.percent}%)`
-										: t.perfUnavailable),
-							),
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.perfContextSource),
-								h("span", { className: "sa-param-value" }, perfSourceLabel(t, ctx?.source)),
-							),
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.perfTotalTokens),
-								h("span", { className: "sa-param-value" }, fmtCompactNumber(usage?.totalTokens ?? null)),
-							),
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.perfInput),
-								h("span", { className: "sa-param-value" }, fmtCompactNumber(usage?.inputTokens ?? null)),
-							),
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.perfCacheRead),
-								h("span", { className: "sa-param-value" }, fmtCompactNumber(usage?.cacheReadTokens ?? null)),
-							),
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.perfCacheWrite),
-								h("span", { className: "sa-param-value" }, fmtCompactNumber(usage?.cacheWriteTokens ?? null)),
-							),
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.perfOutput),
-								h("span", { className: "sa-param-value" }, fmtCompactNumber(usage?.outputTokens ?? null)),
-							),
-						),
-					) : null,
-
-					// 0.6.4：三种工作模式（唯一模式入口；通道/档位只在状态行作诊断展示）
-					h("section", { className: "sa-section" },
-						h("div", { className: "sa-section-head" },
-							h("h2", { className: "sa-section-title" }, t.modeTitle),
-							h("details", { className: "sa-hintbox" },
-								h("summary", null, t.showHint),
-								h("div", { className: "sa-hint" }, t.modeHint),
-							),
-						),
-						h("div", { className: "sa-modes" },
-							(status.modes ?? []).map((mode) => {
-								const derived = status.mode ?? (status.channel === "code" ? "c" : status.tier === "light" ? "a" : "b");
-								const active = mode.id === derived;
-								const locked = mode.id === "c" ? channelLocked : channelLocked || tierLocked;
-								return h("button", {
-									key: mode.id,
-									type: "button",
-									className: `sa-mode${active ? " sa-mode-active" : ""}`,
-									disabled: busy || locked,
-									onClick: () => mutate({ mode: mode.id }),
-								},
-									h("div", { className: "sa-mode-head" },
-										h("span", { className: "sa-mode-order" }, mode.order),
-										h("span", { className: "sa-mode-name" }, mode.label[lang]),
-									),
-									h("div", { className: "sa-mode-tagline" }, mode.tagline[lang]),
-									h("div", { className: "sa-mode-row" },
-										h("span", { className: "sa-mode-row-label" }, mode.id === "c" ? t.source : t.tier),
-										h("span", null, mode.id === "c"
-											? codeSourceLabel(t, codeSource)
-								: mode.channel),
-									),
-								);
-							}),
-						),
-					),
-
-					// 参数（默认折叠）：上限 + 压缩水位；提示收进"说明"链接，点开才显示
-					h("details", { className: "sa-section" },
-						h("summary", { className: "sa-section-title" },
-							t.limitsTitle,
-							h("span", { className: "sa-section-hint" }, ` · ${t.paramsHint}`),
-						),
-						h("details", { className: "sa-hintbox" },
-							h("summary", null, t.showHint),
-							h("div", { className: "sa-hint" }, t.limitsHint),
-						),
-						h(LimitsEditor, {
-							status,
-							t,
-							busy,
-							onApply: (patch) => mutate({ limits: patch, limitsReplace: true }),
-							onClear: () => mutate({ limits: null }),
-						}),
-					),
-
-					// 行为开关（默认折叠）
-					h("details", { className: "sa-section" },
-						h("summary", { className: "sa-section-title" },
-							t.switchesTitle,
-							h("span", { className: "sa-section-hint" }, ` · ${t.paramsHint}`),
-						),
-						h("details", { className: "sa-hintbox" },
-							h("summary", null, t.showHint),
-							h("div", { className: "sa-hint" }, t.switchesHint),
-						),
-						h(Switches, {
-							status,
-							t,
-							busy,
-							onToggle: (key, value) => mutate({ [key]: value }),
-						}),
-					),
-
-					// 宿主会话预设名册（DSH 标准 / PTC 适配面；只读——切换在宿主会话页新建时选择）
-					h("section", { className: "sa-section" },
-						h("div", { className: "sa-section-head" },
-							h("h2", { className: "sa-section-title" }, t.hostPresetsTitle),
-							h("span", { className: "sa-section-hint" }, t.hostPresetsHint),
-						),
-						hostPresets && Array.isArray(hostPresets.items) && hostPresets.items.length > 0
-							? h("div", { className: "sa-params" },
-								hostPresets.items.map((p) => h("div", { className: "sa-param", key: p.id },
-									h("span", { className: "sa-param-key" }, `${p.id}${p.id === hostPresets.defaultId ? " · default" : ""}${p.broken ? " · broken" : ""}`),
-									h("span", { className: "sa-param-value" }, p.name ?? p.id),
-								)),
-							)
-							: h("div", { className: "sa-hint" }, hostPresets && hostPresets.error ? String(hostPresets.error) : t.hostPresetsNone),
-					),
-
-					// 运行状态（§3.3 底部状态行：本任务 N · 换基 · 重复取回 · 摘要）
-					runtime ? h("section", { className: "sa-section" },
-						h("h2", { className: "sa-section-title" }, t.runtimeTitle),
-						h("div", { className: "sa-params" },
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.taskN),
-								h("span", { className: "sa-param-value" }, String(runtime.requests ?? 0)),
-							),
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.rebases),
-								h("span", { className: "sa-param-value" }, String(runtime.rebases ?? 0)),
-							),
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.redundant),
-								h("span", { className: "sa-param-value" }, `${runtime.redundantPeeks?.hits ?? 0}/${runtime.redundantPeeks?.total ?? 0}`),
-							),
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.summaries),
-								h("span", { className: "sa-param-value" }, `${runtime.summaries ?? 0} ${t.segments}`),
-							),
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.executor),
-								h("span", { className: "sa-param-value" }, runtime.executor ?? "native"),
-							),
-							h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.surface),
-								h("span", { className: "sa-param-value" }, runtime.surface ?? "—"),
-							),
-							runtime.compaction ? h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.compactionMode),
-								h("span", { className: "sa-param-value" },
-									`${runtime.compaction.mode} · ${t.compactionWater} ${runtime.compaction.highWater}/${runtime.compaction.lowWater}`),
-							) : null,
-							runtime.compaction ? h("div", { className: "sa-param" },
-								h("span", { className: "sa-param-key" }, t.compactionSamples),
-								h("span", { className: "sa-param-value" },
-									`${runtime.compaction.samples ?? 0} · ${t.compactionOverflow} ${runtime.compaction.overflows ?? 0}${runtime.compaction.overflowPending ? ` · ${t.compactionPending}` : ""}`),
-							) : null,
-						),
-					) : null,
-
-					h("section", { className: "sa-section" },
-						h("h2", { className: "sa-section-title" }, t.paramsTitle),
-						h(Params, { status, t }),
-					),
-
-					h("section", { className: "sa-section" },
-						h("div", { className: "sa-section-head" },
-							h("h2", { className: "sa-section-title" }, t.langTitle),
-							h("span", { className: "sa-section-hint" }, t.langHint),
-						),
-						h("div", { className: "sa-segment", role: "group", "aria-label": t.langTitle },
-							h("button", {
-								type: "button",
-								className: `sa-segment-button${lang === "zh" ? " sa-segment-active" : ""}`,
-								"aria-pressed": lang === "zh",
-								disabled: langLocked || busy,
-								onClick: () => mutate({ lang: "zh" }),
-							}, "中文"),
-							h("button", {
-								type: "button",
-								className: `sa-segment-button${lang === "en" ? " sa-segment-active" : ""}`,
-								"aria-pressed": lang === "en",
-								disabled: langLocked || busy,
-								onClick: () => mutate({ lang: "en" }),
-							}, "English"),
-						),
-						langLocked ? h("div", { className: "sa-hint" }, status.langSource === "env" ? t.lockedEnv : t.lockedConfig) : null,
-					),
-
-					h("footer", { className: "sa-footer" },
-						h("div", { className: "sa-footer-title" }, t.cli),
-						h("code", { className: "sa-code" }, t.cliHint),
-						h("div", { className: "sa-footer-docs" }, t.docs),
-					),
-				),
-			);
-		}
-
-		function RailIcon({ size }) {
-			const edge = typeof size === "number" ? size : 20;
-			return h("svg", {
-				width: edge,
-				height: edge,
-				viewBox: "0 0 20 20",
-				fill: "none",
-				stroke: "currentColor",
-				strokeWidth: 1.5,
-				strokeLinecap: "round",
-				"aria-hidden": "true",
-			},
-				h("path", { d: "M3 6h14M3 10h14M3 14h14" }),
-				h("circle", { cx: 7, cy: 6, r: 2.1, fill: "var(--dsw-alias-bg-layer-1, #fff)" }),
-				h("circle", { cx: 13, cy: 10, r: 2.1, fill: "var(--dsw-alias-bg-layer-1, #fff)" }),
-				h("circle", { cx: 8, cy: 14, r: 2.1, fill: "var(--dsw-alias-bg-layer-1, #fff)" }),
-			);
-		}
-
-		function railLabel(ctx) {
-			try {
-				// 可选服务只走 ctx.get：裸读 ctx.locale 会撞 Cordis 的 inject 守卫
-				// （v0.2.0 装载事故的同一类错误），这里不能再犯。
-				const locale = ctx.get?.("locale")?.getSnapshot?.().locale;
-				if (String(locale ?? "").toLowerCase().startsWith("zh")) return "控制栏";
-			} catch {
-				// 语言服务不可用：退回英文标签，不影响页面本身
-			}
-			return "Control bar";
-		}
-
-		const CSS = `
-.sa-root{height:100%;overflow:auto;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#1a1a1a);font-family:var(--dsw-font-family,system-ui,-apple-system,"Segoe UI",sans-serif);font-size:var(--dsw-font-s-14,14px);line-height:1.55;}
-.sa-root *{box-sizing:border-box;}
-.sa-shell{max-width:980px;margin:0 auto;padding:32px 28px 48px;}
-.sa-header{display:flex;align-items:flex-start;justify-content:space-between;gap:20px;margin-bottom:22px;}
-.sa-title-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
-.sa-title{margin:0;font-size:24px;line-height:1.25;font-weight:650;letter-spacing:-.01em;}
-.sa-subtitle{margin:8px 0 0;max-width:680px;color:var(--dsw-alias-label-secondary,#5f6368);font-size:13px;}
-.sa-badge{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap;border:1px solid transparent;}
-.sa-badge-neutral{background:var(--dsw-alias-bg-layer-2,#f3f4f6);color:var(--dsw-alias-label-secondary,#5f6368);border-color:var(--dsw-alias-border-l1,rgba(0,0,0,.06));}
-.sa-badge-ok{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#1a7f37) 12%,transparent);color:var(--dsw-alias-state-business-primary,#1a7f37);}
-.sa-badge-warn{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#b26a00) 14%,transparent);color:var(--dsw-alias-state-warn-primary,#b26a00);}
-.sa-badge-brand{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#4d6bfe) 12%,transparent);color:var(--dsw-alias-brand-primary,#4d6bfe);}
-.sa-button{appearance:none;border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.12));background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#1a1a1a);border-radius:var(--dsw-radius-md,8px);padding:7px 14px;font:inherit;font-size:13px;cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s;}
-.sa-button:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.04));}
-.sa-button:disabled{opacity:.55;cursor:default;}
-.sa-banner{margin:0 0 20px;padding:11px 14px;border-radius:var(--dsw-radius-md,8px);font-size:13px;border:1px solid transparent;}
-.sa-banner-warn{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#b26a00) 9%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#b26a00) 24%,transparent);color:var(--dsw-alias-label-primary,#1a1a1a);}
-.sa-banner-ok{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#1a7f37) 9%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary,#1a7f37) 22%,transparent);}
-.sa-banner-error{background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d93025) 9%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d93025) 22%,transparent);}
-.sa-limits-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 14px;}
-.sa-limits-dirty{color:var(--dsw-alias-brand-primary,#1a73e8);font-size:12px;}
-.sa-limits-group{margin:0 0 14px;}
-.sa-limits-group-title{font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary,#5f6368);margin:0 0 8px;}
-.sa-limits-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px;}
-.sa-limit{display:flex;flex-direction:column;gap:4px;}
-.sa-limit-label{font-size:12px;color:var(--dsw-alias-label-secondary,#5f6368);}
-.sa-limit-input{width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.16));border-radius:8px;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#202124);font:inherit;font-size:13px;}
-.sa-limit-input::placeholder{color:var(--dsw-alias-label-tertiary,#9aa0a6);}
-.sa-limit-key{font-size:11px;color:var(--dsw-alias-label-tertiary,#9aa0a6);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;}
-.sa-limit-meta{color:var(--dsw-alias-label-secondary,#5f6368);}
-.sa-section{margin:0 0 26px;padding:18px 18px 16px;border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-alias-bg-layer-1,#fff);}
-.sa-section-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:12px;}
-.sa-section-title{margin:0 0 12px;font-size:14px;font-weight:650;letter-spacing:.01em;}
-.sa-section-head .sa-section-title{margin:0;}
-.sa-section-hint{color:var(--dsw-alias-label-tertiary,#80868b);font-size:12px;}
-.sa-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1px;background:var(--dsw-alias-border-l1,rgba(0,0,0,.06));border:1px solid var(--dsw-alias-border-l1,rgba(0,0,0,.06));border-radius:var(--dsw-radius-md,8px);overflow:hidden;}
-.sa-cell{background:var(--dsw-alias-bg-layer-1,#fff);padding:10px 12px;min-width:0;}
-.sa-cell-wide{grid-column:1/-1;}
-.sa-cell-label{color:var(--dsw-alias-label-tertiary,#80868b);font-size:11px;margin-bottom:3px;}
-.sa-cell-value{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;font-size:13px;}
-.sa-code{font-family:var(--dsw-font-mono,ui-monospace,SFMono-Regular,Consolas,monospace);font-size:12px;word-break:break-all;color:var(--dsw-alias-label-secondary,#5f6368);}
-.sa-hint{margin-top:10px;color:var(--dsw-alias-label-tertiary,#80868b);font-size:12px;}
-.sa-modes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}
-.sa-tiers{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;}
-.sa-mode{appearance:none;text-align:left;font:inherit;color:inherit;border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));background:var(--dsw-alias-bg-layer-1,#fff);border-radius:var(--dsw-radius-md,8px);padding:13px 14px;cursor:pointer;transition:border-color .15s,background .15s,box-shadow .15s;display:flex;flex-direction:column;gap:8px;}
-.sa-mode:hover:not(:disabled){border-color:var(--dsw-alias-border-selected,var(--dsw-alias-brand-primary,#4d6bfe));background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.02));}
-.sa-mode:disabled{cursor:default;opacity:.72;}
-.sa-mode-active{border-color:var(--dsw-alias-brand-primary,#4d6bfe);box-shadow:0 0 0 1px var(--dsw-alias-brand-primary,#4d6bfe) inset;}
-.sa-tier{appearance:none;text-align:left;font:inherit;color:inherit;border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));background:var(--dsw-alias-bg-layer-1,#fff);border-radius:var(--dsw-radius-md,8px);padding:12px 13px;cursor:pointer;transition:border-color .15s,background .15s,box-shadow .15s;display:flex;flex-direction:column;gap:6px;}
-.sa-tier:hover:not(:disabled){border-color:var(--dsw-alias-border-selected,var(--dsw-alias-brand-primary,#4d6bfe));background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.02));}
-.sa-tier:disabled{cursor:default;opacity:.72;}
-.sa-tier-active{border-color:var(--dsw-alias-brand-primary,#4d6bfe);box-shadow:0 0 0 1px var(--dsw-alias-brand-primary,#4d6bfe) inset;}
-.sa-tier-head{display:flex;align-items:center;gap:8px;}
-.sa-tier-values{font-family:var(--dsw-font-mono,ui-monospace,Consolas,monospace);font-size:11px;color:var(--dsw-alias-label-secondary,#5f6368);}
-.sa-tier-when{font-size:12px;color:var(--dsw-alias-label-primary,#1a1a1a);}
-.sa-mode-head{display:flex;align-items:center;gap:8px;}
-.sa-mode-order{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:6px;background:var(--dsw-alias-bg-layer-2,#f3f4f6);color:var(--dsw-alias-label-secondary,#5f6368);font-size:11px;font-weight:700;flex:none;}
-.sa-mode-name{font-weight:650;font-size:14px;}
-.sa-mode-tagline{color:var(--dsw-alias-label-secondary,#5f6368);font-size:12px;}
-.sa-mode-row{display:grid;grid-template-columns:minmax(64px,max-content) minmax(0,1fr);gap:8px;font-size:12px;color:var(--dsw-alias-label-primary,#1a1a1a);}
-.sa-mode-row-label{color:var(--dsw-alias-label-tertiary,#80868b);}
-.sa-mode-cost{color:var(--dsw-alias-label-secondary,#5f6368);}
-.sa-mode-saving{color:var(--dsw-alias-label-primary,#1a1a1a);}
-.sa-mode-note{margin-top:2px;padding:6px 8px;border-radius:6px;background:var(--dsw-alias-bg-layer-2,#f4f5f7);color:var(--dsw-alias-label-tertiary,#80868b);font-size:11px;line-height:1.5;text-align:left;}
-.sa-params{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;}
-.sa-param{display:flex;flex-direction:column;gap:2px;padding:9px 11px;border-radius:var(--dsw-radius-sm,6px);background:var(--dsw-alias-bg-layer-2,#f7f8f9);}
-.sa-param-key{color:var(--dsw-alias-label-tertiary,#80868b);font-size:11px;}
-.sa-param-value{font-size:13px;font-weight:600;}
-.sa-param-hint{grid-column:1/-1;color:var(--dsw-alias-label-tertiary,#80868b);font-size:11px;line-height:1.5;}
-.sa-segment{display:inline-flex;padding:2px;gap:2px;border-radius:var(--dsw-radius-md,8px);background:var(--dsw-alias-bg-layer-2,#f3f4f6);border:1px solid var(--dsw-alias-border-l1,rgba(0,0,0,.06));}
-.sa-segment-button{appearance:none;border:0;background:transparent;color:var(--dsw-alias-label-secondary,#5f6368);font:inherit;font-size:12px;padding:5px 14px;border-radius:6px;cursor:pointer;}
-.sa-segment-button:disabled{opacity:.55;cursor:default;}
-.sa-segment-active{background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#1a1a1a);font-weight:600;box-shadow:var(--dsw-shadow-lv1,0 1px 2px rgba(0,0,0,.08));}
-.sa-footer{padding-top:8px;display:flex;flex-direction:column;gap:5px;}
-.sa-footer-title{font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--dsw-alias-label-quaternary,#9aa0a6);}
-.sa-footer-docs{font-size:11px;color:var(--dsw-alias-label-quaternary,#9aa0a6);}
-.sa-loading{margin-top:18px;color:var(--dsw-alias-label-tertiary,#80868b);font-size:13px;}
-.sa-skeleton{height:44px;border-radius:var(--dsw-radius-md,8px);background:linear-gradient(90deg,var(--dsw-alias-bg-layer-2,#f3f4f6),var(--dsw-alias-bg-layer-3,#e9eaec),var(--dsw-alias-bg-layer-2,#f3f4f6));background-size:200% 100%;animation:sa-shimmer 1.4s ease-in-out infinite;margin-bottom:10px;}
-.sa-skeleton-title{height:28px;width:42%;}
-@keyframes sa-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
-.sa-fail{max-width:620px;padding:28px;border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-alias-bg-layer-1,#fff);}
-.sa-fail-title{font-size:17px;font-weight:650;margin-bottom:6px;}
-.sa-fail-text{color:var(--dsw-alias-label-secondary,#5f6368);font-size:13px;margin-bottom:10px;}
-.sa-fail-detail{font-family:var(--dsw-font-mono,ui-monospace,Consolas,monospace);font-size:11px;color:var(--dsw-alias-state-error-primary,#d93025);margin-bottom:16px;word-break:break-all;}
-@media (max-width:760px){.sa-shell{padding:20px 16px 36px}.sa-modes{grid-template-columns:1fr}.sa-tiers{grid-template-columns:1fr}.sa-params{grid-template-columns:repeat(2,minmax(0,1fr))}.sa-grid{grid-template-columns:1fr}.sa-header{flex-direction:column}}
-@media (prefers-reduced-motion:reduce){.sa-skeleton{animation:none}}
+    const CSS = `
+.sa-root{
+  --paper:var(--dsw-alias-bg-layer-1,#fff);--ink:var(--dsw-alias-label-primary,#18272c);
+  --dim:color-mix(in srgb,var(--ink) 69%,var(--paper));--edge:color-mix(in srgb,var(--ink) 13%,var(--paper));
+  --light:color-mix(in srgb,var(--ink) 3%,var(--paper));--sea:#08786c;--soft:color-mix(in srgb,var(--sea) 7%,var(--paper));
+  container:sa/inline-size;height:100%;overflow:auto;background:var(--light);color:var(--ink);
+  font:14px/1.5 var(--dsw-font-family,"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif);
+  font-variant-numeric:tabular-nums;isolation:isolate;text-align:left;
+}
+@media(prefers-color-scheme:dark){.sa-root{--paper:var(--dsw-alias-bg-layer-1,#182326);--ink:var(--dsw-alias-label-primary,#eaf5f3);--sea:#56caba;color-scheme:dark}}
+.sa-root *,.sa-root *:before,.sa-root *:after{box-sizing:border-box}
+.sa-root :is(h1,h2,p){padding:0;margin:0;color:inherit;line-height:1.4}
+.sa-root :is(button,input,select){font:inherit;line-height:inherit;letter-spacing:inherit;color:inherit;background:none;border:0;margin:0;padding:0;box-shadow:none}
+.sa-root button{cursor:pointer;transition:background .15s,border-color .15s,color .15s;text-align:left}
+.sa-root button:disabled{opacity:.62;cursor:default}.sa-root button[aria-pressed=true]:disabled{opacity:.9}
+.sa-root :is(button,input,select):focus-visible{outline:2px solid var(--sea);outline-offset:3px}
+.sa-root svg{flex-shrink:0;display:block}
+.sa-shell{max-width:1072px;margin:0 auto;padding:30px clamp(18px,4cqw,52px) 42px}
+.sa-shell :is(header,.sa-brand,.sa-controls,nav,.sa-line,.sa-heading,.sa-count,.sa-legend,.sa-btn,.sa-link,.sa-action,.sa-tools,.sa-search,.sa-toast){display:flex;align-items:center;gap:10px}
+.sa-shell :is(header,.sa-line,.sa-heading){justify-content:space-between}
+.sa-root h1{font-size:21px;font-weight:690;letter-spacing:-.7px}
+.sa-root h2{font-size:15px;font-weight:650;letter-spacing:.01em}
+.sa-logo,.sa-symbol,.sa-radio,.sa-toast button{display:grid;place-items:center}
+.sa-logo{width:35px;height:35px;color:white;background:#08786c;border-radius:11px;box-shadow:inset 0 1px 0 #ffffff35}
+.sa-root small,.sa-root .sa-heading>span,.sa-root .sa-edit p{font-size:12px;color:var(--dim)}
+.sa-brand small{font:12px ui-monospace,Consolas,monospace}
+.sa-status{font-size:12px;display:inline-flex;align-items:center;gap:7px;margin-right:8px;color:var(--sea)}
+.sa-status:before{content:"";width:7px;height:7px;background:currentColor;border-radius:50%;box-shadow:0 0 0 4px var(--soft)}
+.sa-status.sa-idle{color:var(--dim)}
+.sa-shell .sa-btn,.sa-shell .sa-tools select,.sa-shell .sa-search,.sa-shell .sa-field input{padding:7px 11px;background:var(--paper);border:1px solid var(--edge);border-radius:8px;gap:7px;min-height:35px;font-size:13px;font-weight:500;justify-content:center}
+.sa-shell .sa-btn:hover:not(:disabled),.sa-shell .sa-toggle:hover:not(:disabled){background:var(--soft);color:var(--sea)}
+.sa-root .sa-shell nav{gap:26px;margin:19px 0 24px;border-bottom:1px solid var(--edge)}
+.sa-shell nav button{padding:11px 1px 13px;color:var(--dim);position:relative;font-size:14px;display:flex;align-items:center;gap:8px;font-weight:550}
+.sa-shell nav button:hover,.sa-shell nav button[aria-current]{color:var(--sea)}
+.sa-shell nav button[aria-current]:after{content:"";height:2px;position:absolute;inset:auto 0 -1px;background:var(--sea)}
+.sa-shell nav b{font-size:11px}
+.sa-top,.sa-details{display:grid;grid-template-columns:1.23fr 1fr;gap:16px}
+.sa-shell .sa-panel,.sa-shell .sa-mode{background:var(--paper);border:1px solid var(--edge);border-radius:15px;box-shadow:0 2px 3px #16282603;min-width:0}
+.sa-context{padding:22px 24px;display:flex;flex-direction:column;justify-content:space-between;gap:15px}
+.sa-shell .sa-link{color:var(--sea);gap:4px;font-size:13px;font-weight:550}
+.sa-shell .sa-link:hover{text-decoration:underline;text-underline-offset:3px}
+.sa-shell .sa-count{align-items:baseline;color:var(--dim);flex-wrap:wrap;gap:6px}
+.sa-count b{font-size:clamp(27px,4cqw,36px);color:var(--ink);font-weight:620;letter-spacing:-1.3px;line-height:1.15}
+.sa-count em{margin-left:auto;font-size:15px;font-weight:600;color:var(--sea);font-style:normal}
+.sa-track{position:relative;height:22px;background:var(--edge);border-radius:4px}
+.sa-fill{height:100%;background:#119d89;border-radius:4px 0 0 4px;transition:width .25s ease}
+.sa-track:after{content:"";position:absolute;inset:0;background:repeating-linear-gradient(90deg,transparent 0 calc(2% - 2px),var(--paper) calc(2% - 2px) 2%)}
+.sa-track i{position:absolute;background:#eb942e;width:3px;border-radius:3px;inset:-3px auto -3px 0;transform:translateX(-1px);z-index:1}
+.sa-shell .sa-legend{gap:17px;font-size:12px;color:var(--dim);flex-wrap:wrap}
+.sa-legend b{font-weight:600;color:var(--ink)}
+.sa-pin{background:#eb942e;width:8px;height:8px;display:inline-block;border-radius:2px;margin-right:6px}
+.sa-pin.sa-low{background:#119d89}
+.sa-metrics{display:grid;grid-template-columns:1fr 1fr;padding:20px 24px;gap:16px 24px;align-items:center}
+.sa-value{display:grid;gap:4px;color:var(--dim);font-size:13px}
+.sa-value strong{font-size:23px;font-weight:620;color:var(--ink);letter-spacing:-.65px;line-height:1.25}
+.sa-value small{font-weight:450;margin-left:5px;letter-spacing:0}
+.sa-shell .sa-heading{margin:27px 0 12px}
+.sa-modes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.sa-root .sa-mode{display:flex;flex-direction:column;gap:6px;padding:18px 19px;align-items:stretch}
+.sa-root .sa-mode[aria-pressed=true]{border-color:var(--sea);box-shadow:inset 0 0 0 .5px var(--sea);background:var(--soft)}
+.sa-root .sa-mode:hover:not(:disabled){border-color:var(--sea)}
+.sa-mode strong,.sa-toggle strong{font-size:15px;font-weight:620;color:var(--ink)}
+.sa-mode strong small{margin-left:8px;font:12px ui-monospace,monospace}
+.sa-mode>span{font-size:13px;color:var(--dim)}
+.sa-symbol{width:34px;height:34px;background:var(--light);border-radius:10px;margin-bottom:5px}
+.sa-mode[aria-pressed=true] .sa-symbol{color:var(--sea);background:var(--paper)}
+.sa-radio{width:18px;height:18px;border-radius:50%;border:1px solid var(--edge)}
+.sa-mode[aria-pressed=true] .sa-radio{background:#08786c;color:white;border:0}
+.sa-switches{display:grid;grid-template-columns:1fr 1fr;overflow:hidden}
+.sa-shell .sa-toggle{display:flex;align-items:center;justify-content:space-between;padding:18px 21px;gap:16px}
+.sa-shell .sa-toggle+.sa-toggle{border-left:1px solid var(--edge)}
+.sa-toggle strong{font-size:14px}
+.sa-toggle small{display:block;margin-top:3px}
+.sa-toggle i{width:36px;height:21px;display:block;padding:3px;border-radius:21px;background:color-mix(in srgb,var(--ink) 28%,var(--paper));flex-shrink:0}
+.sa-toggle i:before{content:"";display:block;width:15px;height:15px;background:white;border-radius:50%;box-shadow:0 1px 3px #0002;transition:transform .15s}
+.sa-toggle[aria-checked=true] i{background:#08786c}
+.sa-toggle[aria-checked=true] i:before{transform:translateX(15px)}
+.sa-root .sa-details{grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}
+.sa-stack{display:grid;gap:16px;min-width:0}
+.sa-facts{padding:19px 21px}
+.sa-facts h2{margin-bottom:10px}
+.sa-facts>div{display:flex;justify-content:space-between;gap:16px;font-size:13px;color:var(--dim);padding:8px 0;overflow-wrap:anywhere}
+.sa-facts b{text-align:right;font-weight:540;color:var(--ink)}
+.sa-facts>div+div,.sa-field+.sa-field{border-top:1px solid var(--edge)}
+.sa-shell .sa-tools{flex-wrap:wrap}
+.sa-shell .sa-search{flex:1;min-width:165px;justify-content:flex-start}
+.sa-search input{width:100%;outline:0;min-width:0}
+.sa-search input:focus-visible{outline:none}
+.sa-shell .sa-search:focus-within{border-color:var(--sea)}
+.sa-shell .sa-edit p{margin:12px 0 16px}
+.sa-shell .sa-tools select{max-width:100%;cursor:pointer;color:var(--ink);padding-right:20px}
+.sa-field{display:grid;align-items:center;gap:12px;grid-template-columns:minmax(0,1fr) max-content 130px;padding:13px 20px}
+.sa-field code{display:block;font:12px/1.6 ui-monospace,Consolas,monospace;color:var(--dim);overflow-wrap:anywhere}
+.sa-field strong{font-size:13px;font-weight:550}
+.sa-shell .sa-field input{width:100%;text-align:right;background:var(--light);font-variant-numeric:tabular-nums}
+.sa-shell .sa-field.sa-dirty input{border-color:var(--sea);background:var(--soft)}
+.sa-shell .sa-action{position:sticky;bottom:0;padding:12px 0;background:var(--paper);box-shadow:0 -1px 0 var(--edge);padding-inline:12px;justify-content:flex-end;flex-wrap:wrap}
+.sa-action span{font-size:13px;margin-right:auto}
+.sa-shell button.sa-primary,.sa-shell button.sa-primary:hover:not(:disabled){background:#08786c;color:white;border-color:#08786c}
+.sa-shell button.sa-danger{color:#bc4533}
+.sa-empty{display:flex;align-items:center;justify-content:center;gap:12px;padding:48px;color:var(--dim)}
+.sa-banner{color:var(--dim);margin:-8px 0 15px;font-size:13px}
+.sa-shell .sa-toast{position:sticky;top:10px;box-shadow:0 6px 25px #12262622;background:var(--paper);z-index:3;padding:11px 15px;margin-bottom:14px;border:1px solid var(--edge);border-left:3px solid #eb942e;font-size:13px;border-radius:10px;overflow-wrap:anywhere}
+.sa-shell .sa-toast.sa-ok{color:var(--sea);border-left-color:var(--sea)}
+.sa-toast button{margin-left:auto}
+@container sa (max-width:760px){
+  .sa-top,.sa-root .sa-details,.sa-switches{grid-template-columns:1fr}
+  .sa-metrics{grid-template-columns:repeat(4,1fr);padding:15px 20px;gap:12px}
+  .sa-value strong{font-size:19px}
+  .sa-root .sa-mode{padding:14px}
+  .sa-shell .sa-toggle+.sa-toggle{border-left:none;border-top:1px solid var(--edge)}
+  .sa-shell .sa-toggle{padding:14px 18px}
+}
+@container sa (max-width:565px){
+  .sa-shell{padding:19px 14px 24px}
+  .sa-root h1{font-size:17px}
+  .sa-brand small,.sa-shell nav svg{display:none}
+  .sa-shell .sa-controls,.sa-shell .sa-brand{gap:6px}
+  .sa-shell .sa-btn{padding:6px 8px;min-height:32px}
+  .sa-root .sa-shell nav{gap:18px;margin:13px 0 16px}
+  .sa-shell nav button{font-size:13px;gap:4px}
+  .sa-root header{flex-wrap:wrap}
+  .sa-modes{grid-template-columns:1fr;gap:9px}
+  .sa-metrics{grid-template-columns:1fr 1fr}
+  .sa-root .sa-mode{display:grid;grid-template-columns:35px minmax(0,1fr) 18px;gap:3px 12px;align-items:center}
+  .sa-mode .sa-line{display:contents}
+  .sa-symbol,.sa-radio{grid-row:1/3;margin:0}
+  .sa-mode strong,.sa-mode>span{grid-column:2}
+  .sa-radio{grid-column:3}
+  .sa-context{padding:16px;gap:12px}
+  .sa-shell .sa-heading{margin-top:20px}
+  .sa-field{padding:11px 14px;grid-template-columns:minmax(0,1fr) 90px;gap:3px 10px}
+  .sa-field small{grid-column:1}
+  .sa-field input{grid-column:2;grid-row:1/3}
+  .sa-shell .sa-legend{gap:10px}
+}
+@container sa (max-width:390px){.sa-status{font-size:0;gap:0;margin-right:4px}.sa-root .sa-shell nav{gap:12px}.sa-shell .sa-heading{flex-wrap:wrap}.sa-shell .sa-count{font-size:12px}}
+@media(prefers-reduced-motion:reduce){.sa-root *,.sa-root *:before{transition:none!important}}
 `;
+    function RailIcon({ size }) {
+      const edge = typeof size === "number" ? size : 20;
+      return h("svg", {
+        width: edge,
+        height: edge,
+        viewBox: "0 0 20 20",
+        fill: "none",
+        stroke: "currentColor",
+        strokeWidth: 1.5,
+        strokeLinecap: "round",
+        "aria-hidden": "true",
+      },
+        h("path", { d: "M3 6h14M3 10h14M3 14h14" }),
+        h("circle", { cx: 7, cy: 6, r: 2.1, fill: "var(--dsw-alias-bg-layer-1, #fff)" }),
+        h("circle", { cx: 13, cy: 10, r: 2.1, fill: "var(--dsw-alias-bg-layer-1, #fff)" }),
+        h("circle", { cx: 8, cy: 14, r: 2.1, fill: "var(--dsw-alias-bg-layer-1, #fff)" }),
+      );
+    }
 
-		/** Required client services: slot registry. */
-		const inject = ["slots"];
+    function railLabel(ctx) {
+      try {
+        // 可选服务只走 ctx.get：裸读 ctx.locale 会撞 Cordis 的 inject 守卫
+        // （v0.2.0 装载事故的同一类错误），这里不能再犯。
+        const locale = ctx.get?.("locale")?.getSnapshot?.().locale;
+        if (String(locale ?? "").toLowerCase().startsWith("zh")) return "控制栏";
+      } catch {
+        // 语言服务不可用：退回英文标签，不影响页面本身
+      }
+      return "Control bar";
+    }
+    const inject = ["slots"];
 
-		function apply(ctx) {
-			ctx.effect(() => {
-				const style = document.createElement("style");
-				style.dataset.dshStreamAgentUi = "control";
-				style.textContent = CSS;
-				document.head.appendChild(style);
-				return () => style.remove();
-			}, "stream-agent-ui: styles");
+    function apply(ctx) {
+      ctx.effect(() => {
+        const style = document.createElement("style");
+        style.dataset.dshStreamAgentUi = "control";
+        style.textContent = CSS;
+        document.head.appendChild(style);
+        return () => style.remove();
+      }, "stream-agent-ui: styles");
 
-			ctx.effect(() => ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({
-				name: "sidebar.panellist",
-				id: "stream-agent",
-				order: 55,
-				label: () => railLabel(ctx),
-			}, RailIcon)), "stream-agent-ui: rail icon");
+      ctx.effect(() => ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({
+        name: "sidebar.panellist",
+        id: "stream-agent",
+        order: 55,
+        label: () => railLabel(ctx),
+      }, RailIcon)), "stream-agent-ui: rail icon");
 
-			ctx.effect(() => ctx.slots.inject("main", () => ctx.slots.register({
-				name: "main",
-				key: "stream-agent",
-			}, ControlPage)), "stream-agent-ui: control page");
-		}
+      ctx.effect(() => ctx.slots.inject("main", () => ctx.slots.register({
+        name: "main",
+        key: "stream-agent",
+      }, ControlPage)), "stream-agent-ui: control page");
+    }
 
-		exports.NS = NS;
-		exports.ROUTE = ROUTE;
-		exports.TEXT = TEXT;
-		exports.apply = apply;
-		exports.inject = inject;
-		return module.exports;
-	}
+    const exports={};
+    exports.NS = NS;
+    exports.ROUTE = ROUTE;
+    exports.TEXT = TEXT;
+    exports.apply = apply;
+    exports.inject = inject;
+    return exports;
+  }
 });

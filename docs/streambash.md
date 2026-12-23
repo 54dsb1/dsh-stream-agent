@@ -1,9 +1,24 @@
-# streambash：零依赖原生 POSIX shell
+# StreamBash
 
-> 一句话：Windows 上的 `tf-bash` 不再桥接 PowerShell，也不再桥接 Git Bash——插件自带一个
-> 用 C11 写的 POSIX shell（`bin/streambash.exe`，约 193 KiB），自己完成词法、展开、管道与
-> 进程管理；`ls`/`cat`/`grep`/`find`/`sed`/… 全部内建，冷启动与 `cmd` 同级。未实现的语法
-> 才回退 Git Bash（可选），工具结果格式与宿主 `tool-bash` 保持同形。
+Windows 版随包提供 C11 实现的 POSIX shell 子集，`bin/streambash.exe` 约 195.5 KiB。独立内建命令在当前进程执行，管道各段通过子进程隔离。部分未实现的语法可回退到本机 Git Bash。
+
+### 2.1.2 文本处理与管道
+
+- `cut -f` 在读取前解析、排序并合并字段范围。支持多个文件、开放区间、空字段、`--` 和 `-s`。无分隔符的行默认原样输出，`-s` 跳过。分隔符限单字节。
+- `sort -n` 直接比较十进制前缀，避免浮点舍入把相邻大整数合并。`-u` 在相同键中保留第一行。暂不支持 `-k` 等复杂选项，遇到未支持的开关返回错误。`uniq -i` 按相邻行忽略大小写。
+- 区分大小写的字面量 `grep` 使用直接查找。文本工具合并小块写入，`wc -l` 按块查找换行，管道缓冲区增至 64 KiB。文本工具按字节处理，不适合带 NUL 的二进制数据。
+
+**同机对照**　Windows 上生成 160,000 行数据，禁用外部 Bash 回退。每项预热后交替执行 5 轮，校验退出状态和标准输出。下表给出包含进程创建的中位耗时，单位为 ms。
+
+| 工作负载 | 2.1.1 | 2.1.2 | 耗时变化 |
+| --- | ---: | ---: | ---: |
+| `grep -c match data` | 263.91 | 145.34 | −44.9% |
+| `cut -d: -f2,4- data` | 1557.34 | 168.44 | −89.2% |
+| `grep match data` → `cut -d: -f2` → `wc -l` | 832.07 | 296.17 | −64.4% |
+| `wc -l data` | 146.98 | 146.96 | 约 0% |
+| `exit 0` | 129.40 | 135.56 | +4.8% |
+
+这组样本的改善集中在大量逐行输出。空进程启动略慢，单独计行基本持平。可在源码目录用 `node scripts/bench-streambash-pair.mjs <旧版.exe> bin/streambash.exe` 复现。
 
 ### 2.1.1 行为与复测
 
@@ -31,7 +46,7 @@ PowerShell 直接报 ParserError。引入 Git Bash 能解决方言，但带来�
 | 安装依赖 | 必须装 Git for Windows | 无（二进制随包） |
 | 启动 | 每次 spawn `bash.exe`，~230 ms（本机） | 直接 spawn 原生 shell，~1 次小进程启动 |
 | 登录壳/rc | 必须显式 `--noprofile --norc` 绕开 | 根本没有 profile 概念 |
-| 热路径命令 | `cat`/`grep`/`ls` 每条都是新进程 | 内建工具同进程执行，管道内也只在必要时开子 shell |
+| 热路径命令 | `cat`/`grep`/`ls` 每条都是新进程 | 独立内建工具同进程执行，管道中的内建工具在子 shell 执行 |
 
 ## 2. 结构
 
@@ -164,7 +179,7 @@ POSIX 机器用 `bin/streambash.sh`（`exec bash --noprofile --norc "$@"`）。
 
 | 产物 | 大小 |
 | --- | --- |
-| `bin/streambash.exe` | ~193 KiB |
+| `bin/streambash.exe` | ~195.5 KiB |
 | `src/native/` | ~8k 行 C11 |
 | `dist/entry/streambash.js` | ~25 KB |
 

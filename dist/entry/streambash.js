@@ -50,7 +50,7 @@ export function terminalPresentation(defaultCwd        ) {
 export const name = 'stream-agent-streambash';
 export const inject = ['tools'];
 export const TOOL_NAME = 'streambash';
-export const STREAMBASH_VERSION = '2.1.1';
+export const STREAMBASH_VERSION = '2.1.2';
 
                                    
                                              

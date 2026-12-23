@@ -64,7 +64,7 @@ export class ControlSession {
 
   /** 应用执行通道并落盘（区块 A）。 */
   applyChannel(channel: ChannelId): void {
-    this.state = { ...this.state, channel: getChannel(channel).id };
+    this.state = { ...this.state, mode: undefined, channel: getChannel(channel).id };
     this.focus = { kind: 'channel', id: this.state.channel };
     const lang = this.state.lang;
     try {
@@ -78,7 +78,7 @@ export class ControlSession {
 
   /** 应用上下文档位并落盘（区块 B）。 */
   applyTier(tier: TierId): void {
-    this.state = { ...this.state, tier: getTier(tier).id };
+    this.state = { ...this.state, mode: undefined, tier: getTier(tier).id };
     this.focus = { kind: 'tier', id: this.state.tier };
     const lang = this.state.lang;
     try {
@@ -162,6 +162,7 @@ export class ControlSession {
         channel: this.state.channel,
         tier: this.state.tier,
         lang,
+        mode: this.state.mode,
         ...(this.state.contextFold === undefined ? {} : { contextFold: this.state.contextFold }),
         ...(this.state.contextRaw === undefined ? {} : { contextRaw: this.state.contextRaw }),
       };

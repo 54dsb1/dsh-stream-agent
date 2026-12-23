@@ -468,7 +468,8 @@ describe('S2-2/S2-3 压缩边界重放：去重 + 相对路径', () => {
     const h = makeHarness({
       task: '相对路径演练：读大文件，收尾。',
       files: FILES,
-      config: { ...COMPACT, compaction: { mode: "fixed", highWater: 0.6, lowWater: 0.45 }, noteLog: { enabled: false } },
+      // 固定协议占用，避免生产提示词的长度变化移动小窗口的压缩边界。
+      config: { protocolText: 'pad '.repeat(1580), ...COMPACT, compaction: { mode: "fixed", highWater: 0.6, lowWater: 0.45 }, noteLog: { enabled: false } },
       script: (call) => (call < 9 ? say(`<tf-read path="f-a.txt" id="r${call + 1}"/>`) : say('<tf-final id="f9" summary="done"/>')),
     });
     try {

@@ -62,51 +62,32 @@ const FULL_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 <tf-bash cmd="命令行" id="b1"/>
 <tf-peek handle="obs:read:c3@v1" from_line="10" to_line="20" id="p1"/>
 
-（改既有文件用 tf-edit（精确替换）或 tf-append（只追加）；tf-grep 回匹配行、tf-glob 回路径；grep 结果超长会截断并提示 tf-peek。）
-
-（tf-read 可选 offset/limit：1 基行号起点与行数，大文件按行段取，省 token。）
-
-（命令闭合后执行，后续请求可查看实际结果。未完成时继续发下一步命令，完成后可直接用正文回答。）`;
+tf-read 的 offset 是起始行（从 1 起），limit 是行数。tf-grep 返回匹配行，tf-glob 返回路径。标签闭合即执行，结果随下一请求返回。`;
 
 const FULL_PLAN = `## 可选任务清单\n<tf-plan id="p1">\n- [a1] 事项说明\n- [a2] 另一事项\n</tf-plan>\n新清单替换旧清单，不影响停止时机。`;
 
 /** full.results：结果获取与句柄语义。 */
-const FULL_RESULTS = `## 结果获取（关键）
-tf-read 首次/内容变化的结果会完整注入下一请求（超长文件截断为中段省略，用 tf-peek 精确取回）；
-tf-write / tf-edit / tf-append 成功只记台账（回执），不回灌正文；
-tf-bash 的输出与 tf-read 一样**完整回灌**（内容未变时去重成一行，不再重发）。
-工具失败通过 [tf-stream:error] 返回。以实际回执为准。
-需要回看已去重的旧输出时，用 tf-peek 按句柄取回——handle 从 [tf-stream:observation]
-与句柄目录增量中取。
-已压缩/退役的旧输出不知道句柄时，用 tf-history queries="报错关键词,文件路径" 回查
-（BM25F、零模型；命中行带 [L#]，再按 handle + 行号读原文）。`;
+const FULL_RESULTS = `## 结果获取
+tf-read 和 tf-bash 返回观测，写入返回回执。长输出可能只返回片段、投影或句柄。以实际回执为准。
+[tf-stream:error] 表示调用失败。根据具体错误调整参数，避免原样重试。
+旧结果有句柄时用 tf-peek。已归档且句柄未知时，用 tf-history queries="文件路径,关键词" 定位，再按 handle 和行号取回。`;
 
 const FULL_SELFREAD = `## 读取已写入的文件
 tf-read 读取自写文件时默认也会回灌全文。上下文压缩后可以重新读取原文，局部内容可用 tf-peek 按行取回。`;
 
 /** full.timing：幂等/写序/peek 延迟/平台注意。 */
 const FULL_TIMING = `## 时序与重发规则
-- 同 id 同内容重复声明 = 幂等：直接返回原回执（含句柄），不重复执行；同 id 不同内容会被
-  拒绝（换新 id）；被拒绝（无副作用）的命令可用原 id 修正后重发。
-- 同流内后续命令自动等待先闭合的 tf-write 完成（写序保证：先写后读不会读到旧内容）。
-- tf-peek 的句柄由命令产出——同流内提前 peek 会被自动延迟到命令完成后重试，仍无此句柄才报错；
-  要么给 peek 加 depends_on 挂到产出命令上（如 <tf-peek ... depends_on="r1"/>），
-  要么等下一请求（句柄会出现在句柄目录增量里）再 peek。`;
+- 同 id 同内容重复声明只返回原回执。新操作用新 id。被拒且无副作用的命令可用原 id 修正。
+- 独立调用可并行，依赖项用 depends_on 标明。若下一步需要读取结果再决定，等观测返回。
+- 后续命令等待已闭合的 tf-write。提前 tf-peek 可延迟到句柄生成后执行。`;
 
 const FULL_FINALSUMMARY = '可选结束标记 <tf-final id="f1" summary="回答内容"/>。任务完成后也可直接用正文回答，无需固定格式。';
 
 /** full.rules：规则 1-7（含 DSML/原生格式禁令）。 */
 const FULL_RULES = `规则：
-1. tf-write 的文件正文原样放在标签体内，局部更新可用 tf-edit 或 tf-append。
-2. id 建议显式给出且全任务唯一；depends_on 是逗号分隔的依赖 id 列表，可省略。
-   依赖只能指向本任务里已出现或将要出现的命令 id。
-3. 命令闭合即开始执行（独立命令可并行），不必等流结束再发后续命令。
-4. tf-read 首次/变化结果完整注入下一请求；其余成功产出只句柄化（见"结果获取"）。
-   需要某句柄的细节时发 tf-peek（handle 用句柄目录里的值，行段 1-based 闭区间）。
-   tf-edit 匹配失败（原文不唯一/不存在）会以结构化错误注入：核对后修正 OLD 段重发。
-   tf-grep/tf-glob 只回匹配行/路径，超长会截断并提示 tf-peek。
-5. [tf-stream:error] 表示调用失败，可以参考错误详情调整参数或改用其他工具。
-6. 调用工具只使用上表的 tf-* 标签；其他调用格式不会执行，也不会产生工具结果。`;
+1. tf-write 的标签体是原始文件内容。局部修改用 tf-edit，OLD 须唯一匹配。追加用 tf-append。
+2. depends_on 可选，值为逗号分隔的任务内命令 id。cmd 属性内的双引号用 &quot;。
+3. 调用时在正文中使用 tf-* 标签。工具反馈和示例仅供参考。`;
 
 // ---------------------------------------------------------------------------
 // lean 段文本（压缩说明文字；语法表与关键语义不减）
@@ -133,12 +114,10 @@ const LEAN_SYNTAX = `## tf-* 单流协议（本回合唯一工具语法）
 <tf-bash cmd="命令行" id="b1"/>
 <tf-peek handle="obs:read:c3@v1" from_line="10" to_line="20" id="p1"/>
 
-（改既有文件用 tf-edit/tf-append；tf-grep 回匹配行、tf-glob 回路径；grep 结果超长会截断并提示 tf-peek。）
-（命令闭合后执行，后续请求可查看实际结果。未完成时继续发下一步命令，完成后可直接用正文回答。）`;
+标签闭合即执行，结果随下一请求返回。`;
 
-const LEAN_RESULTS = `## 结果获取（关键）
-tf-read 首次/内容变化的结果完整注入下一请求；tf-bash 的输出同样完整回灌（未变化时去重一行）；tf-write / tf-edit / tf-append 成功只记台账（回执）不回灌正文；以实际回执和 [tf-stream:error] 为准。
-回看已去重的旧输出才用 tf-peek 按句柄取回（handle 从 [tf-stream:observation] 与句柄目录增量取）。`;
+const LEAN_RESULTS = `## 结果获取
+tf-read 和 tf-bash 返回观测，写入返回回执，失败见 [tf-stream:error]。长输出可能只返回片段或句柄。用 tf-peek 按实际句柄取回。`;
 
 const LEAN_SELFREAD = `## 读取已写入的文件
 tf-read 读取自写文件时默认也会回灌全文，局部内容可用 tf-peek 按行取回。`;
@@ -148,12 +127,8 @@ const LEAN_TIMING = `## 时序与重发规则
 - 后续命令自动等待先闭合的 tf-write（先写后读不会读到旧内容）；提前 tf-peek 会自动延迟到句柄产出，或加 depends_on 挂到产出命令上。`;
 
 const LEAN_RULES = `规则：
-1. tf-write 的文件正文原样放在标签体内，局部更新可用 tf-edit 或 tf-append。
-2. id 全任务唯一；depends_on 是逗号分隔的依赖 id 列表，可省略，指向本任务内的命令 id。
-3. 命令闭合即开始执行（独立命令可并行），不必等流结束再发后续命令。
-4. tf-read 首次/变化结果完整注入；其余产出只句柄化，细节用 tf-peek（行段 1-based 闭区间）。
-   tf-edit 匹配失败会以结构化错误注入：核对后修正 OLD 段重发。
-5. 只使用上表的 tf-* 标签；其他调用格式不会执行，也不会产生工具结果。`;
+正文中用 tf-* 标签调用。tf-write 原样写入，tf-edit 精确替换唯一的 OLD。cmd 内的双引号用 &quot;。
+独立调用可并行。depends_on 可选，值为逗号分隔的命令 id。依赖实际结果时先等观测返回。`;
 
 // ---------------------------------------------------------------------------
 // minimal 段文本（语法铁律面；解释性散文落选，harness 才是权威）
@@ -180,7 +155,7 @@ print(43)
 tf-write 的文件内容直接放在开始和结束标签之间。tf-edit 精确替换唯一匹配，tf-append 默认追加至末尾。`;
 
 const MINIMAL_RESULTS = `## 结果获取
-tf-read 和 tf-bash 返回实际观测，写入返回回执，失败见 [tf-stream:error]。历史记录和方括号中的工具反馈不会执行。相同输出可能仅返回句柄。`;
+tf-read 和 tf-bash 返回观测，写入返回回执，失败见 [tf-stream:error]。长输出或重复内容可能仅返回片段或句柄。`;
 
 const MINIMAL_FINALSUMMARY = FULL_FINALSUMMARY;
 
@@ -191,14 +166,10 @@ tf-read 的 offset/limit 是起始行（从 1 起）和行数。取回旧输出�
 
 /** full.peek：取回纪律（0.5.0 §7.3(4) 协议引导——目标 k→1，分页取回每次都是一次新请求）。
  *  文本为自有 PROTOCOL-v1 语义（语义见 PROTOCOL-v1.md §peek；thinkflow 列为参考实现）。 */
-const FULL_PEEK = `## 取回纪律（分页取回的真实成本）
-每一次取回（tf-peek）都是一次新请求：模型要重发整段上下文，第 k 次取回的额外成本约
-(k−1) × 本次上下文。因此：
-- 要找内容：先 tf-grep 取行号 → 再 tf-peek 取 ±40 行窗口（L1 起逐段取回成本更高）。
-- 同一文件重复取回同一区间：命中已投递且未变化时只回一行 [unchanged]，
-  不返回正文；部分重叠时只返回新增区间。
-- 大文件（超出读取上限）只投行锚索引与未投递区间。
-- 每回合取回有字符预算（超预算会收到 [budget] 提示）：可先用 tf-grep 缩小范围。`;
+const FULL_PEEK = `## 取回纪律
+- 先定位相关行。tf-peek 的 from_line 和 to_line 是从 1 起的闭区间。需要多个独立片段时可同时请求。
+- [unchanged] 表示内容已返回且未变化。部分重叠时可能只返回新增行。
+- 大文件可按行锚选取片段。遇到 [budget] 时可用 tf-grep 缩小范围。`;
 
 /**
  * v11 段（v1.1.0 新语法）：默认不进任何档位（LEVEL_SECTIONS 不含它），故金样逐字节不变、
@@ -260,22 +231,13 @@ const FULL_V15 = `## v1.5 变更回执与守卫回滚（显式开启；对齐 th
   超大/二进制/含密钥内容的变更只存元数据（快照不可用原因如实给出）。`;
 
 const FULL_FLOW = `## 工具结果与可选投影
-- 大批量独立读取用 tf-batch（读类可同批声明的批量形态）：N 个只读操作合成 **1 次调用**，
-  只回投影结果——如 <tf-batch id="b1">{"ops":[{"tool":"tf-read","path":"a.ts","select":"ERROR"},{"tool":"tf-grep","pattern":"TODO","path":"src"}],"head":40}</tf-batch>；
-  逐操作投影 select（命中行）/ head（前 N 行）/ lines（行段）/ count（计数），
-  {"tool":"tf-read","forEach":{"glob":"src/**/*.ts"},"select":"ERROR","head":5} 一个声明覆盖一批文件；
-  仅支持只读操作，其他 op 会单独报错。
-  单条读命令也支持投影属性（与 tf-batch 同一算子、同一固定次序，P7c）：
-  <tf-read path="a.ts" select="ERROR" head="20" count="true"/>、<tf-peek handle="obs:read:c3@v1" select="re:ERROR"/>——
-  select（字面子串或 re: 前缀正则，只回命中行）/ head（前 N 行）/ count（只回命中数）；
-  只取声明的形状，不整文件回灌（原文仍可 tf-peek 按行段取回）。
-  投影还支持 where（单行纯表达式过滤：只允许 line.contains("...") / line.startsWith("...") /
-  line.matches(re:...) 三种原子的 && / || 组合，无循环无赋值，非法写法直接被拒绝）与
-  aggregate（聚合输出：count / csv / json / join:分隔符——把命中行组织成聚合结果而非逐行
-  列表，如 <tf-read path="a.log" where="line.matches(re:ERROR|WARN)" aggregate="csv"/>）；
-  投影次序固定 lines → where → select → head → aggregate。
-  barrier 的可选分支预写（expect 命中后由 harness 代跑短命令）：分支体 ≤500 字符，适合短动作；大段写文件请直接声明。
-  expect_sha（tf-read / tf-peek 的属性）仅对 ≥2KB 内容有效：小文件直接读更省（不划算的核对会被忽略并记台账）。`;
+独立只读操作可合并为一次 tf-batch。例：
+<tf-batch id="b1">{"ops":[{"tool":"tf-read","path":"a.ts","select":"ERROR"},{"tool":"tf-grep","pattern":"TODO","path":"src"}],"head":40}</tf-batch>
+多文件用 {"tool":"tf-read","forEach":{"glob":"src/**/*.ts"},"head":5}。
+tf-read 和 tf-peek 也可直接筛选，如 <tf-read path="a.log" select="re:ERROR|WARN" head="20"/>。
+处理顺序为 lines → where → select → head → aggregate。select 默认为子串，re: 表示正则。where 支持 line.contains("...")、line.startsWith("...")、line.matches(re:...) 及 && / || 组合。
+aggregate 可选 count、csv、json、join:分隔符。原文可按句柄取回。可选预写分支体 ≤500 字符。
+  expect_sha（tf-read / tf-peek 的属性）仅对 ≥2KB 内容有效。`;
 const LEAN_FLOW = `tf-batch 可合并独立只读操作。tf-read / tf-peek 也支持 select、head、count、where 和 aggregate。可选分支体 ≤500 字符。expect_sha（tf-read / tf-peek）仅对 ≥2KB 内容有效，小文件直接读更省。`;
 
 /**

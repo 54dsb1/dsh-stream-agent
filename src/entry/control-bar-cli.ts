@@ -79,7 +79,7 @@ function usage(lang: Lang): string[] {
     '  dsh-stream-agent limits [--json]             ' + (zh ? '列出全部可定义上限与当前值（未设 = 不限制）' : 'list every configurable limit and its value (unset = no cap)'),
     '  dsh-stream-agent limits --set k=v[,k=v]      ' + (zh ? '定义上限（增量）；例 --set maxSteps=40,maxInputTokens=48000' : 'define limits (merge); e.g. --set maxSteps=40,maxInputTokens=48000'),
     '  dsh-stream-agent limits --replace k=v        ' + (zh ? '整组替换（先清空再写入）' : 'replace the whole set'),
-    '  dsh-stream-agent limits --reset              ' + (zh ? '清空为"全部不限制"' : 'clear to "no caps"'),
+    '  dsh-stream-agent limits --reset              ' + (zh ? '清空自定义上限，恢复默认值' : 'clear overrides and restore defaults'),
     '  dsh-stream-agent intents [--ack <sessionId>] ' + (zh ? 'F6 意图核对：列出"有意图无回执"（--ack 人工确认后闭合）' : 'F6 intent triage: list intents without receipts (--ack to close)'),
     '  dsh-stream-agent protocol [--level <full|lean|minimal>] [--sections plan=off,...]',
     '        ' + (zh ? '协议组装预览：逐段字符数 + 总量对比 full + 组装全文（--stats-only 只看数字）'
@@ -403,7 +403,7 @@ function main(argv: readonly string[]): number {
         print([t('unknownChannel', state.lang)]);
         return 2;
       }
-      const next: ControlState = { ...state, channel: target };
+      const next: ControlState = { ...state, mode: undefined, channel: target };
       const file = save(next);
       if (json) {
         process.stdout.write(`${renderJson(next, { version: VERSION })}\n`);
@@ -425,7 +425,7 @@ function main(argv: readonly string[]): number {
         print([t('unknownTier', state.lang)]);
         return 2;
       }
-      const next: ControlState = { ...state, tier: target };
+      const next: ControlState = { ...state, mode: undefined, tier: target };
       const file = save(next);
       if (json) {
         process.stdout.write(`${renderJson(next, { version: VERSION })}\n`);
@@ -491,7 +491,7 @@ function main(argv: readonly string[]): number {
         return 2;
       }
       const mapped = resolveLegacyMode(target);
-      const next: ControlState = { ...state, channel: mapped.channel, tier: mapped.tier };
+      const next: ControlState = { ...state, mode: undefined, channel: mapped.channel, tier: mapped.tier };
       const file = save(next);
       if (json) {
         process.stdout.write(`${renderJson(next, { version: VERSION })}\n`);

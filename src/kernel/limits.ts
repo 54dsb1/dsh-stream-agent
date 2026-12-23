@@ -77,8 +77,8 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
   { key: 'maxSummaryChars', unit: 'chars', group: 'compaction', zh: '摘要总长上限', en: 'Summary length cap' },
   { key: 'segmentMaxChars', unit: 'chars', group: 'compaction', zh: '段投影字符上限', en: 'Segment projection cap' },
   { key: 'effectElisionKeepRecent', unit: 'count', group: 'compaction', zh: '效果折叠保留最近条数', en: 'Effects kept unfolded' },
-  { key: 'compactionHighPercent', unit: 'count', group: 'compaction', zh: '压缩高水位（百分比 0–100；任一项显式即 fixed）', en: 'Compaction high watermark (%)' },
-  { key: 'compactionLowPercent', unit: 'count', group: 'compaction', zh: '压缩低水位（百分比 0–100）', en: 'Compaction low watermark (%)' },
+  { key: 'compactionHighPercent', unit: 'count', group: 'compaction', zh: '压缩高水位（%）', en: 'Compaction high watermark (%)' },
+  { key: 'compactionLowPercent', unit: 'count', group: 'compaction', zh: '压缩目标（%）', en: 'Compaction low watermark (%)' },
   { key: 'maxRebasesPerTurn', unit: 'count', group: 'rebase', zh: '每回合换基上限', en: 'Rebases per turn' },
   { key: 'maxRebasesPerSession', unit: 'count', group: 'rebase', zh: '每会话换基上限', en: 'Rebases per session' },
   { key: 'maxReentries', unit: 'count', group: 'rebase', zh: '停滞重入上限的旧名', en: 'Legacy alias for stallReentries' },
@@ -147,7 +147,7 @@ export function sanitizeLimitPatch(input: unknown, source = 'limits'): LimitSani
       : typeof rawValue === 'string' && rawValue.trim() !== ''
         ? Number(rawValue.trim())
         : Number.NaN;
-    if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0) {
+    if (!Number.isSafeInteger(num) || num < 0) {
       warnings.push(`${source}: ${spec.key} 的值 ${JSON.stringify(rawValue)} 非法（需 ≥0 的整数；0 = 不限制），已忽略`);
       return;
     }

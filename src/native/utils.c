@@ -64,6 +64,17 @@ static int lr_line(LR *r, Sbuf *out) {
   }
 }
 
+/* Batch plain output. Keep explicit lengths for empty fields and embedded NULs. */
+static void flush_lines(IO *io, Sbuf *b) {
+  if (b->len) io_write(io, b->p, b->len);
+  b->len = 0;
+}
+static void end_line(IO *io, Sbuf *b) {
+  sbuf_addc(b, '\n');
+  if (b->len >= 32768) flush_lines(io, b);
+}
+
+
 static int attrs_of(const char *path, DWORD *out) {
   wchar_t wpath[MAX_PATH * 4];
   if (!sb_expand_path(path, wpath, MAX_PATH * 4)) return 0;
@@ -686,6 +697,11 @@ static int u_wc(Shell *sh, char **argv, int argc, IO *io) {
         if (!got) break;
         count[3]+=got;
         if (mask==8) continue;
+        if (mask==1 || mask==9) {
+          const char *p=r.buf, *end=p+got;
+          while ((p=memchr(p,'\n',(size_t)(end-p))) != NULL) { count[0]++; p++; }
+          continue;
+        }
         for (DWORD j=0;j<got;j++) {
           unsigned char c=r.buf[j];
           count[0]+=c=='\n';
@@ -716,6 +732,7 @@ static int u_wc(Shell *sh, char **argv, int argc, IO *io) {
 typedef struct {
   int n, i, v, l, c, q, w, H, h, F, o, bre, recurse, icase;
   const char *pats[256];
+  size_t lengths[256];
   SbRegex *rx[256];
   int npats, full;
   long limit;
@@ -769,7 +786,7 @@ static int grep_span(GrepCtx *g, const char *line, size_t pos, size_t *so, size_
     size_t a=0,b=0;
     if (g->F) {
       const char *s = line+pos, *pat = g->pats[k];
-      size_t m = strlen(pat);
+      size_t m = g->lengths[k];
       if (g->full && pos) continue;
       for (;;) {
         if (!g->icase) s = strstr(s,pat);
@@ -805,8 +822,7 @@ static void grep_file(GrepCtx *g, const char *path, const char *label) {
     return;
   }
   if (!label) label = "(standard input)";
-  Sbuf line;
-  sbuf_init(&line);
+  Sbuf line = {0}, out = {0};
   long lineno=0,hits=0;
   while ((g->limit<0 || hits<g->limit) && lr_line(&r,&line)) {
     lineno++;
@@ -820,9 +836,13 @@ static void grep_file(GrepCtx *g, const char *path, const char *label) {
     if (g->l) { io_printf(g->io,"%s\n",label); break; }
     if (g->c) continue;
     if (!g->o) {
-      grep_prefix(g,label,lineno);
-      io_write(g->io,s,line.len);
-      io_writes(g->io,"\n");
+      if (g->H || (!g->h && g->files_seen>1)) {
+        sbuf_adds(&out,label);
+        sbuf_addc(&out,':');
+      }
+      if (g->n) sbuf_addf(&out,"%ld:",lineno);
+      sbuf_add(&out,s,line.len);
+      end_line(g->io,&out);
     } else if (!g->v) {
       do {
         if (a==b) {
@@ -836,6 +856,8 @@ static void grep_file(GrepCtx *g, const char *path, const char *label) {
       } while (grep_span(g,s,b,&a,&b));
     }
   }
+  flush_lines(g->io,&out);
+  free(out.p);
   if (g->c && !g->l && !g->q) {
     grep_prefix(g,label,0);
     io_printf(g->io,"%ld\n",hits);
@@ -953,6 +975,14 @@ next_arg:
     io_ewrites(io,"grep: missing pattern\n");
     return 2;
   }
+  /* Plain patterns need no regex machine. Keep escapes, metacharacters and
+   * case folding on the regular path, including malformed regex diagnostics. */
+  if (!g.F && !g.icase) {
+    g.F = 1;
+    for (int k=0; k<g.npats; k++)
+      if (strpbrk(g.pats[k],"\\.^$*+?()[]{}|")) { g.F=0; break; }
+  }
+  if (g.F) for (int k=0; k<g.npats; k++) g.lengths[k]=strlen(g.pats[k]);
   if (!g.F) for (int k=0; k<g.npats; k++) {
     g.rx[k] = sb_regex_compile(g.bre ? bre_to_ere(g.pats[k]) : g.pats[k],g.icase);
     if (!g.rx[k]) { io_ewrites(io,"grep: invalid regular expression\n"); return 2; }
@@ -1695,168 +1725,224 @@ static void sl_push(StrList *l, char *s) {
   l->v[l->n++] = s;
 }
 
-static int g_sort_num, g_sort_rev, g_sort_fold;
+static int g_sort_num, g_sort_rev, g_sort_fold, g_sort_unique;
+
+/* sort -n uses decimal prefixes, not floating point: no precision loss for IDs. */
+static int decimal_cmp(const char *x, const char *y) {
+  x+=strspn(x," \t"); y+=strspn(y," \t");
+  int nx=*x=='-', ny=*y=='-';
+  if (nx) x++; else if (*x=='+') x++;
+  if (ny) y++; else if (*y=='+') y++;
+  x+=strspn(x,"0"); y+=strspn(y,"0");
+  size_t a=strspn(x,"0123456789"), b=strspn(y,"0123456789");
+  int c=a!=b ? (a>b?1:-1) : memcmp(x,y,a);
+  x+=a; y+=b;
+  x=*x=='.'?x+1:""; y=*y=='.'?y+1:"";
+  if (nx!=ny) {
+    if (!a && !b && !strspn(x+strspn(x,"0"),"123456789") &&
+                    !strspn(y+strspn(y,"0"),"123456789")) return 0;
+    return nx?-1:1;
+  }
+  while (!c) {
+    int dx=*x>='0' && *x<='9', dy=*y>='0' && *y<='9';
+    if (!dx && !dy) break;
+    c=(dx?*x++:'0')-(dy?*y++:'0');
+  }
+  return nx?-c:c;
+}
+
+static int sort_key(const char *x,const char *y) {
+  if (g_sort_num) return decimal_cmp(x,y);
+  return g_sort_fold ? _stricmp(x,y) : strcmp(x,y);
+}
 
 static int sort_cmp(const void *a, const void *b) {
-  const char *x = *(const char *const *)a;
-  const char *y = *(const char *const *)b;
-  int c;
-  if (g_sort_num) {
-    double dx = atof(x), dy = atof(y);
-    c = dx < dy ? -1 : (dx > dy ? 1 : 0);
-  } else if (g_sort_fold) {
-    c = _stricmp(x, y);
-  } else {
-    c = strcmp(x, y);
-  }
-  return g_sort_rev ? -c : c;
+  const char *x=*(const char *const *)a, *y=*(const char *const *)b;
+  int c=sort_key(x,y);
+  /* Stable first representative for -u. All rows belong to one allocation
+   * sequence, but their addresses need not be ordered, so use a stable sort. */
+  if (!c && !g_sort_unique) c=strcmp(x,y);
+  return g_sort_rev?-c:c;
 }
 
 static int u_sort(Shell *sh, char **argv, int argc, IO *io) {
   (void)sh;
-  int unique = 0;
-  int i = 1;
-  g_sort_num = 0; g_sort_rev = 0; g_sort_fold = 0;
-  for (; i < argc; i++) {
-    if (argv[i][0] != '-') break;
-    for (const char *p = argv[i] + 1; *p != 0; p++) {
-      if (*p == 'n') g_sort_num = 1;
-      else if (*p == 'r') g_sort_rev = 1;
-      else if (*p == 'u') unique = 1;
-      else if (*p == 'f') g_sort_fold = 1;
-      else if (*p == 'k' || *p == 't') { /* keep simple: ignore */ }
+  int i=1;
+  g_sort_unique=g_sort_num=g_sort_rev=g_sort_fold=0;
+  for (;i<argc && argv[i][0]=='-' && argv[i][1];i++) {
+    if (!strcmp(argv[i],"--")) { i++; break; }
+    for (const char *p=argv[i]+1; *p; p++) {
+      if (*p=='n') g_sort_num=1;
+      else if (*p=='r') g_sort_rev=1;
+      else if (*p=='u') g_sort_unique=1;
+      else if (*p=='f') g_sort_fold=1;
+      else { io_eprintf(io,"sort: unsupported option: -%c\n",*p); return 2; }
     }
   }
-  StrList l;
-  memset(&l, 0, sizeof(l));
-  if (i >= argc) {
+  StrList l={0};
+  Sbuf line={0}, out={0};
+  do {
+    const char *path=i<argc?argv[i]:"-";
     LR r;
-    if (!lr_open(&r, "-", io)) { return 1; }
-    Sbuf line;
-    sbuf_init(&line);
-    while (lr_line(&r, &line)) sl_push(&l, sb_strdup(line.p == NULL ? "" : line.p));
+    if (!lr_open(&r,path,io)) { free(line.p); need_file(io,"sort",path); return 2; }
+    while (lr_line(&r,&line)) sl_push(&l,sb_strdup(line.p?line.p:""));
     lr_close(&r);
-  } else {
-    for (; i < argc; i++) {
-      LR r;
-      if (!lr_open(&r, argv[i], io)) { io_eprintf(io, "sort: %s: no such file\n", argv[i]); continue; }
-      Sbuf line;
-      sbuf_init(&line);
-      while (lr_line(&r, &line)) sl_push(&l, sb_strdup(line.p == NULL ? "" : line.p));
-      lr_close(&r);
+    if (r.error) { free(line.p); return 2; }
+  } while (++i<argc);
+  free(line.p);
+  if (l.n>1 && g_sort_unique && (g_sort_num || g_sort_fold)) {
+    char **tmp=sb_alloc(sizeof(*tmp)*(size_t)l.n);
+    for (int w=1;w<l.n;w*=2) {
+      for (int left=0;left<l.n;left+=2*w) {
+        int mid=left+w<l.n?left+w:l.n, end=mid+w<l.n?mid+w:l.n;
+        int a=left,b=mid;
+        for (int k=left;k<end;k++)
+          tmp[k]=(b==end || (a<mid && sort_cmp(&l.v[a],&l.v[b])<=0))?l.v[a++]:l.v[b++];
+      }
+      char **swap=tmp;tmp=l.v;l.v=swap;
     }
+  } else if (l.n>1) qsort(l.v,(size_t)l.n,sizeof(char *),sort_cmp);
+  for (int k=0;k<l.n;k++) {
+    if (g_sort_unique && k && !sort_key(l.v[k-1],l.v[k])) continue;
+    sbuf_adds(&out,l.v[k]);
+    end_line(io,&out);
   }
-  qsort(l.v, (size_t)l.n, sizeof(char *), sort_cmp);
-  for (int k = 0; k < l.n; k++) {
-    if (unique && k > 0 && sort_cmp(&l.v[k - 1], &l.v[k]) == 0) continue;
-    io_printf(io, "%s\n", l.v[k]);
-  }
+  flush_lines(io,&out);
+  free(out.p);
   return 0;
 }
 
 static int u_uniq(Shell *sh, char **argv, int argc, IO *io) {
   (void)sh;
-  int count = 0, only_dup = 0, only_uniq = 0;
-  int i = 1;
-  for (; i < argc; i++) {
-    if (argv[i][0] != '-') break;
-    for (const char *p = argv[i] + 1; *p != 0; p++) {
-      if (*p == 'c') count = 1;
-      else if (*p == 'd') only_dup = 1;
-      else if (*p == 'u') only_uniq = 1;
+  int count=0, dup=0, unique=0, fold=0, i=1;
+  for (;i<argc && argv[i][0]=='-' && argv[i][1];i++) {
+    if (!strcmp(argv[i],"--")) { i++; break; }
+    for (const char *p=argv[i]+1;*p;p++) {
+      if (*p=='c') count=1;
+      else if (*p=='d') dup=1;
+      else if (*p=='u') unique=1;
+      else if (*p=='i') fold=1;
+      else { io_eprintf(io,"uniq: unsupported option: -%c\n",*p); return 1; }
     }
   }
+  if (argc-i>1) { io_ewrites(io,"uniq: use redirection for output\n"); return 1; }
   LR r;
-  if (!lr_open(&r, i < argc ? argv[i] : "-", io)) return 1;
-  Sbuf line, prev;
-  sbuf_init(&line);
-  sbuf_init(&prev);
-  int have = 0, n = 0;
-  while (lr_line(&r, &line)) {
-    if (have && strcmp(prev.p == NULL ? "" : prev.p, line.p == NULL ? "" : line.p) == 0) { n++; continue; }
-    if (have) {
-      if (!(only_dup && n < 2) && !(only_uniq && n > 1)) {
-        if (count) io_printf(io, "%7d %s\n", n, prev.p == NULL ? "" : prev.p);
-        else io_printf(io, "%s\n", prev.p == NULL ? "" : prev.p);
-      }
+  const char *path=i<argc?argv[i]:"-";
+  if (!lr_open(&r,path,io)) return need_file(io,"uniq",path);
+  Sbuf line={0},prev={0},out={0};
+  unsigned long long n=0;
+  for (;;) {
+    int more=lr_line(&r,&line);
+    if (more && n && prev.len==line.len && (!line.len ||
+        !(fold?_strnicmp(prev.p,line.p,line.len):memcmp(prev.p,line.p,line.len)))) { n++; continue; }
+    if (n && (!dup || n>1) && (!unique || n==1)) {
+      if (count) sbuf_addf(&out,"%7llu ",n);
+      sbuf_add(&out,prev.p,prev.len);
+      end_line(io,&out);
     }
-    /* 0.7.0：prev 必须先清空再写入。旧实现直接 sbuf_add 累加，于是每换一行 new content
-     * 就变成「上一行+本行」（`False` → `FalseTrue` → `FalseTrueTrue`…），真机
-     * long-needle-aggr-L-0 的 `grep|awk|sort|uniq -c` 因此输出 21,614 字符的阶梯，
-     * 模型以为统计坏了，白烧 6.6k 字思考 + 一整步校验脚本。 */
-    prev.len = 0;
-    if (line.len > 0) { sbuf_add(&prev, line.p, line.len); prev.p[prev.len] = 0; }
-    else if (prev.p != NULL) prev.p[0] = 0;
-    n = 1;
-    have = 1;
+    if (!more) break;
+    Sbuf swap=prev;prev=line;line=swap;
+    n=1;
   }
-  if (have) {
-    if (!(only_dup && n < 2) && !(only_uniq && n > 1)) {
-      if (count) io_printf(io, "%7d %s\n", n, prev.p == NULL ? "" : prev.p);
-      else io_printf(io, "%s\n", prev.p == NULL ? "" : prev.p);
-    }
-  }
+  flush_lines(io,&out);
+  free(out.p);free(prev.p);free(line.p);
   lr_close(&r);
-  return 0;
+  return r.error?1:0;
 }
 
-static char *cut_range(const char *line, const char *list, char delim) {
-  Sbuf b;
-  sbuf_init(&b);
-  int field = 1;
-  int emitted = 0;
-  const char *p = line;
+typedef struct { size_t lo,hi; } FieldRange;
+static int range_cmp(const void *a,const void *b) {
+  size_t x=((const FieldRange*)a)->lo,y=((const FieldRange*)b)->lo;
+  return (x>y)-(x<y);
+}
+
+/* Parse once per command, merge overlapping ranges, then walk each row once. */
+static int cut_ranges(const char *s, FieldRange *ranges) {
+  int n=0;
   for (;;) {
-    const char *e = p;
-    while (*e != 0 && !(delim != 0 ? *e == delim : (*e == ' ' || *e == '\t'))) e++;
-    int want = 0;
-    char *spec = sb_strdup(list);
-    char *save = NULL;
-    for (char *tok = strtok_s(spec, ",", &save); tok != NULL; tok = strtok_s(NULL, ",", &save)) {
-      long a = strtol(tok, NULL, 10), z = a;
-      char *dash = strchr(tok, '-');
-      if (dash != NULL) {
-        if (dash == tok) z = strtol(dash + 1, NULL, 10);
-        else if (dash[1] == 0) z = 1000000;
-        else z = strtol(dash + 1, NULL, 10);
-      }
-      if (field >= a && field <= z) want = 1;
+    size_t lo=1, hi;
+    char *end;
+    errno=0;
+    if (*s!='-') {
+      if (*s<'0' || *s>'9') return 0;
+      lo=strtoull(s,&end,10); s=end;
+      if (!lo || errno) return 0;
+      hi=lo;
+    } else if (s[1]<'0' || s[1]>'9') return 0;
+    if (*s=='-') {
+      s++; hi=(size_t)-1;
+      if (*s>='0' && *s<='9') { hi=strtoull(s,&end,10); s=end; }
+      if (errno || hi<lo) return 0;
     }
-    if (want) {
-      if (emitted) sbuf_addc(&b, delim != 0 ? delim : ' ');
-      sbuf_add(&b, p, (size_t)(e - p));
-      emitted = 1;
-    }
-    field++;
-    if (*e == 0) break;
-    p = e + 1;
+    ranges[n++]=(FieldRange){lo,hi};
+    if (!*s) break;
+    if (*s++!=',') return 0;
   }
-  return sbuf_take(&b);
+  qsort(ranges,n,sizeof(*ranges),range_cmp);
+  int k=0;
+  for (int j=1;j<n;j++) {
+    if (ranges[j].lo>ranges[k].hi) ranges[++k]=ranges[j];
+    else if (ranges[j].hi>ranges[k].hi) ranges[k].hi=ranges[j].hi;
+  }
+  return k+1;
 }
 
 static int u_cut(Shell *sh, char **argv, int argc, IO *io) {
   (void)sh;
-  const char *fields = NULL;
-  char delim = '\t';
-  int i = 1;
-  for (; i < argc; i++) {
-    if (argv[i][0] != '-') break;
-    if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) { delim = argv[++i][0]; continue; }
-    if (argv[i][1] == 'd' && argv[i][2] != 0) { delim = argv[i][2]; continue; }
-    if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) { fields = argv[++i]; continue; }
-    if (argv[i][1] == 'f' && argv[i][2] != 0) { fields = argv[i] + 2; continue; }
+  const char *fields=NULL;
+  char delim='\t';
+  int i=1, skip=0, rc=0;
+  for (;i<argc && argv[i][0]=='-' && argv[i][1];i++) {
+    if (!strcmp(argv[i],"--")) { i++; break; }
+    const char *p=argv[i]+1;
+    while (*p=='s') { skip=1; p++; }
+    if (!*p) continue;
+    char flag=*p++;
+    if (flag!='d' && flag!='f') goto invalid;
+    if (!*p) { if (++i==argc) goto invalid; p=argv[i]; }
+    if (flag=='d') { if (*p && p[1]) goto invalid; delim=*p; }
+    else { if (fields) goto invalid; fields=p; }
   }
-  if (fields == NULL) { io_ewrites(io, "cut: you must specify -f list\n"); return 2; }
-  LR r;
-  if (!lr_open(&r, i < argc ? argv[i] : "-", io)) return 1;
-  Sbuf line;
-  sbuf_init(&line);
-  while (lr_line(&r, &line)) {
-    char *out = cut_range(line.p == NULL ? "" : line.p, fields, delim);
-    io_printf(io, "%s\n", out);
-  }
-  lr_close(&r);
-  return 0;
+  if (!fields) goto invalid;
+  size_t capacity=1;
+  for (const char *p=fields;*p;p++) capacity+=*p==',';
+  FieldRange *ranges=sb_alloc(sizeof(*ranges)*capacity);
+  int n=cut_ranges(fields,ranges);
+  if (!n) goto invalid;
+  Sbuf line={0},out={0};
+  do {
+    LR r;
+    const char *path=i<argc?argv[i]:"-";
+    if (!lr_open(&r,path,io)) { rc=need_file(io,"cut",path); continue; }
+    while (lr_line(&r,&line)) {
+      const char *p=line.p?line.p:"", *end=p+line.len;
+      const char *q=memchr(p,delim,line.len);
+      if (!q) {
+        if (skip) continue;
+        sbuf_add(&out,p,line.len);
+      } else {
+        int k=0,emitted=0;
+        for (size_t field=1;;field++) {
+          if (field>=ranges[k].lo) {
+            if (emitted) sbuf_addc(&out,delim);
+            sbuf_add(&out,p,(size_t)((q?q:end)-p)); emitted=1;
+          }
+          if (!q || (field==ranges[k].hi && ++k==n)) break;
+          p=q+1;
+          q=memchr(p,delim,(size_t)(end-p));
+        }
+      }
+      end_line(io,&out);
+    }
+    if (r.error) rc=1;
+    lr_close(&r);
+  } while (++i<argc);
+  flush_lines(io,&out);
+  free(line.p);free(out.p);
+  return rc;
+invalid:
+  io_ewrites(io,"cut: invalid delimiter, option or field list\n");
+  return 1;
 }
 
 static unsigned char tr_char(const char **pp) {

@@ -197,10 +197,12 @@ export function writePersistedControl(state: ControlState, stateDir?: string): s
   mkdirSync(resolveStateDir(stateDir), { recursive: true });
   // 0.6.0：保留未知字段（外部工具/未来版本写入的键不因本插件写回而丢失）。
   const known = new Set(['schema', 'channel', 'tier', 'lang', 'limits', 'contextFold', 'finalCheck', 'contextRaw', 'preset', 'mode', 'agentMode', 'updatedAt']);
+  let previousRevision = NaN;
   const extras: Record<string, unknown> = {};
   if (existsSync(file)) {
     try {
       const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      if (typeof raw.updatedAt === 'string') previousRevision = Date.parse(raw.updatedAt);
       for (const [key, value] of Object.entries(raw)) {
         if (!known.has(key)) extras[key] = value;
       }
@@ -225,8 +227,9 @@ export function writePersistedControl(state: ControlState, stateDir?: string): s
     contextFold: state.contextRaw !== true && state.contextFold !== false,
     contextRaw: state.contextRaw === true,
     ...(legacy === undefined ? {} : { mode: legacy }),
-    ...(state.mode === undefined ? {} : { agentMode: state.mode }),
-    updatedAt: new Date().toISOString(),
+    ...(state.mode && getAgentMode(state.mode)?.channel === state.channel && getAgentMode(state.mode)?.tier === state.tier
+      ? { agentMode: state.mode } : {}),
+    updatedAt: new Date(Math.max(Date.now(), Number.isFinite(previousRevision) && previousRevision < 8.64e15 ? previousRevision + 1 : 0)).toISOString(),
   };
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
@@ -358,6 +361,9 @@ export function resolveControlState(
     tier = explicit.tier;
     tierSource = 'config';
   }
+  // 显式通道或档位与模式不一致时，不能再由驱动器构造函数把它们覆盖回去。
+  if (agentMode && (getAgentMode(agentMode)?.channel !== channel || getAgentMode(agentMode)?.tier !== tier
+      || isLegacyModeId(explicit.mode))) agentMode = undefined;
 
   let lang = persisted.state.lang;
   let langSource: ControlStateWithSource['langSource'] = persisted.found ? 'file' : 'default';

@@ -9,7 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -552,4 +552,43 @@ test('路由 POST 降级分支：改通道保留 contextFold，并清除旧 fina
     if (saved === undefined) delete process.env['STREAM_AGENT_STATE_DIR'];
     else process.env['STREAM_AGENT_STATE_DIR'] = saved;
   }
+});
+
+test('0.8.1 fallback retains the selected agent mode through edits, and clears it on a manual tier change',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'tf-ui-081-'));
+  const previous=process.env.STREAM_AGENT_STATE_DIR;
+  process.env.STREAM_AGENT_STATE_DIR=dir;
+  try {
+    const ctx=ctxWith({});
+    const stored=()=>JSON.parse(readFileSync(join(dir,'control.json'),'utf8'));
+    for (const patch of [{mode:'a'},{lang:'en'},{limits:{maxSteps:21}},{contextFold:false}]) {
+      assert.equal((await invoke(ctx,postBody(patch))).status,200);
+      assert.equal(stored().agentMode,'a');
+    }
+    const rev=stored().updatedAt;
+    await invoke(ctx,postBody({tier:'deep'}));
+    assert.equal(stored().agentMode,undefined);
+    assert.equal(stored().tier,'deep');
+    assert.equal((await invoke(ctx,postBody({expectedUpdatedAt:rev,limits:null}))).status,409);
+    assert.equal(stored().limits.maxSteps,21);
+  } finally {
+    if (previous===undefined) delete process.env.STREAM_AGENT_STATE_DIR;
+    else process.env.STREAM_AGENT_STATE_DIR=previous;
+    rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test('0.8.1 invalid limit replacements and unsupported controls refuse before any mutation',async()=>{
+  const runtime=runtimeStub();
+  const calls:unknown[]=[];
+  runtime.setLimits=(p:unknown)=>{calls.push(p);return {ok:true};};
+  const ctx=ctxWith({streamAgentRuntime:runtime});
+  for(const limits of [{maxSteps:2,keepRecent:-1},{maxSteps:1,typo:7},{compactionHighPercent:101},
+    {compactionHighPercent:50,compactionLowPercent:50},{maxSteps:1e23}]) {
+    assert.equal((await invoke(ctx,postBody({limits,limitsReplace:true}))).status,400);
+  }
+  assert.deepEqual(calls,[]);
+  const legacy=ctxWith({streamAgentRuntime:{status:()=>({lang:'en'}),setLang:()=>({ok:true})}});
+  assert.equal((await invoke(legacy,postBody({mode:'a'}))).status,400);
+  assert.equal((await invoke(legacy,postBody({limits:null}))).status,400);
 });

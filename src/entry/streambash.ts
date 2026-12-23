@@ -50,7 +50,7 @@ export function terminalPresentation(defaultCwd: string) {
 export const name = 'stream-agent-streambash';
 export const inject = ['tools'];
 export const TOOL_NAME = 'streambash';
-export const STREAMBASH_VERSION = '2.1.1';
+export const STREAMBASH_VERSION = '2.1.2';
 
 export interface StreambashConfig {
   /** 总开关（默认 true；false 时 entry 装载但不注册工具）。 */
