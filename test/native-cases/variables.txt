@@ -1,0 +1,79 @@
+=== var-int stderr=empty
+declare -i n=2; n+=3*4; echo "$n"; n=n*2; echo "$n"
+=== var-case stderr=empty
+declare -l s=ABC; s+=DeF; echo "$s"; declare -u s; s=xYz; echo "$s"
+=== var-read stderr=empty
+declare -i n; read -r n <<< '3+8'; echo "$n"; printf -v n %s 2*4; echo "$n"
+=== var-local stderr=empty
+declare -u n=alpha; f(){ local -i n=5; n+=1; echo "$n"; }; f; n+=x; echo "$n"
+=== var-nested stderr=empty
+a=global; g(){ local a=nested; echo "$a"; }; f(){ local a=outer; g; echo "$a"; }; f; echo "$a"
+=== var-export stderr=empty
+export x=one; export -n x; echo "[${x@a}]"; export x; echo "[${x@a}]"
+=== var-ro stderr=readonly
+readonly x=1; unset x; echo "$?:$x"
+=== var-readonly-array stderr=readonly
+declare -ar a=(a b); unset 'a[1]'; echo "$?:${a[@]}"
+=== var-assoc stderr=empty
+declare -A m; m[key]=alpha; m[key]+=beta; echo "${m[key]}:${#m[@]}"
+=== var-pair stderr=empty
+declare -A m=(key val next two); echo "${m[key]}:${m[next]}"
+=== var-space stderr=empty
+declare -A x=(["a b"]="one two" [k]=z); k='a b'; echo "${x[$k]}:${x[k]}:${#x[@]}"
+=== var-dynamic stderr=empty
+declare -A x; k='a b'; x[$k]="two words"; echo "${x[$k]}"; unset "x[$k]"; echo "${#x[@]}"
+=== var-pipe stderr=empty
+declare -A m=([key]=alpha); (echo "${m[key]}"); echo "${m[key]}" | cat
+=== var-scope stderr=empty
+declare -A m=([x]=outer); f(){ local -A m=([x]=inner); echo "${m[x]}"; }; f; echo "${m[x]}"
+=== var-switch stderr=empty
+declare -A x=([key]=a); unset x; x=(1 2 3); echo "${x[2]}:${#x[@]}"
+=== var-holes stderr=empty
+a=([2]=two three [7]=last); unset 'a[7]'; echo "${!a[@]}:${a[-1]}"; a+=(next); echo "${!a[@]}"
+=== var-arr-int stderr=empty
+declare -ai a=(3+2 6); a[0]+=2; echo "${a[*]}"
+=== var-arr-set stderr=empty
+n=5; n[0]=6; n[2]=8; echo "$n:${n[@]}"; unset 'n[@]'; echo "${#n[@]}"
+=== var-arr-read stderr=empty
+declare -au a; read -ra a <<< 'a b c'; echo "${a[@]}"
+=== var-empty stderr=empty
+unset 'missing[@]'; declare -A aa; echo "${#aa[@]}"; unset aa; aa=ok; echo "$aa"
+=== var-decl stderr=empty
+declare -i x=2; declare -p x; declare -a a=(one 'two words'); declare -p a
+=== var-reset stderr=empty
+x=(one two); x=("${x[@]}" three); echo "${x[@]}"; x=(); echo "${#x[@]}"
+=== var-sub stderr=empty
+declare -A a=([k]=value); printf '%s\n' "$(echo "${a[k]}")"
+=== var-ro-write stderr=readonly
+readonly x=1; x=2; echo "$x"
+=== var-ro-append stderr=readonly
+readonly x=ok; x+=x; echo "$x"
+=== var-ro-printf stderr=readonly
+readonly x=ok; printf -v x '%s' no; echo "$?:$x"
+=== var-ro-input stderr=readonly
+readonly x=ok; read x <<< bad; echo "$?:$x"
+=== var-special stderr=empty
+declare -A dict; dict[a]=1; dict[b]=2; unset 'dict[a]'; echo "${#dict[@]}:${dict[b]}"
+=== var-int-err
+declare -i n=7; n=2/0; echo "$n"
+=== var-assoc-append stderr=empty
+declare -A d=([x]=hi); d+=([y]="two words"); echo "${d[x]}:${d[y]}"
+=== var-unset-stale stderr=empty
+x=(old stale); unset 'x[@]'; x[3]=ok; echo "$x"
+=== var-source-path stderr=empty
+mkdir modules; echo 'n=from_path' > modules/lib; echo 'n=from_cwd' > lib
+PATH=modules; source lib; echo "$n"
+=== var-source-func stderr=empty
+echo 'f(){ echo "$1" | cat; }' > lib
+source ./lib; f "a b"
+=== var-source-args stderr=empty
+set -- first second; echo 'set -- updated' > lib
+. ./lib; echo "$1"; . ./lib temp; echo "$1"
+=== var-type stderr=empty
+f(){ :; }; type -t f; type -t cd; type -t if; type -t cat
+=== var-builtin stderr=empty
+echo(){ printf 'wrapper\n'; }; builtin echo yes; command echo hi
+=== var-command-v stderr=empty
+f(){ :; }; command -v f echo printf; command -v missing_tool_772 || echo missing
+=== var-ro-int
+declare -ri n=2; n+=2; echo bad

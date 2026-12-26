@@ -84,7 +84,7 @@ static size_t skip_dquote(const char *s, size_t len, size_t i) {
   return 0;
 }
 
-/* s[i] == '$' */
+/* Skip a dollar expansion or a process substitution starting at <( or >(. */
 size_t sb_skip_dollar(const char *s, size_t len, size_t i) {
   if (i + 1 >= len) return i + 1;
   char n = s[i + 1];
@@ -118,7 +118,7 @@ size_t sb_skip_dollar(const char *s, size_t len, size_t i) {
     return 0;
   }
   if (n == '(') {
-    if (i + 2 < len && s[i + 2] == '(') {
+    if (s[i] == '$' && i + 2 < len && s[i + 2] == '(') {
       int depth = 2;
       size_t j = i + 3;
       while (j < len) {
@@ -133,7 +133,7 @@ size_t sb_skip_dollar(const char *s, size_t len, size_t i) {
       return 0;
     }
     int depth = 1;
-    int case_depth = 0;
+    int case_depth = 0, case_level[64];
     size_t j = i + 2;
     while (j < len) {
       char c = s[j];
@@ -150,7 +150,8 @@ size_t sb_skip_dollar(const char *s, size_t len, size_t i) {
         if (boundary && c == 'c' && j + 4 <= len && memcmp(s + j, "case", 4) == 0
             && (j + 4 == len || s[j + 4] == ' ' || s[j + 4] == '\t' || s[j + 4] == '\n'
                 || s[j + 4] == ')')) {
-          case_depth++;
+          if (case_depth == 64) return 0;
+          case_level[case_depth++] = depth;
           j += 4;
           continue;
         }
@@ -162,9 +163,15 @@ size_t sb_skip_dollar(const char *s, size_t len, size_t i) {
           continue;
         }
       }
+      /* `#` at a word start opens a comment inside $(...) too. */
+      if (c == '#' && (j == i + 2 || s[j - 1] == ' ' || s[j - 1] == '\t' || s[j - 1] == '\n'
+          || s[j - 1] == ';' || s[j - 1] == '|' || s[j - 1] == '&' || s[j - 1] == '(')) {
+        while (j < len && s[j] != '\n') j++;
+        continue;
+      }
       if (c == '(') { depth++; j++; continue; }
       if (c == ')') {
-        if (case_depth > 0) { j++; continue; }
+        if (case_depth && depth == case_level[case_depth-1]) { j++; continue; }
         depth--;
         j++;
         if (depth == 0) return j;
@@ -289,6 +296,23 @@ static int is_opchar(char c) {
   return c == ';' || c == '&' || c == '|' || c == '(' || c == ')' || c == '<' || c == '>';
 }
 
+/* Conditional expressions lex with their own operator set: ( ) && || < >,
+ * plus the stray & ; | that bash reports as errors. After =~ one word is a
+ * regular expression, so ( ) < > join the word until whitespace. */
+static int cond_break(Lexer *lx, char c, char next, int parens) {
+  if (c == ';' || c == '&') return 1;
+  if (c == '|') return next == '|';
+  if (c == '<' || c == '>') return lx->cond != 2;
+  if (lx->cond != 2) return 1;
+  if (c == ')') return lx->cond_paren > 0 && parens <= 0;
+  return 0;
+}
+
+static int cond_op_len(const char *s, size_t left) {
+  if (left >= 2 && ((s[0] == '&' && s[1] == '&') || (s[0] == '|' && s[1] == '|'))) return 2;
+  return 1;
+}
+
 static int op_len(const char *s, size_t left) {
   if (left >= 3) {
     if (strncmp(s, "<<<", 3) == 0) return 3;
@@ -319,6 +343,7 @@ static int scan_word(Lexer *lx, const char *s, size_t len, Word *out) {
   sbuf_init(&m);
   int dq = 0;
   int quoted = 0;
+  int parens = 0, ext = 0;
   while (lx->pos < len) {
     char c = s[lx->pos];
     if (dq) {
@@ -355,11 +380,60 @@ static int scan_word(Lexer *lx, const char *s, size_t len, Word *out) {
         }
         size_t e = sb_skip_dollar(s, len, lx->pos);
         if (e == 0) { sb_parse_seterr(lx->line, "unterminated ${...} or $(...)"); goto fail; }
+        /* `"$x"b`: the quote ends the name. The decoded word drops quotes, so
+         * emit the braced form and keep the boundary. */
+        char n1 = s[lx->pos + 1];
+        if (((n1 >= 'A' && n1 <= 'Z') || (n1 >= 'a' && n1 <= 'z') || n1 == '_') && e < len && s[e] == '"') {
+          emit(&t, &m, '$', Q_DQ);
+          emit(&t, &m, '{', Q_DQ);
+          emit_range(&t, &m, s + lx->pos + 1, e - lx->pos - 1, Q_DQ);
+          emit(&t, &m, '}', Q_DQ);
+          lx->pos = e;
+          continue;
+        }
         emit_range(&t, &m, s + lx->pos, e - lx->pos, Q_DQ);
         lx->pos = e;
         continue;
       }
+      if (c == '\n') lx->line++;
       emit(&t, &m, c, Q_DQ);
+      lx->pos++;
+      continue;
+    }
+    /* Keep extended alternation inside one word, including nested groups.
+     * Quotes and dollar substitutions still follow the ordinary word rules. */
+    if (lx->cond != 2 && c=='(' && t.len && m.p[t.len-1]==Q_NONE &&
+        strchr("@?+*!",t.p[t.len-1])) {
+      if (++ext>64) { sb_parse_seterr(lx->line,"extended pattern too deeply nested"); goto fail; }
+      if (!lx->cond) lx->ext_line=lx->line;
+      emit(&t,&m,c,Q_NONE);
+      lx->pos++;
+      continue;
+    }
+    if (ext && c=='[') {
+      size_t j=lx->pos+1;
+      if (j<len && (s[j]=='!' || s[j]=='^')) j++;
+      if (j<len && s[j]==']') j++;
+      while (j<len && s[j]!=']' && s[j]!='\n' && s[j]!='$' && s[j]!='\''
+             && s[j]!='"' && s[j]!='\\') j++;
+      if (j<len && s[j]==']') {
+        emit_range(&t,&m,s+lx->pos,j+1-lx->pos,Q_NONE);
+        lx->pos=j+1;
+        continue;
+      }
+    }
+    if (ext && (is_opchar(c) || is_blank(c) || c=='\n')) {
+      if (c==')') ext--;
+      if (c=='\n') lx->line++;
+      emit(&t,&m,c,Q_NONE);
+      lx->pos++;
+      continue;
+    }
+    if (lx->cond && is_opchar(c)) {
+      if (cond_break(lx, c, lx->pos + 1 < len ? s[lx->pos + 1] : 0, parens)) break;
+      if (c == '(') parens++;
+      else if (c == ')') parens--;
+      emit(&t, &m, c, Q_NONE);
       lx->pos++;
       continue;
     }
@@ -408,6 +482,11 @@ static int scan_word(Lexer *lx, const char *s, size_t len, Word *out) {
     emit(&t, &m, c, Q_NONE);
     lx->pos++;
   }
+  if (ext) { sb_parse_seterr(lx->line, "unterminated extended pattern"); goto fail; }
+  if (dq) {
+    sb_parse_seterr(lx->line, "unterminated double quote");
+    goto fail;
+  }
   if (t.len == 0 && !quoted) {
     free(t.p); free(m.p);
     return 0;
@@ -428,11 +507,14 @@ fail:
   return -1;
 }
 
+int sb_lex_base = 1;   /* first line number of the next nested parse (eval, --sub) */
+
 void lex_init(Lexer *lx, const char *src, size_t len) {
   memset(lx, 0, sizeof(*lx));
   lx->src = src;
   lx->len = len;
-  lx->line = 1;
+  lx->line = sb_lex_base;
+  sb_lex_base = 1;
   lx->at_line_start = 1;
 }
 
@@ -555,14 +637,14 @@ int lex_next(Lexer *lx, Token *out) {
       if (lx->npending > 0 && !lex_consume_heredocs(lx)) return 0;
       return 1;
     }
-    if (c == '#') {
+    if (c == '#' && lx->cond != 2) {
       /* Comment: only meaningful at the start of a word. */
       while (lx->pos < len && s[lx->pos] != '\n') lx->pos++;
       continue;
     }
-    if (is_opchar(c)) {
+    if (is_opchar(c) && lx->cond != 2) {
       size_t tok_start = lx->pos;
-      int n = op_len(s + lx->pos, len - lx->pos);
+      int n = lx->cond ? cond_op_len(s + lx->pos, len - lx->pos) : op_len(s + lx->pos, len - lx->pos);
       char op[4] = {0};
       memcpy(op, s + lx->pos, (size_t)n);
       lx->pos += (size_t)n;
@@ -592,6 +674,7 @@ int lex_next(Lexer *lx, Token *out) {
     out->line = lx->line;
     out->start = tok_start;
     out->end = lx->pos;
+    if (lx->cond == 2) lx->cond = 1;
     return 1;
   }
 }

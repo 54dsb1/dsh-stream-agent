@@ -20,7 +20,10 @@
 #include <stdint.h>
 #include <stdarg.h>
 
-#define SB_VERSION "2.2.0"
+#define SB_VERSION "2.3.0"
+/* The bash dialect whose semantics this shell implements; scripts probe it. */
+#define SB_BASH_LEVEL "5.3"
+#define SB_BASH_VERSION "5.3.15(1)-release"
 #define SB_MAX_ARGS 8192
 #define SB_READ_CHUNK 65536
 
@@ -81,6 +84,7 @@ typedef enum {
 
 typedef struct Redir {
   int fd;
+  char *fd_var; /* {name} redirection, selected at execution time */
   RedirKind kind;
   Word *target;
   int clobber;
@@ -100,20 +104,22 @@ typedef enum {
 
 struct Node {
   NodeKind kind;
+  int line;                   /* source line, for $LINENO and diagnostics */
   Redir *redirs;
   char *stage; size_t stage_len; /* complete command, including outer delimiters */
+  int logical_start, ext_line; /* top-level parsing boundary and extglob requirement */
   int pipe_err;
   int aux;                     /* while -> until, for -> no `in` list, etc. */
   char *src; size_t src_len;   /* raw source slice, used to re-exec subshells */
   union {
-    struct { Word **argv; int argc; } simple;
+    struct { Word **argv; int argc; Redir *proc_args; } simple;
     struct { Node *left, *right; } bin;
     struct { Node **items; int n; } seq;
     struct { Node *cond, *body, *els; } ifc;
     struct { Node *cond, *body; } loop;
     struct { char *var; Word **words; int nwords; Node *body; } forc;
     struct { char *init, *cond, *step; Node *body; } cfor;   /* C-style for ((...)) */
-    struct { char *name; Word **words; int nwords; int append; } arr; /* a=(...) */
+    struct { char *name; Word **words, **prefix; int nwords, nprefix; int append; } arr; /* a=(...) */
     struct { Word *subject; CaseClause *clauses; int nclauses; } casec;
     struct { Node *body; } grp;
     struct { char *name; Node *body; } func;
@@ -152,9 +158,13 @@ typedef struct Lexer {
   Redir *pending[16];
   int npending;
   int at_line_start;
+  int cond;        /* 1 inside [[ ]], 2 for the regex word that follows =~ */
+  int ext_line;
+  int cond_paren;  /* open ( ) in the enclosing conditional expression */
 } Lexer;
 
 void lex_init(Lexer *lx, const char *src, size_t len);
+extern int sb_lex_base;   /* one-shot first line number for lex_init */
 int lex_next(Lexer *lx, Token *out);
 void lex_snapshot(Lexer *lx, LexSnapshot *snap);
 void lex_restore(Lexer *lx, LexSnapshot *snap);
@@ -169,6 +179,7 @@ extern char sb_parse_error_buf[512];
 extern int sb_parse_unsupported;
 
 Node *sb_parse(const char *src, size_t len);
+Node *sb_parse_script(const char *src, size_t len, Node **complete);
 int sb_parse_ok(void);
 void sb_parse_seterr(int line, const char *fmt, ...);
 void sb_parse_set_unsupported(int line, const char *fmt, ...);
@@ -183,27 +194,38 @@ void sb_expand_word(Shell *sh, const Word *w, FieldList *out);
 char *sb_expand_plain(Shell *sh, const Word *w);          /* no split, no glob */
 char *sb_expand_assign(Shell *sh, const Word *w);         /* 赋值/here-string：只展开，不切分不 glob */
 char *sb_expand_pattern(Shell *sh, const Word *w);        /* no glob, quote removal */
+char *sb_expand_regex(Shell *sh, const Word *w);          /* [[ =~ ]]: quoted parts literal */
 char *sb_expand_heredoc(Shell *sh, const char *body);     /* $/` expansion only */
 int sb_word_has_glob(const Word *w);
+typedef struct SbExt SbExt;
+SbExt *sb_ext_compile(const char *pattern,int reverse);
+ptrdiff_t sb_ext_span(Shell *,const SbExt *,const char *,size_t,int longest,int ci,int hidden);
+int sb_glob_atom(const char *,const char *,size_t,int ci,int bracket);
+int sb_pattern_test(Shell *,const char *,const char *,int extended);
 int sb_glob_match(const char *pat, const char *s, int ci);
 int sb_glob_expand(Shell *sh, const char *pat, const unsigned char *mask, FieldList *out);
 
 /* --------------------------------------------------------------- exec/os */
 typedef struct Var { char *name; char *value; int exported; } Var;
-typedef struct { char *name; char *value; int had; } LocalSave;
+typedef struct LocalSave LocalSave;
 typedef struct Func { char *name; char *def_src; Node *body; Redir *redirs; } Func;
-/* 只支持索引数组：a=(x y) / a[1]=v / ${a[1]} / ${a[@]}。 */
+/* Indexed values use the highest assigned index plus one as n. */
 typedef struct SbArray { char *name; char **vals; int n, cap; } SbArray;
+typedef struct { char *name; int flags; } SbAttr;
+typedef struct { char *name; char **keys; char **vals; unsigned *hash; int n, cap; } SbAssoc;
+typedef struct { char *name; char *old; int had, exported; } SbSavedVar;
 
 enum {
   SB_NOGLOB=1, SB_NOCLOBBER=2, SB_DOTGLOB=4, SB_NULLGLOB=8,
-  SB_FAILGLOB=16, SB_NOCASEGLOB=32, SB_GLOBSTAR=64
+  SB_FAILGLOB=16, SB_NOCASEGLOB=32, SB_GLOBSTAR=64, SB_NOBRACE=128, SB_ERRTRACE=256, SB_EXTGLOB=512, SB_NOCASEMATCH=1024
 };
 int sb_option(Shell *,const char *,char,int,IO *);
 int bi_set(Shell *,char **,int,IO *);
 int bi_shopt(Shell *,char **,int,IO *);
 int bi_getopts(Shell *,char **,int,IO *);
 int bi_read(Shell *,char **,int,IO *);
+int bi_dirs(Shell *,char **,int,IO *);
+int bi_cd(Shell *,char **,int,IO *);
 int bi_mapfile(Shell *,char **,int,IO *);
 
 struct Shell {
@@ -214,7 +236,7 @@ struct Shell {
   Func *funcs; int nfuncs, fcap;
   int last_status;
   int opt_e, opt_u, opt_x, opt_pipefail;
-  int exit_requested, exit_code;
+  int exit_requested, exit_code, assignment_error;
   int loop_break;          /* >0 break N 层；<0 continue |N| 层；0 无 */
   int loop_depth;
   int func_depth;
@@ -228,7 +250,14 @@ struct Shell {
   char **pos; int npos;
   char *arg0;
   char *last_arg;          /* $_：上一条命令的最后一个参数 */
-  char *trap_exit;         /* trap '...' EXIT */
+  char *trap_exit, *trap_err;
+  const char *failed_command;
+  int in_err_trap, pipeline_stage;
+  int ref_depth;
+  struct OutputPipe *outputs;
+  struct OutputPipe *pfd_pipe[16];
+  DWORD output_done;
+  int output_status;
   HANDLE job;
   ULONGLONG deadline;
   DWORD last_bg;
@@ -240,6 +269,16 @@ struct Shell {
   int in_subshell;
   int inherit_fds;         /* subshell spawned from a pipeline: keep std handles */
   int cmdsub_status;       /* 最近一次命令替换/算术展开的状态（赋值命令用） */
+  int c_string;            /* started with -c: bash exits 127 on ${x:?} / set -u errors */
+  int lineno;              /* line of the command being executed ($LINENO) */
+  int lex_base;            /* first line number given to a nested parse (eval) */
+  ULONGLONG start_tick;    /* shell start, for $SECONDS */
+  long seconds_base;       /* $SECONDS offset (SECONDS=n resets it) */
+  unsigned random_state;   /* $RANDOM */
+  unsigned char random_off, seconds_off;   /* unset RANDOM / unset SECONDS */
+  SbAttr *attrs; int nattrs, attrcap;      /* declare attributes, by name */
+  SbAssoc *assocs; int nassoc, assoccap;   /* associative arrays */
+  SbSavedVar *saved; int nsaved, savedcap; /* temporary assignments: CMD=v cmd */
 };
 
 int sb_exec_text(Shell *sh, const char *src, size_t len, IO *io);
@@ -250,6 +289,7 @@ char *sb_capture(Shell *sh, const char *src, size_t len);
 const char *sb_var_get(Shell *sh, const char *name);
 void sb_var_set(Shell *sh, const char *name, const char *value, int exported);
 void sb_var_unset(Shell *sh, const char *name);
+void sb_elem_unset(Shell *sh, const char *name, const char *sub);   /* unset a[k]: keeps the array */
 /* 索引数组 API（值都归 arena 所有）。 */
 void sb_array_set(Shell *sh, const char *name, int idx, const char *value);
 char *sb_array_get(Shell *sh, const char *name, int idx);
@@ -261,7 +301,33 @@ void sb_export_env(Shell *sh, Sbuf *out);
 void sb_set_arg0(Shell *sh, const char *name);
 void sb_set_pos(Shell *sh, char **argv, int argc);
 void sb_sub_init(Shell *sh);
+/* Binding operations use raw names. User reads and assignments follow references. */
+const char *sb_ref_raw(Shell *sh,const char *name);
+const char *sb_ref_target(Shell *sh,const char *name,const char **sub);
+int sb_ref_valid(const char *target);
+const char *sb_ref_key(Shell *sh,const char *name,const char *sub);
 int sb_var_is_name(const char *s, size_t n);
+/* Variable attributes (declare). Flags persist through scalar/array conversions
+ * and vanish only when the whole variable is unset. */
+enum { VA_INT = 1, VA_RDONLY = 2, VA_LOWER = 4, VA_UPPER = 8, VA_ARRAY = 16, VA_ASSOC = 32, VA_NAMEREF = 64,
+       VA_EXPORT = 128 };
+int sb_attr_get(Shell *sh, const char *name);
+void sb_attr_set(Shell *sh, const char *name, int flags, int on);
+int sb_assign(Shell *sh, const char *name, const char *value, int exported);   /* honours attributes; 0 ok, 1 refused */
+int sb_assign_elem(Shell *sh, const char *name, const char *sub, const char *value, int append);
+/* Associative arrays: subscripts are arbitrary strings. */
+int sb_assoc_p(Shell *sh, const char *name);
+char *sb_assoc_get(Shell *sh, const char *name, const char *key);
+int sb_assoc_set(Shell *sh, const char *name, const char *key, const char *value);
+int sb_assoc_count(Shell *sh, const char *name);
+const char *sb_assoc_key(Shell *sh, const char *name, int index);
+char *sb_assoc_value(Shell *sh, const char *name, int index);
+int sb_assoc_unset(Shell *sh, const char *name, const char *key);
+const char *sb_declare_flags(Shell *sh, const char *name, int dashes);
+int bi_declare(Shell *sh, char **argv, int argc, IO *io);
+int bi_unset(Shell *sh, char **argv, int argc, IO *io);
+int sb_declare_array(Shell *sh, Node *n, IO *io);
+const char *sb_append_value(Shell *sh, const char *name, const char *old, const char *value);
 int sb_locals_mark(Shell *sh);
 void sb_locals_restore(Shell *sh, int mark);
 char *sb_arith_value(Shell *sh, const char *expr);
@@ -277,6 +343,9 @@ int sb_util_run(Shell *sh, const char *name, char **argv, int argc, IO *io);
 const char *sb_path_entry_end(const char *p);
 int sb_spawn_resolved(Shell *sh, char **argv, int argc, IO *io, const char *cwd, DWORD *pid, const char *resolved);
 int sb_spawn(Shell *sh, char **argv, int argc, IO *io, const char *cwd, DWORD *pid);
+HANDLE sb_open_write(const char *posix, int append, int exclusive);
+HANDLE sb_output_pipe(Shell *sh,const char *name);
+void sb_finish_outputs(Shell *sh);
 int sb_wait(Shell *sh, DWORD pid, int *status);
 HANDLE sb_take_proc_handle(DWORD pid);
 void sb_kill_job(Shell *sh, int code);
@@ -285,6 +354,8 @@ int sb_expand_path_or(const char *posix, const char *base, wchar_t *out, size_t 
 int sb_file_exists(const char *posix);
 int sb_dir_exists(const char *posix);
 long long sb_file_size(const char *posix);
+long long sb_file_mtime(const char *posix);   /* FILETIME or -1 */
+int sb_file_same(const char *a, const char *b);       /* -ef */
 int sb_file_readonly(const char *posix);
 char *sb_resolve_command(Shell *sh, const char *name);
 char *sb_find_git_bash(void);
@@ -309,10 +380,23 @@ char *sb_dir_name(const char *path);
 typedef struct SbRegex SbRegex;
 SbRegex *sb_regex_compile(const char *pattern, int icase);
 int sb_regex_find(SbRegex *r, const char *s, size_t offset, int word, int full, size_t *so, size_t *eo);
+/* Whole match plus capture groups: so/eo hold `max` absolute offsets each,
+ * (size_t)-1 for a group that did not take part. Returns groups + 1, 0 = no match. */
+int sb_regex_find_groups(SbRegex *r, const char *s, size_t offset, int max, size_t *so, size_t *eo);
+int sb_regex_groups(SbRegex *r);
+#define SB_RE_GROUPS 32   /* capture groups per pattern */
 int sb_word_byte(unsigned char c);
 int sb_match_ere(const char *pat, const char *s, int icase);
 int sb_match_ere_span(const char *pat, const char *s, int icase, size_t *so, size_t *eo);
+/* Glob support shared with the regex engine. */
+int sb_utf8_char_len(const char *s);
+int sb_posix_class_match(const char *name, size_t n, const char *s, int len);
+int sb_glob_match_n(const char *pat, const char *s, size_t n);   /* whole string of n bytes */
+char *sb_str_case(const char *v, int upper, int all, const char *pat);   /* ${x^^} */
 int sb_path_is_dir(const char *posix);
+char *sb_read_file(const char *posix, size_t *len);   /* NULL when it cannot be read */
+DWORD sb_parent_pid(void);
+DWORD sb_user_rid(void);
 
 /* ------------------------------------------------------------------ main */
 extern IO SB_IO_STD;

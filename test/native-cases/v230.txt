@@ -1,0 +1,388 @@
+=== ext-disabled-same-line
+shopt -s extglob; echo @(a|b)
+=== ext-disabled-newline
+echo before
+echo @(a|b)
+echo after
+=== ext-disabled-quoted stderr=empty
+printf '%s\n' '@(ab|cd)' \@\(x\|y\)
+=== ext-enabled-query stderr=empty
+shopt -q extglob; echo $?
+shopt -s extglob
+shopt -q extglob; echo $?
+shopt -u extglob
+shopt -q extglob; echo $?
+=== ext-default-conditional stderr=empty
+[[ abc == @(abc|def) ]] && echo yes
+[[ abb != +(ab) ]] && echo no
+[[ 123 == +([[:digit:]]) ]] && echo digits
+=== ext-conditional-repeats stderr=empty
+for x in '' a b aa abbb abc; do
+  [[ $x == ?(a|b) ]] && echo "?:$x"
+  [[ $x == *(aa|a|) ]] && echo "*:$x"
+  [[ $x == +(a|b) ]] && echo "+:$x"
+  [[ $x == !(a|b) ]] && echo "!:$x"
+done
+=== ext-nested stderr=empty
+for x in a1 a123 b0 x2 c32 abc; do
+  [[ $x == @(@(a|b)+([0-9])|c?(32)) ]] && echo "$x"
+done
+=== ext-conditional-variable stderr=empty
+p='@(a|b)'
+[[ a == $p ]] && echo match
+[[ a == "$p" ]] || echo literal
+[[ $p == "$p" ]] && echo quoted
+=== ext-conditional-nocase stderr=empty
+shopt -s nocasematch
+[[ AbC == +(a|B|c) ]] && echo case
+[[ xB == x!(b) ]] || echo exclude
+=== ext-unicode stderr=empty
+for x in 你 界你好 世界 你好 人; do
+  [[ $x == +(你|好|界) ]] && echo "$x"
+done
+=== ext-case-suffix stderr=empty
+shopt -s extglob
+for x in a.c a.h b.h ba.c zz.txt .c; do
+  case $x in !(a|b).@(c|h)) echo "yes:$x";; *) echo "no:$x";; esac
+done
+=== ext-case-nested stderr=empty
+shopt -s extglob
+case aaab in @(+([ab])|abc)) echo yes;; *) echo bad;; esac
+=== ext-case-quotes stderr=empty
+shopt -s extglob
+case 'x|y' in @('x|y'|foo)) echo yes;; *) echo bad;; esac
+=== ext-match-hidden files=a.md=a;b.md=b;c.txt=c;.dot=d stderr=empty
+shopt -s extglob
+echo @(a|c).@(md|txt)
+echo !(*.md)
+echo @(.dot|a.md)
+echo *(.dot)
+=== ext-file-nested files=aa.c=1;ab.c=2;b.c=3;d.h=4;z.js=5 stderr=empty
+shopt -s extglob
+echo +(a|b).@(c|h)
+echo !(@(aa|ab).c|*.js)
+echo ?(a)b.c
+echo *(a)b.c
+=== ext-file-quote files=a.c=1;b.c=2;c.c=3 stderr=empty
+shopt -s extglob
+p='@(a|b).c'
+echo "$p" $p
+echo '@(a|b)'.c
+echo @('a'|b).c
+=== ext-subdir files=here/a.txt=1;there/b.txt=2;here/c.py=3 stderr=empty
+shopt -s extglob
+echo @(here|there)/!(*.py)
+=== ext-nullglob stderr=empty
+shopt -s extglob nullglob
+echo pre +(x|y) post
+=== ext-trim stderr=empty
+shopt -s extglob
+x=123a456
+echo "${x#+([0-9])}" "${x##+([0-9])}" "${x%+([0-9])}" "${x%%+([0-9])}"
+=== ext-trim-negative stderr=empty
+shopt -s extglob
+x=abc
+echo "${x##!(abc)}" "${x%%!(abc)}" "${x#!(ab)}" "${x%!(bc)}"
+=== ext-replace stderr=empty
+shopt -s extglob
+x=ab12cd345x
+echo "${x//+([0-9])/N}" "${x/#@(ab|cd)/<}" "${x/%?(x)/>}"
+=== ext-replace-var stderr=empty
+shopt -s extglob
+p='+(a|b)'
+x=aaaxxabba
+echo "${x//$p/-}" "${x//"$p"/-}"
+=== ext-trim-utf8 stderr=empty
+shopt -s extglob
+x=你你好世世界
+echo "${x##+(你|好)}" "${x%%+(世|界)}" "${x//+(你|界)/?}"
+=== ext-substitution stderr=empty
+shopt -s extglob
+echo "$(case ab in @(ab|cd)) echo OK;; esac)"
+=== ext-empty-alternative stderr=empty
+for x in '' a b aaaa; do
+  [[ $x == *(|a) ]] && echo "zero:$x"
+  [[ $x == +(a|) ]] && echo "once:$x"
+done
+=== ext-param-quote stderr=empty
+shopt -s extglob
+x='abcdef'
+echo "${x#@(ab|cd)}" "${x#'@(ab|cd)'}"
+=== ext-trim-both stderr=empty
+shopt -s extglob
+x='  a b    '
+x=${x##+([[:space:]])}
+x=${x%%+([[:space:]])}
+echo "<$x>"
+=== ext-replace-nocase stderr=empty
+shopt -s extglob nocasematch
+x='aAbA'
+echo "${x//+(a)/_}"
+=== ext-quoted-literal stderr=empty
+[[ 'x*y' == @('x*y'|z) ]] && echo first
+[[ xy == @('x*y'|z) ]] || echo second
+[[ 'x|y' == @(x\|y|z) ]] && echo third
+=== ext-disabled-parameter stderr=empty
+x=123a
+echo "${x##+([0-9])}"
+=== ext-substitution-isolation stderr=empty
+shopt -s extglob
+( shopt -q extglob && echo child; shopt -u extglob )
+shopt -q extglob && echo parent
+=== ref-scalar stderr=empty
+x='old value'
+declare -n r=x
+echo "$r ${!r}"
+r=new
+r+=' words'
+echo "$x"
+declare -p r
+=== ref-chain stderr=empty
+typeset -n a=b
+declare -n b=c
+a=123
+echo "$c $b $a ${!a} ${!b}"
+declare -p a b
+=== ref-rebind stderr=empty
+x=1 y=2
+declare -n r=x
+r=3
+declare -n r=y
+r=4
+echo "$x $y $r"
+declare +n r
+echo "$r"
+r=local
+echo "$x $y $r"
+=== ref-local stderr=empty
+update() { local -n ref=$1; ref="$2"; }
+ref=keep
+x=old
+update x 'new value'
+echo "$x $ref"
+=== ref-dynamic stderr=empty
+declare -n r=item
+item=global
+f() { local item=inner; echo "$r"; r=changed; echo "$item"; }
+f
+echo "$r"
+=== ref-function-chain stderr=empty
+f() { local -n dst=$1; dst+=x; }
+g() { local -n ptr=$1; f ptr; }
+s=a
+g s
+echo "$s"
+=== ref-test stderr=empty
+declare -n r=missing
+[[ -R r ]] && echo ref
+[[ -v r ]] || echo unset
+test -R r && echo yes
+r=''
+[[ -v r ]] && echo set
+[[ -R missing ]] || echo scalar
+=== ref-unset stderr=empty
+x=keep
+declare -n r=x
+unset r
+echo "${x-unset}"
+[[ -R r ]] && echo ref
+r=ok
+unset -n r
+echo "${r-unset} $x"
+unset -n x
+echo "$x"
+=== ref-unbound stderr=empty
+declare -n r
+[[ -R r ]] && echo ref
+r=z
+r=xyz
+echo "$z $r ${!r}"
+=== ref-integer stderr=empty
+declare -i x=3
+declare -n n=x
+n+='5*2'
+echo "$n $((++n)) $x"
+((n*=3))
+echo "$n $x"
+=== ref-target-attrs stderr=empty
+x=foo
+declare -n r=x
+declare -u r
+r='hello'
+export r
+declare -p x r
+=== ref-printf-read stderr=empty
+declare -n r=word
+printf -v r '%03d' 7
+echo "$word"
+read -r r <<< 'two words'
+echo "$word"
+=== ref-array stderr=empty
+a=(zero one two)
+declare -n r=a
+r[1]='x y'
+r+=(last)
+printf '<%s>\n' "${r[@]}"
+echo "${!r[@]} ${#r[@]} ${!r}"
+echo "${a[*]}"
+=== ref-array-element stderr=empty
+a=(red green blue)
+i=1
+declare -n r='a[i]'
+echo "$r ${!r}"
+r=NEW
+((i++))
+r+=X
+echo "${a[*]}"
+=== ref-array-read stderr=empty
+declare -n r=a
+read -a r <<< 'a b c'
+echo "${a[1]}"
+mapfile -t r < <(printf 'a\nb\n')
+echo "${a[*]}"
+=== ref-array-unset stderr=empty
+a=(red green blue)
+declare -n r=a
+unset 'r[1]'
+echo "${!a[@]}"
+declare -n s='a[2]'
+unset s
+echo "${!a[@]}"
+=== ref-assoc stderr=empty
+declare -A map
+declare -n r=map
+r[abc]=val
+r['x y']=two
+echo "${r[abc]} ${map[abc]} ${map[x y]} ${#r[@]}"
+=== ref-assoc-element stderr=empty
+declare -A map
+declare -n r='map[key]'
+r=abc
+r+=z
+echo "$r ${!r} ${map[key]}"
+unset r
+echo "${map[key]-empty}"
+=== ref-invalid-name
+declare -n r='bad-name'
+echo $?
+[[ -R r ]] || echo scalar
+=== ref-self
+declare -n self=self
+echo $?
+=== ref-cycle
+declare -n a=b
+declare -n b=a
+echo "${a-empty}"
+=== ref-subshell stderr=empty
+declare -n r=x
+x=one
+echo "$(r=two; echo "$r $x")"
+echo "$x"
+=== ref-readonly
+readonly x=locked
+declare -n r=x
+r=other
+echo "$x"
+=== ref-for-loop stderr=empty
+declare -n slot
+for slot in foo bar; do slot="value:${!slot}"; done
+echo "$foo $bar ${!slot}"
+=== ref-for-existing stderr=empty
+x=1 y=2 z=3
+declare -n r=z
+for r in x y; do r+=a; done
+echo "$x $y $z ${!r}"
+=== ref-assoc-dynamic stderr=empty
+declare -A dict
+key='two words'
+declare -n ptr='dict[$key]'
+ptr='first'
+key=next
+ptr='second'
+echo "${dict[two words]} ${dict[next]}"
+=== ref-default stderr=empty
+declare -n r=x
+echo "${r:=fallback}"
+echo "${r:+ok} $x"
+=== ref-print-readonly stderr=empty
+x=val
+declare -rn r=x
+declare -p r
+r=new
+echo "$r $x"
+=== ref-array-append-function stderr=empty
+push() { local -n items=$1; shift; items+=("$@"); }
+arr=(first)
+push arr second 'third item'
+printf '<%s>\n' "${arr[@]}"
+=== ref-arith-element stderr=empty
+a=(3 4 5)
+declare -n val='a[1]'
+((val+=4))
+echo "${a[*]} $val"
+=== ref-local-reset stderr=empty
+show() { local -n r=$1; echo "$r"; unset -n r; local r=other; echo "$r"; }
+x=1 y=2
+declare -n r=x
+show y
+echo "$r ${!r}"
+=== output-as-argument fs stderr=empty
+send() { printf '%s' xyz > "$1"; }
+send >(tr a-z A-Z > upper)
+wait
+cat upper
+=== output-mixed-args fs stderr=empty
+copy() { cat "$1" > "$2"; }
+copy <(printf 'a\nb\n') >(tr a-z A-Z > upper)
+wait
+cat upper
+=== output-redir fs stderr=empty
+printf hello > >(tr a-z A-Z > upper)
+wait
+cat upper
+=== output-persistent fs stderr=empty
+exec 3> >(tr a-z A-Z > upper)
+echo one >&3
+echo two >&3
+exec 3>&-
+wait
+cat upper
+=== output-named fs stderr=empty
+exec {fd}> >(cat > copy)
+echo first >&"$fd"
+echo second >&"$fd"
+exec {fd}>&-
+wait
+cat copy
+=== output-persistent-dup fs stderr=empty
+exec 3> >(cat > copy)
+exec 4>&3
+echo one >&3
+exec 3>&-
+echo two >&4
+exec 4>&-
+wait
+cat copy
+=== output-consumer-extglob fs stderr=empty
+shopt -s extglob
+send() { printf '%s\n' abc > "$1"; }
+send >(read -r word; case $word in @(abc|def)) echo match >out;; esac)
+wait
+cat out
+=== output-process-comments fs stderr=empty
+printf 'text\n' > >( # ignore ) in a comment
+cat > out)
+wait
+cat out
+=== output-consumer-quoted fs stderr=empty
+send() { echo 'a)' > "$1"; }
+send >(read x; printf '[%s]\n' "$x" > output)
+wait
+cat output
+=== output-snapshot stderr=empty fs
+x=before
+send() { x=after; printf hi > "$1"; }
+send >(printf '%s:' "$x" > output; cat >> output)
+wait
+echo "$x"
+cat output

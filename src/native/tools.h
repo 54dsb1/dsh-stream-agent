@@ -21,7 +21,14 @@ size_t tool_arg_cost(const char *v);
 char *tool_replace(const char *src, const char *token, const char *value);
 int tool_invoke(Shell *sh, IO *io, const char *tool, char **args, int n, int *code);
 
+/* Tool entry points live in one file per tool family; the dispatch table is in utils.c. */
 int u_grep(Shell *, char **, int, IO *);
 int u_find(Shell *, char **, int, IO *);
 int u_sed(Shell *, char **, int, IO *);
 int u_xargs(Shell *, char **, int, IO *);
+int u_sort(Shell *, char **, int, IO *);
+int u_uniq(Shell *, char **, int, IO *);
+int u_cut(Shell *, char **, int, IO *);
+int u_tr(Shell *, char **, int, IO *);
+int u_od(Shell *, char **, int, IO *);
+int u_base64(Shell *, char **, int, IO *);

@@ -82,7 +82,7 @@ static long long ar_var_value(Arith *a, const char *name) {
   if (a->depth > 8) { a->err = 1; return 0; }
   Arith sub = {0};
   sub.sh = a->sh;
-  sub.s = val;
+  sub.s = sb_strdup(val);
   sub.i = 0;
   sub.n = strlen(val);
   sub.err = 0;
@@ -95,7 +95,7 @@ static long long ar_var_value(Arith *a, const char *name) {
 
 static void ar_var_store(Arith *a, const char *name, long long v) {
   if (a->skip) return;
-  sb_var_set(a->sh, name, sb_strfmt("%lld", v), -1);
+  if (sb_assign(a->sh,name,sb_strfmt("%lld",v),-1)) a->err=1;
 }
 
 static long long ar_primary(Arith *a) {
@@ -485,91 +485,307 @@ char *sb_arith_value(Shell *sh, const char *expr) {
 
 /* ------------------------------------------------------------- patterns */
 
-int sb_glob_match(const char *pat, const char *s, int ci) {
-  while (*pat != 0) {
+/* Character run at s[0]: one UTF-8 character, or one byte for ASCII and
+ * malformed lead bytes. `end` bounds a slice (NULL: NUL terminated). */
+static int gl_len(const char *s, const char *end) {
+  int n = sb_utf8_char_len(s);
+  if (n > 1 && end != NULL && s + n > end) return 1;
+  return n;
+}
+
+static unsigned gl_fold(unsigned cp) { return cp >= 'A' && cp <= 'Z' ? cp + 32 : cp; }
+
+static unsigned gl_cp(const char *s, int n) {
+  if (n <= 1) return (unsigned char)s[0];
+  unsigned cp = (unsigned char)s[0] & (n == 2 ? 0x1Fu : n == 3 ? 0x0Fu : 0x07u);
+  for (int k = 1; k < n; k++) cp = cp << 6 | ((unsigned char)s[k] & 0x3Fu);
+  return cp;
+}
+
+/* Match the bracket expression at *patp (== '[') against the character at s
+ * (slen bytes). On success advances *patp past ']' and sets *hit. Returns 0
+ * when the bracket is unterminated: bash then treats '[' as a literal. */
+static int gl_bracket(const char **patp, const char *s, int slen, int ci, int *hit) {
+  const char *pat = *patp + 1;
+  int neg = 0, first = 1;
+  if (*pat == '!' || *pat == '^') { neg = 1; pat++; }
+  unsigned scp = slen > 0 ? gl_cp(s, slen) : 0;
+  if (ci) scp = gl_fold(scp);
+  for (;;) {
+    char c = *pat;
+    if (c == 0) return 0;
+    if (c == ']' && !first) { pat++; break; }
+    first = 0;
+    if (c == '[' && (pat[1] == ':' || pat[1] == '.' || pat[1] == '=')) {
+      char close[3] = { pat[1], ']', 0 };
+      const char *ce = strstr(pat + 2, close);
+      if (ce != NULL && ce > pat + 2) {
+        size_t cl = (size_t)(ce - (pat + 2));
+        int m = pat[1] == ':' ? sb_posix_class_match(pat + 2, cl, s, slen)
+                              : (cl == (size_t)slen && memcmp(pat + 2, s, slen) == 0);
+        if (m >= 0) {
+          if (m) *hit = 1;
+          pat = ce + 2;
+          continue;
+        }
+      }
+      /* Unknown class: '[' is an ordinary member. */
+    }
+    char m1[4];
+    if (c == '\\' && pat[1] != 0) pat++;
+    int n1 = gl_len(pat, NULL);
+    if (n1 > (int)sizeof(m1)) n1 = 1;
+    memcpy(m1, pat, (size_t)n1);
+    pat += n1;
+    if (*pat == '-' && pat[1] != 0 && pat[1] != ']') {
+      pat++;
+      if (*pat == '\\' && pat[1] != 0) pat++;
+      int n2 = gl_len(pat, NULL);
+      char m2[4];
+      if (n2 > (int)sizeof(m2)) n2 = 1;
+      memcpy(m2, pat, (size_t)n2);
+      pat += n2;
+      unsigned lo = gl_cp(m1, n1), hi = gl_cp(m2, n2);
+      if (ci) { lo = gl_fold(lo); hi = gl_fold(hi); }
+      if (scp >= lo && scp <= hi) *hit = 1;
+      continue;
+    }
+    if ((unsigned)n1 == (unsigned)slen && memcmp(m1, s, slen) == 0) *hit = 1;
+    else if (ci && slen == 1 && n1 == 1 && gl_fold((unsigned char)m1[0]) == scp) *hit = 1;
+  }
+  if (neg) *hit = !*hit;
+  *patp = pat;
+  return 1;
+}
+
+int sb_glob_atom(const char *pat,const char *s,size_t n,int ci,int bracket) {
+  if (bracket) {
+    int hit=0;
+    return gl_bracket(&pat,s,(int)n,ci,&hit) && hit;
+  }
+  if (strlen(pat)!=n) return 0;
+  if (!ci) return memcmp(pat,s,n)==0;
+  return gl_fold(gl_cp(pat,(int)n))==gl_fold(gl_cp(s,(int)n));
+}
+
+static int gl_match(const char *pat, const char *s, const char *end, int ci) {
+  for (;;) {
     char p = *pat;
+    int at_end = end != NULL ? s >= end : *s == 0;
+    if (p == 0) return at_end;
     if (p == '*') {
       pat++;
       while (*pat == '*') pat++;
       if (*pat == 0) return 1;
-      for (const char *t = s; ; t++) {
-        if (sb_glob_match(pat, t, ci)) return 1;
-        if (*t == 0) return 0;
+      for (const char *t = s; ; t += gl_len(t, end)) {
+        if (gl_match(pat, t, end, ci)) return 1;
+        if (end != NULL ? t >= end : *t == 0) return 0;
       }
     }
+    if (at_end) return 0;
     if (p == '?') {
-      if (*s == 0) return 0;
-      pat++; s++;
+      s += gl_len(s, end);
+      pat++;
       continue;
     }
     if (p == '[') {
-      pat++;
-      int neg = 0;
-      if (*pat == '!' || *pat == '^') { neg = 1; pat++; }
       int hit = 0;
-      int first = 1;
-      while (*pat != 0 && (*pat != ']' || first)) {
-        first = 0;
-        char lo = *pat;
-        if (lo == '\\' && pat[1] != 0) { lo = pat[1]; pat++; }
-        if (pat[1] == '-' && pat[2] != 0 && pat[2] != ']') {
-          char hi = pat[2];
-          char c = *s;
-          if (ci) { c = (char)((c >= 'A' && c <= 'Z') ? c + 32 : c); lo = (char)((lo >= 'A' && lo <= 'Z') ? lo + 32 : lo); hi = (char)((hi >= 'A' && hi <= 'Z') ? hi + 32 : hi); }
-          if (c >= lo && c <= hi) hit = 1;
-          pat += 3;
-          continue;
-        }
-        char c = *s;
-        if (ci) {
-          c = (char)((c >= 'A' && c <= 'Z') ? c + 32 : c);
-          lo = (char)((lo >= 'A' && lo <= 'Z') ? lo + 32 : lo);
-        }
-        if (c == lo) hit = 1;
-        pat++;
+      if (gl_bracket(&pat, s, gl_len(s, end), ci, &hit)) {
+        if (!hit) return 0;
+        s += gl_len(s, end);
+        continue;
       }
-      if (*pat == ']') pat++;
-      if (*s == 0) return 0;
-      if (hit == neg) return 0;
-      s++;
-      continue;
+      p = '['; /* unterminated: literal */
     }
     if (p == '\\' && pat[1] != 0) { p = pat[1]; pat++; }
-    char c = *s;
-    if (ci) {
-      c = (char)((c >= 'A' && c <= 'Z') ? c + 32 : c);
-      p = (char)((p >= 'A' && p <= 'Z') ? p + 32 : p);
-    }
-    if (c != p) return 0;
-    pat++; s++;
+    if (ci && (unsigned char)p < 0x80 && (unsigned char)*s < 0x80) {
+      if (gl_fold((unsigned char)p) != gl_fold((unsigned char)*s)) return 0;
+    } else if (p != *s) return 0;
+    pat++;
+    s++;
   }
-  return *s == 0;
 }
 
+int sb_glob_match(const char *pat, const char *s, int ci) { return gl_match(pat, s, NULL, ci); }
+
+int sb_glob_match_n(const char *pat, const char *s, size_t n) { return gl_match(pat, s, s + n, 0); }
+
+/* ------------------------------------------------ ${var#pat} style matches */
+
+/* Bytes consumed when the star-free pattern `pat` matches at s (within n
+ * bytes), -1 when it does not. A star-free pattern has a fixed number of
+ * elements, so one pass decides. */
+static int gl_fixed_len(const char *pat, const char *s, size_t n) {
+  size_t i = 0;
+  const char *p = pat;
+  while (*p != 0) {
+    if (i >= n) return -1;
+    int cl = gl_len(s + i, NULL);
+    if (*p == '?') {
+      i += (size_t)cl;
+      p++;
+      continue;
+    }
+    if (*p == '[') {
+      int hit = 0;
+      if (!gl_bracket(&p, s + i, cl, 0, &hit)) {
+        if (*p != s[i]) return -1;
+        p++;
+        i++;
+        continue;
+      }
+      if (!hit) return -1;
+      i += (size_t)cl;
+      continue;
+    }
+    const char *q = p;
+    if (*q == '\\' && q[1] != 0) q++;
+    if (*q != s[i]) return -1;
+    p = q + 1;
+    i++;
+  }
+  return (int)i;
+}
+
+/* Split `pat` at its first unescaped `*` run into `P*Q`. *head is always
+ * star-free; *tail is NULL when the pattern has no star at all. Returns 1 when
+ * the tail still contains a star (`P*Q*R`). */
+static int gl_has_star(const char *s) {
+  for (; *s != 0; s++) {
+    if (*s == '\\' && s[1] != 0) { s++; continue; }
+    if (*s == '*') return 1;
+  }
+  return 0;
+}
+
+static int gl_split(const char *pat, char *buf, size_t cap, char **head, const char **tail) {
+  const char *st = pat;
+  for (; *st != 0; st++) {
+    if (*st == '\\' && st[1] != 0) { st++; continue; }
+    if (*st == '*') break;
+  }
+  if (*st == 0) st = NULL;
+  size_t hl = st != NULL ? (size_t)(st - pat) : strlen(pat);
+  if (hl < cap) {
+    memcpy(buf, pat, hl);
+    buf[hl] = 0;
+    *head = buf;
+  } else *head = sb_strndup(pat, hl);
+  if (st == NULL) {
+    *tail = NULL;
+    return 0;
+  }
+  const char *t = st;
+  while (*t == '*') t++;
+  *tail = t;
+  return gl_has_star(t);
+}
+
+/* Earliest end at or after `from` where the star-free `pat` matches. */
+static long gl_first_end(const char *pat, const char *s, size_t n, size_t from) {
+  for (size_t i = from; ; i += (size_t)gl_len(s + i, NULL)) {
+    int r = gl_fixed_len(pat, s + i, n - i);
+    if (r >= 0) return (long)(i + (size_t)r);
+    if (i >= n) return -1;
+  }
+}
+
+/* Latest end where the star-free `pat` matches with a start at or after `from`. */
+static long gl_last_end(const char *pat, const char *s, size_t n, size_t from) {
+  size_t i = n;
+  for (;;) {
+    int r = gl_fixed_len(pat, s + i, n - i);
+    if (r >= 0) return (long)(i + (size_t)r);
+    if (i <= from) return -1;
+    i--;
+    while (i > from && ((unsigned char)s[i] & 0xC0) == 0x80) i--;
+  }
+}
+
+/* Earliest start where the star-free `pat` matches and ends by `limit`. */
+static long gl_first_start(const char *pat, const char *s, size_t limit) {
+  for (size_t i = 0; ; i += (size_t)gl_len(s + i, NULL)) {
+    if (gl_fixed_len(pat, s + i, limit - i) >= 0) return (long)i;
+    if (i >= limit) return -1;
+  }
+}
+
+/* Latest start where the star-free `pat` matches and ends by `limit`. */
+static long gl_last_start(const char *pat, const char *s, size_t limit) {
+  size_t i = limit;
+  for (;;) {
+    if (gl_fixed_len(pat, s + i, limit - i) >= 0) return (long)i;
+    if (i == 0) return -1;
+    i--;
+    while (i > 0 && ((unsigned char)s[i] & 0xC0) == 0x80) i--;
+  }
+}
+
+/* First (or last) t where the star-free `pat` matches exactly the tail s[t..n). */
+static long gl_tail_start(const char *pat, const char *s, size_t n, int first) {
+  if (first) {
+    for (size_t i = 0; ; i += (size_t)gl_len(s + i, NULL)) {
+      int r = gl_fixed_len(pat, s + i, n - i);
+      if (r >= 0 && (size_t)r == n - i) return (long)i;
+      if (i >= n) return -1;
+    }
+  }
+  size_t i = n;
+  for (;;) {
+    int r = gl_fixed_len(pat, s + i, n - i);
+    if (r >= 0 && (size_t)r == n - i) return (long)i;
+    if (i == 0) return -1;
+    i--;
+    while (i > 0 && ((unsigned char)s[i] & 0xC0) == 0x80) i--;
+  }
+}
+
+/* Patterns with several stars: enumerate boundaries (shortest from the left,
+ * longest from the right). The budget keeps a pathological value finite. */
+static long gl_generic(const char *pat, const char *s, size_t n, int prefix, int longest) {
+  size_t budget = 65536;
+  if (!longest) {
+    for (size_t i = 0; ; i += (size_t)gl_len(s + i, NULL)) {
+      if (prefix ? sb_glob_match_n(pat, s, i) : sb_glob_match_n(pat, s + i, n - i)) return (long)i;
+      if (i >= n || --budget == 0) return -1;
+    }
+  }
+  size_t i = n;
+  for (;;) {
+    if (prefix ? sb_glob_match_n(pat, s, i) : sb_glob_match_n(pat, s + i, n - i)) return (long)i;
+    if (i == 0 || --budget == 0) return -1;
+    i--;
+    while (i > 0 && ((unsigned char)s[i] & 0xC0) == 0x80) i--;
+  }
+}
+
+/* End of the matched prefix; -1 when `pat` matches none of them. */
 static int match_prefix_len(const char *pat, const char *s, size_t n, int longest) {
-  char *buf = (char *)sb_alloc(n + 1);
-  int best = -1;
-  for (size_t i = 0; i <= n; i++) {
-    memcpy(buf, s, i);
-    buf[i] = 0;
-    if (sb_glob_match(pat, buf, 0)) {
-      best = (int)i;
-      if (!longest) return best;
-    }
-  }
-  return best;
+  char hbuf[128];
+  char *h;
+  const char *t;
+  if (gl_split(pat, hbuf, sizeof(hbuf), &h, &t)) return (int)gl_generic(pat, s, n, 1, longest);
+  int l = gl_fixed_len(h, s, n);
+  if (l < 0) return -1;
+  if (t == NULL || *t == 0) return longest && t != NULL ? (int)n : l;
+  return (int)(longest ? gl_last_end(t, s, n, (size_t)l) : gl_first_end(t, s, n, (size_t)l));
 }
 
+/* Start of the matched suffix; -1 when `pat` matches none of them.
+ * `%` removes the shortest suffix (largest start), `%%` the longest. */
 static int match_suffix_start(const char *pat, const char *s, size_t n, int longest) {
-  /* `%` removes the shortest suffix (largest start), `%%` the longest (smallest start). */
-  int best = -1;
-  for (size_t i = 0; i <= n; i++) {
-    if (sb_glob_match(pat, s + i, 0)) {
-      if (best < 0) best = (int)i;
-      else if (longest ? (int)i < best : (int)i > best) best = (int)i;
-    }
+  char hbuf[128];
+  char *h;
+  const char *t;
+  if (gl_split(pat, hbuf, sizeof(hbuf), &h, &t)) return (int)gl_generic(pat, s, n, 0, longest);
+  if (t == NULL) return (int)gl_tail_start(h, s, n, longest);
+  long tl = n;
+  if (*t != 0) {
+    tl = gl_tail_start(t, s, n, 0);
+    if (tl < 0) return -1;
   }
-  return best;
+  if (*h == 0) return longest ? 0 : (int)tl;
+  return (int)(longest ? gl_first_start(h, s, (size_t)tl) : gl_last_start(h, s, (size_t)tl));
 }
 
 /* ------------------------------------------------------------ raw slices */
@@ -732,9 +948,10 @@ static const char *special_value(Shell *sh, const char *name, size_t nlen, int *
     sbuf_addc(&b,'h');
     if (sh->opt_u) sbuf_addc(&b, 'u');
     if (sh->opt_x) sbuf_addc(&b, 'x');
-    sbuf_addc(&b,'B');
+    if (!(sh->flags & SB_NOBRACE)) sbuf_addc(&b,'B');
     if (sh->flags & SB_NOCLOBBER) sbuf_addc(&b,'C');
-    sbuf_addc(&b, 'c');
+    if (sh->flags & SB_ERRTRACE) sbuf_addc(&b,'E');
+    if (sh->c_string) sbuf_addc(&b, 'c');
     return sbuf_take(&b);
   }
   if (c == '_') return sh->last_arg != NULL ? sh->last_arg : "";
@@ -794,27 +1011,14 @@ static int unset_ok(Shell *sh, const char *name) {
   if (sh->opt_u) {
     io_eprintf(&SB_IO_STD, "streambash: %s: unbound variable\n", name);
     sh->last_status = 1;
+    /* bash: a `set -u` error ends a non-interactive shell (127 with -c). */
+    sh->exit_code = sh->c_string ? 127 : 1;
     sh->exit_requested = 1;
-    sh->exit_code = 1;
     return 0;
   }
   return 1;
 }
 
-/* ${x@Q}：POSIX 单引号转义（内部 ' 写成 '\''）。 */
-static char *shell_quote(const char *v) {
-  Sbuf b;
-  sbuf_init(&b);
-  sbuf_addc(&b, '\'');
-  for (const char *p = v; *p != 0; p++) {
-    if (*p == '\'') sbuf_adds(&b, "'\\''");
-    else sbuf_addc(&b, *p);
-  }
-  sbuf_addc(&b, '\'');
-  return sbuf_take(&b);
-}
-
-/* ${a[1]} / ${a[@]} / ${a[*]} / ${#a[@]} / ${!a[@]} */
 static const char *utf8_advance(const char *p, size_t count) {
   while (*p && count--) {
     p++;
@@ -829,86 +1033,754 @@ static int utf8_chars(const char *p) {
   return n;
 }
 
-static void emit_array_value(Shell *sh, const char *name, const char *sub, size_t sn,
-                             int length, int indirect, int quoted, Sbuf *out, Sbuf *mask) {
-  if (sn == 1 && (sub[0] == '@' || sub[0] == '*')) {
-    int n = sb_array_len(sh, name);
-    int present = 0;
-    for (int k = 0; k < n; k++) {
-      if (!sb_array_get(sh, name, k)) continue;
-      if (length) { present++; continue; }
-      if (present++ > 0) {
-        if (sub[0]=='@') putc_m(out, mask, 0, Q_BREAK);
-        else if (*ifs_chars(sh)) putc_m(out,mask,*ifs_chars(sh),quoted?Q_SQ:Q_EXP);
-      }
-      if (indirect) emit_value(out,mask,sb_strfmt("%d",k),quoted);
-      else {
-        const char *v=sb_array_get(sh,name,k);
-        if (quoted && !*v && sub[0]=='@') putc_m(out,mask,0,Q_EMPTY);
-        else emit_value(out,mask,v,quoted);
+/* ----------------------------------------------- ${...} operator machinery */
+
+/* Operands of ${var/pat/rep} are expanded as if the surrounding double quotes
+ * had been removed, so backslashes and quotes keep their unquoted meaning:
+ * "${x/p\*q/X}" replaces the literal text `p*q`. */
+static void expand_part(Shell *sh, const char *s, size_t n, const unsigned char *q,
+                        Sbuf *out, Sbuf *mask) {
+  unsigned char *q2 = (unsigned char *)sb_alloc(n + 1);
+  for (size_t k = 0; k < n; k++) q2[k] = q[k] == Q_DQ ? Q_NONE : q[k];
+  expand_raw(sh, s, n, q2, out, mask, 0);
+}
+
+static char *part_text(Shell *sh, const char *s, size_t n, const unsigned char *q, Sbuf *mask) {
+  Sbuf t;
+  sbuf_init(&t);
+  sbuf_init(mask);
+  expand_part(sh, s, n, q, &t, mask);
+  return sbuf_take(&t);
+}
+
+/* Glob pattern from expanded text: quoted metacharacters match literally. */
+static char *part_pattern(Shell *sh, const char *s, size_t n, const unsigned char *q) {
+  Sbuf m;
+  char *t = part_text(sh, s, n, q, &m);
+  Sbuf b;
+  sbuf_init(&b);
+  for (size_t k = 0; t[k] != 0; k++) {
+    char c = t[k];
+    if (k < m.len && m.p[k] == Q_SQ && strchr("*?@+!()|[]\\",c)) sbuf_addc(&b, '\\');
+    sbuf_addc(&b, c);
+  }
+  free(m.p);
+  return sbuf_take(&b);
+}
+
+/* patsub_replacement: an unquoted `&` is the matched text, an unquoted
+ * backslash quotes the next character. */
+static char *part_replacement(Shell *sh, const char *s, size_t n, const unsigned char *q,
+                              const char *match, size_t mlen) {
+  Sbuf m;
+  char *t = part_text(sh, s, n, q, &m);
+  Sbuf b;
+  sbuf_init(&b);
+  for (size_t k = 0; t[k] != 0; k++) {
+    char c = t[k];
+    int quoted = k < m.len && m.p[k] == Q_SQ;
+    if (!quoted && c == '\\' && t[k + 1] != 0) { sbuf_addc(&b, t[++k]); continue; }
+    if (!quoted && c == '&') { sbuf_add(&b, match, mlen); continue; }
+    sbuf_addc(&b, c);
+  }
+  free(m.p);
+  return sbuf_take(&b);
+}
+
+/* Longest match of `pat` at s[pos..n); *len receives its byte length. */
+static int gl_match_at(Shell *sh,SbExt *ext,const char *pat, const char *s, size_t n, size_t pos, size_t *len) {
+  if (ext) {
+    ptrdiff_t m=sb_ext_span(sh,ext,s+pos,n-pos,1,sh->flags&SB_NOCASEMATCH,0);
+    if (m<0) return 0;
+    *len=(size_t)m;
+    return 1;
+  }
+  char hbuf[128];
+  char *h;
+  const char *t;
+  if (gl_split(pat, hbuf, sizeof(hbuf), &h, &t)) {
+    size_t budget = 4096;
+    for (size_t e = n - pos + 1; e-- > 0; ) {
+      if (sb_glob_match_n(pat, s + pos, e)) { *len = e; return 1; }
+      if (--budget == 0) return 0;
+    }
+    return 0;
+  }
+  int l = gl_fixed_len(h, s + pos, n - pos);
+  if (l < 0) return 0;
+  if (t == NULL) { *len = (size_t)l; return 1; }
+  if (*t == 0) { *len = n - pos; return 1; }
+  long e = gl_last_end(t, s, n, pos + (size_t)l);
+  if (e < 0) return 0;
+  *len = (size_t)e - pos;
+  return 1;
+}
+
+static void bad_subst(Shell *sh, const char *what) {
+  io_eprintf(&SB_IO_STD, "streambash: %s: bad substitution\n", what);
+  sh->last_status = sh->exit_code = 1;
+  sh->exit_requested = 1;
+}
+
+/* bash: a non-interactive shell leaves when ${var:?} fails; the status is
+ * 127 for `bash -c` and 1 for a script file. A subshell only ends itself. */
+static void param_fail(Shell *sh, const char *name, const char *msg) {
+  io_eprintf(&SB_IO_STD, "streambash: %s: %s\n", name, msg);
+  sh->last_status = 1;
+  sh->exit_code = sh->c_string ? 127 : 1;
+  sh->exit_requested = 1;
+}
+
+/* ${var/pat/rep}: NULL on a malformed expansion (empty pattern). */
+static char *str_subst(Shell *sh, const char *val, const char *rest, size_t rlen, const unsigned char *rq) {
+  int all = rlen > 1 && rest[1] == '/';
+  size_t off = all ? 2 : 1;
+  int anchor_start = 0, anchor_end = 0;
+  if (off < rlen && rest[off] == '#') { anchor_start = 1; off++; }
+  else if (off < rlen && rest[off] == '%') { anchor_end = 1; off++; }
+  size_t slash = off;
+  int sq = 0, dq = 0;
+  while (slash < rlen && (sq || dq || rest[slash] != '/')) {
+    char c = rest[slash];
+    if (c == '\\' && slash + 1 < rlen && !sq) { slash += 2; continue; }
+    if (c == '\'' && !dq) sq = !sq;
+    else if (c == '"' && !sq) dq = !dq;
+    slash++;
+  }
+  if (slash == off) return NULL;
+  char *pat = part_pattern(sh, rest + off, slash - off, rq + off);
+  SbExt *ext=(sh->flags & SB_EXTGLOB) ? sb_ext_compile(pat,anchor_end) : NULL;
+  const char *rep_s = rest + rlen;
+  const unsigned char *rep_q = rq + rlen;
+  size_t rep_n = 0;
+  if (slash < rlen) { rep_s = rest + slash + 1; rep_q = rq + slash + 1; rep_n = rlen - slash - 1; }
+  Sbuf b;
+  sbuf_init(&b);
+  size_t vlen = strlen(val), ml = 0;
+  if (anchor_start) {
+    if (gl_match_at(sh,ext,pat, val, vlen, 0, &ml)) {
+      sbuf_adds(&b, part_replacement(sh, rep_s, rep_n, rep_q, val, ml));
+      sbuf_adds(&b, val + ml);
+    } else sbuf_adds(&b, val);
+  } else if (anchor_end) {
+    size_t cut = vlen + 1;
+    if (ext) {
+      ptrdiff_t span=sb_ext_span(sh,ext,val,vlen,1,sh->flags&SB_NOCASEMATCH,0);
+      if (span>=0) cut=vlen-(size_t)span;
+    } else for (size_t p = 0; p <= vlen; p += (size_t)sb_utf8_char_len(val + p)) {
+      if (sb_glob_match_n(pat, val + p, vlen - p)) { cut = p; break; }
+      if (p >= vlen) break;
+    }
+    if (cut <= vlen) {
+      sbuf_add(&b, val, cut);
+      sbuf_adds(&b, part_replacement(sh, rep_s, rep_n, rep_q, val + cut, vlen - cut));
+    } else sbuf_adds(&b, val);
+  } else if (vlen == 0) {
+    /* An empty value still takes one (empty) match. */
+    if (gl_match_at(sh,ext,pat, val, 0, 0, &ml)) sbuf_adds(&b, part_replacement(sh, rep_s, rep_n, rep_q, val, 0));
+  } else {
+    for (size_t pos = 0; pos < vlen && !sh->exit_requested; ) {
+      if (gl_match_at(sh,ext,pat, val, vlen, pos, &ml)) {
+        sbuf_adds(&b, part_replacement(sh, rep_s, rep_n, rep_q, val + pos, ml));
+        pos += ml;
+        if (!all) { sbuf_adds(&b, val + pos); break; }
+        if (ml == 0) {
+          if (pos >= vlen) break;
+          size_t take=(size_t)gl_len(val+pos,val+vlen);
+          sbuf_add(&b,val+pos,take);
+          pos+=take;
+        }
+      } else {
+        size_t take=(size_t)gl_len(val+pos,val+vlen);
+        sbuf_add(&b,val+pos,take);
+        pos+=take;
       }
     }
-    if (length) emit_value(out, mask, sb_strfmt("%d", present), quoted);
+  }
+  return sbuf_take(&b);
+}
+
+/* One UTF-8 character mapped by the Windows tables; 0 when there is no
+ * one-to-one mapping (the character is then left alone, like towupper). */
+static int case_map(const char *s, int n, int upper, char out[4]) {
+  unsigned cp = gl_cp(s, n);
+  wchar_t w[3], r[3];
+  int wn = cp >= 0x10000 ? 2 : 1;
+  if (wn == 2) {
+    w[0] = (wchar_t)(0xD800 | ((cp - 0x10000u) >> 10));
+    w[1] = (wchar_t)(0xDC00 | ((cp - 0x10000u) & 0x3FFu));
+  } else w[0] = (wchar_t)cp;
+  w[wn] = 0;
+  r[0] = r[1] = r[2] = 0;
+  if (LCMapStringW(LOCALE_USER_DEFAULT, upper ? LCMAP_UPPERCASE : LCMAP_LOWERCASE, w, wn, r, 2) != wn) return 0;
+  if (wn == 2 && (r[0] < 0xD800 || r[0] > 0xDBFF)) return 0;
+  unsigned u = wn == 2 ? 0x10000u + (((unsigned)(r[0] - 0xD800)) << 10) + (unsigned)(r[1] - 0xDC00) : (unsigned)r[0];
+  char *utf = sb_utf8(r);
+  if (utf == NULL) return 0;
+  size_t len = strlen(utf);
+  if (len == 0 || len > 4 || gl_cp(utf, (int)len) != u) return 0;
+  memcpy(out, utf, len);
+  return (int)len;
+}
+
+/* ${x^} ${x^^} ${x,} ${x,,}: the first or every character, only those that
+ * match `pat` (each character is matched as a whole word). */
+static char *pattern_case(Shell *sh,const char *v, int upper, int all, const char *pat) {
+  SbExt *ext=(sh && (sh->flags & SB_EXTGLOB)) ? sb_ext_compile(pat,0) : NULL;
+  Sbuf b;
+  sbuf_init(&b);
+  int first = 1;
+  for (const char *p = v; *p != 0; ) {
+    int cl = sb_utf8_char_len(p);
+    if ((all || first) && (*pat == 0 || (ext ? sb_ext_span(sh,ext,p,cl,1,0,0)==cl : sb_glob_match_n(pat,p,(size_t)cl)))) {
+      unsigned char c = (unsigned char)*p;
+      if (c < 0x80) {
+        if (upper && c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
+        else if (!upper && c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
+        sbuf_addc(&b, (char)c);
+      } else {
+        char out[4];
+        int n = case_map(p, cl, upper, out);
+        if (n > 0) sbuf_add(&b, out, (size_t)n);
+        else sbuf_add(&b, p, (size_t)cl);
+      }
+    } else sbuf_add(&b, p, (size_t)cl);
+    p += cl;
+    first = 0;
+  }
+  return sbuf_take(&b);
+}
+
+/* ${var@Q} needs $'...' as soon as one byte does not print. */
+char *sb_str_case(const char *v,int upper,int all,const char *pat) {
+  return pattern_case(NULL,v,upper,all,pat);
+}
+
+static int quote_needs_ansi(const char *v) {
+  for (const char *p = v; *p != 0; ) {
+    unsigned char c = (unsigned char)*p;
+    if (c < 0x20 || c == 0x7f) return 1;
+    if (c < 0x80) { p++; continue; }
+    int n = sb_utf8_char_len(p);
+    if (n == 1) return 1;
+    p += n;
+  }
+  return 0;
+}
+
+static char *quote_value(const char *v) {
+  Sbuf b;
+  sbuf_init(&b);
+  if (!quote_needs_ansi(v)) {
+    sbuf_addc(&b, '\'');
+    for (const char *p = v; *p != 0; p++) {
+      /* A quote ends the string, is escaped, and reopens it: ' -> '\'' */
+      if (*p == '\'') { sbuf_adds(&b, "'\\''"); continue; }
+      sbuf_addc(&b, *p);
+    }
+    sbuf_addc(&b, '\'');
+    return sbuf_take(&b);
+  }
+  sbuf_adds(&b, "$'");
+  for (const char *p = v; *p != 0; ) {
+    unsigned char c = (unsigned char)*p;
+    if (c >= 0x80) {
+      int n = sb_utf8_char_len(p);
+      if (n > 1) { sbuf_add(&b, p, (size_t)n); p += n; continue; }
+    } else {
+      const char *e = c == '\a' ? "\\a" : c == '\b' ? "\\b" : c == 27 ? "\\E" : c == '\f' ? "\\f"
+                    : c == '\n' ? "\\n" : c == '\r' ? "\\r" : c == '\t' ? "\\t" : c == '\v' ? "\\v"
+                    : c == '\\' ? "\\\\" : c == '\'' ? "\\'" : NULL;
+      if (e != NULL) { sbuf_adds(&b, e); p++; continue; }
+      if (c >= 0x20 && c < 0x7f) { sbuf_addc(&b, (char)c); p++; continue; }
+    }
+    sbuf_addf(&b, "\\%03o", c);
+    p++;
+  }
+  sbuf_addc(&b, '\'');
+  return sbuf_take(&b);
+}
+
+static void add_utf8(Sbuf *b, unsigned cp) {
+  char buf[4];
+  int n = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+  if (n == 1) buf[0] = (char)cp;
+  else if (n == 2) { buf[0] = (char)(0xC0 | (cp >> 6)); buf[1] = (char)(0x80 | (cp & 0x3F)); }
+  else if (n == 3) {
+    buf[0] = (char)(0xE0 | (cp >> 12));
+    buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    buf[2] = (char)(0x80 | (cp & 0x3F));
+  } else {
+    buf[0] = (char)(0xF0 | (cp >> 18));
+    buf[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    buf[3] = (char)(0x80 | (cp & 0x3F));
+  }
+  sbuf_add(b, buf, (size_t)n);
+}
+
+static int hexval(char c) {
+  return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+       : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* ${var@E}: the backslash escapes of echo -e, unknown ones stay as written. */
+static char *str_unescape(const char *v) {
+  Sbuf b;
+  sbuf_init(&b);
+  for (const char *p = v; *p != 0; p++) {
+    if (*p != '\\' || p[1] == 0) { sbuf_addc(&b, *p); continue; }
+    char e = *++p;
+    switch (e) {
+      case 'a': sbuf_addc(&b, '\a'); break;
+      case 'b': sbuf_addc(&b, '\b'); break;
+      case 'e': case 'E': sbuf_addc(&b, 27); break;
+      case 'f': sbuf_addc(&b, '\f'); break;
+      case 'n': sbuf_addc(&b, '\n'); break;
+      case 'r': sbuf_addc(&b, '\r'); break;
+      case 't': sbuf_addc(&b, '\t'); break;
+      case 'v': sbuf_addc(&b, '\v'); break;
+      case '\\': sbuf_addc(&b, '\\'); break;
+      case '\'': case '"': case '?': sbuf_addc(&b, e); break;
+      case 'c': return sbuf_take(&b);
+      case 'x': case 'u': case 'U': {
+        int max = e == 'x' ? 2 : e == 'u' ? 4 : 8, k = 0, d;
+        unsigned cp = 0;
+        while (k < max && (d = hexval(p[1])) >= 0) { cp = cp << 4 | (unsigned)d; p++; k++; }
+        if (k == 0) { sbuf_addc(&b, '\\'); sbuf_addc(&b, e); break; }
+        if (e == 'x') sbuf_addc(&b, (char)cp);
+        else add_utf8(&b, cp);
+        break;
+      }
+      default:
+        if (e >= '0' && e <= '7') {
+          unsigned cp = (unsigned)(e - '0');
+          int k = 1;
+          while (k < 3 && p[1] >= '0' && p[1] <= '7') { cp = cp << 3 | (unsigned)(p[1] - '0'); p++; k++; }
+          sbuf_addc(&b, (char)cp);
+        } else {
+          sbuf_addc(&b, '\\');
+          sbuf_addc(&b, e);
+        }
+    }
+  }
+  return sbuf_take(&b);
+}
+
+/* ${var@P}: prompt expansion of the common escapes. */
+static char *str_prompt(Shell *sh, const char *v) {
+  Sbuf b;
+  sbuf_init(&b);
+  for (const char *p = v; *p != 0; p++) {
+    if (*p != '\\' || p[1] == 0) { sbuf_addc(&b, *p); continue; }
+    char e = *++p;
+    const char *s = NULL;
+    switch (e) {
+      case 'h': case 'H': {
+        wchar_t host[256];
+        DWORD hn = 256;
+        if (GetComputerNameExW(e == 'h' ? ComputerNameDnsHostname : ComputerNameDnsFullyQualified, host, &hn)) {
+          wchar_t *dot = e == 'h' ? wcschr(host, L'.') : NULL;
+          if (dot != NULL) *dot = 0;
+          char *u = sb_utf8(host);
+          sbuf_adds(&b, u != NULL ? u : "");
+        }
+        break;
+      }
+      case 'u':
+        s = sb_var_get(sh, "USER");
+        if (s == NULL) s = sb_getenv("USERNAME");
+        if (s == NULL) s = sb_getenv("USER");
+        if (s != NULL) sbuf_adds(&b, s);
+        break;
+      case 'w': case 'W': {
+        s = sb_var_get(sh, "PWD");
+        if (s == NULL) s = sb_getcwd();
+        const char *home = sb_var_get(sh, "HOME");
+        if (e == 'w' && home != NULL && *home != 0 && sb_ci_prefix(s, home) && (s[strlen(home)] == 0 || s[strlen(home)] == '/')) {
+          sbuf_addc(&b, '~');
+          sbuf_adds(&b, s + strlen(home));
+        } else if (e == 'W') {
+          sbuf_adds(&b, sb_dir_name(s));
+        } else sbuf_adds(&b, s);
+        break;
+      }
+      case '$': sbuf_addc(&b, '$'); break;
+      case 'n': sbuf_addc(&b, '\n'); break;
+      case 'r': sbuf_addc(&b, '\r'); break;
+      case 'e': sbuf_addc(&b, 27); break;
+      case 'a': sbuf_addc(&b, '\a'); break;
+      case 't': case 'T': case '@': case 'A': case 'd': case 'D': {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        char buf[64];
+        if (e == 't') snprintf(buf, sizeof(buf), "%02u:%02u:%02u", st.wHour, st.wMinute, st.wSecond);
+        else if (e == 'T') snprintf(buf, sizeof(buf), "%02u:%02u:%02u", st.wHour % 12 == 0 ? 12 : st.wHour % 12, st.wMinute, st.wSecond);
+        else if (e == '@') snprintf(buf, sizeof(buf), "%02u:%02u %cM", st.wHour % 12 == 0 ? 12 : st.wHour % 12, st.wMinute, st.wHour < 12 ? 'A' : 'P');
+        else if (e == 'A') snprintf(buf, sizeof(buf), "%02u:%02u", st.wHour % 12 == 0 ? 12 : st.wHour % 12, st.wMinute);
+        else {
+          static const char *const wd[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+          static const char *const mo[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+          snprintf(buf, sizeof(buf), "%s %s %2u", wd[st.wDayOfWeek], mo[st.wMonth - 1], st.wDay);
+        }
+        sbuf_adds(&b, buf);
+        break;
+      }
+      case 'v': sbuf_adds(&b, SB_BASH_LEVEL); break;
+      case 'V': sbuf_adds(&b, SB_BASH_VERSION); break;
+      case 's': sbuf_adds(&b, sb_base_name(sh->arg0 != NULL ? sh->arg0 : "streambash")); break;
+      case '[': case ']': break;
+      case '\\': sbuf_addc(&b, '\\'); break;
+      default: sbuf_addc(&b, '\\'); sbuf_addc(&b, e);
+    }
+  }
+  return sbuf_take(&b);
+}
+
+/* The @ transforms of bash 5.x. `name` is the variable (for @a/@A). */
+static char *str_transform(Shell *sh, const char *name, const char *val, char op, int *known) {
+  *known = 1;
+  switch (op) {
+    case 'Q': return quote_value(val);
+    case 'E': return str_unescape(val);
+    case 'P': {
+      char *p = str_prompt(sh, val);
+      Word view;
+      view.s = p;
+      view.q = (unsigned char *)sb_alloc(strlen(p) + 1);
+      view.len = strlen(p);
+      view.quoted = 0;
+      return sb_expand_assign(sh, &view);
+    }
+    case 'U': return sb_str_case(val, 1, 1, "");
+    case 'u': return sb_str_case(val, 1, 0, "");
+    case 'L': return sb_str_case(val, 0, 1, "");
+    case 'a': return sb_strdup(sb_declare_flags(sh, name, 0));
+    case 'A': {
+      Sbuf b;
+      sbuf_init(&b);
+      const char *fl = sb_declare_flags(sh, name, 1);
+      if (*fl != 0) sbuf_addf(&b, "declare %s ", fl);
+      sbuf_addf(&b, "%s=", name);
+      sbuf_adds(&b, quote_value(val));
+      return sbuf_take(&b);
+    }
+    default: *known = 0; return NULL;
+  }
+}
+
+/* - = ? + with or without a leading colon. Returns the operator or 0. */
+static int default_op(const char *rest, size_t rlen, size_t *off, int *colon) {
+  size_t o = 0;
+  *colon = 0;
+  if (rlen > 0 && rest[0] == ':') { o = 1; *colon = 1; }
+  if (o < rlen && (rest[o] == '-' || rest[o] == '=' || rest[o] == '?' || rest[o] == '+')) {
+    *off = o + 1;
+    return rest[o];
+  }
+  *colon = 0;
+  return 0;
+}
+
+/* The word operand of ${x:-word} and friends. */
+static void emit_word(Shell *sh, const char *s, size_t n, const unsigned char *q, int quoted,
+                      Sbuf *out, Sbuf *mask) {
+  Sbuf o, m;
+  sbuf_init(&o);
+  sbuf_init(&m);
+  expand_raw(sh, s, n, q, &o, &m, quoted);
+  sbuf_add(out, o.p == NULL ? "" : o.p, o.len);
+  if (m.len > 0) sbuf_add(mask, m.p, m.len);
+  free(o.p);
+  free(m.p);
+}
+
+/* Operators on one value: # % / ^ , @X, or the value itself. `name` is only
+ * needed by @a/@A (NULL for literal elements). */
+static void scalar_ops(Shell *sh, const char *name, const char *val, const char *rest, size_t rlen,
+                       const unsigned char *rq, int quoted, Sbuf *out, Sbuf *mask) {
+  if (rlen == 0) { emit_value(out, mask, val, quoted); return; }
+  char c = rest[0];
+  if (c == '#' || c == '%') {
+    int longest = rlen > 1 && rest[1] == c;
+    size_t off = longest ? 2 : 1;
+    char *pat = part_pattern(sh, rest + off, rlen - off, rq + off);
+    SbExt *ext=(sh->flags & SB_EXTGLOB) ? sb_ext_compile(pat,c=='%') : NULL;
+    if (ext) {
+      size_t size=strlen(val);
+      ptrdiff_t n=sb_ext_span(sh,ext,val,size,longest,0,0);
+      if (n>0) val=c=='#' ? val+n : sb_strndup(val,size-(size_t)n);
+      emit_value(out,mask,val,quoted);
+    } else if (c == '#') {
+      int cut = match_prefix_len(pat, val, strlen(val), longest);
+      emit_value(out, mask, cut > 0 ? val + cut : val, quoted);
+    } else {
+      int cut = match_suffix_start(pat, val, strlen(val), longest);
+      emit_value(out, mask, cut >= 0 ? sb_strndup(val, (size_t)cut) : val, quoted);
+    }
     return;
   }
-  char *expr = sn ? sb_eval_arith_text(sh, sb_strndup(sub,sn)) : NULL;
-  long idx = expr ? strtol(expr,NULL,10) : 0;
-  if (!expr || idx >= 1048576 || idx < -1048576) {
-    io_ewrites(&SB_IO_STD,"streambash: invalid array subscript\n");
+  if (c == '/') {
+    char *r = str_subst(sh, val, rest, rlen, rq);
+    if (r == NULL) { bad_subst(sh, "${.../}"); return; }
+    emit_value(out, mask, r, quoted);
+    return;
+  }
+  if (c == '^' || c == ',') {
+    int all = rlen > 1 && rest[1] == c;
+    size_t off = all ? 2 : 1;
+    char *pat = part_pattern(sh, rest + off, rlen - off, rq + off);
+    emit_value(out, mask, pattern_case(sh,val, c == '^', all, pat), quoted);
+    return;
+  }
+  if (c == '@' && rlen >= 2) {
+    int known = 0;
+    char *r = str_transform(sh, name, val, rest[1], &known);
+    if (!known) { bad_subst(sh, "${...@}"); return; }
+    emit_value(out, mask, r, quoted);
+    return;
+  }
+  emit_value(out, mask, val, quoted);
+}
+
+/* Elements of $@, $*, ${a[@]} and ${a[*]}: separator before all but the first. */
+typedef struct { Shell *sh; Sbuf *out, *mask; int quoted, star, first; } ListOut;
+
+static void list_sep(ListOut *l) {
+  if (l->first) { l->first = 0; return; }
+  if (l->quoted && !l->star) { putc_m(l->out, l->mask, 0, Q_BREAK); return; }
+  char sep = ifs_chars(l->sh)[0];
+  if (sep != 0) putc_m(l->out, l->mask, sep, l->quoted ? Q_SQ : Q_EXP);
+}
+
+static void list_elem(ListOut *l, const char *v) {
+  list_sep(l);
+  if (v[0] == 0 && l->quoted && !l->star) putc_m(l->out, l->mask, 0, Q_EMPTY);
+  else emit_value(l->out, l->mask, v, l->quoted);
+}
+
+static void list_elem_ops(ListOut *l, const char *v, const char *rest, size_t rlen, const unsigned char *rq) {
+  if (rlen == 0) { list_elem(l, v); return; }
+  list_sep(l);
+  Sbuf o, m;
+  sbuf_init(&o);
+  sbuf_init(&m);
+  scalar_ops(l->sh, NULL, v, rest, rlen, rq, l->quoted, &o, &m);
+  if (o.len == 0 && l->quoted && !l->star) putc_m(l->out, l->mask, 0, Q_EMPTY);
+  sbuf_add(l->out, o.p == NULL ? "" : o.p, o.len);
+  if (m.len > 0) sbuf_add(l->mask, m.p, m.len);
+  free(o.p);
+  free(m.p);
+}
+
+/* ${@:off:len}: a slice of the positional parameters. */
+static void positional_slice(Shell *sh, const char *rest, size_t rlen, int quoted, int star,
+                             Sbuf *out, Sbuf *mask) {
+  long off = 0, len = -1;
+  char *off_txt = operand_text(sh, rest + 1, rlen - 1, NULL, NULL);
+  char *colon = strchr(off_txt, ':');
+  if (colon != NULL) *colon++ = 0;
+  char *a = sb_arith_value(sh, *off_txt ? off_txt : "0");
+  char *b = colon != NULL ? sb_arith_value(sh, *colon ? colon : "0") : NULL;
+  if (a == NULL || (colon != NULL && b == NULL)) { bad_subst(sh, "${@:}"); return; }
+  off = strtol(a, NULL, 10);
+  if (colon != NULL) len = strtol(b, NULL, 10);
+  int total = sh->npos, include_arg0 = 0;
+  long start;
+  if (off < 0) start = total + off;            /* from the end: -1 is the last */
+  else if (off == 0) { include_arg0 = 1; start = 0; }
+  else start = off - 1;                        /* ${@:2} starts at $2 */
+  if (start < 0) start = 0;
+  if (start > total) start = total;
+  long avail = (include_arg0 ? total + 1 : total) - start;
+  if (avail < 0) avail = 0;
+  if (len < 0 || len > avail) len = avail;
+  ListOut l = {sh, out, mask, quoted, star, 1};
+  for (long k = 0; k < len; k++) {
+    long vi = start + k;
+    const char *pv = include_arg0 && vi == 0 ? (sh->arg0 != NULL ? sh->arg0 : "streambash") : sh->pos[vi];
+    list_elem(&l, pv);
+  }
+}
+
+/* ${@...} / ${*...}. */
+static void positional_expand(Shell *sh, const char *name, const char *rest, size_t rlen,
+                              const unsigned char *rq, int length, int quoted, Sbuf *out, Sbuf *mask) {
+  int star = name[0] == '*';
+  if (length) { emit_value(out, mask, sb_strfmt("%d", sh->npos), quoted); return; }
+  size_t off = 0;
+  int colon = 0;
+  int op = default_op(rest, rlen, &off, &colon);
+  if (!op && rlen > 0 && rest[0] == ':') { positional_slice(sh, rest, rlen, quoted, star, out, mask); return; }
+  ListOut l = {sh, out, mask, quoted, star, 1};
+  if (op) {
+    int set = sh->npos > 0;
+    if (op == '+') { if (set) emit_word(sh, rest + off, rlen - off, rq + off, quoted, out, mask); return; }
+    if (set) {
+      for (int k = 0; k < sh->npos; k++) list_elem(&l, sh->pos[k]);
+      return;
+    }
+    if (op == '?') {
+      char *msg = operand_text(sh, rest + off, rlen - off, rq + off, NULL);
+      param_fail(sh, name, msg[0] != 0 ? msg : "parameter not set");
+      return;
+    }
+    emit_word(sh, rest + off, rlen - off, rq + off, quoted, out, mask);
+    return;
+  }
+  for (int k = 0; k < sh->npos; k++) list_elem_ops(&l, sh->pos[k], rest, rlen, rq);
+}
+
+typedef struct { long index; const char *value; } Elem;
+
+/* Elements of an indexed or associative array in index order. `keys` returns
+ * the subscripts instead of the values. Returns the count or -1. */
+static int array_elements(Shell *sh, const char *name, int keys, Elem **out) {
+  int cap = 16, n = 0;
+  Elem *e = (Elem *)sb_alloc(sizeof(Elem) * (size_t)cap);
+  if (sb_assoc_p(sh, name)) {
+    int cnt = sb_assoc_count(sh, name);
+    for (int k = 0; k < cnt; k++) {
+      const char *key = sb_assoc_key(sh, name, k);
+      if (key == NULL) continue;
+      if (n == cap) {
+        Elem *next = (Elem *)sb_alloc(sizeof(Elem) * (size_t)cap * 2);
+        memcpy(next, e, sizeof(Elem) * (size_t)n);
+        e = next;
+        cap *= 2;
+      }
+      e[n].index = k;
+      e[n].value = keys ? key : sb_assoc_value(sh, name, k);
+      n++;
+    }
+  } else {
+    int len = sb_array_len(sh, name);
+    for (int k = 0; k < len; k++) {
+      const char *v = sb_array_get(sh, name, k);
+      if (v == NULL) continue;
+      if (n == cap) {
+        Elem *next = (Elem *)sb_alloc(sizeof(Elem) * (size_t)cap * 2);
+        memcpy(next, e, sizeof(Elem) * (size_t)n);
+        e = next;
+        cap *= 2;
+      }
+      e[n].index = k;
+      e[n].value = keys ? sb_strfmt("%ld", (long)k) : v;
+      n++;
+    }
+  }
+  *out = e;
+  return n;
+}
+
+/* ${a[@]...} / ${a[*]...} / ${!a[@]}. */
+static void array_expand(Shell *sh, const char *name, const char *rest, size_t rlen, const unsigned char *rq,
+                         int star, int keys, int length, int quoted, Sbuf *out, Sbuf *mask) {
+  Elem *e = NULL;
+  int n = array_elements(sh, name, keys, &e);
+  if (length) { emit_value(out, mask, sb_strfmt("%d", n), quoted); return; }
+  size_t off = 0;
+  int colon = 0;
+  int op = default_op(rest, rlen, &off, &colon);
+  ListOut l = {sh, out, mask, quoted, star, 1};
+  if (!op && rlen > 0 && rest[0] == ':') {
+    /* ${a[@]:off:len}: off counts elements (from the end when negative). */
+    char *off_txt = operand_text(sh, rest + 1, rlen - 1, NULL, NULL);
+    char *colonp = strchr(off_txt, ':');
+    if (colonp != NULL) *colonp++ = 0;
+    char *a = sb_arith_value(sh, *off_txt ? off_txt : "0");
+    char *b = colonp != NULL ? sb_arith_value(sh, *colonp ? colonp : "0") : NULL;
+    if (a == NULL || (colonp != NULL && b == NULL)) { bad_subst(sh, "${a[@]:}"); return; }
+    long o = strtol(a, NULL, 10), cnt = b != NULL ? strtol(b, NULL, 10) : n;
+    if (o < 0) o += n;
+    if (o < 0) o = 0;
+    for (long k = o; k < n && k - o < cnt; k++) list_elem(&l, e[k].value);
+    return;
+  }
+  if (op) {
+    int set = n > 0;
+    if (op == '+') { if (set) emit_word(sh, rest + off, rlen - off, rq + off, quoted, out, mask); return; }
+    if (set) {
+      for (int k = 0; k < n; k++) list_elem(&l, e[k].value);
+      return;
+    }
+    if (op == '?') {
+      char *msg = operand_text(sh, rest + off, rlen - off, rq + off, NULL);
+      param_fail(sh, name, msg[0] != 0 ? msg : "parameter not set");
+      return;
+    }
+    emit_word(sh, rest + off, rlen - off, rq + off, quoted, out, mask);
+    return;
+  }
+  for (int k = 0; k < n; k++) list_elem_ops(&l, e[k].value, rest, rlen, rq);
+}
+
+const char *sb_ref_key(Shell *sh,const char *name,const char *sub) {
+  return sb_assoc_p(sh,name) ? operand_text(sh,sub,strlen(sub),NULL,NULL) : sub;
+}
+
+/* One array element: arithmetic subscript for indexed arrays, any text for
+ * associative ones. NULL when the element is unset. */
+static const char *array_elem(Shell *sh, const char *name, const char *sub, size_t sn) {
+  if (sb_assoc_p(sh, name)) {
+    char *key = operand_text(sh, sub, sn, NULL, NULL);
+    return sb_assoc_get(sh, name, key);
+  }
+  char *expr = sn != 0 ? sb_eval_arith_text(sh, sb_strndup(sub, sn)) : NULL;
+  long idx = expr != NULL ? strtol(expr, NULL, 10) : 0;
+  if (expr == NULL || idx >= 1048576 || idx < -1048576) {
+    io_ewrites(&SB_IO_STD, "streambash: invalid array subscript\n");
     sh->exit_requested = sh->exit_code = 1;
-    return;
+    return NULL;
   }
-  if (indirect) { emit_value(out, mask, sb_strfmt("%ld", idx), quoted); return; }
-  int n = sb_array_len(sh, name);
-  if (idx < 0) idx += n;
-  char *v = (idx >= 0) ? sb_array_get(sh, name, (int)idx) : NULL;
-  if (v == NULL) v = "";
-  if (length) emit_value(out, mask, sb_strfmt("%d", utf8_chars(v)), quoted);
-  else emit_value(out, mask, v, quoted);
+  if (idx < 0) idx += sb_array_len(sh, name);
+  if (idx < 0) return NULL;
+  return sb_array_get(sh, name, (int)idx);
 }
 
 /* Handle the inside of ${...}. */
 static void param_inner(Shell *sh, const char *s, size_t n, const unsigned char *q,
                         int quoted, Sbuf *out, Sbuf *mask) {
-  if (!q) q = sb_alloc(n+1);
+  if (!q) q = sb_alloc(n + 1);
   int length = 0, indirect = 0;
   size_t i = 0;
   if (i < n && s[i] == '#') { length = 1; i++; }
   else if (i < n && s[i] == '!') {
-    if (i + 1 < n && (s[i + 1] == '#' )) { length = 1; i += 2; }
+    if (i + 1 < n && s[i + 1] == '#') { length = 1; i += 2; }
     else { indirect = 1; i++; }
   }
-
   size_t nlen = 0;
   if (!param_named(s + i, n - i, &nlen)) {
-    /* ${#} (count) 合法；${} / 其它畸形形式是 bad substitution。 */
+    /* ${#} (count) is legal; ${} and other malformed forms are errors. */
     if (length && i >= n) { emit_value(out, mask, sb_strfmt("%d", sh->npos), quoted); return; }
-    if (n == 0) {
-      io_eprintf(&SB_IO_STD, "streambash: ${}: bad substitution\n");
-      sh->last_status = 1;
-      sh->exit_requested = 1;
-      sh->exit_code = 1;
-      return;
-    }
+    if (n == 0) { bad_subst(sh, "${}"); return; }
     emit_value(out, mask, "", quoted);
     return;
   }
   char *name = sb_strndup(s + i, nlen);
   i += nlen;
-  /* ${a[...]}：索引数组下标。必须放在 ${!name} 间接展开之前，
-   * 因为 ${!a[@]} 表示“数组下标列表”。 */
+  /* ${a[...]}: an array subscript. It precedes the ${!name} indirection
+   * because ${!a[@]} lists the subscripts. */
+  size_t sub_off = i + 1, sub_len = 0;
+  int has_sub = 0;
   if (i < n && s[i] == '[') {
     size_t close = i + 1;
-    while (close < n && s[close] != ']') close++;
-    if (close < n) {
-      emit_array_value(sh, name, s + i + 1, close - i - 1, length, indirect, quoted, out, mask);
-      return;
+    int depth = 0;
+    while (close < n && (s[close] != ']' || depth > 0)) {
+      if (s[close] == '[') depth++;
+      else if (s[close] == ']') depth--;
+      close++;
     }
+    if (close < n) { has_sub = 1; sub_len = close - i - 1; i = close + 1; }
   }
   const char *rest = s + i;
   size_t rlen = n - i;
-  /* ${!prefix@} / ${!prefix*}：列出以 prefix 开头的变量名。 */
-  if (indirect && rlen == 1 && (rest[0] == '@' || rest[0] == '*')) {
+  const unsigned char *rq = q + i;
+  const char *sub = s + sub_off;
+  const unsigned char *subq = q + sub_off;
+
+  /* ${!prefix@} / ${!prefix*}: the variables beginning with prefix. */
+  if (indirect && !has_sub && rlen == 1 && (rest[0] == '@' || rest[0] == '*')) {
     size_t plen = strlen(name);
     int first = 1;
     for (int k = 0; k < sh->nvars; k++) {
@@ -922,283 +1794,178 @@ static void param_inner(Shell *sh, const char *s, size_t n, const unsigned char 
     }
     return;
   }
+  if (sb_attr_get(sh,name)&VA_NAMEREF) {
+    const char *key=NULL, *target=sb_ref_target(sh,name,&key);
+    if (target && indirect && !has_sub && !rlen) {
+      if (key) target=sb_strfmt("%s[%s]",target,key);
+      if (sb_ref_raw(sh,name)) emit_value(out,mask,target,quoted);
+      return;
+    }
+    if (target && !key) name=(char *)target;
+    else if (has_sub) {
+      if (length) emit_value(out,mask,"0",quoted);
+      return;
+    }
+  }
+
+  int star_sub = has_sub && sub_len == 1 && (sub[0] == '@' || sub[0] == '*');
+  if (!indirect && (name[0] == '@' || name[0] == '*')) {
+    positional_expand(sh, name, rest, rlen, rq, length, quoted, out, mask);
+    return;
+  }
+  if (star_sub) {
+    array_expand(sh, name, rest, rlen, rq, sub[0] == '*', indirect, length, quoted, out, mask);
+    return;
+  }
+
+  /* Indirection: the name is read from the variable, operators still apply. */
   if (indirect) {
     const char *v = sb_var_get(sh, name);
     if (v == NULL) v = "";
     name = sb_strdup(v);
   }
 
-  if (length) {
-    if (name[0] == '@' || name[0] == '*') {
-      /* ${#@} / ${#*} 是位置参数个数，不是 npos 十进制串的长度。 */
-      emit_value(out, mask, sb_strfmt("%d", sh->npos), quoted);
-      return;
-    }
-    const char *v = NULL;
-    int is_set = 0;
-    (void)param_lookup(sh, name, &v, &is_set);
-    if (v == NULL) v = "";
-    emit_value(out, mask, sb_strfmt("%d", utf8_chars(v)), quoted);
-    return;
-  }
-
-  if (rlen > 0 && rest[0] == ':' && rlen > 1 &&
-      (rest[1] == '-' || rest[1] == '=' || rest[1] == '?' || rest[1] == '+')) {
-    char op = rest[1];
-    int is_set = 0;
-    const char *v = NULL;
-    int positional = !param_lookup(sh, name, &v, &is_set);
-    if (positional) is_set = sh->npos > 0;
-    else if (is_set) is_set = v != NULL && v[0] != 0; /* `:` 变体把空值视为未设置 */
-    if (op == '+' ) {
-      if (is_set) {
-        if (positional) { emit_positional(sh, out, mask, quoted, name[0] == '*'); return; }
-        Sbuf o, m;
-        sbuf_init(&o); sbuf_init(&m);
-        expand_raw(sh, rest + 2, rlen - 2, q + i + 2, &o, &m, quoted);
-        sbuf_add(out, o.p == NULL ? "" : o.p, o.len);
-        if (m.len > 0) sbuf_add(mask, m.p, m.len);
-        free(o.p); free(m.p);
-      }
-      return;
-    }
-    if (is_set) {
-      if (positional) { emit_positional(sh, out, mask, quoted, name[0] == '*'); return; }
-      emit_value(out, mask, v, quoted);
-      return;
-    }
-    if (op == '?') {
-      char *msg = operand_text(sh, rest + 2, rlen - 2, q + i + 2, NULL);
-      io_eprintf(&SB_IO_STD, "streambash: %s: %s\n", name, msg[0] != 0 ? msg : "parameter not set");
-      sh->last_status = 1;
-      sh->exit_requested = 1;
-      sh->exit_code = 1;
-      return;
-    }
-    Sbuf o, m;
-    sbuf_init(&o); sbuf_init(&m);
-    expand_raw(sh, rest + 2, rlen - 2, q + i + 2, &o, &m, quoted);
-    char *text = sbuf_take(&o);
-    if (op == '=') sb_var_set(sh, name, text, 0);
-    emit_value(out, mask, text, quoted);
-    free(m.p);
-    return;
-  }
-  if (rlen > 0 && (rest[0] == '-' || rest[0] == '=' || rest[0] == '?' || rest[0] == '+')) {
-    char op = rest[0];
-    int is_set = 0;
-    const char *v = NULL;
-    int positional = !param_lookup(sh, name, &v, &is_set);
-    if (positional) is_set = sh->npos > 0;
-    if (op == '+') {
-      if (is_set) {
-        if (positional) emit_positional(sh, out, mask, quoted, name[0] == '*');
-        else expand_raw(sh, rest + 1, rlen - 1, q + i + 1, out, mask, quoted);
-      }
-      return;
-    }
-    if (is_set) {
-      if (positional) { emit_positional(sh, out, mask, quoted, name[0] == '*'); return; }
-      emit_value(out, mask, v, quoted);
-      return;
-    }
-    if (op == '?') {
-      char *msg = operand_text(sh, rest + 1, rlen - 1, q + i + 1, NULL);
-      io_eprintf(&SB_IO_STD, "streambash: %s: %s\n", name, msg[0] != 0 ? msg : "parameter not set");
-      sh->last_status = 1;
-      sh->exit_requested = 1;
-      sh->exit_code = 1;
-      return;
-    }
-    Sbuf o, m;
-    sbuf_init(&o); sbuf_init(&m);
-    expand_raw(sh, rest + 1, rlen - 1, q + i + 1, &o, &m, quoted);
-    char *text = sbuf_take(&o);
-    if (op == '=') sb_var_set(sh, name, text, 0);
-    emit_value(out, mask, text, quoted);
-    free(m.p);
-    return;
-  }
-
   const char *val = NULL;
   int is_set = 0;
-  int positional = !param_lookup(sh, name, &val, &is_set);
-  if (positional) {
-    /* ${@:off:len} / ${*:off:len} 走切片；否则展开全部位置参数。 */
-    if (rlen > 0 && rest[0] == ':') {
-      long off = 0, len = -1;
-      const char *p = rest + 1;
-      char *endp = NULL;
-      off = strtol(p, &endp, 10);
-      if (endp != NULL && *endp == ':') len = strtol(endp + 1, NULL, 10);
-      int total = sh->npos;
-      int include_arg0 = 0;
-      long start;
-      if (off < 0) start = total + off;            /* 负数从尾部数：-1 = 最后一个 */
-      else if (off == 0) { include_arg0 = 1; start = 0; }
-      else start = off - 1;                        /* ${@:2} 从 $2 开始 */
-      if (start < 0) start = 0;
-      if (start > total) start = total;
-      int avail = (include_arg0 ? total + 1 : total) - start;
-      if (avail < 0) avail = 0;
-      if (len < 0) len = avail;
-      if (len > avail) len = avail;
-      for (long k = 0; k < len; k++) {
-        long vi = start + k;
-        const char *pv;
-        if (include_arg0) pv = (vi == 0) ? (sh->arg0 != NULL ? sh->arg0 : "streambash") : sh->pos[vi - 1];
-        else pv = sh->pos[vi];
-        if (name[0] == '*') {
-          if (k > 0) {
-            char sep = ifs_chars(sh)[0];
-            if (sep != 0) putc_m(out, mask, sep, quoted ? Q_SQ : Q_EXP);
-          }
-          put(out, mask, pv, strlen(pv), quoted ? Q_SQ : Q_EXP);
-        } else if (quoted) {
-          if (k > 0) putc_m(out, mask, 0, Q_BREAK);
-          if (pv[0] == 0) putc_m(out, mask, 0, Q_EMPTY);
-          else put(out, mask, pv, strlen(pv), Q_SQ);
-        } else {
-          if (k > 0) putc_m(out, mask, ' ', Q_EXP);
-          put(out, mask, pv, strlen(pv), Q_EXP);
-        }
-      }
-      return;
-    }
-    emit_positional(sh, out, mask, quoted, name[0] == '*');
-    return;
+  int positional = 0;
+  if (has_sub) {
+    val = array_elem(sh, name, sub, sub_len);
+    is_set = val != NULL;
+  } else {
+    positional = !param_lookup(sh, name, &val, &is_set);
   }
-  if (val == NULL) val = "";
-  if (rest[0] == '@' && rlen >= 2 && rest[1] == 'Q') {
-    emit_value(out, mask, shell_quote(val), quoted);
-    return;
-  }
-  if (rlen == 0) {
-    if (!is_set && !unset_ok(sh, name)) return;
-    emit_value(out, mask, val, quoted);
+  if (length) {
+    if (positional) { emit_value(out, mask, sb_strfmt("%d", sh->npos), quoted); return; }
+    if (val == NULL) val = "";
+    emit_value(out, mask, sb_strfmt("%d", utf8_chars(val)), quoted);
     return;
   }
 
-  /* pattern operations */
-  if (rest[0] == '#' || rest[0] == '%') {
-    int longest = rlen > 1 && (rest[1] == '#' || rest[1] == '%');
-    size_t pat_off = longest ? 2 : 1;
-    char *pat = operand_text(sh, rest + pat_off, rlen - pat_off, q + i + pat_off, NULL);
-    const char *res = val;
-    char *tmp = NULL;
-    if (rest[0] == '#') {
-      int cut = match_prefix_len(pat, val, strlen(val), longest);
-      if (cut >= 0) { tmp = sb_strdup(val + cut); res = tmp; }
-    } else {
-      int cut = match_suffix_start(pat, val, strlen(val), longest);
-      if (cut >= 0) { res = sb_strndup(val, (size_t)cut); }
-    }
-    emit_value(out, mask, res, quoted);
-    return;
-  }
-  if (rest[0] == '/') {
-    int all = rlen > 1 && rest[1] == '/';
-    size_t off = all ? 2 : 1;
-    int anchor_start = 0, anchor_end = 0;
-    if (off < rlen && rest[off] == '#') { anchor_start = 1; off++; }
-    else if (off < rlen && rest[off] == '%') { anchor_end = 1; off++; }
-    size_t slash = off;
-    while (slash < rlen && rest[slash] != '/') slash++;
-    char *pat = operand_text(sh, rest + off, slash - off, q + i + off, NULL);
-    char *rep = slash < rlen ? operand_text(sh, rest + slash + 1, rlen - slash - 1, q + i + slash + 1, NULL) : sb_strdup("");
-    Sbuf b;
-    sbuf_init(&b);
-    size_t vlen = strlen(val);
-    if (anchor_start) {
-      int cut = match_prefix_len(pat, val, vlen, 1);
-      if (cut >= 0) { sbuf_adds(&b, rep); sbuf_adds(&b, val + cut); }
-      else sbuf_adds(&b, val);
-    } else if (anchor_end) {
-      int cut = match_suffix_start(pat, val, vlen, 1);
-      if (cut >= 0) { sbuf_add(&b, val, (size_t)cut); sbuf_adds(&b, rep); }
-      else sbuf_adds(&b, val);
-    } else {
-      size_t pos = 0;
-      int replaced = 0;
-      while (pos <= vlen) {
-        int best_end = -1;
-        if (!(replaced && !all)) {
-          for (size_t e = vlen; e >= pos; e--) {
-            char *cand = sb_strndup(val + pos, e - pos);
-            int hit = sb_glob_match(pat, cand, 0);
-            if (hit) { best_end = (int)e; break; }
-            if (e == 0) break;
-          }
-        }
-        if (best_end < 0) { sbuf_addc(&b, val[pos]); pos++; continue; }
-        sbuf_adds(&b, rep);
-        replaced = 1;
-        if (best_end == (int)pos) {
-          if (pos < vlen) sbuf_addc(&b, val[pos]);
-          pos++;
-        } else {
-          pos = (size_t)best_end;
-        }
-        if (!all) {
-          sbuf_adds(&b, val + pos);
-          pos = vlen + 1;
-          break;
-        }
+  /* ${var:off[:len]} keeps whole characters. */
+  if (!has_sub && rlen > 0 && rest[0] == ':') {
+    size_t o = 0;
+    int colon = 0;
+    if (default_op(rest, rlen, &o, &colon) == 0) {
+      if (rlen == 1) { bad_subst(sh, "${...:}"); return; }
+      const char *base = val != NULL ? val : "";
+      size_t off = 1;
+      char *off_txt = operand_text(sh, rest + off, rlen - off, rq + off, NULL);
+      char *colonp = strchr(off_txt, ':');
+      if (colonp != NULL) *colonp++ = 0;
+      char *a = sb_arith_value(sh, *off_txt ? off_txt : "0");
+      char *b = colonp != NULL ? sb_arith_value(sh, *colonp ? colonp : "0") : NULL;
+      if (a == NULL || (colonp != NULL && b == NULL)) {
+        io_ewrites(&SB_IO_STD, "streambash: invalid substring expression\n");
+        sh->exit_requested = sh->exit_code = 1;
+        return;
       }
-    }
-    char *rr = sbuf_take(&b);
-    emit_value(out, mask, rr, quoted);
-    return;
-  }
-  if (rest[0] == ':') {
-    /* ${var:offset[:length]} */
-    size_t off = 1;
-    char *off_txt = operand_text(sh, rest + off, rlen - off, q + i + off, NULL);
-    char *colon = strchr(off_txt, ':');
-    if (colon) *colon++ = 0;
-    char *from = sb_arith_value(sh, *off_txt ? off_txt : "0");
-    char *span = colon ? sb_arith_value(sh,*colon ? colon : "0") : NULL;
-    if (!from || (colon && !span)) {
-      io_ewrites(&SB_IO_STD,"streambash: invalid substring expression\n");
-      sh->exit_requested = sh->exit_code = 1;
+      long vlen = utf8_chars(base);
+      long start = strtol(a, NULL, 10);
+      if (start < 0) start += vlen;
+      if (start < 0 || start > vlen) return;
+      long len = b != NULL ? strtol(b, NULL, 10) : vlen - start;
+      if (len < 0) len += vlen - start;
+      if (len < 0) {
+        io_ewrites(&SB_IO_STD, "streambash: substring expression < 0\n");
+        sh->exit_requested = sh->exit_code = 1;
+        return;
+      }
+      const char *begin = utf8_advance(base, (size_t)start);
+      const char *end = utf8_advance(begin, (size_t)len);
+      emit_value(out, mask, sb_strndup(begin, (size_t)(end - begin)), quoted);
       return;
     }
-    long start = strtol(from,NULL,10), vlen = utf8_chars(val);
-    if (start < 0) start += vlen;
-    if (start < 0 || start > vlen) return;
-    long len = span ? strtol(span,NULL,10) : vlen-start;
-    if (len < 0) len += vlen-start;
-    if (len < 0) {
-      io_ewrites(&SB_IO_STD,"streambash: substring expression < 0\n");
-      sh->exit_requested = sh->exit_code = 1;
-      return;
-    }
-    const char *begin = utf8_advance(val,(size_t)start);
-    const char *end = utf8_advance(begin,(size_t)len);
-    emit_value(out,mask,sb_strndup(begin,(size_t)(end-begin)),quoted);
-    return;
-  }
-  if (rest[0] == '^' || rest[0] == ',') {
-    int all = rlen > 1 && rest[1] == rest[0];
-    int upper = rest[0] == '^';
-    char *copy = sb_strdup(val);
-    for (size_t k = 0; copy[k] != 0; k++) {
-      if (!all && k > 0) break;
-      char c = copy[k];
-      if (upper && c >= 'a' && c <= 'z') copy[k] = (char)(c - 32);
-      else if (!upper && c >= 'A' && c <= 'Z') copy[k] = (char)(c + 32);
-    }
-    emit_value(out, mask, copy, quoted);
-    return;
   }
 
-  emit_value(out, mask, val, quoted);
+  /* ${var:-word} ${var:=word} ${var:?word} ${var:+word} */
+  {
+    size_t off = 0;
+    int colon = 0;
+    int op = default_op(rest, rlen, &off, &colon);
+    if (op != 0) {
+      int set = val != NULL && (!colon || val[0] != 0);
+      if (op == '+') {
+        if (set) emit_word(sh, rest + off, rlen - off, rq + off, quoted, out, mask);
+        return;
+      }
+      if (set) {
+        emit_value(out, mask, val, quoted);
+        return;
+      }
+      if (op == '?') {
+        char *msg = operand_text(sh, rest + off, rlen - off, rq + off, NULL);
+        param_fail(sh, name, msg[0] != 0 ? msg : colon ? "parameter null or not set" : "parameter not set");
+        return;
+      }
+      Sbuf o, m;
+      sbuf_init(&o);
+      sbuf_init(&m);
+      expand_raw(sh, rest + off, rlen - off, rq + off, &o, &m, quoted);
+      char *text = sbuf_take(&o);
+      if (op == '=') {
+        if (positional) { param_fail(sh, name, "cannot assign to positional parameter"); free(m.p); return; }
+        if (has_sub) sb_assign_elem(sh, name, operand_text(sh, sub, sub_len, subq, NULL), text, 0);
+        else if (sb_assign(sh,name,text,-1)) sh->exit_requested=sh->exit_code=1;
+      }
+      emit_value(out, mask, text, quoted);
+      free(m.p);
+      return;
+    }
+  }
+
+  if (val == NULL) {
+    /* Unset without an operator: nothing (an error under set -u). bash
+     * still allows ${unset@Q}. */
+    int is_at = rlen >= 2 && rest[0] == '@';
+    if (!is_set && !is_at && !unset_ok(sh, name)) return;
+    val = "";
+  }
+  scalar_ops(sh, name, val, rest, rlen, rq, quoted, out, mask);
+}
+
+/* $(< file): bash reads the file without running a command. */
+static int input_only(Shell *sh, const char *src, size_t len, Sbuf *out) {
+  size_t a = 0;
+  while (a < len && (src[a] == ' ' || src[a] == '\t' || src[a] == '\n')) a++;
+  if (a >= len || src[a] != '<') return 0;
+  Lexer lx;
+  lex_init(&lx, src + a + 1, len - a - 1);
+  Token t;
+  if (!lex_next(&lx, &t) || t.kind != TK_WORD) return 0;
+  size_t rest = lx.pos;
+  while (rest < len - a - 1 && (src[a + 1 + rest] == ' ' || src[a + 1 + rest] == '\t' || src[a + 1 + rest] == '\n')) rest++;
+  if (rest != len - a - 1) return 0;
+  char *path = sb_expand_assign(sh, &t.word);
+  size_t n = 0;
+  char *data = sb_read_file(path, &n);
+  if (data == NULL) {
+    io_eprintf(&SB_IO_STD, "streambash: %s: No such file or directory\n", path);
+    sh->cmdsub_status = 1;
+    return 1;
+  }
+  sh->cmdsub_status = 0;
+  if (memchr(data, 0, n)) {
+    size_t used = 0;
+    for (size_t i = 0; i < n; i++) if (data[i]) data[used++] = data[i];
+    n = used;
+    io_ewrites(&SB_IO_STD, "streambash: warning: command substitution: ignored null byte in input\n");
+  }
+  sbuf_add(out, data, n);
+  free(data);
+  return 1;
 }
 
 static void emit_cmdsub(Shell *sh, const char *src, size_t len, Sbuf *out, Sbuf *mask, int quoted) {
-  char *cap = sb_capture(sh, src, len);
+  char *cap = NULL;
+  Sbuf file;
+  sbuf_init(&file);
+  if (input_only(sh, src, len, &file)) cap = sbuf_take(&file);
+  else cap = sb_capture(sh, src, len);
   size_t n = strlen(cap);
-  while (n > 0 && (cap[n - 1] == '\n' || cap[n - 1] == '\r')) n--;
+  while (n && cap[n - 1] == '\n') {
+    n--;
+    if (n && cap[n - 1] == '\r') n--;
+  }
   put(out, mask, cap, n, quoted ? Q_SQ : Q_EXP);
 }
 
@@ -1229,6 +1996,27 @@ static void expand_dollar(Shell *sh, const Word *w, size_t *ip, Sbuf *out, Sbuf 
     }
     *ip = e;
     return;
+  }
+  if (c == '[') {
+    /* $[expr]: the old spelling of arithmetic expansion, with assignment. */
+    size_t j = i + 2;
+    int depth = 1;
+    while (j < len) {
+      if (s[j] == '\\' && j + 1 < len) { j += 2; continue; }
+      if (s[j] == '[') depth++;
+      else if (s[j] == ']' && --depth == 0) break;
+      j++;
+    }
+    if (j < len) {
+      char *v = eval_arith(sh, s + i + 2, j - i - 2);
+      if (v == NULL) {
+        io_eprintf(&SB_IO_STD, "streambash: arithmetic syntax error\n");
+        sh->last_status = sh->exit_code = 1;
+        sh->exit_requested = 1;
+      } else emit_value(out, mask, v, quoted);
+      *ip = j + 1;
+      return;
+    }
   }
   if (c == '{') {
     size_t e = sb_skip_dollar(s, len, i);
@@ -1688,7 +2476,7 @@ static void brace_expand_rec(const char *s, size_t n, const unsigned char *m,
 static int word_has_glob_chars(const char *s, size_t n, const unsigned char *m) {
   for (size_t i = 0; i < n; i++) {
     if (m && m[i]!=Q_NONE && m[i]!=Q_EXP) continue;
-    if (s[i] == '*' || s[i] == '?') return 1;
+    if (s[i] == '*' || s[i] == '?' || (strchr("@!+",s[i]) && i+1<n && s[i+1]=='(')) return 1;
     /* 未闭合的 `[` 是普通字符（bash 同）：`[` 作为 test 命令名时不能触发
      * 目录枚举，否则每次循环都要扫一遍 cwd。 */
     if (s[i] == '[') {
@@ -1723,7 +2511,7 @@ void sb_expand_word(Shell *sh, const Word *w, FieldList *out) {
     unsigned char q = w->q[i];
     char c = w->s[i];
     if (q != Q_NONE) { plain = 0; break; }
-    if (c == '$' || c == '`' || c == '~' || c == '*' || c == '?' || c == '[' || c == '{') { plain = 0; break; }
+    if (c == '$' || c == '`' || c == '~' || c == '*' || c == '?' || c == '[' || c == '{' || c == '(') { plain = 0; break; }
   }
   if (plain) {
     field_push(out, sb_strdup(w->s), NULL, w->len, 1);
@@ -1745,7 +2533,8 @@ void sb_expand_word(Shell *sh, const Word *w, FieldList *out) {
   /* 大括号展开发生在字段切分之前：x{a,b} 先变成 xa、xb，再各自切分/glob。 */
   FieldList be;
   fields_init(&be);
-  brace_expand_rec(v.p == NULL ? "" : v.p, v.len, (const unsigned char *)m.p, &be, 0);
+  if (sh->flags & SB_NOBRACE) br_push(&be, v.p == NULL ? "" : v.p, v.len, (const unsigned char *)m.p);
+  else brace_expand_rec(v.p == NULL ? "" : v.p, v.len, (const unsigned char *)m.p, &be, 0);
   free(v.p);
   free(m.p);
 
@@ -1834,7 +2623,26 @@ char *sb_expand_pattern(Shell *sh, const Word *w) {
   for (size_t i = 0; i < v.len; i++) {
     char c = v.p[i];
     int quoted = i < m.len && m.p[i] == Q_SQ; /* 只有引号/转义掉的元字符按字面 */
-    if (quoted && (c == '*' || c == '?' || c == '[' || c == '\\')) sbuf_addc(&e, '\\');
+    if (quoted && strchr("*?@+!()|[]\\",c)) sbuf_addc(&e, '\\');
+    sbuf_addc(&e, c);
+  }
+  free(m.p);
+  free(v.p);
+  return sbuf_take(&e);
+}
+
+char *sb_expand_regex(Shell *sh, const Word *w) {
+  Sbuf v, m;
+  sbuf_init(&v);
+  sbuf_init(&m);
+  expand_core(sh, w, &v, &m);
+  /* bash: any quoted part of the pattern matches itself. */
+  Sbuf e;
+  sbuf_init(&e);
+  for (size_t i = 0; i < v.len; i++) {
+    char c = v.p[i];
+    int quoted = i < m.len && m.p[i] == Q_SQ;
+    if (quoted && strchr("\\.[]{}()*+?^$|", c)) sbuf_addc(&e, '\\');
     sbuf_addc(&e, c);
   }
   free(m.p);

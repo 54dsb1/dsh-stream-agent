@@ -41,7 +41,7 @@ Thumbs.db
 .trae-html-share-packages/
 /video/
 
-# 原生 shell 增量编译缓存（发布物只含 bin/streambash.exe）
+# 原生 shell 增量编译缓存（仅发布构建后的 CLI 和 host）
 bin/.obj/
 
 # 插件本地运行产物（压缩归档 / 结果落盘；P5/P0-7 共用）

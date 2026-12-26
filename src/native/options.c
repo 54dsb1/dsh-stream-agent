@@ -4,21 +4,27 @@
 #include <string.h>
 
 /* Use the same switches for "set -eu", "set -o ..." and shopt -o. */
-typedef struct { const char *name; char short_name; unsigned flag; } Option;
+/* `invert`: the flag is stored cleared while the option is on (braceexpand). */
+typedef struct { const char *name; char short_name; unsigned flag; int invert; } Option;
 static const Option standard[]={
-  {"errexit",'e',0}, {"nounset",'u',0}, {"pipefail",0,0}, {"xtrace",'x',0},
-  {"noglob",'f',SB_NOGLOB}, {"noclobber",'C',SB_NOCLOBBER}, {0}
+  {"errexit",'e',0,0}, {"errtrace",'E',SB_ERRTRACE,0}, {"nounset",'u',0,0}, {"pipefail",0,0,0}, {"xtrace",'x',0,0},
+  {"noglob",'f',SB_NOGLOB,0}, {"noclobber",'C',SB_NOCLOBBER,0},
+  {"",'B',SB_NOBRACE,1}, {0}
 };
 static const Option extended[]={
-  {"dotglob",0,SB_DOTGLOB}, {"nullglob",0,SB_NULLGLOB}, {"failglob",0,SB_FAILGLOB},
-  {"nocaseglob",0,SB_NOCASEGLOB}, {"globstar",0,SB_GLOBSTAR}, {0}
+  {"extglob",0,SB_EXTGLOB,0}, {"nocasematch",0,SB_NOCASEMATCH,0},
+  {"dotglob",0,SB_DOTGLOB,0}, {"nullglob",0,SB_NULLGLOB,0}, {"failglob",0,SB_FAILGLOB,0},
+  {"nocaseglob",0,SB_NOCASEGLOB,0}, {"globstar",0,SB_GLOBSTAR,0},
+  {"braceexpand",0,SB_NOBRACE,1}, {0}
 };
 
 static int option(Shell *sh,const Option *o,int set) {
   if (o->flag) {
-    if (set==1) sh->flags|=o->flag;
-    if (set==0) sh->flags&=~o->flag;
-    return !!(sh->flags&o->flag);
+    if (set>=0) {
+      if (set ^ o->invert) sh->flags|=o->flag;
+      else sh->flags&=~o->flag;
+    }
+    return o->invert ? !(sh->flags&o->flag) : !!(sh->flags&o->flag);
   }
   int *field=o->short_name=='e' ? &sh->opt_e : o->short_name=='u' ? &sh->opt_u :
              o->short_name=='x' ? &sh->opt_x : &sh->opt_pipefail;
@@ -54,6 +60,7 @@ int bi_set(Shell *sh,char **argv,int argc,IO *io) {
         if (sb_option(sh,argv[i++],0,on,io)) return 2;
       } else {
         for (const Option *o=standard;o->name;o++) {
+          if (!o->name[0]) continue;
           int enabled=option(sh,o,-1);
           if (on) io_printf(io,"%-15s\t%s\n",o->name,enabled?"on":"off");
           else io_printf(io,"set %co %s\n",enabled?'-':'+',o->name);
@@ -90,6 +97,7 @@ int bi_shopt(Shell *sh,char **argv,int argc,IO *io) {
       io_eprintf(io,"shopt: %s: invalid shell option name\n",argv[i]);
       failed=1;
     } else for (;o->name;o++) {
+      if (!o->name[0]) continue;
       int enabled=option(sh,o,all?-1:set);
       if (all && set!=-1 && enabled!=set) continue;
       if (!all && set==-1 && !enabled) failed=1;

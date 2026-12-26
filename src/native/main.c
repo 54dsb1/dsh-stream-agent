@@ -3,7 +3,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
-#include <shellapi.h>
 
 /* streambash — native POSIX shell entry point.
  *
@@ -19,25 +18,6 @@
  *   --version
  */
 
-static char *read_file_utf8(const char *path, size_t *len) {
-  wchar_t wpath[MAX_PATH * 4];
-  if (!sb_expand_path(path, wpath, MAX_PATH * 4)) return NULL;
-  HANDLE h = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-  if (h == INVALID_HANDLE_VALUE) return NULL;
-  Sbuf b;
-  sbuf_init(&b);
-  char buf[65536];
-  for (;;) {
-    DWORD got = 0;
-    if (!ReadFile(h, buf, sizeof(buf), &got, NULL) || got == 0) break;
-    sbuf_add(&b, buf, got);
-  }
-  CloseHandle(h);
-  if (len != NULL) *len = b.len;
-  return sbuf_take(&b);
-}
-
 static void print_parse_failure(const char *src, size_t len) {
   (void)src;
   (void)len;
@@ -48,13 +28,22 @@ static void print_parse_failure(const char *src, size_t len) {
   }
 }
 
-static void run_exit_trap(Shell *sh) {
-  if (sh->trap_exit == NULL || sh->trap_exit[0] == 0 || sh->in_subshell) return;
-  char *t = sh->trap_exit;
-  sh->trap_exit = NULL; /* 防递归 */
-  sh->last_status = sh->exit_requested ? sh->exit_code : sh->last_status;
-  sh->exit_requested = 0;
-  sb_exec_text(sh, t, strlen(t), &SB_IO_STD);
+static int finish_shell(Shell *sh, int status) {
+  if (sh->exit_requested) status = sh->exit_code;
+  if (!sh->timed_out && sh->trap_exit && *sh->trap_exit) {
+    char *action = sh->trap_exit;
+    sh->trap_exit = NULL;
+    sh->last_status = status;
+    sh->exit_requested = 0;
+    sh->has_return = 0;
+    sh->loop_break = 0;
+    sb_exec_text(sh, action, strlen(action), &SB_IO_STD);
+    /* Ordinary cleanup preserves the pending status. An explicit exit wins. */
+    if (sh->exit_requested) status = sh->exit_code;
+  }
+  sb_finish_outputs(sh);
+  sb_close_job(sh);
+  return sh->timed_out ? 124 : status;
 }
 
 static int run_script(Shell *sh, const char *src, size_t len, int allow_fallback);
@@ -82,8 +71,16 @@ static char *posixify_drive_path(const char *p) {
 }
 
 static int run_script(Shell *sh, const char *src, size_t len, int allow_fallback) {
-  int st = sb_exec_text(sh, src, len, &SB_IO_STD);
-  if (st >= 0) return st;
+  Node *complete=NULL;
+  Node *script=sb_parse_script(src,len,&complete);
+  if (script) return sb_exec_node(sh,script,&SB_IO_STD);
+  if (complete) {
+    char *message=sb_strdup(sb_parse_error?sb_parse_error:"syntax error");
+    sb_exec_node(sh,complete,&SB_IO_STD);
+    if (sh->exit_requested) return sh->exit_code;
+    io_eprintf(&SB_IO_STD,"streambash: %s\n",message);
+    return 2;
+  }
   if (sb_parse_unsupported && allow_fallback && !sh->no_fallback) {
     char *bash = sb_find_git_bash();
     if (bash != NULL) {
@@ -97,19 +94,16 @@ static int run_script(Shell *sh, const char *src, size_t len, int allow_fallback
   return 2;
 }
 
-int main(void) {
-  SetConsoleOutputCP(CP_UTF8);
-  SetConsoleCP(CP_UTF8);
+/* Keep wildcards intact until shell expansion. */
+int _dowildcard = 0;
+int wmain(int argc, wchar_t **wargv) {
+  DWORD mode;
+  if (GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode) ||
+      GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode)) SetConsoleOutputCP(CP_UTF8);
+  if (GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode)) SetConsoleCP(CP_UTF8);
 
-  int argc = 0;
-  wchar_t **wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
-  if (wargv == NULL) {
-    io_ewrites(&SB_IO_STD, "streambash: cannot read the command line\n");
-    return 127;
-  }
   char **argv = (char **)sb_alloc(sizeof(char *) * (size_t)(argc + 1));
   for (int i = 0; i < argc; i++) argv[i] = sb_utf8(wargv[i]);
-  LocalFree(wargv);
 
   const char *command = NULL;
   const char *script_file = NULL;
@@ -166,7 +160,11 @@ int main(void) {
       int on=a[0]=='-',cmd=0;
       for (const char *p=a+1;*p;p++) {
         if (*p=='c' && on) { cmd=1; continue; }
-        if (*p=='o') {
+        if (*p=='O') {
+          if (++i>=argc) return 2;
+          char *args[]={"shopt",on?"-s":"-u",argv[i]};
+          if (bi_shopt(sh,args,3,&SB_IO_STD)) return 2;
+        } else if (*p=='o') {
           if (++i>=argc || sb_option(sh,argv[i],0,on,&SB_IO_STD)) return 2;
         } else if (sb_option(sh,NULL,*p,on,&SB_IO_STD)) return 2;
       }
@@ -202,6 +200,7 @@ int main(void) {
   sb_var_set(sh, "OPTIND", "1", 0);
   char *cwd = sb_getcwd();
   sb_var_set(sh, "PWD", cwd, 1);
+  sb_array_set(sh, "DIRSTACK", 0, cwd);
   const char *home = sb_var_get(sh, "HOME");
   if (home == NULL || home[0] == 0) {
     const char *up = sb_getenv("USERPROFILE");
@@ -213,8 +212,24 @@ int main(void) {
   const char *shlvl = sb_var_get(sh, "SHLVL");
   long lvl = shlvl != NULL ? strtol(shlvl, NULL, 10) : 0;
   sb_var_set(sh, "SHLVL", sb_strfmt("%ld", lvl + 1), 1);
+  sh->c_string = command != NULL;
+  sh->start_tick = GetTickCount64();
+  sh->random_state = (unsigned)(sh->start_tick >> 6) ^ (GetCurrentProcessId() << 16)
+                  ^ (unsigned)(uintptr_t)sh;
+  /* What bash exposes for scripts that probe their shell (not exported). */
+  sb_var_set(sh, "PPID", sb_strfmt("%lu", (unsigned long)sb_parent_pid()), 0);
+  char *rid = sb_strfmt("%lu", (unsigned long)sb_user_rid());
+  sb_var_set(sh, "UID", rid, 0);
+  sb_var_set(sh, "EUID", rid, 0);
+  sb_var_set(sh, "OSTYPE", "msys", 0);
+  sb_var_set(sh, "MACHTYPE", "x86_64-pc-msys", 0);
+  sb_var_set(sh, "HOSTTYPE", "x86_64", 0);
+  char *self = posixify_drive_path(sb_self_path());
+  sb_var_set(sh, "BASH", self != NULL ? self : sb_self_path(), 0);
+  sb_var_set(sh, "BASH_VERSION", SB_BASH_VERSION, 0);
+  static const char *versinfo[6] = { "5", "3", "15", "1", "release", "x86_64-pc-msys" };
+  for (int k = 0; k < 6; k++) sb_array_set(sh, "BASH_VERSINFO", k, versinfo[k]);
 
-  sb_init_job(sh);
   if (timeout_ms > 0) sb_set_deadline(sh, timeout_ms);
 
   /* positional parameters：bash -c 'cmd' name a b → $0=name, $1=a, $2=b */
@@ -230,6 +245,9 @@ int main(void) {
     sb_set_pos(sh, pos, pcount);
   }
 
+  sh->last_arg = sh->arg0;   /* bash: $_ starts as the shell's argv[0] */
+  /* The launching shell exports `_`; bash keeps that name dynamic instead. */
+  sb_var_unset(sh, "_");
   if (is_sub) {
     sb_sub_init(sh);
     const char *funcs = sb_getenv("__SB_FUNCS");
@@ -244,40 +262,29 @@ int main(void) {
       if (loaded) return loaded;
       sh->last_status = saved;
     }
+    sb_lex_base = sh->lex_base;   /* the text starts at the line it had in the parent */
     int st = run_script(sh, body, strlen(body), 0);
-    if (sh->exit_requested) st = sh->exit_code;
-    run_exit_trap(sh);
-    sb_close_job(sh);
-    return st;
+    return finish_shell(sh, st);
   }
 
   if (command != NULL) {
     int st = run_script(sh, command, strlen(command), allow_fallback);
-    if (sh->exit_requested) st = sh->exit_code;
-    if (sh->timed_out) st = 124;
-    run_exit_trap(sh);
-    sb_close_job(sh);
-    return st;
+    return finish_shell(sh, st);
   }
 
   if (script_file != NULL) {
     size_t len = 0;
-    char *src = read_file_utf8(script_file, &len);
+    char *src = sb_read_file(script_file, &len);
     if (src == NULL) {
       io_eprintf(&SB_IO_STD, "streambash: %s: cannot read script\n", script_file);
       return 127;
     }
     int st = run_script(sh, src, len, allow_fallback);
-    if (sh->exit_requested) st = sh->exit_code;
-    if (sh->timed_out) st = 124;
-    run_exit_trap(sh);
-    sb_close_job(sh);
-    return st;
+    return finish_shell(sh, st);
   }
 
   /* No -c / script: if stdin is a console, REPL; otherwise read stdin. */
   HANDLE stdin_h = GetStdHandle(STD_INPUT_HANDLE);
-  DWORD mode = 0;
   if (GetConsoleMode(stdin_h, &mode)) {
     sh->interactive = 1;
     const char *ps1 = sb_var_get(sh, "PS1");
@@ -294,17 +301,11 @@ int main(void) {
       if (sh->exit_requested) break;
     }
     int st = sh->exit_requested ? sh->exit_code : sh->last_status;
-    run_exit_trap(sh);
-    sb_close_job(sh);
-    return st;
+    return finish_shell(sh, st);
   }
 
   size_t len = 0;
   char *src = io_read_all(&SB_IO_STD, &len);
   int st = run_script(sh, src, len, allow_fallback);
-  if (sh->exit_requested) st = sh->exit_code;
-  if (sh->timed_out) st = 124;
-  run_exit_trap(sh);
-  sb_close_job(sh);
-  return st;
+  return finish_shell(sh, st);
 }

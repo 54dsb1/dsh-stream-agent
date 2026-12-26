@@ -1,6 +1,55 @@
 # StreamBash
 
-Windows 版随包提供 C11 实现的 POSIX shell 子集，`bin/streambash.exe` 为 194 KiB。独立内建命令在当前进程执行，管道各段通过子进程隔离。部分未实现的语法可回退到本机 Git Bash。
+Windows 版随包提供 C11 实现的 POSIX shell 子集，`bin/streambash.exe` 为 244 KiB。独立内建命令在当前进程执行，管道各段通过子进程隔离。部分未实现的语法可回退到本机 Git Bash。
+
+## 2.3.0 的适用范围
+
+这个版本面向 Windows 上的非交互式脚本。用下面的命令可以验证当前二进制能否在关闭自动回退的情况下处理关联数组和整数赋值。
+
+```powershell
+.\bin\streambash.exe --no-fallback -c 'declare -A x=([one]=1 [two]=2); declare -i n=2; n+=3; echo "${x[one]} ${x[two]} $n"'
+```
+
+预期输出为 `1 2 5`。
+
+- `declare`、`typeset`、`local`、`export`、`readonly` 和 `unset` 共享变量属性。支持 `-i -r -u -l -x -a -A -n` 常见组合，函数退出时恢复外层绑定。关联数组支持键值对和 `[key]=value` 两种初始化形式，键的枚举次序可能与 Bash 不同。
+- 参数展开支持模式替换、按模式改变大小写、数组切片、`$(<file)`、`@Q` 等。`RANDOM`、`SECONDS`、`LINENO`、`$_` 按调用更新。子 shell 内函数的行号可能相对函数定义计算。`BASH` 指向当前解释器，系统身份和路径由 Windows 提供。
+- `source` 查找 PATH 并支持临时位置参数。`type -t`、`command -v` 支持一次查询多个名字。`builtin` 可调用被同名函数覆盖的内建命令。
+- 顶层脚本如果有语法错误，已完整结束的逻辑行仍会执行，出错行整行不执行。解析阶段识别出需要委托的语法时，交给一个解释器执行整个脚本，避免重复副作用。
+- `sort` 支持 `-t`、多个 `-k 起始字段,结束字段`、`n r f b` 键选项和 `-s -u`。`-n` 按十进制前缀比较，带前导加号的字段按零值处理。暂不支持键内字符偏移、区域排序或磁盘外部排序。`uniq` 可用 `-f -s -w` 指定比较范围。
+- `cut` 支持 `-b -c -f`、`--complement` 和 `--output-delimiter`。`-c` 与 `-b` 均按字节选择。`tr` 分块处理，支持 ASCII 字符类、八进制转义、补集、删除和选择性压缩。多字节字符集不保证与所有区域设置一致。
+- `od` 支持单输入流、`-An -c -b -x -v -j -N -w` 和常用 `-t` 无符号、八进制、十六进制格式。`base64` 支持解码、忽略无关字节和自定义折行，包括 `-w0`。这两个工具都保留二进制输入。
+- 插件校验工作目录参数，以规范化后的路径组件判断网络共享目录。UTF-16 读取回退遵守 `offset` 与 `limit`，遇到残缺编码或嵌入空字符会保留原始读取错误。
+
+### 后台启动与终端
+
+插件优先启动 `streambash-host.exe`。它通过标准流接收脚本和返回结果，Windows 无需为每个工具请求分配控制台。终端继续使用 `bin/streambash.exe`，保留控制台、REPL 和同步退出行为。两个程序由同一组目标文件链接，每次命令仍有独立的进程、工作目录和变量。显式配置的可执行文件路径优先。可以用 `node scripts/bench-streambash-pair.mjs 旧版.exe bin/streambash-host.exe 7` 交替计时，测试包含进程创建、命令替换、管道以及 16 万行文本处理。
+
+### 常用脚本语义
+
+- `pushd`、`popd`、`dirs` 支持栈顶交换、正反索引和 `-n`，`dirs` 提供 `-c`、`-l`、`-p`、`-v`。可读取 `DIRSTACK`，`cd` 搜索 `CDPATH`。目录路径受 Windows 文件系统规则影响，物理与逻辑符号链接路径未完全区分。
+- `trap '…' ERR` 可以读取失败状态和命令，支持 `set -E`、`set -o errtrace`、`trap -p` 和清除处理程序。条件测试、取反与受保护的逻辑分支不会重复触发。管道按照整体状态触发。EXIT 处理程序保留退出码，显式 `exit` 可以覆盖它。未实现完整 POSIX 信号、DEBUG 或 RETURN。
+- `exec {fd}>log` 和 `exec {fd}<input` 在 10–15 中选择可用描述符，支持 `>&"$fd"`、`read -u "$fd"`、`exec {fd}>&-` 与 `exec {fd}<&-`。这些描述符仅在当前 Shell 中可用。命名重定向会保留到关闭或当前 Shell 结束。
+- `cat <(命令一) 文件 <(命令二)` 保留每个操作数的次序和二进制内容。生产命令依次把内容写入随句柄关闭而删除的临时文件，适合有限输入。此模型不适用于无限流、依赖并发读取的生产者或不允许共享删除的外部读取器。独立的 `>(命令)` 参数及拼接形式仍需 Git Bash。显式输出重定向 `> >(命令)` 使用管道。
+- 单独的 `$(pwd)` 可直接读取工作目录，同名函数仍按脚本执行。命令替换遇到空字节会丢弃该字节并警告，保留后续数据，去除尾部 LF 或 CRLF，并保留单独的 CR。
+
+### 2.3.0 新增的脚本用法
+
+```bash
+shopt -s extglob
+files=(src/*.@(c|h))
+trim() {
+  local -n value=$1
+  value=${value##+([[:space:]])}
+}
+label='  build'
+trim label
+printf '%s\n' "$label" | tee >(tr a-z A-Z > upper.txt) > original.txt
+```
+
+- `@(...)`、`?(...)`、`*(...)`、`+(...)` 和 `!(...)` 支持嵌套和分支。文件匹配、`case` 和参数展开使用 `extglob` 开关。把 `shopt -s extglob` 放在使用模式的逻辑行或函数定义之前，也可以启动时传 `-O extglob`。`[[ $x == 模式 ]]` 默认支持扩展匹配，引用整个模式会按字面值比较。
+- `declare -n`、`local -n` 和 `typeset -n` 可以指向标量、数组或单个元素。`${!ref}` 取目标名，`[[ -R ref ]]` 判断已绑定的名称引用。`unset ref` 删除目标，`unset -n ref` 解除绑定并保留目标。`declare +n ref` 保留目标名作为普通字符串。
+- `tee >(命令) >(命令)` 和 `> >(命令)` 通过管道传输。主命令返回自己的状态，最近一个下游的状态可用 `wait "$!"` 读取。持久重定向可用 `exec {fd}> >(cat > log)`，写完用 `exec {fd}>&-` 关闭。复制过的描述符也要关闭，下游才能读到 EOF。
 
 ## 2.2.0 的脚本兼容性
 
@@ -20,7 +69,7 @@ find src -type f -name '*.ts' -print0 | xargs -0 -r grep -nC2 'timeoutMs'
 ### 2.1.2 文本处理与管道
 
 - `cut -f` 在读取前解析、排序并合并字段范围。支持多个文件、开放区间、空字段、`--` 和 `-s`。无分隔符的行默认原样输出，`-s` 跳过。分隔符限单字节。
-- `sort -n` 直接比较十进制前缀，避免浮点舍入把相邻大整数合并。`-u` 在相同键中保留第一行。暂不支持 `-k` 等复杂选项，遇到未支持的开关返回错误。`uniq -i` 按相邻行忽略大小写。
+- `sort -n` 直接比较十进制前缀，避免浮点舍入把相邻大整数合并。`-u` 在相同键中保留第一行。从 2.2.3 起支持按字段排序，遇到未支持的开关返回错误。`uniq -i` 按相邻行忽略大小写。
 - 区分大小写的字面量 `grep` 使用直接查找。文本工具合并小块写入，`wc -l` 按块查找换行，管道缓冲区增至 64 KiB。文本工具按字节处理，不适合带 NUL 的二进制数据。
 
 **同机对照**　Windows 上生成 160,000 行数据，禁用外部 Bash 回退。每项预热后交替执行 5 轮，校验退出状态和标准输出。下表给出包含进程创建的中位耗时，单位为 ms。
@@ -42,7 +91,8 @@ find src -type f -name '*.ts' -print0 | xargs -0 -r grep -nC2 'timeoutMs'
 - `head`、`tail` 对文件和管道都保留末行原字节，支持带符号的行数和字节数。普通文件按需读取，管道保留尚不能输出的尾部，超长行仍会增加内存。 `wc` 分块计数，多个文件的字符数纳入合计，读失败返回非零。
 - `sed -i` 先解析整组脚本，写到同目录的临时文件后再替换原文件。按单个文件提交，不支持带备份后缀的 `-i`、二进制 NUL 文本或重解析点。编辑模式仍需缓存该文件的输出。建议先在副本上核对改写范围。
 - 工具回传的单流字节预算包含省略标记。配置的最长超时覆盖默认超时。测试结果含明确错误或截断信号时停止提示验证通过。
-- 在 Windows 上运行 `python scripts/check-native-cases.py` 检查 184 项对照用例。使用 `python scripts/bench-review.py <旧版exe> <新版exe> 15` 复现同机对照，要求 Windows、Python 3.10+。命令仅使用自建的临时文件。
+- 在 Windows 上运行 `python scripts/check-native-cases.py
+python scripts/native-diff.py --corpus test/native-cases` 检查 184 项对照用例。使用 `python scripts/bench-review.py <旧版exe> <新版exe> 15` 复现同机对照，要求 Windows、Python 3.10+。命令仅使用自建的临时文件。
 
 ### 2.1.0 行为与边界
 
@@ -76,16 +126,20 @@ src/native/
   glob.c          文件名展开、引号掩码、递归通配
   exec.c          变量/函数、重定向、管道、子 shell、Job Object 超时
   builtins.c      shell 内建与命令表
+  declare.c       声明、作用域与数组初始化
   options.c       set、shopt、getopts
   read.c          read、mapfile、readarray
   tools.h         文本工具和命令分批的共享接口
   textio.c        行缓冲、换行处理、BRE 转换
   grep.c / find.c / sed.c / xargs.c    搜索、目录遍历、编辑和批量命令
+  textsort.c      sort、uniq、cut、tr
+  bytes.c         od 和 base64
   utils.c         其他文件与文本工具
   regex.c         ERE 引擎（Thompson NFA，grep/sed 共用）
   win.c           路径、PATH/PATHEXT、CreateProcess、Git Bash 回退
   main.c          CLI（-c / 脚本 / stdin / REPL / 超时）
-bin/streambash.exe  构建产物（MinGW，-Oz 或 -Os，-s，无 MinGW DLL）
+bin/streambash-host.exe  插件后台版（由 build 复制到 dist/streambash）
+bin/streambash.exe  终端版（MinGW，-Oz 或 -Os，-s，无 MinGW DLL）
 ```
 
 每个字节都带一个 **quote mask**（未引用 / 单引号 / 双引号 / 展开产物 / 硬字段边界），
@@ -111,14 +165,14 @@ bin/streambash.exe  构建产物（MinGW，-Oz 或 -Os，-s，无 MinGW DLL）
 
 Windows 原生 time 使用高分辨率计时器，按毫秒显示 real 经过时间，保留被测命令的退出码。计时包含进程启动和输入输出。若高分辨率计时器不可用则使用系统毫秒时钟。原生实现无法准确汇总所有子进程的 CPU 时间，R3 移除了此前固定为零的 user 和 sys 行。外部 Bash 的输出格式由对应 shell 决定。
 
-解析阶段识别出不支持的语法时，例如 `declare -A map`，会在执行脚本前把原文及位置参数交给 Git Bash，并在 stderr 标明解释器路径。单条命令找不到时，回退只传递已展开的参数，避免再次执行命令替换或重定向。内建工具的无效参数通常会直接报错。
+解析阶段识别出不支持的语法时，例如 `echo ok 16>out`，会在执行脚本前把原文及位置参数交给 Git Bash，并在 stderr 标明解释器路径。单条命令找不到时，回退只传递已展开的参数，避免再次执行命令替换或重定向。内建工具的无效参数通常会直接报错。
 
 可用插件配置 `bashPath` 或环境变量 `STREAMBASH_BASH` 指定解释器。设置 `--no-fallback`、`fallback: false` 或插件 `bashPath: ''` 可禁止自动回退。原生解析器明确拒绝的语法返回 2，找不到命令时返回 127。
 
 ## 4. 内建工具
 
 `ls cat head tail wc grep find mkdir rmdir rm cp mv touch sed sort uniq cut tr basename
-dirname tee env which sleep date seq du xargs ln chmod stat`
+dirname tee env which sleep date seq du xargs ln chmod stat od base64`
 
 - `ls`：`-a -A -l -h -1 -d -R -t -S -r`；输出到管道/重定向时自动一行一个。
 - `grep`：`-r -R -n -i -v -l -c -q -w -H -h -E -F -e -x -m -o`，另支持 `-A -B -C`、数字简写和上下文组分隔符。重叠的上下文只输出一次。
@@ -142,8 +196,7 @@ dirname tee env which sleep date seq du xargs ln chmod stat`
 | `timeoutMs` | 否 | 默认 120000，上限 600000；超时杀整棵进程树 |
 | `description` / `sandbox_permissions` / `justification` | 否 | 兼容宿主入参，不参与执行 |
 
-执行器选择：`config.binaryPath` > `STREAMBASH_BIN` > 包内 `dist/streambash/streambash.exe`
-/ `bin/streambash.exe` > PATH 里的 `streambash.exe`；都没有时才退回 Git Bash 桥接。
+执行器依次查找 `config.binaryPath`、`STREAMBASH_BIN`、包内的 `streambash-host.exe`、包内的 `streambash.exe` 和 PATH 中的 `streambash.exe`。无可用原生程序时可以回退到 Git Bash。
 
 ### 5.2 本地命令行
 
@@ -202,9 +255,10 @@ POSIX 机器用 `bin/streambash.sh`（`exec bash --noprofile --norc "$@"`）。
 
 | 产物 | 大小 |
 | --- | --- |
-| `bin/streambash.exe` | 194 KiB |
-| `src/native/` | 约 1.18 万行 C11，含头文件 |
-| `dist/entry/streambash.js` | 约 38.5 KiB |
+| `bin/streambash.exe`（终端） | 244 KiB |
+| `dist/streambash/streambash-host.exe`（后台） | 244 KiB |
+| `src/native/` | 约 1.53 万行 C11，含头文件 |
+| `dist/entry/streambash.js` | 约 38.8 KiB |
 
 以下为历史 `npm run bench:streambash` 样本，供区分进程启动和管道开销使用。
 
@@ -257,12 +311,12 @@ python scripts/check-git-bash.py     # 需 Git for Windows，可用 --bash 指�
 
 ## 13. 已知边界
 
-- 支持索引数组，关联数组未实现。select 从标准输入按行读取，菜单及 PS3 写到标准错误。
+- 支持索引数组和关联数组。名称引用不支持数组本身带 `-n` 属性，递归引用会报错。扩展模式最多嵌套 64 层，访问状态表最多使用 64 MiB。只实现部分 trap 事件。select 从标准输入按行读取，菜单及 PS3 写到标准错误。
 - 管道 `|&` 在显式重定向后合并 stderr。描述符范围 0–15，3–15 仅供壳内使用。coproc 使用两个空闲描述符，支持命名复合命令与匿名命令。
 
   `coproc X { read v; echo "got:$v"; }; echo test >&"${X[1]}"; read -u "${X[0]}" reply; echo "$reply"; wait "$X_PID"`
 
-- `cat < <(echo ok)` 先捕获输入，`echo ok > >(cat)` 用管道输出并等待读取方。不能把任意替换当作 /dev/fd 路径传给程序，未实现 exec 持久输出进程替换。协进程读取至 EOF 前需要关闭写端。
+- `cat < <(echo ok)` 先捕获输入，`echo ok > >(cat)` 用管道输出并等待读取方。进程替换参数必须是单独的词。除内建 `tee` 直接使用管道外，普通文件路径参数使用临时文件，输出在主命令返回后传给下游。依赖双向实时握手、无限流或通过 `/dev/fd` 重新打开描述符的程序仍需完整的 Unix 环境。协进程读取至 EOF 前需要关闭写端。
 - 正则引擎无反向引用（`\1`），sed 替换支持 `&` 与整段匹配；复杂 BRE 建议回退 Git Bash。
 - 无作业控制（`fg`/`bg`/`jobs` 为占位）；`wait` 等待全部后台任务，wait PID 收集指定子进程状态，最多登记 128 个待回收任务。shell 退出时
   仍在运行的后台任务会随 Job Object 一起结束（工具调用是一过性的，不留下孤儿进程）。

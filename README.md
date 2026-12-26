@@ -81,7 +81,7 @@ compactionLowWater: 0.18
 
 ## 工具速查
 
-Windows 随包提供 StreamBash 2.2.0。可以直接运行常见的 `.sh` 脚本，例如带 `set -euo pipefail`、`grep -C`、`find -printf`、`sed -i` 和 `xargs -0` 的流水线。需要关联数组等高级语法时，建议保留 Git Bash。运行脚本前请确认环境与权限。原生命令可以启动本地进程，具体边界见 [StreamBash 说明](./docs/streambash.md)。
+Windows 随包提供 StreamBash 2.3.0。可以直接运行常见的 `.sh` 脚本，例如带 `set -euo pipefail`、`grep -C`、`find -printf`、`sed -i` 和 `xargs -0` 的流水线。插件后台和终端共用同一套 Shell 实现。原生支持数组、整数属性、目录栈、常用 ERR 与 EXIT 陷阱，`extglob` 扩展通配、`declare -n` 名称引用和双向进程替换。`tee >(命令)` 可以同时向多个下游写入二进制数据。需要交互式作业控制或尚未支持的 GNU 选项时，请保留 Git Bash。运行脚本前请确认环境与权限。原生命令可以启动本地进程，具体边界见 [StreamBash 说明](./docs/streambash.md)。
 
 <details>
 <summary>展开文本协议的 25 条命令</summary>
@@ -135,7 +135,7 @@ npm run check
 node scripts/replay.mjs . --functions --long
 ```
 
-本版构建包含 `dist/` 78 个文件。回归结果为 1416 用例 / 1416 通过。长对话回放使用合成流，模型正确率和费用需另行实测。
+本版构建包含 `dist/` 79 个文件。回归结果为 1427 用例 / 1427 通过。长对话回放使用合成流，模型正确率和费用需另行实测。
 
 [架构与维护指南](./docs/architecture.md) 说明请求路径、配置优先级及离线对照方法。
 

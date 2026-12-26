@@ -87,13 +87,25 @@ static int parse_options(Shell *sh,char **argv,int argc,IO *io,Options *o,int ma
   return i;
 }
 
+static int reset_array(Shell *sh,const char *name,int keep,IO *io) {
+  int flags=sb_attr_get(sh,name);
+  if (flags&(VA_RDONLY|VA_ASSOC)) {
+    io_eprintf(io,"read: %s: expected writable indexed array\n",name);
+    return 1;
+  }
+  if (!keep) sb_var_unset(sh,name);
+  sb_attr_set(sh,name,flags|VA_ARRAY,1);
+  return 0;
+}
+
 int bi_mapfile(Shell *sh,char **argv,int argc,IO *io) {
   Options o={0};
   if (parse_options(sh,argv,argc,io,&o,1)<0 || o.offset>=1048576) {
     io_ewrites(io,"mapfile: invalid option, descriptor or array name\n");
     return 2;
   }
-  if (!o.origin) sb_var_unset(sh,o.array);
+  o.array=(char *)sb_ref_target(sh,o.array,NULL);
+  if (!o.array || reset_array(sh,o.array,o.origin,io)) return 1;
   Sbuf b={0};
   int c,idx=o.offset,status=0;
   while (!o.count || idx-o.offset<o.count) {
@@ -190,10 +202,11 @@ int bi_read(Shell *sh,char **argv,int argc,IO *io) {
   Fields f={b.p?b.p:"",q.p,o.exact?"":ifs?ifs:" \t\n",b.len,0};
   skip_space(&f);
   if (o.array) {
-    sb_var_unset(sh,o.array);
+    o.array=(char *)sb_ref_target(sh,o.array,NULL);
+    if (!o.array || reset_array(sh,o.array,0,io)) { free(b.p); free(q.p); return 1; }
     for (int k=0;f.pos<f.len && !sh->exit_requested;k++) sb_array_set(sh,o.array,k,field(&f,0));
-  } else if (i==argc) sb_var_set(sh,"REPLY",f.text,-1);
-  else for (;i<argc;i++) sb_var_set(sh,argv[i],field(&f,i==argc-1),-1);
+  } else if (i==argc) status|=sb_assign(sh,"REPLY",f.text,-1);
+  else for (;i<argc;i++) status|=sb_assign(sh,argv[i],field(&f,i==argc-1),-1);
   free(b.p); free(q.p);
   return status;
 }

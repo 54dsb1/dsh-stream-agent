@@ -111,6 +111,35 @@ long long sb_file_size(const char *posix) {
   return ((long long)d.nFileSizeHigh << 32) | (long long)d.nFileSizeLow;
 }
 
+long long sb_file_mtime(const char *posix) {
+  wchar_t wpath[MAX_PATH * 4];
+  if (!sb_expand_path(posix, wpath, MAX_PATH * 4)) return -1;
+  WIN32_FILE_ATTRIBUTE_DATA d;
+  if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &d) || (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return -1;
+  return ((long long)d.ftLastWriteTime.dwHighDateTime << 32) | (long long)d.ftLastWriteTime.dwLowDateTime;
+}
+
+/* Same volume and file index: one file through two names (hard links too). */
+static int file_id(const char *posix, DWORD *volume, long long *index) {
+  wchar_t wpath[MAX_PATH * 4];
+  if (!sb_expand_path(posix, wpath, MAX_PATH * 4)) return 0;
+  HANDLE h = CreateFileW(wpath, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  BY_HANDLE_FILE_INFORMATION info;
+  int ok = GetFileInformationByHandle(h, &info) != 0;
+  *volume = info.dwVolumeSerialNumber;
+  *index = ((long long)info.nFileIndexHigh << 32) | (long long)info.nFileIndexLow;
+  CloseHandle(h);
+  return ok;
+}
+
+int sb_file_same(const char *a, const char *b) {
+  DWORD va, vb;
+  long long ia, ib;
+  return file_id(a, &va, &ia) && file_id(b, &vb, &ib) && va == vb && ia == ib;
+}
+
 int sb_file_readonly(const char *posix) {
   wchar_t wpath[MAX_PATH * 4];
   if (!sb_expand_path(posix, wpath, MAX_PATH * 4)) return 1;
@@ -164,6 +193,81 @@ int sb_write_file(const char *posix, const char *data, size_t len, int append) {
   BOOL ok = WriteFile(h, data, (DWORD)len, &wrote, NULL);
   CloseHandle(h);
   return ok && wrote == (DWORD)len;
+}
+
+/* Whole file as a NUL-terminated heap string (the caller frees it); NULL
+ * when it cannot be read. Shared by the script loader and $(< file). */
+char *sb_read_file(const char *posix, size_t *len) {
+  wchar_t wpath[MAX_PATH * 4];
+  if (!sb_expand_path(posix, wpath, MAX_PATH * 4)) return NULL;
+  HANDLE h = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h == INVALID_HANDLE_VALUE) return NULL;
+  /* A failed read must never execute a truncated script. Leave room for
+   * one extra byte so the EOF probe does not double a file-sized buffer. */
+  LARGE_INTEGER size;
+  size_t cap=GetFileSizeEx(h,&size) && size.QuadPart>0 && size.QuadPart<(1LL<<30)
+      ? (size_t)size.QuadPart+2 : 65536;
+  char *buf=malloc(cap);
+  size_t n=0;
+  if (!buf) goto failed;
+  for (;;) {
+    if (n+1>=cap) {
+      if (cap>SIZE_MAX/2) goto failed;
+      char *next=realloc(buf,cap*2);
+      if (!next) goto failed;
+      buf=next;
+      cap*=2;
+    }
+    DWORD got=0,want=cap-n-1>65536?65536:(DWORD)(cap-n-1);
+    if (!ReadFile(h,buf+n,want,&got,NULL)) goto failed;
+    if (!got) break;
+    n+=got;
+  }
+  CloseHandle(h);
+  buf[n]=0;
+  if (len) *len=n;
+  return buf;
+failed:
+  free(buf);
+  CloseHandle(h);
+  return NULL;
+}
+
+/* Parent process id, through the NT information class (no toolhelp snapshot,
+ * no WMI). 0 when unavailable. */
+DWORD sb_parent_pid(void) {
+  typedef LONG (NTAPI *Query_t)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+  HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+  Query_t query = nt != NULL ? (Query_t)(void (*)(void))GetProcAddress(nt, "NtQueryInformationProcess") : NULL;
+  /* PROCESS_BASIC_INFORMATION is exactly 48 bytes (other sizes are rejected):
+   * x64 layout: ExitStatus, PEB address, affinity mask, base priority, pid,
+   * parent pid -- the last one at offset 40. */
+  UCHAR info[48];
+  ULONG got = 0;
+  memset(info, 0, sizeof(info));
+  if (query == NULL || query(GetCurrentProcess(), 0, info, sizeof(info), &got) != 0) return 0;
+  return (DWORD)*(ULONG_PTR *)(info + 40);
+}
+
+/* Last sub-authority of the token user SID: what Windows offers as a uid. */
+DWORD sb_user_rid(void) {
+  HANDLE tok = NULL;
+  DWORD n = 0;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return 0;
+  GetTokenInformation(tok, TokenUser, NULL, 0, &n);
+  UCHAR *buf = n > 0 ? (UCHAR *)malloc(n) : NULL;
+  DWORD rid = 0;
+  if (buf != NULL && GetTokenInformation(tok, TokenUser, buf, n, &n)) {
+    PSID sid = ((TOKEN_USER *)buf)->User.Sid;
+    if (IsValidSid(sid)) {
+      UCHAR count = *GetSidSubAuthorityCount(sid);
+      if (count > 0) rid = *GetSidSubAuthority(sid, (DWORD)count - 1);
+    }
+  }
+  free(buf);
+  CloseHandle(tok);
+  return rid;
 }
 
 /* --------------------------------------------------------- PATH resolution */
@@ -474,7 +578,8 @@ int sb_spawn_resolved(Shell *sh,char **argv,int argc,IO *io,const char *cwd,DWOR
   LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
   SIZE_T attr_size = 0;
   DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
-  if (io != NULL && (io->in != NULL || io->out != NULL || io->err != NULL)) flags |= CREATE_NO_WINDOW;
+  /* Children must not open a window when the plugin has no console. */
+  if ((io && (io->in || io->out || io->err)) || !GetConsoleCP()) flags |= CREATE_NO_WINDOW;
   InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
   if (attr_size > 0 && unique_n > 0) {
     attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)sb_alloc(attr_size);
@@ -493,6 +598,7 @@ int sb_spawn_resolved(Shell *sh,char **argv,int argc,IO *io,const char *cwd,DWOR
 
   PROCESS_INFORMATION pi;
   ZeroMemory(&pi, sizeof(pi));
+  sb_init_job(sh); /* no job handle needed for builtin-only commands */
   BOOL ok = CreateProcessW(wapp, wcmd, NULL, NULL, TRUE, flags, wenv, wcwd,
                            (STARTUPINFOW *)&si, &pi);
   if (attrs != NULL) DeleteProcThreadAttributeList(attrs);

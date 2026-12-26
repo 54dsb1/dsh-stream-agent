@@ -3,35 +3,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* --------------------------------------------------------------- locals */
-
-int sb_locals_mark(Shell *sh) { return sh->nlocals; }
-
-void sb_locals_restore(Shell *sh, int mark) {
-  while (sh->nlocals > mark) {
-    LocalSave *l = &sh->locals[sh->nlocals - 1];
-    if (l->had) sb_var_set(sh, l->name, l->value, -1);
-    else sb_var_unset(sh, l->name);
-    sh->nlocals--;
-  }
-}
-
-static void local_save(Shell *sh, const char *name) {
-  if (sh->nlocals + 1 >= sh->lcap) {
-    int cap = sh->lcap == 0 ? 16 : sh->lcap * 2;
-    LocalSave *next = (LocalSave *)sb_alloc(sizeof(LocalSave) * (size_t)cap);
-    if (sh->nlocals > 0) memcpy(next, sh->locals, sizeof(LocalSave) * (size_t)sh->nlocals);
-    sh->locals = next;
-    sh->lcap = cap;
-  }
-  const char *old = sb_var_get(sh, name);
-  sh->locals[sh->nlocals].name = sb_strdup(name);
-  sh->locals[sh->nlocals].had = old != NULL;
-  sh->locals[sh->nlocals].value = old != NULL ? sb_strdup(old) : NULL;
-  sh->nlocals++;
-}
-
-/* --------------------------------------------------------------- helpers */
 
 static int parse_long(const char *s, long *out) {
   char *end = NULL;
@@ -118,7 +89,10 @@ static int bi_wait(Shell *sh, char **argv, int argc, IO *io) {
     DWORD pid = strtoul(argv[i], NULL, 10);
     int j = 0;
     while (j < sh->njobs && sh->jobs[j] != pid) j++;
-    if (j == sh->njobs) {
+    if (j == sh->njobs && pid && pid == sh->output_done) {
+      st = sh->output_status;
+      sh->output_done = 0;
+    } else if (j == sh->njobs) {
       io_eprintf(io, "wait: %s is not a child of this shell\n", argv[i]);
       st = 127;
     } else st = wait_job(sh, j);
@@ -288,7 +262,7 @@ bad_format:
   io_ewrites(io, "printf: invalid or excessive format\n");
   rc = 1;
 done:
-  if (target) { if (!rc) sb_var_set(sh,target,out.p ? out.p : "",-1); }
+  if (target) { if (!rc) rc=sb_assign(sh,target,out.p ? out.p : "",-1); }
   else io_write(io, out.p == NULL ? "" : out.p, out.len);
   free(out.p);
   return rc;
@@ -300,99 +274,6 @@ static int bi_pwd(Shell *sh, char **argv, int argc, IO *io) {
   io_printf(io, "%s\n", cwd);
   return 0;
 }
-
-static int bi_cd(Shell *sh, char **argv, int argc, IO *io) {
-  const char *target = NULL;
-  int print = 0;
-  if (argc < 2) target = sb_var_get(sh, "HOME");
-  else if (strcmp(argv[1], "-") == 0) { target = sb_var_get(sh, "OLDPWD"); print = 1; }
-  else target = argv[1];
-  if (target == NULL || target[0] == 0) {
-    io_ewrites(io, "cd: HOME not set\n");
-    return 1;
-  }
-  char *old = sb_getcwd();
-  if (!sb_chdir(target)) {
-    io_eprintf(io, "cd: %s: no such directory\n", target);
-    return 1;
-  }
-  char *now = sb_getcwd();
-  sb_var_set(sh, "OLDPWD", old, 1);
-  sb_var_set(sh, "PWD", now, 1);
-  if (print) io_printf(io, "%s\n", now);
-  return 0;
-}
-
-static int bi_export(Shell *sh, char **argv, int argc, IO *io) {
-  int i = 1;
-  if (i < argc && strcmp(argv[i], "-p") == 0) {
-    for (int k = 0; k < sh->nvars; k++) {
-      if (sh->vars[k].exported) io_printf(io, "export %s='%s'\n", sh->vars[k].name, sh->vars[k].value);
-    }
-    return 0;
-  }
-  if (i < argc && strcmp(argv[i], "-f") == 0) return 0;
-  if (i < argc && strcmp(argv[i], "-n") == 0) {
-    i++;
-    for (; i < argc; i++) sb_var_export(sh, argv[i], 0);
-    return 0;
-  }
-  for (; i < argc; i++) {
-    char *eq = strchr(argv[i], '=');
-    if (eq != NULL) {
-      char *name = sb_strndup(argv[i], (size_t)(eq - argv[i]));
-      sb_var_set(sh, name, eq + 1, 1);
-    } else {
-      if (sb_var_get(sh, argv[i]) == NULL) sb_var_set(sh, argv[i], "", 1);
-      else sb_var_export(sh, argv[i], 1);
-    }
-  }
-  return 0;
-}
-
-static int bi_unset(Shell *sh, char **argv, int argc, IO *io) {
-  (void)io;
-  int funcs = 0;
-  int i = 1;
-  if (i < argc && strcmp(argv[i], "-f") == 0) { funcs = 1; i++; }
-  else if (i < argc && strcmp(argv[i], "-v") == 0) i++;
-  for (; i < argc; i++) {
-    if (funcs) {
-      for (int k = 0; k < sh->nfuncs; k++) {
-        if (strcmp(sh->funcs[k].name, argv[i]) == 0) {
-          memmove(&sh->funcs[k], &sh->funcs[k + 1], sizeof(Func) * (size_t)(sh->nfuncs - k - 1));
-          sh->nfuncs--;
-          break;
-        }
-      }
-    } else {
-      const char *open=strchr(argv[i],'[');
-      if (!open) { sb_var_unset(sh,argv[i]); continue; }
-      size_t len=strlen(open);
-      if (len<3 || open[len-1]!=']' || !sb_var_is_name(argv[i],open-argv[i])) {
-        io_eprintf(io,"unset: invalid subscript: %s\n",argv[i]); return 1;
-      }
-      char *name=sb_strndup(argv[i],open-argv[i]);
-      if (len==3 && (open[1]=='*'||open[1]=='@')) { sb_var_unset(sh,name); continue; }
-      char *value=sb_eval_arith_text(sh,sb_strndup(open+1,len-2));
-      if (sh->exit_requested || !value) return 1;
-      long idx=strtol(value,NULL,10);
-      int size=sb_array_len(sh,name);
-      if (idx<0) idx+=size;
-      if (idx<0) { io_eprintf(io,"unset: invalid subscript: %s\n",argv[i]); return 1; }
-      if (idx>=size) continue;
-      SbArray *array=NULL;
-      for (int k=0;k<sh->narrays;k++) if (!strcmp(name,sh->arrays[k].name)) array=&sh->arrays[k];
-      if (!array || !array->n) sb_var_unset(sh,name);
-      else {
-        array->vals[idx]=NULL;
-        while (array->n && !array->vals[array->n-1]) array->n--;
-      }
-    }
-  }
-  return 0;
-}
-
 
 static int bi_shift(Shell *sh, char **argv, int argc, IO *io) {
   long n = 1;
@@ -470,36 +351,34 @@ static int bi_source(Shell *sh, char **argv, int argc, IO *io) {
     io_ewrites(io, "source: filename argument required\n");
     return 2;
   }
-  wchar_t wpath[MAX_PATH * 4];
-  if (!sb_expand_path(argv[1], wpath, MAX_PATH * 4)) return 1;
-  HANDLE h = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-  if (h == INVALID_HANDLE_VALUE) {
-    io_eprintf(io, "source: %s: no such file\n", argv[1]);
-    return 1;
+  const char *path=argv[1];
+  if (!strpbrk(path,"/\\:")) {
+    const char *p=sb_var_get(sh,"PATH");
+    while (p && *p) {
+      const char *end=sb_path_entry_end(p);
+      const char *candidate=end==p?path:sb_strfmt("%.*s/%s",(int)(end-p),p,path);
+      if (sb_file_exists(candidate)) { path=candidate; break; }
+      p=*end?end+1:end;
+    }
   }
-  Sbuf b;
-  sbuf_init(&b);
-  char buf[65536];
-  for (;;) {
-    DWORD got = 0;
-    if (!ReadFile(h, buf, sizeof(buf), &got, NULL) || got == 0) break;
-    sbuf_add(&b, buf, got);
-  }
-  CloseHandle(h);
+  size_t len=0;
+  char *data=sb_read_file(path,&len);
+  if (!data) { io_eprintf(io,"source: %s: cannot read file\n",argv[1]); return 1; }
+  /* A function defined in this file can outlive source. Keep its AST source
+   * in the same arena, including text used by later pipeline stages. */
+  char *script=sb_strndup(data,len);
+  free(data);
   char **saved_pos = sh->pos;
   int saved_n = sh->npos;
   if (argc > 2) { sh->pos = argv + 2; sh->npos = argc - 2; }
   int saved_hr = sh->has_return, saved_fr = sh->func_return;
   sh->has_return = 0;
-  int st = sb_exec_text(sh, b.p == NULL ? "" : b.p, b.len, io);
+  int st=sb_exec_text(sh,script,len,io);
   /* sourced 文件里的 return 只结束该文件，状态取 return 的值。 */
   if (sh->has_return) st = sh->func_return;
   sh->has_return = saved_hr;
   sh->func_return = saved_fr;
-  free(b.p);
-  sh->pos = saved_pos;
-  sh->npos = saved_n;
+  if (argc>2) { sh->pos=saved_pos; sh->npos=saved_n; }
   if (st < 0) return 2;
   return st;
 }
@@ -511,27 +390,58 @@ static int bi_eval(Shell *sh, char **argv, int argc, IO *io) {
     if (i > 1) sbuf_addc(&b, ' ');
     sbuf_adds(&b, argv[i]);
   }
-  int st = sb_exec_text(sh, b.p == NULL ? "" : b.p, b.len, io);
-  free(b.p);
+  size_t len=b.len;
+  int st=sb_exec_text(sh,sbuf_take(&b),len,io);
   if (st < 0) return 2;
   return st;
 }
 
-static int bi_command(Shell *sh, char **argv, int argc, IO *io) {
-  int i = 1;
-  int verbose = 0;
-  if (i < argc && (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "-V") == 0)) {
-    verbose = argv[i][1] == 'V';
-    i++;
-    if (i >= argc) return 0;
-    const char *name = argv[i];
-    if (sb_builtin_p(sh, name)) { io_printf(io, "%s\n", name); return 0; }
-    char *r = sb_resolve_command(sh, name);
-    if (r == NULL) return 1;
-    io_printf(io, "%s\n", verbose ? sb_strfmt("%s is %s", name, r) : r);
-    return 0;
+static const char *command_kind(Shell *sh,const char *name) {
+  static const char *words[]={"if","then","else","elif","fi","case","esac","for","select","while",
+    "until","do","done","in","function","time","{","}","!","[[","]]", "coproc",NULL};
+  for (int j=0;words[j];j++) if (!strcmp(words[j],name)) return "keyword";
+  for (int j=0;j<sh->nfuncs;j++) if (!strcmp(sh->funcs[j].name,name)) return "function";
+  if (sb_util_p(name)) return "file";
+  if (sb_builtin_p(sh,name)) return "builtin";
+  return sb_resolve_command(sh,name)?"file":NULL;
+}
+
+static int describe(Shell *sh,const char *name,char mode,IO *io) {
+  const char *kind=command_kind(sh,name);
+  if (!kind) return 1;
+  if (mode=='t') io_printf(io,"%s\n",kind);
+  else if (!strcmp(kind,"file")) {
+    const char *path=sb_util_p(name)?name:sb_resolve_command(sh,name);
+    if (!path) return 1;
+    if (mode=='v' || mode=='p') io_printf(io,"%s\n",path);
+    else io_printf(io,"%s is %s\n",name,path);
+  } else if (mode=='v') io_printf(io,"%s\n",name);
+  else if (mode!='p') io_printf(io,"%s is a %s\n",name,!strcmp(kind,"builtin")?"shell builtin":kind);
+  return 0;
+}
+
+static int bi_builtin(Shell *sh,char **argv,int argc,IO *io) {
+  int i=1;
+  if (i<argc && !strcmp(argv[i],"--")) i++;
+  if (i==argc) return 0;
+  if (!sb_builtin_p(sh,argv[i]) || sb_util_p(argv[i])) {
+    io_eprintf(io,"builtin: %s: not a shell builtin\n",argv[i]);
+    return 1;
   }
-  if (i >= argc) return 0;
+  return sb_builtin_run(sh,argv[i],argv+i,argc-i,io);
+}
+
+static int bi_command(Shell *sh,char **argv,int argc,IO *io) {
+  int i=1;
+  if (i<argc && (!strcmp(argv[i],"-v") || !strcmp(argv[i],"-V"))) {
+    char mode=argv[i++][1];
+    if (i<argc && !strcmp(argv[i],"--")) i++;
+    int found=i==argc;
+    for (;i<argc;i++) if (!describe(sh,argv[i],mode,io)) found=1;
+    return found?0:1;
+  }
+  if (i<argc && !strcmp(argv[i],"--")) i++;
+  if (i>=argc) return 0;
   if (sb_builtin_p(sh, argv[i]) && strcmp(argv[i], "command") != 0) {
     return sb_builtin_run(sh, argv[i], argv + i, argc - i, io);
   }
@@ -547,89 +457,59 @@ static int bi_command(Shell *sh, char **argv, int argc, IO *io) {
   return st;
 }
 
-static int bi_type(Shell *sh, char **argv, int argc, IO *io) {
-  int rc = 0;
-  for (int i = 1; i < argc; i++) {
-    const char *name = argv[i];
-    if (sb_builtin_p(sh, name)) io_printf(io, "%s is a shell builtin\n", name);
-    else {
-      char *r = sb_resolve_command(sh, name);
-      if (r != NULL) io_printf(io, "%s is %s\n", name, r);
-      else { io_printf(io, "%s: not found\n", name); rc = 1; }
-    }
+static int bi_type(Shell *sh,char **argv,int argc,IO *io) {
+  int rc=0,i=1;
+  char mode=0;
+  if (i<argc && (!strcmp(argv[i],"-t") || !strcmp(argv[i],"-p"))) mode=argv[i++][1];
+  if (i<argc && !strcmp(argv[i],"--")) i++;
+  for (;i<argc;i++) if (describe(sh,argv[i],mode,io)) {
+    if (!mode) io_eprintf(io,"type: %s: not found\n",argv[i]);
+    rc=1;
   }
   return rc;
 }
 
-static int bi_local(Shell *sh, char **argv, int argc, IO *io) {
-  (void)io;
-  for (int i = 1; i < argc; i++) {
-    char *eq = strchr(argv[i], '=');
-    if (eq != NULL) {
-      char *name = sb_strndup(argv[i], (size_t)(eq - argv[i]));
-      local_save(sh, name);
-      sb_var_set(sh, name, eq + 1, -1);
-    } else {
-      local_save(sh, argv[i]);
-    }
-  }
-  return 0;
+static char **trap_slot(Shell *sh, const char *name) {
+  if (!strcmp(name, "EXIT") || !strcmp(name, "0")) return &sh->trap_exit;
+  if (!strcmp(name, "ERR")) return &sh->trap_err;
+  return NULL;
 }
 
-static int bi_declare(Shell *sh, char **argv, int argc, IO *io) {
-  int export = 0;
-  int print = 0;
-  int i = 1;
-  while (i < argc && argv[i][0] == '-') {
-    for (const char *p = argv[i] + 1; *p != 0; p++) {
-      if (*p == 'x') export = 1;
-      else if (*p == 'p') print = 1;
-      else if (*p == 'f') { for (int k = 0; k < sh->nfuncs; k++) io_printf(io, "%s\n", sh->funcs[k].name); return 0; }
-    }
-    i++;
+static void print_trap(IO *io, const char *name, const char *action) {
+  if (!action) return;
+  io_writes(io, "trap -- '");
+  const char *q;
+  while ((q = strchr(action, '\''))) {
+    io_printf(io, "%.*s'\\''", (int)(q - action), action);
+    action = q + 1;
   }
-  if (print || i >= argc) {
-    for (int k = 0; k < sh->nvars; k++) io_printf(io, "declare -%s %s=%s\n",
-      sh->vars[k].exported ? "x" : "-", sh->vars[k].name, sh->vars[k].value);
-    return 0;
-  }
-  for (; i < argc; i++) {
-    char *eq = strchr(argv[i], '=');
-    if (eq != NULL) {
-      char *name = sb_strndup(argv[i], (size_t)(eq - argv[i]));
-      sb_var_set(sh, name, eq + 1, export ? 1 : -1);
-    } else {
-      if (sb_var_get(sh, argv[i]) == NULL) sb_var_set(sh, argv[i], "", export);
-      else if (export) sb_var_export(sh, argv[i], 1);
-    }
-  }
-  return 0;
-}
-
-static int bi_readonly(Shell *sh, char **argv, int argc, IO *io) {
-  (void)io;
-  for (int i = 1; i < argc; i++) {
-    char *eq = strchr(argv[i], '=');
-    if (eq != NULL) {
-      char *name = sb_strndup(argv[i], (size_t)(eq - argv[i]));
-      sb_var_set(sh, name, eq + 1, -1);
-    }
-  }
-  return 0;
+  io_printf(io, "%s' %s\n", action, !strcmp(name, "0") ? "EXIT" : name);
 }
 
 static int bi_trap(Shell *sh, char **argv, int argc, IO *io) {
-  (void)io;
-  if (argc < 2) return 0;
-  /* 只实现 EXIT(0) 的最低语义：退出前执行一次。 */
-  for (int i = 2; i < argc; i++) {
-    if (strcmp(argv[i], "EXIT") == 0 || strcmp(argv[i], "0") == 0) {
-      if (strcmp(argv[1], "-") == 0 || argv[1][0] == 0) sh->trap_exit = NULL;
-      else sh->trap_exit = sb_strdup(argv[1]);
-      return 0;
-    }
+  int i = 1, print = 0, rc = 0;
+  if (i < argc && !strcmp(argv[i], "-p")) { print = 1; i++; }
+  if (i < argc && !strcmp(argv[i], "--")) i++;
+  if (i == argc) {
+    print_trap(io, "EXIT", sh->trap_exit);
+    print_trap(io, "ERR", sh->trap_err);
+    return 0;
   }
-  return 0;
+  const char *action = NULL;
+  if (!print && strcmp(argv[i], "0")) {
+    action = argv[i++];
+    if (!strcmp(action, "-")) action = NULL;
+    if (i == argc) { io_ewrites(io, "trap: missing signal specification\n"); return 2; }
+  }
+  for (; i < argc; i++) {
+    char **slot = trap_slot(sh, argv[i]);
+    if (!slot) {
+      io_eprintf(io, "trap: %s: unsupported signal\n", argv[i]);
+      rc = 1;
+    } else if (print) print_trap(io, argv[i], *slot);
+    else *slot = action ? sb_strdup(action) : NULL;
+  }
+  return rc;
 }
 
 static int bi_alias(Shell *sh, char **argv, int argc, IO *io) {
@@ -719,6 +599,11 @@ static int test_primary(TestP *t) {
   if (t->i >= t->argc) return 0;
   const char *a = t->argv[t->i];
   if (strcmp(a, "!") == 0) { t->i++; return !test_primary(t); }
+  if ((!strcmp(a,"-R") || !strcmp(a,"-v")) && t->i+1<t->argc) {
+    const char *var=t->argv[t->i+1];
+    t->i+=2;
+    return a[1]=='R' ? (sb_attr_get(t->sh,var)&VA_NAMEREF) && sb_ref_raw(t->sh,var) : sb_var_get(t->sh,var)!=NULL;
+  }
   if (strcmp(a, "(") == 0) {
     t->i++;
     int v = test_or(t);
@@ -797,7 +682,10 @@ static const Builtin BUILTINS[] = {
   { "printf", bi_printf },
   { "pwd", bi_pwd },
   { "cd", bi_cd },
-  { "export", bi_export },
+  { "pushd", bi_dirs },
+  { "popd", bi_dirs },
+  { "dirs", bi_dirs },
+  { "export", bi_declare },
   { "unset", bi_unset },
   { "set", bi_set },
   { "shift", bi_shift },
@@ -812,14 +700,15 @@ static const Builtin BUILTINS[] = {
   { ".", bi_source },
   { "eval", bi_eval },
   { "command", bi_command },
+  { "builtin", bi_builtin },
   { "type", bi_type },
-  { "local", bi_local },
+  { "local", bi_declare },
   { "declare", bi_declare },
   { "typeset", bi_declare },
-  { "readonly", bi_readonly },
+  { "readonly", bi_declare },
   { "trap", bi_trap },
   { "alias", bi_alias },
-  { "unalias", bi_trap },
+  { "unalias", bi_true },
   { "umask", bi_umask },
   { "exec", bi_exec },
   { "let", bi_let },

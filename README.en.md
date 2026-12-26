@@ -81,7 +81,7 @@ Ask the model to search archived history by keyword or retrieve a specific range
 
 ## Tool reference
 
-Windows builds include StreamBash 2.2.0. It runs common `.sh` scripts and supports `set -euo pipefail`, `grep -C`, `find -printf`, `sed -i` and `xargs -0`. Keep Git Bash installed for advanced features such as associative arrays. Native commands can start local processes. Check [shell behavior and permissions](./docs/streambash.md) before running scripts.
+Windows builds include StreamBash 2.3.0. It runs common `.sh` scripts and supports `set -euo pipefail`, `grep -C`, `find -printf`, `sed -i` and `xargs -0`. The background host and CLI share one shell implementation. Native features include arrays, integer declarations, directory stacks, common ERR and EXIT traps, extended globs, namerefs and process substitution in both directions. `tee >(command)` can stream binary data to multiple consumers. Keep Git Bash for interactive job control and unsupported GNU options. Native commands can start local processes. Check [shell behavior and permissions](./docs/streambash.md) before running scripts.
 
 <details>
 <summary>Show all 25 commands in the text protocol</summary>
@@ -135,7 +135,7 @@ npm run check
 node scripts/replay.mjs . --functions --long
 ```
 
-Build output in `dist/` 78 files. Regression suite · 1416 cases / 1416 passed. The long replay uses synthetic streams. Accuracy and cost require live runs.
+Build output in `dist/` 79 files. Regression suite · 1427 cases / 1427 passed. The long replay uses synthetic streams. Accuracy and cost require live runs.
 
 The [maintenance guide](./docs/architecture.md) documents request flow, configuration precedence and offline comparisons.
 

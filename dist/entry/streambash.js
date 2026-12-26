@@ -14,12 +14,12 @@
 //   · 直接 spawn 子进程，不经过 DSH sandbox；会话策略明确 read-only 时拒绝执行。
 //   · 环境默认脱敏：DSH_* 与名字含 KEY/PASSWORD/…/TOKEN 的变量不传给命令。
 //
-// 本地命令行：bin/streambash.exe -c '...'（同一份二进制）。
+// 本地命令行：bin/streambash.exe -c '...'（共用源码，命令行版保留控制台）。
 
 import { spawn, spawnSync,                   } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { asPluginEffect, getService } from './cordis-compat.js';
@@ -50,12 +50,12 @@ export function terminalPresentation(defaultCwd        ) {
 export const name = 'stream-agent-streambash';
 export const inject = ['tools'];
 export const TOOL_NAME = 'streambash';
-export const STREAMBASH_VERSION = '2.2.0';
+export const STREAMBASH_VERSION = '2.3.0';
 
                                    
                                              
                     
-                                                                              
+                                                 
                       
                                                    
                     
@@ -130,6 +130,10 @@ function here()         {
 function packageCandidates()           {
   const dir = here().replace(/[\\/]+$/, '');
   return [
+    // The host build uses inherited pipes without creating a Windows console.
+    join(dir, '..', 'streambash', 'streambash-host.exe'),
+    join(dir, '..', '..', 'bin', 'streambash-host.exe'),
+    join(dir, '..', '..', 'dist', 'streambash', 'streambash-host.exe'),
     join(dir, '..', 'streambash', 'streambash.exe'),
     join(dir, '..', '..', 'bin', 'streambash.exe'),
     join(dir, '..', '..', 'dist', 'streambash', 'streambash.exe'),
@@ -147,7 +151,7 @@ export function resolveNative(config                   = {})                    
     if (isFile(candidate)) return { path: resolve(candidate), source: 'package' };
   }
   for (const dir of (process.env['PATH'] ?? '').split(delimiter)) {
-    if (dir === '') continue;
+    if (!isAbsolute(dir)) continue;
     const candidate = join(dir, 'streambash.exe');
     if (isFile(candidate)) return { path: resolve(candidate), source: 'path' };
   }
@@ -215,7 +219,7 @@ function* shellCandidates()                                                     
     }
     for (const rawDir of (env['PATH'] ?? '').split(';')) {
       const dir = rawDir.replace(/^"|"$/g, '');
-      if (dir === '') continue;
+      if (!isAbsolute(dir)) continue;
       yield { path: join(dir, 'bash.exe'), source: 'path' };
       yield { path: join(dir, 'usr', 'bin', 'bash.exe'), source: 'path' };
       yield { path: join(dir, '..', 'usr', 'bin', 'bash.exe'), source: 'path' };
@@ -235,14 +239,14 @@ export function resolveBash(config                   = {})                      
   if (config.bashPath === '') return undefined;
   const explicit = config.bashPath !== undefined && config.bashPath !== '' ? config.bashPath : undefined;
   if (explicit !== undefined) {
-    const real = preferRealBash(explicit);
+    const real = preferRealBash(resolve(explicit));
     if (!isFile(real)) return undefined;
     const gitRoot = gitRootOf(real);
     return { bashPath: real, ...(gitRoot === undefined ? {} : { gitRoot }), source: 'config' };
   }
   const fromEnv = process.env['STREAMBASH_BASH'];
   if (fromEnv !== undefined && fromEnv !== '') {
-    const real = preferRealBash(fromEnv);
+    const real = preferRealBash(resolve(fromEnv));
     if (isFile(real)) {
       const gitRoot = gitRootOf(real);
       return { bashPath: real, ...(gitRoot === undefined ? {} : { gitRoot }), source: 'env' };
@@ -306,13 +310,16 @@ export function normalizeWorkdir(workdir                    , base        )     
   if (win) {
     if (/^\/[a-zA-Z](\/|$)/.test(raw)) raw = raw[1] .toUpperCase() + ':' + (raw.slice(2) === '' ? '\\' : raw.slice(2));
     if (raw === '/tmp' || raw.startsWith('/tmp/')) raw = join(tmpdir(), raw.slice(4));
-    if (isUncLike(raw)) {
-      const baseUnc = isUncLike(base);
-      const rel = baseUnc ? (raw.toLowerCase().startsWith(base.toLowerCase()) ? raw.slice(base.length) : '..') : '..';
-      if (rel.startsWith('..')) throw new Error(`streambash: workdir on a network share is not allowed: ${raw}`);
+  }
+  const normalized = workdir === undefined || workdir === '' || isAbsolute(raw)
+    ? resolve(raw) : resolve(base, raw);
+  if (win && isUncLike(normalized)) {
+    const rel = relative(resolve(base), normalized);
+    if (!isUncLike(resolve(base)) || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) {
+      throw new Error('streambash: workdir on a network share is not allowed: ' + raw);
     }
   }
-  return isAbsolute(raw) ? resolve(raw) : resolve(base, raw);
+  return normalized;
 }
 
 function cwdOf(agent         )                     {
@@ -340,7 +347,7 @@ function assertNotReadOnly(ctx         , exec         )       {
   if (typeof mode !== 'string' || !mode.trim()) {
     throw new Error('streambash: sandbox policy returned no mode; refusing to run (fail-closed)');
   }
-  if (mode === 'read-only') {
+  if (mode.trim() === 'read-only') {
     throw new Error('streambash: the session is read-only; the command was not run (use pwsh for host-sandboxed reads)');
   }
 }
@@ -625,6 +632,7 @@ export function runBash(options            )                      {
       if (timer !== undefined) clearTimeout(timer);
       if (hardTimer !== undefined) clearTimeout(hardTimer);
       options.signal?.removeEventListener('abort', onAbort);
+      try { child.stdin?.destroy(); } catch { /* already closed */ }
       try { child.stdout?.destroy(); } catch { /* 已关闭 */ }
       try { child.stderr?.destroy(); } catch { /* 已关闭 */ }
       try { child.unref(); } catch { /* 已退出 */ }
@@ -845,6 +853,11 @@ export default function apply(ctx             , config                   = {})  
       }
       if (typeof a['command'] !== 'string' || a['command'].trim() === '') {
         throw new Error('streambash: command must be a non-empty string');
+      }
+      for (const key of ['workdir', 'cwd']) {
+        if (a[key] !== undefined && typeof a[key] !== 'string') {
+          throw new Error('streambash: ' + key + ' must be a string');
+        }
       }
       const requestedTimeout = a['timeoutMs'] === undefined ? defaultTimeout : a['timeoutMs'];
       if (typeof requestedTimeout !== 'number' || !Number.isFinite(requestedTimeout) || requestedTimeout <= 0) {

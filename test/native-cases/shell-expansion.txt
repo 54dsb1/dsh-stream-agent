@@ -1,0 +1,459 @@
+=== exp-quote-1
+echo 'a b'  "c  d"  e\ f
+=== exp-quote-2
+echo "quoted 'single' inside" 'double "inside"'
+=== exp-quote-3
+printf '%s\n' $'a\tb\n' $'line1\nline2' $'\x41\102'
+=== exp-quote-4
+echo "a\$b" "a\\b" "a\"b" "a\`b"
+=== exp-quote-5
+echo $"hello $HOME" | sed "s#$HOME#H#"
+=== exp-quote-6 stderr=empty
+x='a b'; echo ${x}
+=== exp-quote-7 stderr=empty
+echo a\
+b
+=== exp-quote-8 stderr=empty
+echo "multi
+line"
+=== exp-quote-9 stderr=eof
+echo one two three # trailing comment
+echo a#b c#d
+echo ${x#a} "$(echo hi # not comment)"
+=== exp-quote-10
+: unbalanced paren ( in word; echo ok
+=== exp-quote-11 stderr=empty
+echo "$(echo nested "$(echo deeper)")"
+=== exp-quote-12 stderr=empty
+echo `echo back`
+=== exp-quote-13 stderr=eof
+echo `echo a\`b`
+=== exp-quote-14 stderr=empty
+var=5; echo "value: $var" "array: ${var}"
+=== exp-quote-15 stderr=empty
+echo "tab: $(printf '\t')" | od -An -c | tr -s ' '
+=== exp-quote-16 stderr=empty
+printf '%s\n' "a
+b" 'c
+d'
+=== exp-param-1 stderr=empty
+x=hello; echo ${x:-def} ${y:-def} ${x-def} ${y-def} ${x:=set} ${x:+alt} ${y:+alt}
+=== exp-param-2 stderr=empty
+x=; echo "[${x:-def}]" "[${y:-def}]" "[${x-def}]" "[${y-def}]" "[${x:+a}]" "[${y:+a}]"
+=== exp-param-3 stderr=empty
+x="  "; echo "[${x:-def}]"
+=== exp-param-4
+unset y; echo ${y:?message is this}; echo after
+=== exp-param-4b
+y=; echo ${y:?message}; echo after
+=== exp-param-4c
+y=; echo ${y-message}; echo after
+=== exp-param-5 stderr=empty
+x=abc; echo ${x:?x is set} "${x:?quoted}"
+=== exp-param-6 stderr=empty
+unset z; echo ${z:=assigned}; echo "$z"
+=== exp-param-7 stderr=empty
+x=abc123abc; echo ${x#a} ${x##*a} ${x%c} ${x%%a*} ${x#abc} ${x%abc}
+=== exp-param-8 stderr=empty
+x=foobar; echo ${x/o/0} ${x//o/0} ${x/#f/F} ${x/%r/R} ${x/foo/} ${x//o}
+=== exp-param-9 stderr=empty
+x=path/to/file.txt; echo ${x%/*} ${x##*/} ${x#*/} ${x%.*} ${x##*.}
+=== exp-param-10 stderr=empty
+x=hello; echo ${x^^} ${x^} ${x^^[aeiou]} ${x^[aeiou]} ${x,} ${x,,} ${x,,[aeiou]}
+=== exp-param-11 stderr=empty
+x=HELLO; echo ${x^^} ${x,,}
+=== exp-param-12 stderr=empty
+x=hello; echo ${#x} ${#x}${#x}
+=== exp-param-13 stderr=missing
+x=hello world; echo ${x:6} ${x:0:5} ${x: -5} ${x: -5:3}
+=== exp-param-14 stderr=empty
+x=hello; i=1; echo ${x:i} ${x:i+2} ${x:(i+1)}
+=== exp-param-15 stderr=empty
+x=abcdef; echo "${x:2:2}" "${x: -2}" "${x:5}" "${x:10}"
+=== exp-param-16 stderr=empty
+x="ab"; echo "${x}c" "${x}"x '$x' "${x:+has}" "${x:+<$x>}"
+=== exp-param-17 stderr=empty
+x=5; echo "${x+set}" "${x-set}" "${undef+set}" "${undef-set}"
+=== exp-param-18 stderr=empty
+x='a*b'; echo ${x/a\*/X} "${x/\*/X}"
+=== exp-param-19 stderr=empty
+x=abc; echo "${x/a/$x}" "${x/a/${x/b/B}}"
+=== exp-param-20 stderr=empty
+x=one; echo "${x:-$y}" "${x:-"$y"}" "${x:-a b}"
+=== exp-param-21 stderr=empty
+a=Z; b=a; echo ${!b} "${!b}"
+=== exp-param-22 stderr=empty
+a=Z; b=a; echo ${!b}; echo ${!b}${!b}
+=== exp-param-23 stderr=empty
+x=hello; echo "${x@Q}" "${x@U}" "${x@u}" "${x@L}" "${x@E}"
+=== exp-param-24 stderr=empty
+x='a b'; echo "${x@a}" "${x@A}"
+=== exp-param-25 stderr=empty
+x=abc; echo ${x:0:1}${x:1:1}${x:2:1}
+=== exp-param-26 stderr=empty
+x=abc; echo ${x:1} | cat
+=== exp-param-27 stderr=empty
+x=3; echo $((x)) $(($x)) $((${x}+1)) $((x+1))
+=== exp-param-28 stderr=empty
+x=abc; echo "${x@Q}"
+=== exp-param-29 stderr=empty
+x=abc; echo "${x@Q} ${x@a}"
+=== exp-param-30 stderr=empty
+PATH=/usr/bin:/bin; echo "${PATH:0:1}" "${HOME:0:1}" "${#PATH}"
+=== exp-param-31 stderr=empty
+x=hello; echo "${#x}" "${x^^}"
+=== exp-special-1
+echo "$#" "$1" "$2" "$3" "$@" "$*"
+=== exp-special-2 stderr=empty
+set -- a "b c" d; echo "$#:$1:$2:$3"; echo "$@"; echo "$*"; echo $@; echo $*
+=== exp-special-3 stderr=empty
+set -- a "b c" d; for x in "$@"; do echo "[$x]"; done; for x in $*; do echo "<$x>"; done
+=== exp-special-4 stderr=empty
+set --; echo "count=$#"; printf '<%s>' "$@"; echo; printf '<%s>' "${@}"; echo
+=== exp-special-5 stderr=empty
+set -- ""; printf '<%s>' "$@"; echo; echo "n=$#"
+=== exp-special-6 stderr=empty
+set -- a b c; echo "${@:2}" "${@:1:2}" "${*: -1}" "${@: -2:1}"
+=== exp-special-7 stderr=empty
+set -- a b c d; printf '<%s>' "${@:2:2}"; echo
+=== exp-special-8 stderr=empty
+set -- a b c; echo "${10}" "[${11}]"
+=== exp-special-9 stderr=empty
+set -- a b c d e f g h i j k; echo "$10" "${10}" "$9"
+=== exp-special-10 stderr=empty
+set -- a b; shift; echo "$@"; shift 1; echo "n=$#"
+=== exp-special-11
+true; echo $?; false; echo $?; (exit 3); echo $?; exit 7
+=== exp-special-12
+false; echo "$?"; ! true; echo "$?"; echo "$?"; true && false; echo "$?"
+=== exp-special-13 stderr=empty
+echo "$$" | grep -Eq '^[0-9]+$' && echo pid-ok
+=== exp-special-14 stderr=empty
+echo "$-" | grep -q c && echo has-c; echo "$-" | grep -q B && echo has-B
+=== exp-special-15 stderr=empty
+echo "$PPID" | grep -Eq '^[0-9]+$' && echo ppid-ok
+=== exp-special-16 stderr=empty
+echo "$UID$EUID" | grep -Eq '^[0-9]+$' && echo uid-ok
+=== exp-special-17 stderr=empty
+echo "$BASHPID" | grep -Eq '^[0-9]+$' && echo bashpid-ok
+=== exp-special-18 stderr=empty
+echo "$BASH_VERSION" | grep -Eq '^[0-9]+\.[0-9]+' && echo version-ok
+=== exp-special-19 stderr=empty
+echo "$SHLVL" | grep -Eq '^[0-9]+$' && echo shlvl-ok
+=== exp-special-20 stderr=empty
+echo "$RANDOM" | grep -Eq '^[0-9]+$' && echo random-ok
+=== exp-special-21 stderr=empty
+echo "$SECONDS" | grep -Eq '^[0-9]+$' && echo seconds-ok
+=== exp-special-22 stderr=empty
+echo "$OSTYPE" | grep -Eq '.' && echo ostype-ok
+=== exp-special-23 stderr=empty
+echo "$MACHTYPE" | grep -Eq '.' && echo machtype-ok
+=== exp-special-24 stderr=empty
+: "two words"; echo "$_"
+=== exp-special-25 stderr=empty
+echo hi; : "$_"; echo "$_"
+=== exp-special-26 stderr=empty
+echo "$LINENO"; echo "$LINENO"
+=== exp-special-27 stderr=empty
+echo "$IFS" | tr '	
+' 'TN'
+=== exp-special-28 stderr=empty
+[[ -n "$BASH" && -f "$BASH" ]] && echo shell-exists
+=== exp-special-29 stderr=empty
+a=1; echo "$a" "${!a}" ; echo done
+=== exp-special-30 stderr=empty
+set -- x; echo "$0" | grep -Eq '.' && echo arg0-ok
+=== exp-cmdsub-1
+echo "$(echo hi)"
+=== exp-cmdsub-2
+x=$(printf 'a\nb\n'); echo "[$x]"; echo "${#x}"
+=== exp-cmdsub-3
+echo "a$(echo)b" "$(echo "$(echo nested)")"
+=== exp-cmdsub-4
+x=$(echo one; echo two); echo "$x"
+=== exp-cmdsub-5
+printf 'file content\n' > f.txt; echo "[$(<f.txt)]"; echo "[$(cat f.txt)]"
+=== exp-cmdsub-6 fs
+printf 'abc\n' > f.txt; x=$(<f.txt); echo "${#x}:$x"
+=== exp-cmdsub-7
+x=$(false); echo "status=$?"
+=== exp-cmdsub-8
+x=$(exit 3); echo "status=$?"
+=== exp-cmdsub-9
+set -e; x=$(false); echo after
+=== exp-cmdsub-10
+echo $(echo a; echo b)
+=== exp-cmdsub-11
+echo "$(printf 'no newline')"; echo "$(printf 'trailing\n\n\n')"
+=== exp-cmdsub-12 stderr=empty
+v=before; r=$(v=inside; echo "$v"); echo "$r:$v"
+=== exp-cmdsub-13 stderr=empty
+v=before; r=$(v=inside; echo "$v"); echo "$r:$v"
+=== exp-cmdsub-14
+arr=($(printf 'a\nb\nc\n')); echo "${#arr[@]}:${arr[1]}"
+=== exp-cmdsub-15 stderr=empty
+n=$(printf 'x\ny\n' | wc -l); echo "n=$n"
+=== exp-cmdsub-16
+echo `echo a; echo b`
+=== exp-cmdsub-17 stderr=empty
+x=$(for i in 1 2 3; do echo $i; done); echo $x
+=== exp-cmdsub-18
+out=$(echo hi 2>&1); echo "[$out]"
+=== exp-cmdsub-19
+out=$(echo err >&2); echo "[$out]"
+=== exp-cmdsub-20
+out=$(ls nonexist 2>/dev/null); echo "status=$? [$out]"
+=== exp-cmdsub-21
+echo "$(cat <<'EOF'
+literal $HOME `x`
+EOF
+)"
+=== exp-cmdsub-22 stderr=empty
+x=1; y=$(x=2; echo $x); echo "$x$y"
+=== exp-arith-1
+echo $((1+2)) $((10-4)) $((3*4)) $((10/3)) $((10%3))
+=== exp-arith-2
+echo $((2**10)) $((2**3**2)) $((-2**2)) $(((-2)**2))
+=== exp-arith-3
+echo $((1<<10)) $((256>>4)) $((0xff)) $((0x10)) $((017)) $((010))
+=== exp-arith-4
+echo $((5&3)) $((5|3)) $((5^3)) $((~5)) $((!0)) $((!7))
+=== exp-arith-5
+echo $((1<2)) $((2<=2)) $((3>4)) $((4>=4)) $((1==1)) $((1!=1))
+=== exp-arith-6
+echo $((1&&2)) $((0&&1)) $((1||0)) $((0||0))
+=== exp-arith-7
+echo $((5>3?10:20)) $((3>5?10:20))
+=== exp-arith-8
+echo $((2#1010)) $((8#17)) $((16#ff)) $((36#zz)) $((64#zz))
+=== exp-arith-9
+x=5; echo $((x+1)) $((x*2)) $((x=x+1)) $x $((x+=2)) $x $((x-=1)) $x $((x*=3)) $x $((x/=2)) $x $((x%=4)) $x
+=== exp-arith-10
+x=5; echo $((x++)) $x $((++x)) $x $((x--)) $x $((--x)) $x
+=== exp-arith-11
+x=5; echo $((x<<=1)) $x; echo $((x>>=1)) $x; echo $((x&=3)) $x; echo $((x|=8)) $x; echo $((x^=1)) $x
+=== exp-arith-12
+a=2; b=3; echo $((a+b)) $((a*b+1)) $(( (a+b)*2 ))
+=== exp-arith-13
+x=3; y=4; echo $((x<y)) $((x>y)) $((x==3 && y==4)) $((x!=3 || y==4))
+=== exp-arith-14
+x='1+2'; echo $((x*2))
+=== exp-arith-15
+x=10; echo $(($x + 5)) $(( ${x} * 2 ))
+=== exp-arith-16
+echo $((1+2*3-4/2))
+=== exp-arith-17
+echo "$((3 * (2 + 1)))"
+=== exp-arith-18
+let "x=5" "y=x*2"; echo "$x $y"
+=== exp-arith-19
+let x=5 y=x+1; echo "$x $y"
+=== exp-arith-20
+x=1; let x++; echo $x; let "x += 2"; echo $x
+=== exp-arith-21
+((x=7)); echo $x; ((x+=1)); echo $x; ((x++)); echo $x
+=== exp-arith-22
+((0)); echo $?; ((1)); echo $?
+=== exp-arith-23
+x=3; ((x>2)) && echo yes || echo no; ((x<2)) && echo yes || echo no
+=== exp-arith-24
+x=5; ((x>10)) || echo small
+=== exp-arith-25
+i=0; for ((i=0; i<3; i++)); do echo $i; done
+=== exp-arith-26
+for ((i=0, j=10; i<j; i++, j--)); do echo "$i:$j"; done
+=== exp-arith-27
+echo $((9223372036854775807)) $((-9223372036854775807-1))
+=== exp-arith-28
+echo $((1000000*1000000))
+=== exp-arith-29
+echo $((7/2)) $((-7/2)) $((7%-2)) $((-7%2))
+=== exp-arith-30
+echo "$((3 + 4))" "$(( 3+4 ))"
+=== exp-arith-31
+x=2; echo $((x ** 3))
+=== exp-arith-32
+a=1; b=2; echo $((a=b+1)) $a $b
+=== exp-arith-33
+echo $[1+2] $[10/2]
+=== exp-arith-34
+x=5; echo $((${x})) $(($x))
+=== exp-arith-35
+n=0; while ((n < 3)); do echo $n; ((n++)); done
+=== exp-arith-36
+x=0; ((x++)) ; echo $?; ((x++)); echo $?; ((x++)); echo $?
+=== exp-arith-37
+echo $((0x1F + 1)) $((1_000))
+=== exp-arith-38
+declare -i n=5; n=n+1; echo $n
+=== exp-arith-39
+declare -i n; n="3*4"; echo $n
+=== exp-arith-40
+unset x; echo $((x + 1))
+=== exp-arith-41
+echo $((1/0))
+=== exp-arith-42
+echo $((2 + ))
+=== exp-arith-43
+echo $((1 + 2))$((3 * 4))
+=== exp-tilde-1 stderr=empty
+echo ~ | sed 's#/c/#C:/#; s#/cygdrive/c/#C:/#'
+=== exp-tilde-2
+cd ~ && basename "$PWD"
+=== exp-tilde-3 stderr=empty
+x=~/sub; echo "${x##*/}"
+=== exp-tilde-4 stderr=empty
+echo ~+ | sed 's#/c/#C:/#; s#/cygdrive/c/#C:/#' >/dev/null; echo ok
+=== exp-tilde-5 stderr=empty
+cd / && echo ~+ | grep -Eq '^(/c/|/cygdrive/c/|C:/?)$' && echo ok
+=== exp-tilde-6 stderr=empty
+P=~/bin:~/.local/bin; echo "$P" | sed "s#$HOME#~#g"
+=== exp-brace-1
+echo {a,b,c}
+=== exp-brace-2
+echo a{1,2,3}b
+=== exp-brace-3
+echo {1..5} {a..e} {5..1}
+=== exp-brace-4
+echo {01..05} {001..003}
+=== exp-brace-5
+echo {a..z..5} {0..20..5} {10..0..-3}
+=== exp-brace-6
+echo file.{txt,md,bak}
+=== exp-brace-7
+echo {a,b}{1,2}
+=== exp-brace-8
+echo {{a,b},c}
+=== exp-brace-9
+echo {a,b}{1,2}{x,y} | tr ' ' '\n' | wc -l
+=== exp-brace-10
+echo {} {a} {,} a{,b} {a,} {,b}
+=== exp-brace-11
+echo "{a,b}" '{a,b}' {a,"b c"}
+=== exp-brace-12
+echo {a,b}c{d,e}
+=== exp-brace-13
+mkdir -p br; touch br/a.txt br/b.txt; echo br/{a,b}.txt
+=== exp-brace-14
+echo {1..3}{1..2} | wc -w
+=== exp-brace-15
+set -f; echo {x,y}*; set +f
+=== exp-brace-16
+echo {a..c}-${x:-d}
+=== exp-brace-17
+x='{a,b}'; echo $x
+=== exp-brace-18
+echo prefix{1..3}suffix | tr ' ' '\n'
+=== exp-brace-19
+set +B; echo {a,b}; set -B; echo {a,b}
+=== exp-brace-20
+echo {10..1..2}
+=== exp-ifs-1 stderr=empty
+x="a b  c"; set -- $x; echo "$#:$1:$2:$3"
+=== exp-ifs-2 stderr=empty
+IFS=:; x="a:b::c"; set -- $x; echo "$#:$1:$2:$3:$4"
+=== exp-ifs-3 stderr=empty
+IFS=:; x="a:b::c:"; set -- $x; echo "$#:[$1][$2][$3][$4]"
+=== exp-ifs-4 stderr=empty
+IFS=:; x=":a:b"; set -- $x; echo "$#:[$1][$2][$3]"
+=== exp-ifs-5 stderr=empty
+IFS=:; set -- "a:b" "c:d"; echo "$#:$1:$2"; set -- $@; echo "$#:$1:$2"
+=== exp-ifs-6 stderr=empty
+IFS=:; set -- "a:b" "c:d"; echo "$#:$1:$2"
+=== exp-ifs-7 stderr=empty
+IFS=,; v="a,b,c"; for i in $v; do echo "[$i]"; done
+=== exp-ifs-8 stderr=empty
+IFS=; x="a b"; set -- $x; echo "$#:[$1]"
+=== exp-ifs-9 stderr=empty
+IFS=' '; x=" a  b "; set -- $x; echo "$#:[$1][$2]"
+=== exp-ifs-10 stderr=empty
+old=$IFS; IFS=-; x="a-b-c"; echo $x; set -- $x; echo "$#:[$1][$2][$3]"; IFS=$old
+=== exp-ifs-11 stderr=empty
+IFS=:; x="a:b"; echo "$x" | tr ':' ' '
+=== exp-ifs-12 stderr=empty
+IFS=:; set -- $*:; echo "$#"
+=== exp-ifs-13 stderr=empty
+IFS=; read -r a b <<< "x y z"; echo "[$a][$b]"
+=== exp-ifs-14 stderr=empty
+read -r a b <<< "x y z"; echo "[$a][$b]"
+=== exp-ifs-15 stderr=empty
+IFS=: read -r a b <<< "x:y:z"; echo "[$a][$b]"
+=== exp-ifs-16 stderr=empty
+printf 'a:b:c\n' | { IFS=: read -r x y z; echo "[$x][$y][$z]"; }
+=== exp-split-1 stderr=empty
+x="a b"; printf '<%s>' $x; echo
+=== exp-split-2 stderr=empty
+x="a b"; printf '<%s>' "$x"; echo
+=== exp-split-3 stderr=empty
+x='*'; printf '<%s>' $x "$x"; echo
+=== exp-split-4
+mkdir -p sp; touch sp/a.txt sp/b.txt; cd sp; printf '<%s>' *; echo; printf '<%s>' "$@"; echo
+=== exp-split-5 stderr=empty
+x="a  b"; y=$x; printf '<%s>' $y; echo
+=== exp-split-6 stderr=empty
+v="1 2 3"; set -- $v; printf '<%s>' "$@"; echo
+=== exp-split-7 stderr=empty
+unset x; printf '<%s>' $x "$x"; echo
+=== exp-split-8 stderr=empty
+x=""; printf '<%s>' $x "$x" ""; echo
+=== exp-split-9 stderr=empty
+x="a b"; printf '<%s>' "pre$x" "$x post" "$x$x"; echo
+=== exp-split-10 stderr=empty
+x=ab; printf '<%s>' a$x b"$x" "$x"c; echo
+=== exp-split-11 stderr=empty
+x=$'\t'; printf '<%s>' a${x}b; echo
+=== exp-split-12 stderr=empty
+x=$(printf 'a\nb'); printf '<%s>' $x; echo
+=== exp-split-13 stderr=empty
+x=$(printf 'a\nb'); printf '<%s>' "$x"; echo
+=== exp-split-14 stderr=empty
+IFS=$'\n'; x=$'a b\nc d'; printf '<%s>' $x; echo
+=== exp-nested-1 stderr=empty
+x=5; echo "${x:+$((x*2))}"
+=== exp-nested-2 stderr=empty
+x=abc; echo "${x//b/${x/b/X}}"
+=== exp-nested-3 stderr=missing
+x=one two; echo "${x% *}"
+=== exp-nested-4 stderr=empty
+echo "${HOME:-$(echo fallback)}"
+=== exp-nested-5 stderr=empty
+a=1; echo "${a:+${a:+deep}}"
+=== exp-nested-6 stderr=empty
+v="A B"; echo "${v// /_}" "${v// /\_}"
+=== exp-nested-7 stderr=empty
+x=abc; echo "${x/#(~)*/X}" ; echo ok
+=== exp-nested-8 stderr=empty
+x=abc; echo "${x/a/\a}"
+=== exp-nested-9 stderr=empty
+x='a.b'; echo "${x//./-}"
+=== exp-nested-10 stderr=empty
+x='aXbXc'; echo "${x//X/}" "${x/X//-}" "${x/#a/A}" "${x/%c/C}"
+=== exp-nested-11 stderr=empty
+x=abc; echo "${x?}"; echo after
+=== exp-nested-12 stderr=empty
+echo "${undefined}" "[${undefined}]"
+=== exp-nested-13 stderr=empty
+x="a'b\"c"; echo "${x@Q}"
+=== exp-nested-14 stderr=empty
+x=$'a\nb'; echo "${x@Q}"
+=== exp-nested-15 stderr=empty
+x='a b'; eval "y=${x@Q}"; echo "[$y]"
+=== exp-nested-16 stderr=empty
+x="hello"; echo "${x: -3}" "${x:1:-1}" "${x: -2:1}"
+=== exp-nested-17 stderr=empty
+x="hello"; echo "[$(echo "${x:1:2}")]"
+=== exp-nested-18 stderr=empty
+x="hello"; echo "${x/^h/H}" "${x/o/0}"
+=== exp-nested-19 stderr=empty
+x=foo; echo "${x//o/[&]}" "${x/o/&}"
+=== exp-nested-20 stderr=empty
+x=foo; echo "${x/o/\&}" "${x//o/x\&y}"
+
+=== exp-valid-substring stderr=empty
+x="hello world"; echo ${x:6} ${x:0:5} ${x: -5} ${x: -5:3}
+=== exp-valid-nested stderr=empty
+x="one two"; echo "${x% *}"
+=== exp-valid-comment stderr=empty
+echo one # comment
+echo a#b "$(echo hi # ignore closing )
+)"

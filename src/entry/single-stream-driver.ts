@@ -8579,7 +8579,7 @@ export class SingleStreamDriver {
       const rel = cmd.attrs['path'] ?? '';
       let abs = '';
       try { abs = rel === '' ? '' : resolve(base, rel); } catch { abs = ''; }
-      const decoded = abs === '' ? null : decodeUtf16TextFile(abs);
+      const decoded = abs === '' ? null : decodeUtf16TextFile(abs, cmd.attrs['offset'], cmd.attrs['limit']);
       if (decoded !== null) {
         contentText = `${decoded.text}\n（编码探测：该文件是 ${decoded.encoding} 文本，宿主 read 报 binary；已按文本解码显示）`;
         isError = false;

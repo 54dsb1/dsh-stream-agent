@@ -120,7 +120,7 @@ static char *joined(const char *dir,const char *name) {
 /* Enumerate one component. For globstar the worklist contains only ordinary
  * directories. Do not follow junctions or symlinks into another tree. */
 static void matches(Shell *sh,const char *dir,const wchar_t *pattern,unsigned char *quote,
-                    int recursive,int more,SList *out) {
+                    int recursive,int more,SbExt *ext,SList *out) {
   SList todo={0};
   slist_push(&todo,(char *)dir);
   for (int i=0;i<todo.n;i++) {
@@ -135,9 +135,18 @@ static void matches(Shell *sh,const char *dir,const wchar_t *pattern,unsigned ch
       if (sb_expired(sh)) { sh->timed_out=sh->exit_requested=1; sh->exit_code=124; break; }
       const wchar_t *name=fd.cFileName;
       if (!wcscmp(name,L".") || !wcscmp(name,L"..")) continue;
-      if (*name=='.' && *pattern!='.' && !(sh->flags&SB_DOTGLOB)) continue;
-      if (!recursive && !wmatch(pattern,quote,name,sh->flags&SB_NOCASEGLOB)) continue;
-      char *item=joined(dir,sb_utf8(name));
+      int hidden=*name=='.' && !(sh->flags&SB_DOTGLOB);
+      char *utf8=NULL;
+      if (ext) {
+        char buf[4*MAX_PATH+4];
+        int bytes=WideCharToMultiByte(CP_UTF8,0,name,-1,buf,sizeof(buf),NULL,NULL);
+        if (bytes<=0 || sb_ext_span(sh,ext,buf,bytes-1,1,sh->flags&SB_NOCASEGLOB,hidden)!=bytes-1) continue;
+        utf8=sb_strdup(buf);
+      } else {
+        if (hidden && *pattern!='.') continue;
+        if (!recursive && !wmatch(pattern,quote,name,sh->flags&SB_NOCASEGLOB)) continue;
+      }
+      char *item=joined(dir,utf8?utf8:sb_utf8(name));
       if (!recursive || !more) slist_push(out,item);
       if (recursive && (fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) &&
           !(fd.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)) slist_push(&todo,item);
@@ -173,11 +182,23 @@ int sb_glob_expand(Shell *sh,const char *pat,const unsigned char *mask,FieldList
       if (w[j]>=0xd800 && w[j]<=0xdbff && j+1<n) { q[j+1]=q[j]; j++; }
       if (*p) { p++; while ((*p&0xc0)==0x80) p++; }
     }
+    SbExt *ext=NULL;
+    if ((sh->flags&SB_EXTGLOB) && strchr(comp,'(')) {
+      Sbuf b={0};
+      for (size_t j=0;comp[j];j++) {
+        ptrdiff_t k=offset+(ptrdiff_t)j;
+        if (mask && k>=0 && (size_t)k<len && mask[k]!=Q_NONE && mask[k]!=Q_EXP &&
+            strchr("*?@+!()|[]\\",comp[j])) sbuf_addc(&b,'\\');
+        sbuf_addc(&b,comp[j]);
+      }
+      ext=sb_ext_compile(sbuf_take(&b),0);
+      if (ext) wild=1;
+    }
     int recursive=(sh->flags&SB_GLOBSTAR) && !strcmp(comp,"**") && !q[0] && !q[1];
     SList next={0};
     for (int i=0;i<cur.n && !sh->exit_requested;i++) {
       if (!wild) slist_push(&next,joined(cur.v[i],comp));
-      else matches(sh,cur.v[i],w,q,recursive,save && *save,&next);
+      else matches(sh,cur.v[i],w,q,recursive,save && *save,ext,&next);
     }
     cur=next;
   }

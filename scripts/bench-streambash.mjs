@@ -5,7 +5,7 @@
 // 对比：
 //   · cmd /c exit                    —— Windows 命令行冷启动基线
 //   · streambash -c 'exit 0'         —— 插件工具调用的等价成本（一次进程启动）
-//   · streambash -c 'cat|grep|wc'    —— 全内建管道（验证"零额外进程"）
+//   · streambash -c 'cat|grep|wc'    —— 全内建管道（各段由独立子 Shell 执行）
 //   · bash --noprofile --norc -c …   —— Git Bash 桥接的等价成本
 //   · PowerShell 5.1 -NoProfile      —— 原 pwsh 方案
 //

@@ -56,13 +56,14 @@ function requireBash(t: { skip(message: string): void }): BashLocation {
 // 探测
 // ---------------------------------------------------------------------------
 
-test('resolveNative：包内 bin/streambash.exe 优先，显式配置可覆盖', (t) => {
+test('resolveNative：优先用无控制台版，显式配置仍可指定命令行版', (t) => {
   const loc = requireNative(t);
   assert.equal(loc.source, 'package');
-  assert.equal(loc.path.toLowerCase(), nativeExe.toLowerCase());
+  assert.equal(loc.path.toLowerCase(), join(pkgRoot, 'bin', 'streambash-host.exe').toLowerCase());
 
   const explicit = resolveNative({ binaryPath: nativeExe });
   assert.equal(explicit!.source, 'config');
+  assert.equal(explicit!.path, nativeExe);
   assert.equal(resolveNative({ binaryPath: join(pkgRoot, 'bin', 'does-not-exist.exe') }), undefined);
 });
 
@@ -457,4 +458,27 @@ test('review: present sandbox policy must return a mode to execute',async t=>{
   applyStreambash(host.ctx as never,{binaryPath:bin.path});
   const exec=host.registered.definition.execute as (args:unknown)=>Promise<unknown>;
   await assert.rejects(()=>exec({command:'echo ignored'}),/policy returned no mode/);
+});
+
+test('UNC workdir checks compare normalized directory components', { skip: process.platform !== 'win32' }, () => {
+  const base = '\\\\server\\share\\job';
+  assert.equal(normalizeWorkdir('sub', base), join(base, 'sub'));
+  assert.equal(normalizeWorkdir('//server/share/job/sub', base), join(base, 'sub'));
+  for (const dir of ['../other', base+'-other', base+'\\..\\elsewhere', '//server/other/job']) {
+    assert.throws(() => normalizeWorkdir(dir, base), /network share/);
+  }
+});
+
+test('reject invalid workdir before executing and trim policy mode', { skip: !hasNative }, async () => {
+  for (const mode of ['read-only ', 'workspace-write']) {
+    const host = makeHost({sandboxMode: mode});
+    applyStreambash(host.ctx as never, {binaryPath: nativeExe});
+    const execute = host.registered.definition.execute as (args: unknown) => Promise<unknown>;
+    for (const key of ['cwd', 'workdir']) {
+      await assert.rejects(() => execute({command: 'echo bad', [key]: 5}), /must be a string/);
+    }
+    if (mode.trim() === 'read-only') {
+      await assert.rejects(() => execute({command: 'echo bad'}), /read-only/);
+    }
+  }
 });

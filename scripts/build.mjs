@@ -60,7 +60,7 @@ for (const file of files) {
 {
   const streambashDir = join(distRoot, 'streambash');
   mkdirSync(streambashDir, { recursive: true });
-  const artifacts = ['streambash.exe', 'streambash.sh'];
+  const artifacts = ['streambash.exe', 'streambash-host.exe', 'streambash.sh'];
   for (const name of artifacts) {
     const from = join(pkgRoot, 'bin', name);
     if (!existsSync(from)) {

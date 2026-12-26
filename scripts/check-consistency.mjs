@@ -13,6 +13,7 @@
 //   6. preset 声明 ↔ 能力矩阵一致。
 //   7. NOTICE 依赖分栏与实际依赖一致。
 
+import { MAX_BYTES } from './native-limits.mjs';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, posix, resolve } from 'node:path';
@@ -235,13 +236,17 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
 // 检查4b：streambash 产物（dist 每次重建会清空，必须由 build.mjs 从 bin/ 拷回）。
 {
   const entry = join(pkgRoot, 'dist', 'entry', 'streambash.js');
-  const exe = join(pkgRoot, 'dist', 'streambash', 'streambash.exe');
+  for (const name of ['streambash.exe', 'streambash-host.exe']) {
+    const exe = join(pkgRoot, 'dist', 'streambash', name);
+    const original = join(pkgRoot, 'bin', name);
+    if (!existsSync(exe) || !existsSync(original)) failures.push('检查4b 缺少 ' + name);
+    else if (statSync(exe).size > MAX_BYTES) failures.push('检查4b 产物过大 ' + name);
+    else if (!readFileSync(exe).equals(readFileSync(original))) failures.push('检查4b 产物与 bin 不一致 ' + name);
+  }
   const shell = join(pkgRoot, 'dist', 'streambash', 'streambash.sh');
   if (!existsSync(entry)) failures.push('检查4b 缺 dist/entry/streambash.js（TS 未构建）');
-  if (!existsSync(exe)) failures.push('检查4b 缺 dist/streambash/streambash.exe（build 未拷 bin/ 产物）');
-  else if (statSync(exe).size > 200 * 1024) failures.push(`检查4b streambash.exe 超过 200 KB：${statSync(exe).size} 字节`);
   if (!existsSync(shell)) failures.push('检查4b 缺 dist/streambash/streambash.sh（POSIX 入口）');
-  notes.push('检查4b streambash 产物：entry / exe（≤200 KB）/ sh 齐备');
+  notes.push('检查4b streambash 产物：entry / CLI / host/ sh 齐备');
 }
 
 // ---- 检查 7（0.5.0 R10 对策）：NOTICE 与依赖清单一致 ----

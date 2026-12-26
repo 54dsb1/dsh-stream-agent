@@ -1,0 +1,10 @@
+=== smoke-1 stderr=empty
+echo hello
+=== smoke-2 fs
+printf 'a\nb\n' > out.txt; sort out.txt
+=== smoke-3 stderr=empty stdin="b\na\n"
+sort | head -n 1
+=== smoke-4 fs files=a.txt=hello
+cat a.txt > c.txt; echo done
+=== smoke-5 xfail
+echo $((1/0))

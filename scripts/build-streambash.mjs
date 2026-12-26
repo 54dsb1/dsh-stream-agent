@@ -8,7 +8,7 @@
 //   npm run build:streambash -- --force   # 全量重编
 //   npm run build:streambash -- --check   # 只校验现有 exe（CI/无 gcc 环境）
 //
-// 产物上限 200 KB（零依赖、无 MinGW DLL）。
+// 产物上限 512 KB（零依赖、无 MinGW DLL）。
 
 import { existsSync, statSync, readFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -19,15 +19,19 @@ import { spawn, spawnSync } from 'node:child_process';
 const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const srcDir = join(pkgRoot, 'src', 'native');
 const objDir = join(pkgRoot, 'bin', '.obj');
-const output = join(pkgRoot, 'bin', 'streambash.exe');
-const MAX_BYTES = 200 * 1024;
+const targets = ['streambash.exe', 'streambash-host.exe'].map((name, i) => ({
+  output: join(pkgRoot, 'bin', name),
+  staged: join(objDir, name.slice(0, -4) + '-' + process.pid + '.exe'),
+  subsystem: i ? '-mwindows' : '-mconsole',
+}));
+import { MAX_BYTES } from './native-limits.mjs';
 const checkOnly = process.argv.includes('--check');
 const force = process.argv.includes('--force');
 
 const SOURCES = [
   'util.c', 'lex.c', 'parse.c', 'expand.c', 'exec.c',
-  'glob.c', 'options.c', 'read.c', 'textio.c', 'grep.c', 'find.c', 'sed.c', 'xargs.c',
-  'builtins.c', 'regex.c', 'utils.c', 'win.c', 'main.c',
+  'glob.c', 'extglob.c', 'options.c', 'read.c', 'textio.c', 'grep.c', 'find.c', 'sed.c', 'xargs.c', 'textsort.c',
+  'bytes.c', 'declare.c', 'dirs.c', 'builtins.c', 'regex.c', 'utils.c', 'win.c', 'main.c',
 ];
 
 function findGcc() {
@@ -59,7 +63,8 @@ function report(output) {
     return false;
   }
   const smoke = spawnSync(output, ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 60_000 });
-  if (smoke.status !== 0 || !String(smoke.stdout).startsWith('streambash ')) {
+  const expected = readFileSync(join(srcDir, 'sb.h'), 'utf8').match(/^#define SB_VERSION "([^"]+)"/m)?.[1];
+  if (!expected || smoke.status !== 0 || smoke.stdout?.trim() !== 'streambash ' + expected) {
     console.error(`[streambash] --version 冒烟失败：status=${smoke.status} stderr=${smoke.stderr}`);
     return false;
   }
@@ -67,7 +72,7 @@ function report(output) {
 }
 
 if (checkOnly) {
-  process.exit(report(output) ? 0 : 1);
+  process.exit(targets.every(t => report(t.output)) ? 0 : 1);
 }
 if (process.platform !== 'win32') {
   console.log('[streambash] 非 Windows：跳过原生构建（bin/streambash.sh 提供 POSIX 入口）');
@@ -112,11 +117,16 @@ async function compile() {
 await Promise.all(Array.from({ length: 4 }, compile));
 
 console.log('[streambash] link');
-const stagedExe = join(objDir, 'streambash-' + process.pid + '.exe');
-const link = spawnSync(gcc, [
-  opt, '-s', '-static-libgcc', '-Wl,--no-insert-timestamp', '-o', stagedExe, ...objects, '-ladvapi32', '-lshell32',
-], { cwd: pkgRoot, stdio: 'inherit', windowsHide: true });
-if (link.status !== 0) throw link.error ?? new Error('link exit ' + link.status);
-if (!report(stagedExe)) process.exit(1);
-renameSync(stagedExe, output);
-console.log('[streambash] 已更新 ' + output);
+// Same wmain, parser and tools. Only the CLI needs a console from Windows.
+for (const { staged, subsystem } of targets) {
+  const link = spawnSync(gcc, [
+    opt, '-s', '-static-libgcc', '-municode', subsystem, '-Wl,--no-insert-timestamp',
+    '-o', staged, ...objects, '-ladvapi32',
+  ], { cwd: pkgRoot, stdio: 'inherit', windowsHide: true });
+  if (link.status !== 0) throw link.error ?? new Error('link exit ' + link.status);
+  if (!report(staged)) process.exit(1);
+}
+for (const { staged, output } of targets) {
+  renameSync(staged, output);
+  console.log('[streambash] 已更新 ' + output);
+}

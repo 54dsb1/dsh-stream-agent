@@ -1,0 +1,116 @@
+=== dir-push-pop stderr=empty
+mkdir a "two words"; pushd a; pushd "../two words"; dirs -l -v; popd; popd; pwd
+=== dir-dirstack stderr=empty
+mkdir a b; pushd a >/dev/null; pushd ../b >/dev/null; echo "${#DIRSTACK[@]}"; printf '[%s]\n' "${DIRSTACK[@]}"; popd >/dev/null; echo "${DIRSTACK[1]}"
+=== dir-swap stderr=empty
+mkdir a b; pushd a; pushd ../b; pushd; dirs -p; pushd; dirs -v
+=== dir-rotate stderr=empty
+mkdir a b c; pushd a; pushd ../b; pushd ../c; pushd +2; pushd -0; dirs +2; dirs -v -1; popd +1; popd -0
+=== dir-nocd stderr=empty
+pushd -n 'space here'; pushd -n relative; pwd; dirs -l -p; popd -n; dirs -c; dirs
+=== dir-fail-atomic stderr=empty
+mkdir a; pushd a; pushd missing 2>/dev/null || echo failed; dirs; popd +5 2>/dev/null || echo bad-index; dirs
+=== dir-deleted-pop stderr=empty
+mkdir a; pushd -n missing; popd 2>/dev/null || echo cannot-pop; dirs
+=== dir-home-shorthand stderr=empty
+HOME=$PWD; mkdir demo; pushd demo; dirs -l; dirs -v; popd
+=== dir-home-inherited stderr=empty
+cd ~; dirs; dirs -l; pwd
+=== dir-subshell stderr=empty
+mkdir a; pushd a >/dev/null; (dirs; popd); dirs; pwd
+=== dir-cdpath stderr=empty
+mkdir -p a/b; CDPATH=missing:a; cd b; echo "$PWD"; cd -; cd ./a; pwd
+=== dir-cdpath-first stderr=empty
+mkdir -p a/b b; CDPATH=:a; cd b; pwd; cd ..; CDPATH=a:; cd b; pwd
+=== dir-err-oldpwd stderr=empty
+unset OLDPWD; cd - 2>/dev/null || echo no-previous; pwd
+=== trap-err-command stderr=empty
+trap 'echo failed:$?:$BASH_COMMAND' ERR; false; echo status:$?
+=== trap-err-conditions stderr=empty
+trap 'echo err:$?' ERR; false && echo no; false || echo ok; if false; then echo no; fi; ! true; true && false; false || false; echo after
+=== trap-err-loop stderr=empty
+trap 'echo fail:$?' ERR; while false; do echo no; done; until true; do echo no; done; true
+=== trap-err-pipe stderr=empty
+trap 'echo fail:$?:${PIPESTATUS[*]}:$BASH_COMMAND' ERR; false | true; set -Eo pipefail; false | true; true | false; echo done
+=== trap-err-func stderr=empty
+trap 'echo failed:$?' ERR; f(){ false; echo inside; }; f; set -E; f; set +E; f
+=== trap-err-func-final stderr=empty
+trap 'echo failed:$?' ERR; f(){ false; }; f; set -E; f; true
+=== trap-err-suppress stderr=empty
+set -E; trap 'echo fail:$?' ERR; f(){ false; echo in; }; if f; then echo ok; fi; ! f; true
+=== trap-err-assign stderr=empty
+trap 'echo err:$?' ERR; x=$(false); echo "[$x]"; set -E; x=$(false); echo "[$x]"
+=== trap-err-sub stderr=empty
+trap 'echo fail:$?' ERR; (false); set -E; (false); true
+=== trap-err-return stderr=empty
+trap 'echo fail:$?' ERR; f(){ return 8; }; f; echo status:$?
+=== trap-err-status stderr=empty
+trap 'echo fail:$?; false' ERR; false; echo after:$?
+=== trap-err-sete stderr=empty
+set -e; trap 'echo err:$?' ERR; trap 'echo exit:$?' EXIT; false; echo bad
+=== trap-err-lineno stderr=empty
+trap 'echo line:$LINENO' ERR
+false
+true
+=== trap-err-print stderr=empty
+trap 'echo err:$?' ERR; trap -p ERR; trap - ERR; trap -p ERR; false; true
+=== trap-shared stderr=empty
+trap 'echo both:$?' ERR EXIT; false; echo after
+=== trap-exit-override stderr=empty
+trap 'echo exit:$?; exit 9' EXIT; exit 3
+=== trap-exit-status stderr=empty
+trap 'echo exit:$?; true' EXIT; false
+=== trap-exit-child stderr=empty
+trap 'echo outer:$?' EXIT; (trap 'echo inner:$?' EXIT; exit 4); true
+=== trap-exit-clear stderr=empty
+trap 'echo no' 0; trap 0; exit 5
+=== trap-errtrace-flags stderr=empty
+set -E; [[ -o errtrace ]] && echo yes; echo "$-"; set +E; set +B; echo "$-"
+=== proc-pair stderr=empty fs
+cat <(printf 'a\n') <(printf 'b\n')
+=== proc-mixed stderr=empty fs files=in=xyz
+cat <(echo left) in <(echo right) | cat
+=== proc-loop stderr=empty fs
+for k in a b; do cat <(echo "$k") <(printf tail); done
+=== proc-binary stderr=empty fs
+cat <(printf 'a\0b\n') <(printf '\0c\n') > out; wc -c <out
+=== proc-binary-redirect stderr=empty fs
+cat < <(printf 'a\0b\n') > out; wc -c <out
+=== proc-status stderr=empty
+cat <(echo before; false); echo status:$?
+=== proc-input-order stderr=empty
+cat <(echo x) - <(echo y) <<< z
+=== proc-function stderr=empty
+show(){ cat "$2" "$1"; }; show <(echo a) <(echo b)
+=== sub-pwd stderr=empty
+v=$( pwd ); echo "$?:$v"; pwd(){ echo shadow; }; echo "$(pwd)"
+=== sub-nul
+x=$(printf 'a\0b\r\n'); printf '[%s]' "$x"
+=== sub-nul-file files=f=a\x00b\r\n
+x=$(<f); printf '[%s]' "$x"
+=== sub-cr-tail stderr=empty
+printf '[%s]' "$(printf 'x\r')" "$(printf 'y\r\r\n')"
+=== sub-last-status stderr=empty files=f=value
+a=$(false)$(<f); echo "$?:$a"; b=$(false)$(pwd); echo "$?:$b"
+=== dir-grouped-options stderr=empty
+dirs -lv 2>/dev/null; echo $?; dirs -lp 2>/dev/null; echo $?
+=== fd-open-close stderr=empty fs
+exec {fd}>out; echo fd=$fd; echo hi >&"$fd"; exec {fd}>&-; cat out; echo former=$fd
+=== fd-read stderr=empty files=input=one\ntwo\n
+exec {in}<input; read -r -u "$in" a; read -r -u "$in" b; exec {in}<&-; echo "$in:$a:$b"
+=== fd-alias stderr=empty fs
+exec {out}>log; exec {dup}>&"$out"; echo "$out $dup"; exec {out}>&-; echo ok >&"$dup"; exec {dup}>&-; cat log
+=== fd-recycle stderr=empty fs
+exec {one}>log; exec {two}>other; exec {one}>&-; exec {three}>>log; echo "$one $two $three"; echo more >&"$three"; exec {three}>&-; exec {two}>&-; cat log
+=== fd-nonexec stderr=empty fs
+echo visible {slot}>log; echo other >&"$slot"; exec {slot}>&-; cat log
+=== fd-quoted stderr=empty fs
+echo "{fd}">file; cat file; echo "${fd-none}"
+=== fd-multiple stderr=empty fs
+exec {a}>one {b}>two; echo first >&$a; echo second >&$b; exec {a}>&- {b}>&-; cat one two
+=== fd-here stderr=empty
+exec {slot}<<<"line"; read -r -u "$slot" reply; echo "$reply"; exec {slot}<&-
+=== fd-dynamic stderr=empty fs
+for k in a b; do exec {x}>>out; echo "$k" >&"$x"; exec {x}>&-; done; cat out
+=== fd-prefix-order stderr=empty fs
+>left echo value >right; cat left right

@@ -42,7 +42,8 @@ typedef struct Parser {
   int has;
   const char *src;
   size_t len, last_end;
-  int failed;
+  int failed, debug, committed;
+  Node *top;
 } Parser;
 
 typedef struct { LexSnapshot ls; Token tok; int has; size_t last_end; } PSnap;
@@ -51,7 +52,7 @@ static Token *cur(Parser *p) {
   if (!p->has) {
     if (!lex_next(&p->lx, &p->cur)) p->cur.kind = TK_EOF;
     p->has = 1;
-    if (sb_getenv("STREAMBASH_DEBUG_PARSE") != NULL) {
+    if (p->debug) {
       io_eprintf(&SB_IO_STD, "[tok] kind=%d op='%s' word='%.40s' len=%zu line=%d\n",
                  (int)p->cur.kind, p->cur.op, p->cur.word.s != NULL ? p->cur.word.s : "",
                  p->cur.word.len, p->cur.line);
@@ -105,9 +106,13 @@ static int is_redir_op(const char *op) {
          strcmp(op, ">&") == 0 || strcmp(op, "<&") == 0 || strcmp(op, "<>") == 0;
 }
 
+/* Line of the construct being parsed: every node records it for $LINENO. */
+static int node_line = 1;
+
 static Node *node_new(NodeKind k) {
   Node *n = (Node *)sb_alloc(sizeof(Node));
   n->kind = k;
+  n->line = node_line;
   return n;
 }
 
@@ -231,46 +236,16 @@ static int parse_redir(Parser *p, Redir **list, int explicit_fd) {
   }
   if (tw->kind != TK_WORD) {
     if (tw->kind == TK_OP && strcmp(tw->op, "(") == 0) {
-      /* <(cmd)：把命令输出同步捕获到临时文件，再作为 stdin。
-       * Windows 没有 /dev/fd，这是语义最接近的可移植实现。 */
+      /* Reuse the command substitution scanner for nested quotes, case and comments. */
       if (strcmp(op, "<") != 0 && strcmp(op, ">") != 0) {
         sb_parse_set_unsupported(line, "process substitution");
         p->failed = 1;
         return 0;
       }
       size_t inner_start = tw->end;
-      size_t j = inner_start;
-      int pd = 1;
-      int found = 0;
-      size_t eend = 0;
-      while (j < p->len) {
-        char c = p->src[j];
-        if (c == '\\') { j += 2; continue; }
-        if (c == '\'') {
-          j++;
-          while (j < p->len && p->src[j] != '\'') j++;
-          if (j < p->len) j++;
-          continue;
-        }
-        if (c == '"') {
-          j++;
-          while (j < p->len) {
-            if (p->src[j] == '\\' && j + 1 < p->len) { j += 2; continue; }
-            if (p->src[j] == '"') { j++; break; }
-            j++;
-          }
-          continue;
-        }
-        if (c == '(') { pd++; j++; continue; }
-        if (c == ')') {
-          pd--;
-          j++;
-          if (pd == 0) { eend = j - 1; found = 1; break; }
-          continue;
-        }
-        j++;
-      }
-      if (!found) {
+      size_t end = tw->spaced ? 0 : sb_skip_dollar(p->src, p->len, inner_start - 2);
+      size_t eend = end ? end - 1 : 0;
+      if (!end) {
         sb_parse_seterr(line, "process substitution: ')' not found");
         p->failed = 1;
         return 0;
@@ -362,6 +337,21 @@ static int io_number_ahead(Parser *p, int *fd) {
   return 1;
 }
 
+/* {var}>file must be unquoted and adjacent to its operator. Leave
+ * "{var}" >file and brace expansion as ordinary command arguments. */
+static int named_redir(Parser *p, Redir **list) {
+  Token *t = cur(p);
+  Word *w = &t->word;
+  if (t->kind != TK_WORD || w->quoted || w->len < 3 || w->s[0] != '{' ||
+      w->s[w->len-1] != '}' || !sb_var_is_name(w->s+1, w->len-2) ||
+      t->end >= p->len || !strchr("<>", p->src[t->end])) return 0;
+  char *var = sb_strndup(w->s+1, w->len-2);
+  advance(p);
+  if (!parse_redir(p, list, -1)) return -1;
+  (*list)->fd_var = var;
+  return 1;
+}
+
 static void parse_redirs_loop(Parser *p, Node *n) {
   for (;;) {
     Token *t = cur(p);
@@ -369,6 +359,9 @@ static void parse_redirs_loop(Parser *p, Node *n) {
       if (!parse_redir(p, &n->redirs, -1)) return;
       continue;
     }
+    int named = named_redir(p, &n->redirs);
+    if (named < 0) return;
+    if (named) continue;
     int fd = 0;
     if (io_number_ahead(p, &fd)) {
       advance(p);
@@ -392,31 +385,57 @@ static int word_array_lit(const Word *w, char **name_out, int *append_out) {
   return 1;
 }
 
+static void argv_add(Word ***v, int *n, int *cap, Word *w) {
+  if (*n + 1 >= *cap) {
+    *cap *= 2;
+    Word **next = sb_alloc(sizeof(*next) * (size_t)*cap);
+    memcpy(next, *v, sizeof(*next) * (size_t)*n);
+    *v = next;
+  }
+  (*v)[(*n)++] = w;
+}
+
 static Node *parse_simple(Parser *p) {
   Node *n = node_new(N_SIMPLE);
+  Redir **next_input = &n->u.simple.proc_args;
   Word **argv = (Word **)sb_alloc(sizeof(Word *) * 64);
   int argc = 0, cap = 64;
   for (;;) {
     Token *t = cur(p);
     if (t->kind == TK_OP && is_redir_op(t->op)) {
+      /* Adjacent <( or >( starts a standalone argument after a command word. */
+      if (argc && (tok_is_op(t, "<") || tok_is_op(t, ">")) &&
+          t->end < p->len && p->src[t->end] == '(') {
+        if (!t->spaced) {
+          sb_parse_set_unsupported(t->line, "concatenated process argument");
+          p->failed = 1;
+          return NULL;
+        }
+        Redir *input = NULL;
+        if (!parse_redir(p, &input, -1)) return NULL;
+        if (p->last_end < p->len && !strchr(" \t\r\n;|&<>)", p->src[p->last_end])) {
+          sb_parse_set_unsupported(t->line, "concatenated process argument");
+          p->failed = 1;
+          return NULL;
+        }
+        input->fd = argc;
+        *next_input = input;
+        next_input = &input->next;
+        argv_add(&argv, &argc, &cap, sb_alloc(sizeof(Word)));
+        continue;
+      }
       if (!parse_redir(p, &n->redirs, -1)) return NULL;
       continue;
     }
     if (t->kind == TK_WORD) {
+      int named = named_redir(p, &n->redirs);
+      if (named < 0) return NULL;
+      if (named) continue;
       int fd = 0;
       if (io_number_ahead(p, &fd)) {
         advance(p);
         if (!parse_redir(p, &n->redirs, fd)) return NULL;
         continue;
-      }
-      /* Associative declarations have semantics the indexed array runtime
-       * cannot preserve. Reject in the parser, before earlier commands run. */
-      if (argc==1 && (!strcmp(argv[0]->s,"declare") || !strcmp(argv[0]->s,"typeset") ||
-                       !strcmp(argv[0]->s,"local")) && t->word.s[0]=='-' &&
-                       strchr(t->word.s+1,'A') && !strchr(t->word.s,'=')) {
-        sb_parse_set_unsupported(t->line,"associative array declaration");
-        p->failed=1;
-        return NULL;
       }
       {
         char *aname = NULL;
@@ -449,6 +468,15 @@ static Node *parse_simple(Parser *p) {
             }
             if (!expect_op(p, ")")) return NULL;
             Node *arr = node_new(N_ARR);
+            if (argc && strcmp(argv[0]->s,"declare") && strcmp(argv[0]->s,"typeset") &&
+                strcmp(argv[0]->s,"local") && strcmp(argv[0]->s,"readonly") && strcmp(argv[0]->s,"export")) {
+              sb_parse_seterr(t->line,"unexpected array assignment");
+              p->failed=1;
+              return NULL;
+            }
+            arr->u.arr.prefix=argv;
+            arr->u.arr.nprefix=argc;
+            arr->redirs=n->redirs;
             arr->u.arr.name = aname;
             arr->u.arr.words = aw;
             arr->u.arr.nwords = an;
@@ -458,13 +486,7 @@ static Node *parse_simple(Parser *p) {
           p_restore(p, &snap);
         }
       }
-      if (argc + 1 >= cap) {
-        Word **next = (Word **)sb_alloc(sizeof(Word *) * (size_t)cap * 2);
-        memcpy(next, argv, sizeof(Word *) * (size_t)argc);
-        argv = next;
-        cap *= 2;
-      }
-      argv[argc++] = word_copy(&t->word);
+      argv_add(&argv, &argc, &cap, word_copy(&t->word));
       advance(p);
       continue;
     }
@@ -840,7 +862,7 @@ static Node *parse_compound(Parser *p) {
         }
         continue;
       }
-      if (c == ']' && p->src[j + 1] == ']') { eend = j; found = 1; break; }
+      if (c == ']' && p->src[j + 1] == ']' && (j == start || strchr(" \t\r\n;)", p->src[j-1]))) { eend = j; found = 1; break; }
       j++;
     }
     if (!found) {
@@ -879,6 +901,7 @@ static Node *parse_compound(Parser *p) {
 static Node *parse_command(Parser *p) {
   Token *t = cur(p);
   size_t start = t->start;
+  node_line = t->line;
   Node *n = NULL;
 
   if (t->kind == TK_WORD) {
@@ -965,10 +988,10 @@ static Node *parse_command(Parser *p) {
         if (p->failed) return NULL;
         if (cmd != NULL) {
           if (n->redirs != NULL) {
-            Redir *tail = n->redirs;
-            while (tail->next != NULL) tail = tail->next;
-            tail->next = cmd->redirs;
-            cmd->redirs = n->redirs;
+            /* The list is stored in reverse source order. */
+            Redir **tail = &cmd->redirs;
+            while (*tail) tail = &(*tail)->next;
+            *tail = n->redirs;
           }
           n = cmd;
         }
@@ -1098,27 +1121,41 @@ static Node *parse_and_or(Parser *p) {
 }
 
 static void seq_push(Node *seq, Node *item) {
-  int n = seq->u.seq.n;
-  Node **items = (Node **)sb_alloc(sizeof(Node *) * (size_t)(n + 1));
-  if (n > 0) memcpy(items, seq->u.seq.items, sizeof(Node *) * (size_t)n);
-  items[n] = item;
-  seq->u.seq.items = items;
-  seq->u.seq.n = n + 1;
+  /* Grow at powers of two. Copying all preceding nodes for every statement
+   * retained a quadratic number of pointers in the script arena. */
+  int n=seq->u.seq.n;
+  if (!n || (n>=8 && !(n&(n-1)))) {
+    Node **items=sb_alloc(sizeof(*items)*(n ? (size_t)n*2 : 8));
+    if (n) memcpy(items,seq->u.seq.items,sizeof(*items)*(size_t)n);
+    seq->u.seq.items=items;
+  }
+  seq->u.seq.items[seq->u.seq.n++]=item;
 }
 
 static Node *parse_list(Parser *p, unsigned stop) {
   Node *seq = node_new(N_SEQ);
   seq->u.seq.items = NULL;
   seq->u.seq.n = 0;
+  if (!stop) p->top=seq;
   for (;;) {
-    while (peek_nl(p) || peek_op(p, ";")) advance(p);
+    while (peek_nl(p) || peek_op(p, ";")) {
+      if (!stop && peek_nl(p) && !sb_parse_error) {
+        if (p->lx.ext_line && p->committed < seq->u.seq.n)
+          seq->u.seq.items[p->committed]->ext_line = p->lx.ext_line;
+        p->lx.ext_line=0;
+        p->committed=seq->u.seq.n;
+      }
+      advance(p);
+    }
     if (at_stop(p, stop)) break;
     Node *ao = parse_and_or(p);
     if (p->failed) return NULL;
     if (ao == NULL) break;
+    if (!stop && seq->u.seq.n == p->committed) ao->logical_start = 1;
     if (peek_op(p, "&")) {
       advance(p);
       Node *bg = node_new(N_BG);
+      bg->logical_start = ao->logical_start;
       bg->u.grp.body = ao;
       ao = bg;
       seq_push(seq, ao);
@@ -1144,10 +1181,16 @@ static Node *parse_list(Parser *p, unsigned stop) {
     p->failed = 1;
     return NULL;
   }
+  if (!stop && p->lx.ext_line && p->committed < seq->u.seq.n)
+    seq->u.seq.items[p->committed]->ext_line = p->lx.ext_line;
   return seq;
 }
 
 Node *sb_parse(const char *src, size_t len) {
+  return sb_parse_script(src,len,NULL);
+}
+
+Node *sb_parse_script(const char *src, size_t len, Node **complete) {
   g_error_set = 0;
   sb_parse_error = NULL;
   sb_parse_unsupported = 0;
@@ -1157,7 +1200,14 @@ Node *sb_parse(const char *src, size_t len) {
   lex_init(&p.lx, src, len);
   p.src = src;
   p.len = len;
+  p.debug=sb_getenv("STREAMBASH_DEBUG_PARSE")!=NULL;
   Node *root = parse_list(&p, 0);
+  /* A syntax error invalidates its entire logical line. A delegated script
+   * must always run in one interpreter, with no preceding native effects. */
+  if (complete && p.committed && !sb_parse_unsupported && (sb_parse_error || p.failed)) {
+    p.top->u.seq.n=p.committed;
+    *complete=p.top;
+  }
   /* 词法错误（未闭合引号/${}/$() 等）必须让整脚本失败：lexer 只设置了
    * sb_parse_error 并返回 -1，旧实现继续拿到 EOF，导致残缺脚本被执行。 */
   if (sb_parse_error != NULL) return NULL;

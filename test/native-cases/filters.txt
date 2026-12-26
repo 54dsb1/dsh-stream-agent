@@ -1,0 +1,56 @@
+=== filter-sort-num stderr=empty
+printf '1\n+02\n+2\n2\n+10\n-.05\n.04\n-20\n' | sort -n
+=== filter-sort-precision stderr=empty
+printf '000000123\n9007199254740993\n9007199254740992\n-.25\n-.03\n-5.0\n.0\n-0\n' | sort -n
+=== filter-sort-key stderr=empty
+printf 'b:10\nc:3\na:4\nd:10\n' | sort -t: -k2,2nr -k1,1
+=== filter-sort-stable stderr=empty
+printf 'b 10\nc 3\na 3\nd 1\n' | sort -s -k2,2n
+=== filter-sort-key-u stderr=empty
+printf 'b,13\na,2\nb,1\nc,102\n' | sort -t , -k 1,1 -u
+=== filter-sort-negative stderr=empty
+printf 'a:-3.24\nb:-3.9\nc:0\nb:-3.0\n' | sort -t: -k2n
+=== filter-sort-lex stderr=empty
+printf 'x:ab\nz:aa\ny:a\n' | sort -t: -k2,2
+=== filter-uniq-fields stderr=empty
+printf '1 aa\n2 AA\n3 aa\n4 bb\n' | uniq -ic -f1
+=== filter-uniq-chars stderr=empty
+printf 'a123\nb124\nc144\nd12\n' | uniq -s1 -w2
+=== filter-cut-c stderr=empty
+printf 'abcdefg\nab\n\n' | cut -c2-3,6-
+=== filter-cut-output stderr=empty
+printf 'one::two:three\nnone\nx:y\n' | cut -d: -f1,2,4 --output-delimiter=' / '
+=== filter-cut-complement stderr=empty
+printf 'abcdefg\nab\n\n' | cut -b2-3,6 --complement
+=== filter-cut-fields stderr=empty
+printf 'one::two:three\nnone\nx:y\n' | cut -d: -f2 --complement
+=== filter-tr-squeeze stderr=empty
+printf 'aa   bb\n\ncc  xx\n' | tr -s ' '
+=== filter-tr-ds stderr=empty
+printf 'a1a1axxx b222b' | tr -ds '0-9' ab
+=== filter-tr-lower stderr=empty
+printf 'Aa yY Zz 123' | tr '[:lower:]' '[:upper:]'
+=== filter-tr-complement stderr=empty
+printf 'Aa9 ..20;\n' | tr -cs '[:alnum:]' '\n'
+=== filter-tr-nul stderr=empty
+printf 'a\0b\0c' | tr '\000' '\n'
+=== filter-od-chars stderr=empty
+printf 'text\0 \t\r\n\\' | od -An -c
+=== filter-od-x stderr=empty
+printf '01\0z!ab\n' | od -An -v -tx1
+=== filter-od-default stderr=empty
+printf 'abcdefghijklmno12345678' | od
+=== filter-od-count stderr=empty
+printf 'abcdef' | od -An -tu1 -j2 -N3
+=== filter-od-repeat stderr=empty
+printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' | od -Ax -tx1
+=== filter-base64-encode stderr=empty
+printf '01\0z!ab\n' | base64
+=== filter-base64-roundtrip stderr=empty
+printf '中文abc\0def\0' | base64 -w 4 | base64 -d
+=== filter-base64-zero stderr=empty
+printf test | base64 -w0
+=== filter-base64-empty stderr=empty
+printf '' | base64
+=== filter-base64-incomplete
+printf 'A' | base64 -d

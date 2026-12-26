@@ -530,7 +530,7 @@ export function blockTextOf(content         )         {
  * 只认 BOM（FF FE / FE FF）或强弱明显的 null 字节分布；xlsx/zip 等真二进制返回 null。
  * 上限 512KB，避免把大文件整段读进内存。
  */
-export function decodeUtf16TextFile(absPath        )                                                             {
+export function decodeUtf16TextFile(absPath        , offsetLine         , limitLines         )                                                             {
   try {
     const st = statSync(absPath);
     if (!st.isFile() || st.size === 0 || st.size > 512 * 1024) return null;
@@ -549,10 +549,19 @@ export function decodeUtf16TextFile(absPath        )                            
       if (oddZeros > evenZeros * 3 && oddZeros > 8) encoding = 'utf-16le';
       else if (evenZeros > oddZeros * 3 && evenZeros > 8) encoding = 'utf-16be';
     }
-    if (encoding === null) return null;
-    const text = new TextDecoder(encoding).decode(buf.subarray(offset));
-    if (text.trim() === '') return null;
-    return { text, encoding };
+    if (encoding === null || buf.length % 2 !== 0) return null;
+    // A BOM alone is insufficient evidence, e.g. UTF-32LE begins with FF FE.
+    const text = new TextDecoder(encoding, { fatal: true }).decode(buf.subarray(offset));
+    if (text.trim() === '' || text.includes('\0')) return null;
+    if (offsetLine === undefined && limitLines === undefined) return { text, encoding };
+    // Match the host read tool's one-based line offset and line count.
+    const start = offsetLine === undefined ? 1 : Number(offsetLine);
+    const count = limitLines === undefined ? Number.MAX_SAFE_INTEGER : Number(limitLines);
+    if (!Number.isSafeInteger(start) || start < 1 || !Number.isSafeInteger(count) || count < 1) return null;
+    const lines = text.split('\n');
+    if (lines.at(-1) === '') lines.pop();
+    if (start > lines.length) return null;
+    return { text: lines.slice(start - 1, start - 1 + count).join('\n'), encoding };
   } catch {
     return null;
   }

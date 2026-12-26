@@ -664,8 +664,9 @@ test('0.8.1 sort compares decimal prefixes exactly, uniq folds adjacent lines', 
   assert.equal(cmd('sort -n ids').stdout,'-2\n-.02\n-0\n.0\n1.2 a\n1.20 z\n9007199254740992\n9007199254740993\n');
   assert.notEqual(cmd('sort ids missing').status,0);
   writeFileSync(join(dir,'plus'),'+2\n1\n+10\n2\n+02\n');
-  assert.equal(cmd('sort -n plus').stdout,'1\n+02\n+2\n2\n+10\n');
-  assert.equal(cmd('sort -nu plus').stdout,'1\n+2\n+10\n');
+  // Git for Windows sort -n treats a leading '+' as a non-numeric prefix.
+  assert.equal(cmd('sort -n plus').stdout,'+02\n+10\n+2\n1\n2\n');
+  assert.equal(cmd('sort -nu plus').stdout,'+2\n1\n2\n');
   writeFileSync(join(dir,'words'),'One\none\n\n\nTwo\nONE');
   assert.equal(cmd('uniq -id words').stdout,'One\n\n');
   assert.equal(cmd('uniq -iu words').stdout,'Two\nONE\n');
