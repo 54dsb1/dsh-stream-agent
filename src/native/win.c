@@ -325,13 +325,61 @@ int sb_spawn(Shell *sh, char **argv, int argc, IO *io, const char *cwd, DWORD *p
 }
 
 /* Resolution is reusable for one launch only, never across cwd/PATH changes. */
+/* Windows does not dispatch shebang files. Restrict native interpretation to
+ * shell scripts, including extensionless tools with a known interpreter line.
+ * Never tokenize arbitrary shebang strings as commands or affect .cmd/.exe. */
+static const char *shell_script_flags(const char *path) {
+  const char *leaf=path;
+  for (const char *p=path;*p;p++) if (*p=='\\' || *p=='/') leaf=p+1;
+  const char *ext=strrchr(leaf,'.');
+  if (ext && _stricmp(ext,".sh") && _stricmp(ext,".bash")) return NULL;
+  wchar_t file[MAX_PATH*4];
+  if (!sb_expand_path(path,file,MAX_PATH*4)) return NULL;
+  HANDLE h=CreateFileW(file,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                       NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+  if (h==INVALID_HANDLE_VALUE) return NULL;
+  char header[256];
+  DWORD got=0;
+  int ok=GetFileType(h)==FILE_TYPE_DISK && ReadFile(h,header,sizeof(header)-1,&got,NULL);
+  CloseHandle(h);
+  if (!ok || memchr(header,0,got)) return NULL;
+  header[got]=0;
+  if (strncmp(header,"#!",2)) return ext ? "" : NULL;
+  size_t end=strcspn(header,"\r\n");
+  if (end==sizeof(header)-1) return NULL;
+  header[end]=0;
+  char *save=NULL;
+  char *shell=strtok_s(header+2," \t",&save);
+  if (shell && !strcmp(shell,"/usr/bin/env")) shell=strtok_s(NULL," \t",&save);
+  if (!shell || (strcmp(shell,"bash") && strcmp(shell,"sh") && strcmp(shell,"/bin/bash") &&
+      strcmp(shell,"/bin/sh") && strcmp(shell,"/usr/bin/bash") && strcmp(shell,"/usr/bin/sh"))) return NULL;
+  char *flags=strtok_s(NULL," \t",&save);
+  if (!flags) return "";
+  if (flags[0]!='-' || !flags[1] || strspn(flags+1,"euxfC")!=strlen(flags+1) ||
+      strtok_s(NULL," \t",&save)) return NULL;
+  return sb_strdup(flags);
+}
+
 int sb_spawn_resolved(Shell *sh,char **argv,int argc,IO *io,const char *cwd,DWORD *pid_out,const char *resolved) {
   if (resolved == NULL) {
     io_eprintf(io, "streambash: %s: command not found\n", argv[0]);
     return 1;
   }
-  const char *dbg = sb_getenv("STREAMBASH_DEBUG");
-  (void)dbg;
+  const char *script_flags=shell_script_flags(resolved);
+  if (script_flags) {
+    char **child=sb_alloc(sizeof(char *)*(size_t)(argc+5));
+    int n=0;
+    child[n++]=sb_self_path();
+    if (sh->no_fallback) child[n++]="--no-fallback";
+    if (*script_flags) child[n++]=(char *)script_flags;
+    child[n++]="--";
+    child[n++]=(char *)resolved;
+    for (int i=1;i<argc;i++) child[n++]=argv[i];
+    child[n]=NULL;
+    argv=child;
+    argc=n;
+    resolved=child[0];
+  }
   /* PATH 拼出来的路径可能混用 `/`（如 C:\Windows\System32/cmd.exe）。cmd.exe 会
    * 把 argv[0] 里的正斜杠当成开关，直接报“命令语法不正确”，所以 spawn 前统一
    * 换成反斜杠。 */
@@ -570,25 +618,39 @@ void sb_close_job(Shell *sh) {
 
 /* ----------------------------------------------------------- Git fallback */
 
-static wchar_t *norm_bash(wchar_t *path) {
-  size_t n = wcslen(path);
-  if (n > 12 && _wcsicmp(path + n - 12, L"\\bin\\bash.exe") == 0 &&
-      !(n > 16 && _wcsicmp(path + n - 16, L"\\usr\\bin\\bash.exe") == 0)) {
-    wchar_t alt[MAX_PATH * 4];
-    wcscpy(alt, path);
-    alt[n - 12] = 0;
-    wcscat(alt, L"\\usr\\bin\\bash.exe");
-    if (GetFileAttributesW(alt) != INVALID_FILE_ATTRIBUTES) wcscpy(path, alt);
-  }
-  return path;
+/* Exact allocation avoids MAX_PATH truncation and the wide printf runtime. */
+wchar_t *sb_wappend(const wchar_t *base,const wchar_t *tail) {
+  size_t n=wcslen(base),m=wcslen(tail)+1;
+  wchar_t *s=sb_alloc((n+m)*sizeof(*s));
+  memcpy(s,base,n*sizeof(*s));
+  memcpy(s+n,tail,m*sizeof(*s));
+  return s;
+}
+
+static int ends_with(const wchar_t *path,const wchar_t *suffix) {
+  size_t n=wcslen(path),len=wcslen(suffix);
+  return n>=len && !_wcsicmp(path+n-len,suffix);
 }
 
 static int bash_ok(const wchar_t *path) {
-  if (path == NULL || path[0] == 0) return 0;
-  if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return 0;
-  size_t n = wcslen(path);
-  if (n >= 21 && _wcsicmp(path + n - 21, L"\\Windows\\System32\\bash.exe") == 0) return 0;
-  return 1;
+  if (!path || !*path) return 0;
+  DWORD a=GetFileAttributesW(path);
+  return a!=INVALID_FILE_ATTRIBUTES && !(a&FILE_ATTRIBUTE_DIRECTORY)
+      && !ends_with(path,L"\\Windows\\System32\\bash.exe");
+}
+
+static char *bash_candidate(wchar_t *path) {
+  if (!path) return NULL;
+  for (wchar_t *p=path;*p;p++) if (*p=='/') *p='\\';
+  if (!bash_ok(path)) return NULL;
+  if (ends_with(path,L"\\bin\\bash.exe") && !ends_with(path,L"\\usr\\bin\\bash.exe")) {
+    size_t i=wcslen(path)-wcslen(L"\\bin\\bash.exe");
+    path[i]=0;
+    wchar_t *real=sb_wappend(path,L"\\usr\\bin\\bash.exe");
+    path[i]='\\';
+    if (bash_ok(real)) return sb_utf8(real);
+  }
+  return sb_utf8(path);
 }
 
 char *sb_find_git_bash(void) {
@@ -597,10 +659,7 @@ char *sb_find_git_bash(void) {
   if (done) return cached;
   done = 1;
   const char *env = sb_getenv("STREAMBASH_BASH");
-  if (env != NULL && env[0] != 0) {
-    wchar_t *w = sb_wide(env);
-    if (bash_ok(w)) { cached = sb_strdup(env); return cached; }
-  }
+  if (env && *env) return cached=bash_candidate(sb_wide(env));
   HKEY hives[2] = { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER };
   const wchar_t *subs[2] = { L"SOFTWARE\\GitForWindows", L"SOFTWARE\\WOW6432Node\\GitForWindows" };
   for (int h = 0; h < 2; h++) {
@@ -609,9 +668,8 @@ char *sb_find_git_bash(void) {
       DWORD size = sizeof(root);
       if (RegGetValueW(hives[h], subs[s], L"InstallPath", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
                        NULL, root, &size) != ERROR_SUCCESS) continue;
-      wchar_t cand[MAX_PATH * 4];
-      swprintf(cand, MAX_PATH * 4, L"%ls\\usr\\bin\\bash.exe", root);
-      if (bash_ok(cand)) { cached = sb_utf8(norm_bash(cand)); return cached; }
+      cached=bash_candidate(sb_wappend(root,L"\\usr\\bin\\bash.exe"));
+      if (cached) return cached;
     }
   }
   const char *roots_env[5] = { "ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA", "USERPROFILE" };
@@ -621,8 +679,8 @@ char *sb_find_git_bash(void) {
     const char *suffixes[3] = { "/Git/usr/bin/bash.exe", "/Git/bin/bash.exe", "/scoop/apps/git/current/usr/bin/bash.exe" };
     for (int k = 0; k < 3; k++) {
       char *cand = sb_strfmt("%s%s", root, suffixes[k]);
-      wchar_t *w = sb_wide(cand);
-      if (bash_ok(w)) { cached = cand; return cached; }
+      cached=bash_candidate(sb_wide(cand));
+      if (cached) return cached;
     }
   }
   const char *path = sb_getenv("PATH");
@@ -634,39 +692,43 @@ char *sb_find_git_bash(void) {
       while (*e != 0 && *e != ';') e++;
       char save = *e;
       *e = 0;
-      if (*p != 0) {
-        const char *names[3] = { "/bash.exe", "/usr/bin/bash.exe", "/../usr/bin/bash.exe" };
-        for (int k = 0; k < 3; k++) {
-          char *cand = sb_strfmt("%s%s", p, names[k]);
-          wchar_t *w = sb_wide(cand);
-          if (bash_ok(w)) { cached = cand; return cached; }
+      if (*p && (p[1]==':' || *p=='\\' || *p=='/')) {
+        const char *names[]={"/bash.exe","/usr/bin/bash.exe","/../usr/bin/bash.exe"};
+        for (int k=0;k<3;k++) {
+          cached=bash_candidate(sb_wide(sb_strfmt("%s%s",p,names[k])));
+          if (cached) return cached;
         }
       }
       if (save == 0) break;
       p = e + 1;
     }
   }
-  wchar_t found[MAX_PATH * 4];
-  if (SearchPathW(NULL, L"bash.exe", NULL, MAX_PATH * 4, found, NULL) > 0 && bash_ok(found)) {
-    cached = sb_utf8(norm_bash(found));
-    return cached;
-  }
+  /* Do not search the active workspace for a fallback interpreter. */
   return NULL;
 }
 
-int sb_run_git_bash(Shell *sh, const char *script, size_t len, IO *io, int *status) {
-  char *bash = sb_find_git_bash();
-  if (bash == NULL) return 0;
-  char *text = sb_strndup(script, len);
-  char *argv[6];
-  argv[0] = bash;
-  argv[1] = "--noprofile";
-  argv[2] = "--norc";
-  argv[3] = "-c";
-  argv[4] = text;
-  argv[5] = NULL;
-  DWORD pid = 0;
-  if (sb_spawn(sh, argv, 5, io, NULL, &pid) != 0) return 0;
+int sb_run_git_bash(Shell *sh,const char *script,char **args,int count,IO *io,int *status) {
+  char *bash=sb_find_git_bash();
+  if (!bash) return 0;
+  char **argv=sb_alloc(sizeof(char *)*(count+16));
+  int n=0;
+  argv[n++]=bash;
+  argv[n++]="--noprofile";
+  argv[n++]="--norc";
+  if (script) {
+    if (sh->opt_e) argv[n++]="-e";
+    if (sh->opt_u) argv[n++]="-u";
+    if (sh->flags & SB_NOGLOB) argv[n++]="-f";
+    if (sh->flags & SB_NOCLOBBER) argv[n++]="-C";
+    if (sh->opt_pipefail) { argv[n++]="-o"; argv[n++]="pipefail"; }
+  }
+  argv[n++]="-c";
+  argv[n++]=script ? (char *)script : "PATH=/usr/bin:/mingw64/bin:$PATH; \"$@\"";
+  argv[n++]=sh->arg0 ? sh->arg0 : "streambash";
+  for (int i=0;i<count;i++) argv[n++]=args[i];
+  argv[n]=NULL;
+  DWORD pid;
+  if (sb_spawn_resolved(sh,argv,n,io,NULL,&pid,bash)) return 0;
   int st = 127;
   if (sb_wait(sh, pid, &st) != 0) st = 124;
   /* Windows loader failures are not a Bash exit status. */

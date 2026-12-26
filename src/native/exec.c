@@ -102,6 +102,7 @@ const char *sb_var_get(Shell *sh, const char *name) {
 }
 
 void sb_var_set(Shell *sh, const char *name, const char *value, int exported) {
+  if (!strcmp(name,"OPTIND")) sh->option_offset=0;
   Var *v = find_var(sh, name);
   if (v != NULL) {
     v->value = sb_strdup(value);
@@ -287,8 +288,8 @@ static void inject_meta(Shell *sh, Sbuf *vars, Sbuf *funcs, Sbuf *pos) {
   sb_var_set(sh, "__SB_FUNCS", funcs->p ? funcs->p : "", 1);
   sb_var_set(sh, "__SB_POS", pos->p ? pos->p : "", 1);
   sb_var_set(sh, "__SB_ARG0", sh->arg0 ? sh->arg0 : "streambash", 1);
-  sb_var_set(sh, "__SB_STATE", sb_strfmt("%d %d %d %d", sh->last_status, sh->opt_u,
-             sh->opt_pipefail, sh->opt_e && !sh->no_errexit), 1);
+  sb_var_set(sh, "__SB_STATE", sb_strfmt("%d %d %d %d %u %zu", sh->last_status, sh->opt_u,
+             sh->opt_pipefail, sh->opt_e && !sh->no_errexit, sh->flags, sh->option_offset), 1);
 }
 
 static void drop_meta(Shell *sh) {
@@ -342,7 +343,9 @@ void sb_sub_init(Shell *sh) {
     sh->last_status = (int)strtol(state, &end, 10);
     sh->opt_u = strtol(end, &end, 10) != 0;
     sh->opt_pipefail = strtol(end, &end, 10) != 0;
-    sh->opt_e = strtol(end, NULL, 10) != 0;
+    sh->opt_e = strtol(end, &end, 10) != 0;
+    sh->flags = (unsigned)strtoul(end,&end,10);
+    sh->option_offset = strtoul(end,NULL,10);
   }
   drop_meta(sh);
 }
@@ -445,7 +448,7 @@ static HANDLE open_read(const char *posix, IO *io) {
                      &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
-static HANDLE open_write(const char *posix, int append) {
+static HANDLE open_write(const char *posix, int append, int exclusive) {
   wchar_t wpath[MAX_PATH * 4];
   if (strcmp(posix, "/dev/null") == 0) {
     wcscpy(wpath, L"NUL");
@@ -458,7 +461,8 @@ static HANDLE open_write(const char *posix, int append) {
   }
   SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
   HANDLE h = CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                         &sa, append ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                         &sa, append ? OPEN_ALWAYS : exclusive && strcmp(posix,"/dev/null") ?
+                         CREATE_NEW : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   if (h != INVALID_HANDLE_VALUE && append) SetFilePointer(h, 0, NULL, FILE_END);
   return h;
 }
@@ -475,17 +479,25 @@ static HANDLE open_rdwr(const char *posix) {
 static HANDLE temp_with_data(Shell *sh, const char *data, size_t len) {
   wchar_t tmp[MAX_PATH * 4];
   DWORD n = GetTempPathW(MAX_PATH * 4, tmp);
-  if (n == 0) return INVALID_HANDLE_VALUE;
-  static int counter = 0;
-  wchar_t name[MAX_PATH * 4];
-  swprintf(name, MAX_PATH * 4, L"%lsstreambash-%lu-%d.tmp", tmp, (unsigned long)GetCurrentProcessId(), counter++);
+  if (!n || n>=MAX_PATH*4) return INVALID_HANDLE_VALUE;
+  static unsigned long counter;
   SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
-  HANDLE h = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                         &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
-  if (h == INVALID_HANDLE_VALUE) return h;
-  DWORD wrote = 0;
-  WriteFile(h, data, (DWORD)len, &wrote, NULL);
-  SetFilePointer(h, 0, NULL, FILE_BEGIN);
+  HANDLE h=INVALID_HANDLE_VALUE;
+  for (int attempt=0;attempt<8;attempt++) {
+    wchar_t *name=sb_wappend(tmp,sb_wide(sb_strfmt("streambash-%lu-%lu-%lu.tmp",
+                             GetCurrentProcessId(),GetTickCount(),counter++)));
+    h=CreateFileW(name, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                  &sa,CREATE_NEW,FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,NULL);
+    if (h!=INVALID_HANDLE_VALUE || GetLastError()!=ERROR_FILE_EXISTS) break;
+  }
+  if (h==INVALID_HANDLE_VALUE) return h;
+  DWORD wrote=0;
+  LARGE_INTEGER zero={0};
+  if (len>MAXDWORD || !WriteFile(h,data,(DWORD)len,&wrote,NULL) || wrote!=len ||
+      !SetFilePointerEx(h,zero,NULL,FILE_BEGIN)) {
+    CloseHandle(h);
+    return INVALID_HANDLE_VALUE;
+  }
   (void)sh;
   return h;
 }
@@ -567,11 +579,11 @@ bad_fd:
     } else if (r->kind == R_RDWR) {
       h = open_rdwr(path);
     } else if (r->kind == R_OUT) {
-      h = open_write(path, 0);
+      h = open_write(path,0,(sh->flags & SB_NOCLOBBER) && !r->clobber);
     } else if (r->kind == R_APPEND) {
-      h = open_write(path, 1);
+      h = open_write(path,1,0);
     } else if (r->kind == R_BOTH || r->kind == R_BOTH_APPEND) {
-      h = open_write(path, r->kind == R_BOTH_APPEND);
+      h = open_write(path,r->kind==R_BOTH_APPEND,sh->flags & SB_NOCLOBBER);
       if (h != INVALID_HANDLE_VALUE) {
         fd[1] = h;
         fd[2] = h;
@@ -743,9 +755,19 @@ static void build_cmd(Shell *sh, Node *n, Cmd *c) {
       continue;
     }
     saw_cmd = 1;
+    /* In assignment builtins, the RHS keeps spaces, empty fields and glob
+     * characters. Ordinary arguments still use the full expansion path. */
+    if (c->argc && is_assignment(w,&eq) &&
+        (!strcmp(c->argv[0],"export") || !strcmp(c->argv[0],"local") ||
+         !strcmp(c->argv[0],"declare") || !strcmp(c->argv[0],"typeset") ||
+         !strcmp(c->argv[0],"readonly"))) {
+      size_t len=eq-(w->s[eq-1]=='+');
+      cmd_push(c,sb_strfmt("%.*s=%s",(int)len,w->s,assign_value(sh,w,eq)));
+      continue;
+    }
     FieldList fl;
     fields_init(&fl);
-    sb_expand_word(sh, w, &fl);
+    sb_expand_word(sh,w,&fl);
     for (int k = 0; k < fl.n; k++) cmd_push(c, fl.v[k].v);
   }
   cmd_push(c, NULL);
@@ -884,15 +906,14 @@ static int exec_simple(Shell *sh, Node *n, IO *io) {
   } else {
     char *resolved = sb_resolve_command(sh, name);
     if (resolved == NULL) {
-      if (!sh->no_fallback && n->src != NULL && n->src_len > 0) {
-        char *bash = sb_find_git_bash();
-        if (bash != NULL) {
-          int st = 0;
-          if (sb_run_git_bash(sh, n->src, n->src_len, io, &st)) {
-            io_eprintf(io, "[streambash] '%s' is not built in; ran with Git Bash fallback\n", name);
-            restore_assigns(sh, &c, sv);
-            return st;
-          }
+      if (!sh->no_fallback) {
+        int st;
+        /* Expansion and redirections have already happened. Replaying
+         * n->src here would repeat command substitutions and file writes. */
+        if (sb_run_git_bash(sh,NULL,c.argv,c.argc,io,&st)) {
+          io_eprintf(io,"[streambash] '%s' is not built in; ran with Git Bash fallback\n",name);
+          restore_assigns(sh,&c,sv);
+          return st;
         }
       }
       io_eprintf(io, "streambash: %s: command not found\n", name);

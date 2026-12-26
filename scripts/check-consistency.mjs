@@ -15,7 +15,7 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = resolve(scriptDir, '..');
@@ -157,6 +157,33 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
         d.isDirectory() ? readdirSync(join(pkgRoot, 'dist', d.name)).map((f) => `${d.name}/${f}`) : [d.name])
     : [];
   const distCount = distEntries.length;
+  // Check runtime edges after TS erases type imports. Only static relative ESM
+  // imports and re-exports participate. Lazy probes may import the public entry.
+  const modules = new Set(distEntries.filter(path => path.endsWith('.js')));
+  const visited = new Set();
+  const active = new Set();
+  function visit(path) {
+    if (active.has(path)) {
+      failures.push('检查4 发现循环依赖 ' + [...active, path].join(' → '));
+      return;
+    }
+    if (visited.has(path)) return;
+    active.add(path);
+    const source = readFileSync(join(pkgRoot, 'dist', path), 'utf8');
+    const imports = /^(?:import|export)\s+(?:[^;'"]*?\s+from\s*)?['"](\.{1,2}\/[^'"]+)['"]/gm;
+    for (const [,specifier] of source.matchAll(imports)) {
+      const dep = posix.join(posix.dirname(path), specifier);
+      if (path.startsWith('kernel/') && dep.startsWith('entry/')) {
+        failures.push('检查4 内核依赖宿主适配层 ' + path + ' → ' + dep);
+      }
+      if (!modules.has(dep)) failures.push('检查4 导入目标缺失 ' + path + ' → ' + dep);
+      else visit(dep);
+    }
+    active.delete(path);
+    visited.add(path);
+  }
+  for (const name of modules) visit(name);
+  notes.push('检查4 已检查 ' + modules.size + ' 个运行时模块的静态依赖关系');
 
   const readmes = ['README.md', 'README.en.md'].map((f) => join(pkgRoot, f)).filter((p) => existsSync(p));
   // R10：命令清单从 parser 的 COMMAND_NAMES 生成，不再维护一份会漏新命令的硬编码基线。

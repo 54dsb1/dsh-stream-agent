@@ -1,113 +1,65 @@
-# 架构
+# 架构与维护指南
 
-## 一个包，两层
+## 一条消息经过哪里
 
-```
-                  ┌──────────────────────────────────────────────┐
-                  │            @hugesb/dsh-stream-agent          │
-  DSH 宿主        │  ┌──── 内核层（零框架依赖，纯函数 + 内存态）──┐ │
-  ┌────────┐      │  │  kernel/state.ts    内容寻址状态树 + 句柄  │ │
-  │ Cordis │ 注入 │  │  kernel/obs.ts      info_gain 分类 + 账本  │ │
-  │Runtime │◄────►│  │  kernel/parser.ts   tf-* 单流协议解析器    │ │
-  └────────┘      │  │  kernel/gate.ts     可逆性判定 + 一次性凭据│ │
-                  │  │  kernel/render.ts   三段式装配 + prefix 断言│ │
-  llm.stream()    │  └──────────────────┬─────────────────────────┘ │
-  tools.execute() │  ┌──────────────────▼─────────────────────────┐ │
-  session 事件流   │  │        适配层（薄壳 entry，只做翻译）        │ │
-                  │  │  loop.ts  state-handle.ts  obs-broker.ts   │ │
-                  │  │  action-gate.ts  context-render.ts         │ │
-                  │  │  control-bar.ts（v0.2.1）                   │ │
-                  │  │  ui/index.js + ui/client.js（桌面页，独立子包）│ │
-                  │  │  mock-provider.ts  eval-probe.ts           │ │
-                  │  └────────────────────────────────────────────┘ │
-                  └──────────────────────────────────────────────┘
-```
+`src/entry/loop.ts` 是 DSH 的接入点，负责注册服务、创建驱动器和提供控制页接口。旧代码可以继续从这里导入公开接口。修改实现时，直接导入下表中负责该行为的模块。构建后的文件在 `dist/`，由源码生成。
 
-**这条边界是第一纪律**：`src/kernel/` 不 import 任何 `@deepseek-ai/*`（`obs.ts` / `parser.ts` 连 import 语句都没有），把这个目录单独拷出去就能跑单测。上游 API 漂移只打在 entry 薄壳上，内核资产不受损。
+| 位置 | 负责的行为 | 出问题时先查 |
+| --- | --- | --- |
+| `entry/agent-factory.ts`、`stream-agent.ts` | 创建、恢复和关闭会话，传递 followup、steer、附件和维护请求 | 会话是否就绪，宿主调用参数有没有丢失 |
+| `entry/control-state.ts`、`loop-config.ts`、`driver-options.ts` | 配置来源、类型和各功能默认值 | 哪一层决定了模式，是否有覆盖告警 |
+| `kernel/function-tools.ts`、`entry/stream-prompts.ts` | 选择工具协议，生成系统提示和原生函数定义，解析调用 | 控制页的工具协议、协议来源和当前会话模式 |
+| `entry/stream-blocks.ts` | 按块序号归并流增量、补齐调用 ID、累计请求用量 | 是否有重复 ID、冲突块或缺失的缓存字段 |
+| `entry/native-feedback.ts` | 按原生调用 ID 配对回灌结果，合并句柄变更与提示 | 调用 ID、工具状态和新增或失效的观测 |
+| `entry/workspace-changes.ts` | 记录写入前后状态、生成差异和回滚 | 快照上限、原始字节、当前文件版本 |
+| `entry/workspace-results.ts` | 保存长输出原文和缓存预览 | 工作区真实目录、文件名冲突和 UTF-8 字节占用 |
+| `entry/single-stream-driver.ts` | 消费模型流，协调工具派发、反馈、归档和回合结束 | 当前步骤的命令、观测和中止原因 |
+| `entry/command-queue.ts`、`tool-mapping.ts`、`workspace-files.ts` | 选择就绪命令，映射到宿主工具，处理工作区路径和本地操作 | 显式依赖、未完成的写入、工作区根目录 |
+| `entry/tool-results.ts`、`turn-feedback.ts`、`kernel/progress.ts` | 结果提取、回显与格式纠正、重复推理和计时信号 | 是否存在对应的工具观测，是否已经提醒过 |
+| `entry/request-messages.ts`、`assistant-stream.ts`、`session-events.ts` | 组装下一请求，向桌面端传递文本和事件 | 消息来源、工具调用 ID、回放签名和附件 |
+| `entry/stream-recovery.ts` | 区分临时错误、工具能力拒绝、上下文溢出和终止条件 | 宿主的错误码、HTTP 状态和本回合已用恢复次数 |
+| `kernel/render.ts`、`entry/compaction-runtime.ts`、`kernel/compaction-governance.ts` | 维护稳定前缀、执行压缩和归档 | 水位、最近执行的压缩和可取回历史 |
 
-## 内核七个模块
+`entry/stream-contracts.ts` 保存共享的类型。`kernel/` 不依赖 DSH 接入层。构建后运行 `npm run check` 会检查静态导入、循环依赖和缺失文件。
 
-| 模块 | 职责 | 关键不变量 |
-|---|---|---|
-| `state.ts` | 内容寻址的状态树、句柄分配、blob 寻址 | 同一内容必然得到同一 hash，句柄稳定可重算 |
-| `obs.ts` | 工具观测归类（`info_gain` = full / dedup / handle）、行骨架、目录差分 | 分类是纯函数，输入相同结果必相同 |
-| `parser.ts` | `tf-*` 命令的逐 chunk 解析 | 协议语法的唯一权威；命令闭合才派发，不等流结束 |
-| `gate.ts` | 动作准入：read / spec / commit / fatal 四级 + 一次性凭据 | 缺 reversibility 声明在 `registry.freeze()` 就抛错（启动期失败，不是运行期惊喜） |
-| `render.ts` | 上下文三段式装配 + 前缀单调断言 | 动态内容不得进入稳定前缀；hash 不单调默认接受为缓存重置点，显式 `prefixPolicy: 'fail'` 才 fail-closed |
-| `modes.ts` | 四个运行模式目录（balanced / lean / compat / power）：只映射既有配置项，附中英双语说明 | 模式是默认值来源，装配里的显式配置永远压过它 |
-| `control-bar.ts` | 控制栏的纯渲染与按键状态机：文案表、宽度计算、面板/引导/帮助/JSON、按键意图 | 中英文案成对存在；结构字符只用 ASCII，CJK 记 2 列 |
+## 工具协议如何决定
 
-## 适配层：十个 entry + 六个库
+先解析配置。插件显式配置高于环境变量，环境变量高于持久化设置，最后使用默认值。同一层的 A、B、C 同时指定通道和档位。更高层只指定单轴且产生冲突时，低层模式解除。旧配置同时填写 `mode: a` 和 `tier: standard` 时按 A 的 `standard / light` 执行。手动控制两轴时移除模式字段。
 
-| entry | 挂载方式 | 作用 |
-|---|---|---|
-| `loop.ts` | `insert`，最后装载 | AgentFactory + 单流驱动器（唯一"改地基"的部件） |
-| `state-handle.ts` | `insert`，最先装载 | 提供 `ctx.state`：句柄、blob 落 storage、resume 重建 |
-| `obs-broker.ts` | `insert` | 工具结果出口登记 + `llm/stream` 泄漏扫描（依赖 `state`） |
-| `action-gate.ts` | `insert` | `ToolsService` guard：spec 暂存、凭据签发与吊销、deny 层 |
-| `context-render.ts` | `insert` | O6 preflight 前缀断言（第二见证） |
-| `control-bar.ts` | `insert`，排在 loop 前 | 装载横幅（读接管事实）+ `ctx.streamAgentControl` 服务；模式/语言状态与 loop 共用 control.json |
-| `ui/index.js` | `insert`，排在 loop 前 | 桌面控制页宿主半边：同源路由 `/stream-agent/control`、`connection.admit` 鉴权、`streamAgentRuntime` 读写、无 loop 时降级；**独立子包**，不声明在主包 |
-| `ui/client.js` | `dsh.client` 浏览器半边（不单独挂载） | `__ModuleLoader__` bundle：`main` 整页 + `sidebar.panellist` 滑杆图标；四模式、中英切换、409 并发栅栏 |
-| `control-bar-cli.ts` | `bin`（不挂载） | `dsh-stream-agent` 命令：交互栏 / status / mode / lang / help / --json |
-| `mock-provider.ts` | **仅** `patches/test-preset.yml` | 离线假模型，绝不进生产组合 |
-| `eval-probe.ts` | **仅** `patches/eval-*.yml` | 评测探针，只读透传 |
-| `json-persistence.ts` | 被 state-handle / loop 引用的本地持久化兜底库（不单独挂载） | 本地 JSON KvUnit + JSONL 会话日志 + 文件台账（0.2.0，修复限制 3/4） |
-| `cordis-compat.ts` | 被五个 entry 引用的适配纪律库（不单独挂载） | 可选服务只走 ctx.get（裸读会撞 inject 守卫）；句柄经 asPluginEffect 包成合法 effect（0.2.1 装载修复） |
-| `control-session.ts` | 被 CLI 引用的会话状态机（不单独挂载） | 按键 → 状态 → 画面 → 落盘，与终端 IO 解耦；l 键中英往返可单测（无需 pty） |
-| `control-state.ts` | 被 loop / control-bar / CLI 引用的状态库（不单独挂载） | control.json 读写与优先级：装配 config > env > 文件 > 默认；坏文件 fail-open |
-| `takeover-registry.ts` | 被 loop / control-bar 引用的进程内登记（不单独挂载） | 接管事实 + onTakeover 订阅：横幅按事件打印，不靠时序猜 |
-| `ptc-bridge.ts` | 被 loop 引用的 PTC 桥接库（不单独挂载） | `ctx.ptcRuntime` duck-type 镜像 + tf-code 执行器（0.2.0）：bindings 走宿主同一条 executeTools 守卫管线 |
+新配置使用 DeepSeek V4 时可自动选择 A。自定义协议、宿主工具面、计划投影和 PTC 有各自的路径。A 模式下，`functionTools: false` 选择文本协议。兼容函数调用的其他模型可显式设置 `functionTools: true`。切换模式后新建会话。控制页分别显示所选模式与当前会话模式，多会话下显示最近创建且仍在使用的会话。
 
-## 装配顺序
+一次原生工具调用按下列顺序处理。
 
-profile 启动时按层叠加，后者覆盖前者（同 id 整行替换，`config` 不深合并）：
+1. 解析函数及参数，映射到内部命令并检查权限。命令 ID 在会话记录中保留。
+2. 调度器只枚举等待项。写操作遵守流内顺序，失败时解除隐式等待。依赖失败命令的显式引用仍会报错。
+3. 工具结果落入观测记录。原生命令已在调用参数中，反馈只附必要的句柄和结果。新的句柄只展示一次，变化或失效的句柄另行告知。下一请求携带匹配的函数调用、工具结果及适配器需要的回放信息。切换模型或供应商时丢弃上一条路由的私有回放数据。
+4. 执行命令后若没有明确结束，继续请求。普通正文和可选的 `tf-final` 都可以结束回合。任务原文不参与交付判定。
+5. 临时错误保留工具协议，每回合最多恢复一次。服务明确拒绝函数能力时本回合回退到文本，下个回合重新选择。用户取消和鉴权失败直接停止。
 
-```
-@deepseek-ai/dsh-base → 各 bundle patch（本包在这一层）→ profile 自己的 cordis.patch.yml
-  → $DSH_HOME/cordis.patch.yml → 命令行 --patch（优先级最高）
+## 配置与接管
+
+`dsh --profile <name> --dump-config` 显示宿主合并后的配置。命令行补丁同 ID 的条目会替换原行。修改时保留该条目的其他配置。
+
+控制栏和 UI 先于驱动加载。接管结果由 `takeover-registry` 记录。`ui/package.json` 单独声明桌面客户端，主包可由多个入口引用。卸载补丁后恢复宿主原有的会话工厂。
+
+普通会话保持原生百万窗口。动态水位、固定水位和用户设置的优先级见 [上下文与上限](./limits.md)。观测压缩后按句柄或历史索引取回。更改压缩算法时需检查完整的工具调用组、附件和档案可恢复性。
+
+## 在源码仓库验证
+
+```sh
+npm run build
+npm test
+npm run check
+node scripts/replay.mjs . --functions --long
 ```
 
-`dsh --profile <name> --dump-config` 可以看到每一层的来源与最终结果。
+下列离线检查按需运行。适配器检查需要让 `DSH_HOST_MODULES` 指向含有 `dsh-llm-pi-ai` 的宿主模块目录。第二个参数可传另一份已构建包的目录，比较同一模拟响应下的三次请求，忽略时间戳。若要比较不同提示版本，追加 `--contract`。该选项先检查模拟观测内容，再跳过系统提示和工具正文的逐字比较，仍检查工具定义、参数、角色、调用 ID、错误标记和推理签名。
 
-**装载顺序有讲究**：四个 sidecar 先，`control-bar` / `ui` 其后，`loop` 最后。loop 接管后如果单流很快终止，进程退出会截断尚未挂载 entry 的激活。控制栏因此排在 loop 之前挂载，但横幅由 `takeover-registry.onTakeover()` 事件触发——**不靠装载时序猜**：loop 先挂载则立即打印，控制栏先挂载则等 `setFactory` 成功后再打印；1.5s 内没有任何接管时兜底打印一次"未接管"，便于定位半装载。
+```sh
+node scripts/check-function-transport.mjs . /path/to/reference/package
+node scripts/replay-r3-functions.mjs . /path/to/run
+node scripts/replay-timing.mjs /path/to/run
+node scripts/compare-native-feedback.mjs /path/to/run /path/to/reference/package .
+```
 
-`ui` 必须是独立子包（`ui/package.json` 声明 `dsh.client`）：`dsh-client-modules` 以包为单位扫描，主包已被六个 entry 引用，若主包再声明 `dsh.client` 会抛
-`resolves from multiple active Loader sources`，整个客户端 boot 失败。`scripts/build.mjs` 与
-`test/desktop-ui.test.ts` 都钉住了这条约束。
-
-## 任务原文与结果投影
-
-用户任务用于展示、上下文和历史取回。文件版本、变更回执和观测句柄由各自的工具机制维护。正常流中，执行命令后会回灌结果，普通正文或显式 `tf-final` 均可完成。清单不参与结束判定。
-
-工具结果在**返回时**做确定性投影（`src/kernel/projection.ts`）：测试/命令保留失败断言与关键栈，
-搜索保留匹配行；原文句柄始终有效。是否投影由自适应规则决定——预计少发送的量
-`(S−P)×reuse` 必须覆盖索引开销 `P`、一次取回 `S` 与可能的额外请求成本；不划算时退回既有
-cap。可用 `resultProjection` 调整投影。
-
-## 接管与卸载
-
-`AgentRegistry.setFactory` 是全局唯一的工厂槽位。插件 init 时注册，卸载时该层消失——**不挂 patch 就回到内建回合制 loop，零残留**。这也是"不改上游源码"红线的落地方式。
-
-## 桌面端 / web 组合的适配面
-
-桌面端（Electron 套壳 web 应用，profile `desktop`）与 headless 的组合差异显著，以下都已在真机验证：
-
-| 差异点 | 本包做法 |
-|---|---|
-| setup 回调需要 agent 自己的 scoped context | 经宿主 loader 取同源 `dsh-scope`，为每个 agent 铸造真实作用域上下文；不可达时降级 ownerCtx 并告警（headless 不受影响） |
-| 客户端模型选择器硬依赖 `modelSelection` 会话投影 | 注册宿主同源投影定义；服务或模块不可达则告警跳过（fail-open） |
-| resume 时 seed 会补一个占位事件，导致 seq 错位 | 进入公告前立即 `appendUnstoredSuffix` 落盘对齐 cursor，避免 "append seq mismatch" |
-| web/desktop 把 tool-fs / tool-pwsh 挪进 agent preset 层 | setup 完成后用 `agentCtx.tools` 重绑驱动器执行器；headless 下解析回根服务，行为不变 |
-| PTC 模式组合（宿主挂 `dsh-tool-executor-ptc` / `ctx.ptcRuntime`） | tf-code 通道自动启用：单流协议负责编排（depends_on / 隐式写序 / 前缀单调），重型数据加工下沉 PTC runtime；runtime 缺失时通道关闭、协议不声明（fail-open） |
-| 客户端 prompt 面要求 `steer` / `inbox` / `runMaintenance` | 全部补齐；0.2.0 起 `steer` 对齐内建——注入运行中回合的下一请求（追加区 `[tf-stream:steer]`），空闲时插队当新回合任务；"流内不打断"（不掐当前流）是单流结构前提 |
-| 默认模型可能为空 | 三级回退（agentOptions → entry config → 宿主 currentSelection），仍为空则 fail-fast 出 `NO_MODEL_ROUTE`，不烧流 |
-| 生命周期时序与内建不一致 | 镜像内建全序：`sessions.prepare` → `persistence.create/open` → 双公告 → setup commit → `{agent, dispose}` |
-
-## 红线
-
-1. 不改上游源码——一切以 plugin entry + patch 形式存在。
-2. `src/kernel/` 零框架依赖，单独摘出可测。
-3. 禁止未经记账的历史改写——默认只追加；确定性压缩、切段与通道换基必须显式记账并重置缓存基线。
-4. 每个 entry 必须有 fail-open 开关：自身异常时退回默认行为并留账，不许静默。本地持久化兜底（0.2.0）同样逐级告警：宿主 storage/sessionPersistence/plugin record 模块 → 本地 JSON 文件 → 内存。
-5. 不如实报告等同失败：判定不过就写"不过"。
+最后三项读取归档中的压缩会话台账。它们分别检查参数往返、计时提示和相同 Shell 输出的回灌开销。回灌对照按任务重建仅含 Shell 的会话，保留原始退出码与超时信息，以模拟执行器返回历史结果。累计输入为每步工具定义与消息序列化后的字符量，估算值由插件计算。回放不执行原命令，不调用上游模型。通过率、实际费用和缓存命中率需要在线对照。

@@ -50,7 +50,7 @@ export function terminalPresentation(defaultCwd        ) {
 export const name = 'stream-agent-streambash';
 export const inject = ['tools'];
 export const TOOL_NAME = 'streambash';
-export const STREAMBASH_VERSION = '2.1.2';
+export const STREAMBASH_VERSION = '2.2.0';
 
                                    
                                              
@@ -271,13 +271,17 @@ export function buildBashEnv(
   gitRoot                    ,
   scrub = true,
 )                    {
-  const env                    = { ...base };
-  if (scrub) {
-    for (const key of Object.keys(env)) {
-      if (key.startsWith('DSH_') || SECRET_ENV.test(key)) delete env[key];
-    }
+  const env                    = {};
+  // Windows treats Path and PATH as the same key. Resolve that before appending
+  // Git directories. Do not copy shell startup hooks or internal child metadata.
+  for (const [key, value] of Object.entries(base)) {
+    const name = process.platform === 'win32' ? key.toUpperCase() : key;
+    if (scrub && (name.startsWith('DSH_') || SECRET_ENV.test(name))) continue;
+    if (ENV_STRIP.some(item => item === name) || name.startsWith('__SB_') || name.startsWith('BASH_FUNC_')) continue;
+    if (name === 'PATH' && key !== name && base['PATH'] !== undefined) continue;
+    if (name === 'PATH' || name === 'STREAMBASH_BASH' || name === 'LANG') env[name]=value;
+    else if (!['TERM','NO_COLOR','PAGER','GIT_PAGER'].includes(name)) env[key]=value;
   }
-  for (const key of ENV_STRIP) delete env[key];
   env['NO_COLOR'] = '1';
   env['TERM'] = 'dumb';
   env['PAGER'] = 'cat';
@@ -551,7 +555,7 @@ function killTree(child              )       {
                               
                                         
                       
-                                
+                                                                                     
                     
                    
                                                         
@@ -568,10 +572,24 @@ export function runBash(options            )                      {
       error: 'streambash: no native binary and no Git Bash fallback found',
     });
   }
+  if (options.command.includes('\0')) {
+    return Promise.resolve({exitCode:2,stdout:'',stderr:'',timedOut:false,truncated:false,
+      error:'streambash: commands cannot contain NUL bytes'});
+  }
   const env = buildBashEnv(options.baseEnv ?? process.env, isNative ? undefined : options.gitRoot, options.scrubEnv !== false);
+  if (isNative && options.bashPath) env['STREAMBASH_BASH'] = options.bashPath;
   const timeoutMs = Math.min(MAX_TIMEOUT_MS, timeoutValue(options.timeoutMs, DEFAULTS.timeoutMs));
+  const allowFallback = options.fallback !== false && options.bashPath !== '';
+  // CreateProcess counts UTF-16 code units after quoting. A native script can
+  // arrive via stdin without creating a temporary file or adding a wrapper.
+  const viaStdin = process.platform === 'win32' && isNative && (
+    exe.length + options.command.length + 128 > 30_000 ||
+    (options.command.length > 10_000 &&
+      exe.length + options.command.length + (options.command.match(/["\\]/g)?.length ?? 0) + 128 > 30_000)
+  );
   const argv = isNative
-    ? [exe, '-c', options.command, '--timeout-ms', String(timeoutMs), ...(options.fallback === false ? ['--no-fallback'] : [])]
+    ? [exe, '--timeout-ms', String(timeoutMs), ...(allowFallback ? [] : ['--no-fallback']),
+       ...(viaStdin ? [] : ['-c', options.command])]
     : [exe, '--noprofile', '--norc', '-c', options.command];
 
   return new Promise            ((done) => {
@@ -586,7 +604,7 @@ export function runBash(options            )                      {
         env,
         windowsHide: true,
         detached: process.platform !== 'win32',
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [viaStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       });
     } catch (error) {
       done({ exitCode: 127, stdout: '', stderr: '', timedOut: false, truncated: false, error: String(error) });
@@ -637,6 +655,12 @@ export function runBash(options            )                      {
     if (options.signal !== undefined) options.signal.addEventListener('abort', onAbort, { once: true });
     child.stdout?.on('data', (chunk        ) => out.push(chunk));
     child.stderr?.on('data', (chunk        ) => err.push(chunk));
+    if (viaStdin && child.stdin) {
+      child.stdin.on('error', error => {
+        if (!aborted && !timedOut && !settled) spawnError = 'command input failed: ' + error.message;
+      });
+      child.stdin.end(options.command, 'utf8');
+    }
     child.on('error', (error) => {
       spawnError = String(error);
       finish(127);
@@ -651,7 +675,7 @@ export function runBash(options            )                      {
         if (process.platform === 'win32' && code >= 0xc0000000) {
           spawnError = `shell exited with Windows status 0x${code.toString(16)}`;
         }
-        finish(code);
+        finish(spawnError && code === 0 ? 127 : code);
       }
       else finish(127);
     });
@@ -785,7 +809,8 @@ export default function apply(ctx             , config                   = {})  
   const defaultCwd = getService                               (ctx, 'workingDirectory')?.defaultDirectory ?? process.cwd();
   const scrubEnv = config.scrubEnv !== false;
   const enforceReadOnly = config.enforceReadOnly !== false;
-  const fallback = config.fallback !== false;
+  const fallback = config.fallback !== false && config.bashPath !== '';
+  const explicitBash = config.bashPath ? preferRealBash(resolve(config.bashPath)) : undefined;
 
   const definition                          = {
     name: TOOL_NAME,
@@ -843,7 +868,8 @@ export default function apply(ctx             , config                   = {})  
         scrubEnv,
       };
       if (native !== undefined) {
-        return runBash({ ...common, binaryPath: native.path, fallback });
+        return runBash({ ...common, binaryPath: native.path, fallback,
+          ...(explicitBash ? { bashPath: explicitBash } : {}) });
       }
       return runBash({
         ...common,

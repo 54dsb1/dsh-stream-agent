@@ -194,8 +194,8 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
         `最后请求与投影逐条一致：${identical ? '是' : '否'}（${planTexts.length} 条）`,
       ],
       evidence: [
-        findEvidence('entry/loop.ts', 'stream(options: StreamRequestOptions): AsyncIterable<StreamChunkLike>'),
-        findEvidence('entry/loop.ts', 'toWireMessages(messages, this.#cfg.reasoningStrategy,'),
+        findEvidence('entry/stream-contracts.ts', 'stream(options: StreamRequestOptions): AsyncIterable<StreamChunkLike>'),
+        findEvidence('entry/single-stream-driver.ts', 'toWireMessages(messages, this.#cfg.reasoningStrategy,'),
       ],
     });
   }
@@ -259,7 +259,7 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
       requests: snaps,
       diff: [`每请求声明工具数 ${declared.join(' → ')}（宿主面共 ${schemas.length} 个）`],
       evidence: [
-        findEvidence('entry/loop.ts', 'this.#lastPlan.tools'),
+        findEvidence('entry/single-stream-driver.ts', 'this.#lastPlan.tools'),
         findEvidence('kernel/assembly.ts', 'export function projectToolDecls('),
       ],
     });
@@ -286,7 +286,7 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
       requests: snaps,
       diff: ['3 个请求均无 reasoning 块（hasReasoningBlocks=false）'],
       evidence: [
-        findEvidence('entry/loop.ts', "case 'reasoning-delta': {"),
+        findEvidence('entry/single-stream-driver.ts', "case 'reasoning-delta': {"),
         findEvidence('kernel/assembly.ts', "reasoning: 'provider-required' | 'drop-stale';"),
       ],
     });
@@ -348,7 +348,7 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
       ],
       evidence: [
         findEvidence('kernel/render.ts', 'stableMessages(): RenderMessage[]'),
-        findEvidence('entry/loop.ts', 'toWireMessages(messages, this.#cfg.reasoningStrategy,'),
+        findEvidence('entry/single-stream-driver.ts', 'toWireMessages(messages, this.#cfg.reasoningStrategy,'),
       ],
     });
   }
@@ -373,7 +373,7 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
       requests: snaps,
       diff: ['3 个请求的 StreamRequestOptions 均不含 surfaceOp 字段（契约无此键）'],
       evidence: [
-        findEvidence('entry/loop.ts', 'export interface StreamRequestOptions'),
+        findEvidence('entry/stream-contracts.ts', 'export interface StreamRequestOptions'),
         findEvidence('kernel/render.ts', 'requestHistoryCompression('),
       ],
     });
@@ -428,8 +428,8 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
       requests: snaps,
       diff: requests.slice(0, 3).map((r, i) => `请求 ${i + 1}: providerInput=${r.providerInputTokens} cacheRead=${r.cacheRead} cacheWrite=${r.cacheWrite}`),
       evidence: [
-        findEvidence('entry/loop.ts', 'requestRecord.cacheRead = u.cacheReadTokens;'),
-        findEvidence('entry/loop.ts', 'providerInputTokens = u.inputTokens'),
+        findEvidence('entry/single-stream-driver.ts', 'requestRecord.cacheRead = u.cacheReadTokens;'),
+        findEvidence('entry/single-stream-driver.ts', 'providerInputTokens = u.inputTokens'),
       ],
     });
   }

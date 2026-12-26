@@ -6,7 +6,7 @@
 
 | 环境 | 要求 |
 | --- | --- |
-| 当前版本 | `0.8.1` |
+| 当前版本 | `0.8.2` |
 | DeepSeek Harness | `>=0.2.2-rc.1` |
 | Node.js | `>=22.18` |
 
@@ -43,7 +43,13 @@ dsh --profile headless --patch ./patches/takeover.yml headless "列出当前目�
 | B · 复核 | 跨文件编辑、核对旧版本 | 完整协议、文件版本检查，压缩后多留一些上下文 |
 | C · PTC 兼容 | 用程序组合多次工具调用 | 通过 `run_code` 调用宿主提供的工具，需有 PTC 运行时 |
 
-切换模式后新建会话。A 模式原生函数包括 `read_file`、`write_file`、`edit_file`、`shell`、`grep`、`peek`。如需使用文本协议，在插件配置中设置 `functionTools: false`。
+切换模式后新建会话。A 模式提供 `read_file`、`write_file`、`edit_file`、`shell`、`grep`、`peek`。首次使用 DeepSeek V4 且未指定模式、通道、档位或自定义协议时，会话自动使用 A 模式。已有设置会保留。
+
+在「运行详情」中查看「工具协议」和「协议来源」。`functions` 表示正在使用原生函数，`auto-v4` 表示自动识别到 V4。旧配置中 `mode: a` 会优先于同层的 `tier: standard`，有效组合为 `standard / light`。自定义两项时请移除 `mode`。需要文本协议时用 `functionTools: false`。
+
+原生模式按调用 ID 返回结果，长命令和脚本只在调用中出现一次。可用 `peek` 和句柄取回省略的输出。Windows StreamBash 使用 POSIX 语法，优先使用 `python` 运行 Python 3。
+
+临时限流或服务器故障在同一回合最多恢复一次，保留原生调用记录。网关故障会错开恢复时间，等待期间可以取消。服务明确拒绝工具能力时，该回合可切回文本协议。切换模型或供应商后，私有推理记录不会跨路由复用。
 
 「参数设置」可搜索并集中保存修改。切换页签会保留草稿，其他窗口改过同一项时会提示冲突。恢复默认值会清除自定义上限。宿主锁定的配置需在来源处修改。
 
@@ -75,7 +81,7 @@ compactionLowWater: 0.18
 
 ## 工具速查
 
-Windows 随包提供 StreamBash 2.1.2，支持常见 POSIX 命令和管道，部分语法可交给本机 Git Bash。运行脚本前请确认环境与权限。原生命令可以启动本地进程，具体边界见 [StreamBash 说明](./docs/streambash.md)。
+Windows 随包提供 StreamBash 2.2.0。可以直接运行常见的 `.sh` 脚本，例如带 `set -euo pipefail`、`grep -C`、`find -printf`、`sed -i` 和 `xargs -0` 的流水线。需要关联数组等高级语法时，建议保留 Git Bash。运行脚本前请确认环境与权限。原生命令可以启动本地进程，具体边界见 [StreamBash 说明](./docs/streambash.md)。
 
 <details>
 <summary>展开文本协议的 25 条命令</summary>
@@ -129,7 +135,9 @@ npm run check
 node scripts/replay.mjs . --functions --long
 ```
 
-本版构建包含 `dist/` 57 个文件。回归结果为 1375 用例 / 1374 通过（1 项环境跳过）。长对话回放使用合成流，模型正确率和费用需另行实测。
+本版构建包含 `dist/` 78 个文件。回归结果为 1416 用例 / 1416 通过。长对话回放使用合成流，模型正确率和费用需另行实测。
+
+[架构与维护指南](./docs/architecture.md) 说明请求路径、配置优先级及离线对照方法。
 
 [报告问题](https://github.com/54dsb1/dsh-stream-agent/issues) 时请附带 DSH 版本、操作系统、模式和最短复现步骤，先移除凭据与私有内容。
 

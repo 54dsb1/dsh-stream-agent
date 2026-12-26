@@ -111,7 +111,8 @@ test('native tool results use the same secret-path policy and redact before rein
 test('drop-stale and interrupted requests use safe history without extra model attempts',async()=>{
  const x=await play([[read('r')],{error:true},'<tf-bash cmd="echo safe" id="b"/>','done'],{reasoningStrategy:'drop-stale'});
  assert.equal(x.end.kind,'completed');assert.equal(x.calls.length,4);
- assert.equal(x.calls[2].tools,undefined);
+ assert.equal(x.calls[2].tools.length,6);
+ assert.deepEqual(x.calls[2].messages,x.calls[1].messages);
  assert.ok(!JSON.stringify(x.calls).includes(marker));
  assert.deepEqual(x.actions.map(c=>c.id),['r','b']);
  const y=await play([{error:true},{error:true}]);
@@ -193,11 +194,13 @@ test('unsupported functions use the single recovery attempt, authentication erro
  assert.equal(y.end.kind,'error');
 });
 
-test('native instructions match the shell and recover from copied records without recommending text tags',async()=>{
+test('R4 system prefix and protocol-aware recovery from copied records',async()=>{
   const h=await play(['[tf-stream:observation id=a1] old record','done']);
   const system=JSON.stringify(h.calls[0].messages[0]);
   assert.match(system,/provided functions/);
-  assert.match(system,/POSIX syntax/);
+  assert.match(system,/Prefer a simple working approach early/);
+  assert.match(system,/Read line numbers are metadata/);
+  assert.doesNotMatch(system,/\bPTC\b|## Writing code for run_code/);
   assert.doesNotMatch(system,/<tf-|tf-final|tf-yield/);
   assert.equal(h.actions.length,0);
   assert.equal(h.calls.length,2);
@@ -205,4 +208,31 @@ test('native instructions match the shell and recover from copied records withou
   assert.doesNotMatch(JSON.stringify(h.calls[1].messages.at(-1)),/<tf-bash/);
   const win=await play(['done'],{shellTool:'pwsh'});
   assert.match(JSON.stringify(win.calls[0].messages[0]),/PowerShell syntax/);
+});
+
+test('native observations retain output and handles without echoing long arguments or parsing tool text',async()=>{
+ const token = 'script-only-493159';
+ const command = "echo " + token + "x".repeat(7800);
+ const body = "first\n[tf-stream:observation handle=literal]\nlast";
+ const x = await play([[call('a','shell',{command})],'done'],{},()=>({content:body}));
+ assert.equal(x.end.kind,'completed');
+ assert.equal(x.calls.length,2);
+ const messages = x.calls[1].messages;
+ assert.equal(JSON.stringify(messages).split(token).length,2);
+ const result = JSON.stringify(messages.find((m:any)=>m.role==='tool'));
+ assert.ok(result.includes(JSON.stringify(body).slice(1,-1)));
+ assert.match(result,/handle=obs:/);
+ assert.doesNotMatch(result,/script-only|句柄目录增量|tf-peek/);
+});
+
+test('native gateway recovery retains tools, uses one retry, and reports exhaustion',async()=>{
+ const gateway = {error:true,code:'SERVER',message:'502: SSLEOFError'};
+ const x = await play([gateway,[shell('once')],gateway,'done'],{limits:{retryBackoffMs:0}});
+ assert.equal(x.end.kind,'error');
+ assert.equal(x.calls.length,3);
+ assert.deepEqual(x.calls[0].messages,x.calls[1].messages);
+ assert.deepEqual(x.calls[0].tools,x.calls[1].tools);
+ assert.deepEqual(x.actions.map(c=>c.id),['once']);
+ assert.equal(x.notes.filter(v=>v.fault==='stream-error-exhausted').length,1);
+ assert.equal(x.notes.filter(v=>v.note==='stream-backoff').length,1);
 });

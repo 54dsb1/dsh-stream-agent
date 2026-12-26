@@ -298,7 +298,10 @@ static int parse_redir(Parser *p, Redir **list, int explicit_fd) {
 
   if (strcmp(op, "<") == 0) r->kind = R_IN;
   else if (strcmp(op, "<>") == 0) r->kind = R_RDWR;
-  else if (strcmp(op, ">") == 0 || strcmp(op, ">|") == 0) r->kind = R_OUT;
+  else if (strcmp(op, ">") == 0 || strcmp(op, ">|") == 0) {
+    r->kind = R_OUT;
+    r->clobber = op[1]=='|';
+  }
   else if (strcmp(op, ">>") == 0) r->kind = R_APPEND;
   else if (strcmp(op, "&>") == 0) r->kind = R_BOTH;
   else if (strcmp(op, "&>>") == 0) r->kind = R_BOTH_APPEND;
@@ -405,6 +408,15 @@ static Node *parse_simple(Parser *p) {
         advance(p);
         if (!parse_redir(p, &n->redirs, fd)) return NULL;
         continue;
+      }
+      /* Associative declarations have semantics the indexed array runtime
+       * cannot preserve. Reject in the parser, before earlier commands run. */
+      if (argc==1 && (!strcmp(argv[0]->s,"declare") || !strcmp(argv[0]->s,"typeset") ||
+                       !strcmp(argv[0]->s,"local")) && t->word.s[0]=='-' &&
+                       strchr(t->word.s+1,'A') && !strchr(t->word.s,'=')) {
+        sb_parse_set_unsupported(t->line,"associative array declaration");
+        p->failed=1;
+        return NULL;
       }
       {
         char *aname = NULL;

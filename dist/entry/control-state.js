@@ -322,24 +322,23 @@ export function resolveControlState(
     }
   }
 
-  // —— 装配显式 config（永远最高；旧 mode 值同样走别名）——
-  // 0.6.4：a/b/c 三模式优先于旧别名（模式给出通道/档位默认值）。
+  // A/B/C 是一整套选择。同层的旧 channel/tier 不能把模式拆开。
+  // 上层只设了单轴时仍按该轴覆盖低层，冲突的低层模式在下方解除。
   let agentMode                        = persisted.state.mode;
-  if (normalizeAgentMode(envMode) !== undefined) {
-    agentMode = normalizeAgentMode(envMode);
-    const spec = getAgentMode(agentMode) ;
+  const configMode = normalizeAgentMode(explicit.mode);
+  const selectedMode = configMode ?? normalizeAgentMode(envMode);
+  if (selectedMode) {
+    agentMode = selectedMode;
+    const spec = getAgentMode(selectedMode) ;
+    const source = configMode ? 'config' : 'env';
+    const oldChannel = configMode ? explicit.channel : envChannel;
+    const oldTier = configMode ? explicit.tier : envTier;
+    if ((isChannelId(oldChannel) && oldChannel !== spec.channel) || (isTierId(oldTier) && oldTier !== spec.tier)) {
+      onWarning?.(`[control] ${source} mode=${selectedMode} 生效为 ${spec.channel}/${spec.tier}，忽略同层冲突的 channel/tier。单独指定通道或档位时请移除 mode。`);
+    }
     channel = spec.channel;
     tier = spec.tier;
-    channelSource = 'env';
-    tierSource = 'env';
-  }
-  if (normalizeAgentMode(explicit.mode) !== undefined) {
-    agentMode = normalizeAgentMode(explicit.mode);
-    const spec = getAgentMode(agentMode) ;
-    channel = spec.channel;
-    tier = spec.tier;
-    channelSource = 'config';
-    tierSource = 'config';
+    channelSource = tierSource = source;
   }
   if (isLegacyModeId(explicit.mode) && !isChannelId(explicit.channel)) {
     const mapped = resolveLegacyMode(explicit.mode);
@@ -353,15 +352,15 @@ export function resolveControlState(
       tierSource = 'config';
     }
   }
-  if (isChannelId(explicit.channel)) {
+  if (!configMode && isChannelId(explicit.channel)) {
     channel = explicit.channel;
     channelSource = 'config';
   }
-  if (isTierId(explicit.tier)) {
+  if (!configMode && isTierId(explicit.tier)) {
     tier = explicit.tier;
     tierSource = 'config';
   }
-  // 显式通道或档位与模式不一致时，不能再由驱动器构造函数把它们覆盖回去。
+  // 显式旧别名或更高层的轴覆盖后，清除不再匹配的模式。
   if (agentMode && (getAgentMode(agentMode)?.channel !== channel || getAgentMode(agentMode)?.tier !== tier
       || isLegacyModeId(explicit.mode))) agentMode = undefined;
 

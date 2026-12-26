@@ -165,13 +165,21 @@ static int bi_echo(Shell *sh, char **argv, int argc, IO *io) {
 }
 
 static int bi_printf(Shell *sh, char **argv, int argc, IO *io) {
-  (void)sh;
-  if (argc < 2) {
-    io_ewrites(io, "printf: usage: printf format [arguments]\n");
+  const char *target=NULL;
+  int ai=1;
+  if (ai<argc && !strcmp(argv[ai],"-v")) {
+    if (++ai>=argc || !sb_var_is_name(argv[ai],strlen(argv[ai]))) {
+      io_ewrites(io,"printf: invalid target variable\n");
+      return 2;
+    }
+    target=argv[ai++];
+  }
+  if (ai<argc && !strcmp(argv[ai],"--")) ai++;
+  if (ai>=argc) {
+    io_ewrites(io,"printf: usage: printf [-v name] format [arguments]\n");
     return 2;
   }
-  const char *fmt = argv[1];
-  int ai = 2;
+  const char *fmt=argv[ai++];
   Sbuf out;
   sbuf_init(&out);
   int rc = 0;
@@ -225,15 +233,37 @@ static int bi_printf(Shell *sh, char **argv, int argc, IO *io) {
       }
       char conv = fmt[i];
       size_t sp = i - start;
-      if (sp > sizeof(spec)-4 || !conv || !strchr("sbcdiuxXofeg",conv)) goto bad_format;
+      if (sp > sizeof(spec)-4 || !conv || !strchr("sqbcdiuxXofeg",conv)) goto bad_format;
       memcpy(spec,fmt+start,sp);
       if (strchr("diuxXo",conv)) { spec[sp++] = 'l'; spec[sp++] = 'l'; }
-      spec[sp++] = conv == 'b' ? 's' : conv;
+      spec[sp++] = conv == 'b' || conv == 'q' ? 's' : conv;
       spec[sp] = 0;
       const char *arg = ai < argc ? argv[ai] : "";
       if (ai < argc) { ai++; consumed = 1; }
       switch (conv) {
         case 's': sbuf_addf(&out, spec, arg); break;
+        case 'q': {
+          Sbuf q={0};
+          int ansi=0;
+          for (const unsigned char *p=(const unsigned char *)arg;*p;p++) if (*p<32 || *p==127) ansi=1;
+          if (!*arg) sbuf_adds(&q,"''");
+          if (ansi) sbuf_adds(&q,"$'");
+          for (const char *p=arg;*p;p++) {
+            if (ansi) {
+              const char *esc="\a\b\f\n\r\t\v";
+              const char *m=strchr(esc,*p);
+              if (m) { sbuf_addc(&q,'\\'); sbuf_addc(&q,"abfnrtv"[m-esc]); continue; }
+              if ((unsigned char)*p<32 || *p==127) { sbuf_addf(&q,"\\%03o",(unsigned char)*p); continue; }
+              if (*p=='\\' || *p=='\'') sbuf_addc(&q,'\\');
+            } else if (strchr(" \\\"'()[]{}<>|&;!?*$",*p) || *p==96 ||
+                       (p==arg && (*p=='~' || *p=='#'))) sbuf_addc(&q,'\\');
+            sbuf_addc(&q,*p);
+          }
+          if (ansi) sbuf_addc(&q,'\'');
+          sbuf_addf(&out,spec,q.p);
+          free(q.p);
+          break;
+        }
         case 'b': {
           Sbuf tmp;
           sbuf_init(&tmp);
@@ -258,7 +288,8 @@ bad_format:
   io_ewrites(io, "printf: invalid or excessive format\n");
   rc = 1;
 done:
-  io_write(io, out.p == NULL ? "" : out.p, out.len);
+  if (target) { if (!rc) sb_var_set(sh,target,out.p ? out.p : "",-1); }
+  else io_write(io, out.p == NULL ? "" : out.p, out.len);
   free(out.p);
   return rc;
 }
@@ -362,61 +393,6 @@ static int bi_unset(Shell *sh, char **argv, int argc, IO *io) {
   return 0;
 }
 
-static int bi_set(Shell *sh, char **argv, int argc, IO *io) {
-  int i = 1;
-  int saw_option = 0, saw_dashdash = 0;
-  while (i < argc) {
-    const char *a = argv[i];
-    if (strcmp(a, "--") == 0) { i++; saw_dashdash = 1; break; }
-    if (strcmp(a, "-o") == 0 || strcmp(a, "+o") == 0) {
-      int on = a[0] == '-';
-      if (i + 1 < argc) {
-        if (strcmp(argv[i + 1], "pipefail") == 0) sh->opt_pipefail = on;
-        else if (strcmp(argv[i + 1], "errexit") == 0) sh->opt_e = on;
-        else if (strcmp(argv[i + 1], "nounset") == 0) sh->opt_u = on;
-        else if (strcmp(argv[i + 1], "xtrace") == 0) sh->opt_x = on;
-        else { io_eprintf(io, "set: %s: invalid option name\n", argv[i + 1]); return 2; }
-        i += 2;
-      } else {
-        /* `set -o` 无参数：打印开关状态（bash 的完整列表较长，这里给常用项）。 */
-        if (on) {
-          io_printf(io, "errexit\t%s\n", sh->opt_e ? "on" : "off");
-          io_printf(io, "nounset\t%s\n", sh->opt_u ? "on" : "off");
-          io_printf(io, "pipefail\t%s\n", sh->opt_pipefail ? "on" : "off");
-          io_printf(io, "xtrace\t%s\n", sh->opt_x ? "on" : "off");
-        }
-        i++;
-      }
-      saw_option = 1;
-      continue;
-    }
-    if ((a[0] == '-' || a[0] == '+') && a[1] != 0) {
-      int on = a[0] == '-';
-      for (const char *p = a + 1; *p != 0; p++) {
-        if (*p == 'e') sh->opt_e = on;
-        else if (*p == 'u') sh->opt_u = on;
-        else if (*p == 'x') sh->opt_x = on;
-        else { io_eprintf(io, "set: unknown option -%c\n", *p); return 2; }
-      }
-      saw_option = 1;
-      i++;
-      continue;
-    }
-    break;
-  }
-  if (saw_dashdash || i < argc) {
-    /* `set --` 清空位置参数且无输出；`set -- a b` 重设。 */
-    if (i < argc) sb_set_pos(sh, argv + i, argc - i);
-    else { sh->npos = 0; sh->pos = NULL; }
-    return 0;
-  }
-  if (!saw_option) {
-    for (int k = 0; k < sh->nvars; k++) {
-      io_printf(io, "%s=%s\n", sh->vars[k].name, sh->vars[k].value);
-    }
-  }
-  return 0;
-}
 
 static int bi_shift(Shell *sh, char **argv, int argc, IO *io) {
   long n = 1;
@@ -488,86 +464,6 @@ static int bi_continue(Shell *sh, char **argv, int argc, IO *io) {
   return 0;
 }
 
-static int bi_read(Shell *sh, char **argv, int argc, IO *io) {
-  IO selected = *io;
-  int raw = 0;
-  int i = 1;
-  const char *prompt = NULL;
-  while (i < argc && argv[i][0] == '-') {
-    if (strcmp(argv[i], "-r") == 0) { raw = 1; i++; continue; }
-    if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) { prompt = argv[i + 1]; i += 2; continue; }
-    if (strcmp(argv[i], "-s") == 0) { i++; continue; }
-    if (!strncmp(argv[i], "-u", 2)) {
-      char *arg = argv[i] + 2;
-      if (!*arg && ++i < argc) arg = argv[i];
-      if (!*arg || strspn(arg,"0123456789") != strlen(arg)) return 2;
-      long fd = strtol(arg, NULL, 10);
-      if (fd > 15) return 1;
-      selected.in = fd == 0 ? io->in : fd == 1 ? io->out : fd == 2 ? io->err : sh->pfd[fd];
-      if (!selected.in) return 1;
-      io = &selected;
-      i++; continue;
-    }
-    break;
-  }
-  if (prompt != NULL && sh->interactive) io_writes(io, prompt);
-  for (int k = i; k < argc; ++k) if (!sb_var_is_name(argv[k], strlen(argv[k]))) {
-    io_eprintf(io, "read: invalid name: %s\n", argv[k]);
-    return 2;
-  }
-  Sbuf line;
-  sbuf_init(&line);
-  int status = sb_read_line(io,&line)==1 ? 0 : 1;
-  if (!raw) {
-    Sbuf more={0};
-    while (!status && line.len) {
-      size_t end=line.len;
-      while (end && line.p[end-1]=='\\') end--;
-      if (!((line.len-end)&1)) break;
-      line.p[--line.len]=0;
-      status=sb_read_line(io,&more)==1 ? 0 : 1;
-      sbuf_add(&line,more.p,more.len);
-    }
-    free(more.p);
-  }
-  char *text = sbuf_take(&line);
-  size_t len = strlen(text);
-  unsigned char *escaped = NULL;
-  if (!raw && strchr(text, '\\')) {
-    escaped = sb_alloc(len + 1);
-    size_t dst = 0;
-    for (size_t src = 0; src < len; ++src) {
-      if (text[src] == '\\' && src + 1 < len) {
-        escaped[dst] = 1;
-        src++;
-      }
-      text[dst++] = text[src];
-    }
-    text[dst] = 0;
-    len = dst;
-  }
-  if (i == argc) {
-    sb_var_set(sh, "REPLY", text, -1);
-    return status;
-  }
-  const char *ifs = sb_var_get(sh, "IFS");
-  if (ifs == NULL) ifs = " \t\n";
-  size_t pos = 0;
-  for (; i < argc; ++i) {
-    while (pos < len && (!escaped || !escaped[pos]) && strchr(ifs, text[pos]) && strchr(" \t",text[pos])) pos++;
-    size_t start = pos;
-    if (i == argc-1) {
-      pos = len;
-      while (pos > start && (!escaped || !escaped[pos-1]) && strchr(ifs,text[pos-1]) && strchr(" \t",text[pos-1])) pos--;
-    } else {
-      while (pos < len && ((escaped && escaped[pos]) || !strchr(ifs, text[pos]))) pos++;
-    }
-    sb_var_set(sh, argv[i], sb_strndup(text+start, pos-start), -1);
-    while (pos < len && (!escaped || !escaped[pos]) && strchr(ifs,text[pos]) && strchr(" \t",text[pos])) pos++;
-    if (pos < len && (!escaped || !escaped[pos]) && strchr(ifs,text[pos])) pos++;
-  }
-  return status;
-}
 
 static int bi_source(Shell *sh, char **argv, int argc, IO *io) {
   if (argc < 2) {
@@ -910,6 +806,8 @@ static const Builtin BUILTINS[] = {
   { "break", bi_break },
   { "continue", bi_continue },
   { "read", bi_read },
+  { "mapfile", bi_mapfile },
+  { "readarray", bi_mapfile },
   { "source", bi_source },
   { ".", bi_source },
   { "eval", bi_eval },
@@ -930,8 +828,8 @@ static const Builtin BUILTINS[] = {
   { "hash", bi_hash },
   { "jobs", bi_jobs },
   { "wait", bi_wait },
-  { "shopt", bi_true },
-  { "getopts", bi_false },
+  { "shopt", bi_shopt },
+  { "getopts", bi_getopts },
   { "history", bi_true },
 };
 

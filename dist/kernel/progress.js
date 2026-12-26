@@ -4,17 +4,18 @@ export function repetitiveReasoning(text        )          {
   if (text.length < 8192) return false;
   const sample = text.slice(-65536).replace(/\s+/g, ' ');
   if (sample.length < 8192) return false;
-  const seen = new Set        ();
-  let repeats = 0, total = 0;
-  for (let i = 0; i + 32 <= sample.length; i++) {
+  // Walk backwards. Only sampled windows awaiting an earlier match need storage.
+  // Removing a match before adding the current sample counts overlaps exactly once.
+  const pending = new Set        ();
+  const last = Math.floor((sample.length - 32) / 16) * 16;
+  const threshold = Math.ceil((last / 16 + 1) * 0.18);
+  let repeats = 0;
+  for (let i = last; i >= 0; i--) {
     const window = sample.slice(i, i + 32);
-    if (i % 16 === 0) {
-      total++;
-      if (seen.has(window)) repeats++;
-    }
-    seen.add(window);
+    if (pending.delete(window) && ++repeats >= threshold) return true;
+    if (i % 16 === 0) pending.add(window);
   }
-  return repeats >= total * 0.18;
+  return false;
 }
 
 /** A turn-local signal based only on actual writes and reasoning length.
@@ -110,20 +111,86 @@ export function shellTimings(command        , output        )                   
   return count >= 2 ? { count, low, high } : null;
 }
 
+// A successful inline timer or profiler must actually produce numeric output.
+// Do not interpret task text, save commands, or infer elapsed seconds from it.
+export function isTimingProbe(command        , output        )          {
+  const cmd = command.slice(0, 32_768);
+  if (!/\d+\.\d+/.test(output.slice(0, 8192))) return false;
+  if (!/(?:^|[;&|(\n])[ \t]*(?:(?:\w+=\S+|time|env)[ \t]+)*(?:[^\s"'|;&]*[\\/])?(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?[ \t]+/i.test(cmd)) return false;
+  if (/(?:^|\s)-m\s+(?:cProfile|timeit)\b/.test(cmd)) return true;
+  if (!/\b(?:import\s+time|from\s+time\s+import|,\s*time\b)/.test(cmd)) return false;
+  // A single call often just prints a timestamp. Paired calls measure elapsed time.
+  const timer = /\b(?:perf_counter|process_time|monotonic|time\.time)(?:_ns)?\s*\(/g;
+  return timer.test(cmd) && timer.test(cmd);
+}
+
 export class TimingWindow {
-  #recent                            = [];
+  #recent                                                                            = [];
   #reported = false;
 
-  observe(group                    )                {
+  #afterChange = false;
+
+  observe(group                    , profile = false, reasoning = 0, changed = false)                {
+    // Separate exploration from measurements of a newly written implementation.
+    // Re-arm at most once, after a real mutation. Never count the same samples twice.
+    if (this.#reported && changed && !this.#afterChange) {
+      this.#afterChange = true;
+      this.#reported = false;
+      this.#recent.length = 0;
+    }
     if (this.#reported) return null;
-    this.#recent.push(group);
+    this.#recent.push({ group, profile, reasoning });
     if (this.#recent.length > 10) this.#recent.shift();
-    if (!group) return null;
-    const batches = this.#recent.filter(g => g !== null);
-    if (batches.length < 3) return null;
+    if (!group && !profile) return null;
+    const batches = this.#recent.flatMap(step => step.group ?? []);
+    if (group && batches.length >= 3) {
+      this.#reported = true;
+      const ranges = batches.slice(-3).map(g => `${g.count} 次 ${g.low.toFixed(3)}–${g.high.toFixed(3)}s`);
+      return '最近三组本机计时（real）分别为 ' + ranges.join('、')
+        + '。输入、启动和输出重定向会影响耗时。可复用测量，结合最大规模下的算法和 I/O 成本判断性能余量。';
+    }
+    const probes = this.#recent.filter(step => step.profile || step.group).length;
+    if (probes < 4 || this.#recent.reduce((n, step) => n + step.reasoning, 0) < 16_384) return null;
     this.#reported = true;
-    const ranges = batches.map(g => `${g.count} 次 ${g.low.toFixed(3)}–${g.high.toFixed(3)}s`);
-    return '最近三组本机计时（real）分别为 ' + ranges.join('、')
-      + '。输入、启动和输出重定向会影响耗时。可复用测量，结合最大规模下的算法和 I/O 成本判断性能余量。';
+    const scope = this.#afterChange ? ' after a file change' : '';
+    return "Performance was measured " + probes + ' times in recent steps' + scope
+      + '. Local timing includes startup, I/O and system load. Compare the observed bottleneck with the actual requirements before trying another variant.';
+  }
+}
+                        
+                             
+                   
+                    
+                       
+                   
+                                                 
+ 
+
+/** One contextual hint per step. No extra request and no effect on termination. */
+export class ProgressAdvice {
+           #measurements               ;
+           #rewrites                ;
+  #repetitionNoted = false;
+
+  constructor(trackActions         ) {
+    if (trackActions) {
+      this.#measurements = new TimingWindow();
+      this.#rewrites = new RewriteWindow();
+    }
+  }
+
+  observe(step              ) {
+    const timing = this.#measurements?.observe(step.timing, step.profile, step.reasoning, step.changed);
+    const revisions = this.#rewrites?.observe(step.reasoning, step.writes);
+    if (timing) return { note:'repeated-timing-context', text:timing };
+    if (revisions) {
+      const ids = JSON.stringify(revisions.map(id => id.slice(0, 64)));
+      return { note:'repeated-write-context', text:'最近多步写入同一路径，调用 ' + ids
+        + '。可复用已有观测，区分需求依据与自拟用例的假设。' };
+    }
+    if (step.repetitive && !this.#repetitionNoted) {
+      this.#repetitionNoted = true;
+      return { note:'repeated-reasoning-context', text:'推理中有显著重复。可沿用已有结论，把注意力放在新信息上。' };
+    }
   }
 }

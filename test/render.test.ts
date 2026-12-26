@@ -416,3 +416,29 @@ test('合规替代路径：模型"需要旧信息"时只能整块丢弃尾部或
   const contents = r.stableMessages().map((x) => x.content);
   assert.deepEqual(contents.slice(1), ['A1', 'A2', 'A-new']);
 });
+
+test('媒体块：media 进入稳定段与 renderHash，媒体变更触发前缀校验，改写时剥离', () => {
+  const r = makeRenderer();
+  const image = { type: 'image' as const, attachment: { attachmentId: 'att-image-1', mediaType: 'image/png', bytes: 10, width: 2, height: 2 } };
+  r.appendHistory({ role: 'user', content: '看图', media: [image] });
+  const first = r.render();
+  assert.deepEqual(first[1].media, [image]);
+
+  const before = renderHash(first);
+  r.appendHistory({ role: 'user', content: '继续' });
+  const second = r.render();
+  assert.equal(renderHash(second.slice(0, first.length)), before, '已有媒体块的前缀哈希必须稳定');
+  assert.throws(
+    () => assertPrefixStable(first, [
+      first[0],
+      { ...first[1], media: [{ ...image, attachment: { attachmentId: 'att-image-2' } }] },
+    ]),
+    PrefixBrokenError,
+    '媒体块被改写必须触发前缀校验失败',
+  );
+
+  r.rebase({ reason: '测试改写前重置基线' });
+  const rewrite = r.rewriteAppendContents((block) => block.content === '看图' ? '看图（已掩码）' : null);
+  assert.equal(rewrite.rewritten, 1);
+  assert.equal(r.stableMessages()[1].media, undefined, '内容被改写时不得继续发送旧附件');
+});

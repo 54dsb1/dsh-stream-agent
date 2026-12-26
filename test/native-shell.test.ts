@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,8 +65,12 @@ test('command substitution and arithmetic', { skip }, () => {
 test('field splitting and globbing', { skip }, () => {
   assert.equal(run('X="a b"; for y in $X; do echo "$y"; done').stdout, 'a\nb\n');
   assert.equal(run('X="a b"; for y in "$X"; do echo "$y"; done').stdout, 'a b\n');
-  assert.equal(run('ls src/native/*.c | wc -l').stdout.trim(), '10');
-  assert.equal(run('echo src/native/*.h').stdout.trim(), 'src/native/sb.h');
+  const names = readdirSync(join(pkgRoot, 'src', 'native')).sort();
+  const sources = names.filter(name => name.endsWith('.c'));
+  const headers = names.filter(name => name.endsWith('.h')).map(name => 'src/native/' + name);
+  assert.ok(sources.length && headers.length);
+  assert.equal(run('ls src/native/*.c | wc -l').stdout.trim(), String(sources.length));
+  assert.equal(run('echo src/native/*.h').stdout.trim(), headers.join(' '));
   assert.equal(run("echo 'src/native/*.c'").stdout.trim(), 'src/native/*.c');
 });
 

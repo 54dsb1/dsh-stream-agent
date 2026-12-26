@@ -1136,9 +1136,11 @@ export class ObservationLedger {
   /** 句柄目录差分（O3）：added / changed / stale 三列表，按 seq 升序。 */
   directoryDelta(sinceSeq: number): DirectoryDelta {
     const delta: DirectoryDelta = { added: [], changed: [], stale: [] };
-    const entries = [...this.dirByKey.values()].sort((a, b) => a.lastSeq - b.lastSeq);
+    // Only the delta needs ordering. Most calls add a single handle.
+    const entries: DirEntryInternal[] = [];
+    for (const entry of this.dirByKey.values()) if (entry.lastSeq > sinceSeq) entries.push(entry);
+    entries.sort((a, b) => a.lastSeq - b.lastSeq);
     for (const e of entries) {
-      if (e.lastSeq <= sinceSeq) continue;
       const out: HandleEntry = {
         handle: e.handle, key: e.key, version: e.version, seq: e.lastSeq,
         status: e.stale ? 'stale' : e.version === 1 ? 'added' : 'changed',

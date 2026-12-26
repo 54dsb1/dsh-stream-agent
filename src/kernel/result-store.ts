@@ -77,6 +77,7 @@ function handleHash8(text: string): string {
 }
 
 export interface RenderStoredResultOptions {
+  native?: boolean;
   /** 观测句柄（`obs:<family>:<callId>@v<n>`） */
   handle: string;
   /** 观测 key（同块内既有 `key=` 的取值，通常是路径/命令签名） */
@@ -99,9 +100,10 @@ export interface RenderStoredResultOptions {
  * 它们是"原文在哪、多大"的事实，模型据此决定要不要取回。
  */
 export function renderStoredResult(opts: RenderStoredResultOptions): string {
-  const header = `[tf-stream:observation handle=${opts.handle} key=${opts.key}`
+  const header = (opts.native ? `[handle=${opts.handle}` : `[tf-stream:observation handle=${opts.handle} key=${opts.key}`)
     + ` store=${opts.store} lines=${countLines(opts.text)} bytes=${utf8Bytes(opts.text)}]`;
   const preview = buildPreview(opts.text, opts.previewLines, opts.previewChars);
+  if (opts.native) return header + '\n' + preview.text + (preview.complete ? '' : '\n… (full output in store)');
   const hint = `（按需取回：tf-read path="${opts.store}"；`
     + `定位用 tf-grep pattern="..." path="${opts.store}"；`
     + `行段用 tf-peek handle="${opts.handle}" from_line=.. to_line=..）`;

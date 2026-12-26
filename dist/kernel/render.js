@@ -40,6 +40,14 @@ import { createHash } from 'node:crypto';
                         
  
 
+/** 宿主用户消息里的非文本内容块（图片/文件）。content 只是文本镜像；这些块必须原样送到
+ *  ctx.llm.stream，宿主 LlmRuntime 会按模型模态投影图片或把文件转为句柄文本。 */
+                                   
+                         
+                      
+                   
+ 
+
                                 
                     
                   
@@ -47,6 +55,8 @@ import { createHash } from 'node:crypto';
                                
                                                                                           
                                 
+                                                               
+                                      
  
 
 /** 与 03 号分派 obs.ts 的 directoryDelta(sinceSeq) 返回结构兼容（结构化类型，不 import）。 */
@@ -176,6 +186,12 @@ function bytesEqual(a        , b        )          {
  * - next 比 prev 短：默认抛错（稳定段收缩=历史被销毁）；仅在显式 allowTailDrop 下允许，
  *   且此时必须逐字节证明 next 是 prev 的严格前缀（即只发生了整块尾部丢弃）。
  */
+function mediaEqual(a                                         , b                                         )          {
+  if (a === b) return true;
+  if ((a?.length ?? 0) !== (b?.length ?? 0)) return false;
+  return JSON.stringify(a ?? []) === JSON.stringify(b ?? []);
+}
+
 export function assertPrefixStable(
   prev                          ,
   next                          ,
@@ -185,7 +201,7 @@ export function assertPrefixStable(
   for (let i = 0; i < n; i++) {
     const p = prev[i];
     const q = next[i];
-    if (p.role !== q.role || !bytesEqual(p.content, q.content)) {
+    if (p.role !== q.role || !bytesEqual(p.content, q.content) || !mediaEqual(p.media, q.media)) {
       throw new PrefixBrokenError(
         i,
         `${p.role}: ${p.content}`,
@@ -248,7 +264,7 @@ export function assertRequestPrefix(
   for (let i = 0; i < n; i++) {
     const p = prev.promised[i] ;
     const q = next[i] ;
-    if (p.role !== q.role || !bytesEqual(p.content, q.content)) {
+    if (p.role !== q.role || !bytesEqual(p.content, q.content) || !mediaEqual(p.media, q.media)) {
       throw new PrefixBrokenError(
         i,
         `${p.role}: ${p.content}`,
@@ -280,7 +296,11 @@ export function assertRequestPrefix(
 /** 确定性哈希：同一组消息永远得到同一 hash（供实测对账 / prefix_hash 序列）。 */
 export function renderHash(messages                          )         {
   const canonical = JSON.stringify(
-    messages.map((m) => ({ role: m.role, content: m.content })),
+    messages.map((m) => ({
+      role: m.role,
+      content: m.content,
+      ...(m.media === undefined ? {} : { media: m.media }),
+    })),
   );
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
@@ -299,6 +319,8 @@ export function renderHash(messages                          )         {
                                
                                                                                           
                                 
+                             
+                                      
  
 
                      
@@ -391,7 +413,8 @@ export class ContextRenderer {
     // v0.4.2：source 必须保留（assistant 块不带 source = 请求在宿主 forAdapter 崩溃）。
     this.#appendBlocks.push({ kind: 'history', role: msg.role, content: msg.content,
       ...(msg.source === undefined ? {} : { source: msg.source }),
-      ...(msg.exchange === undefined ? {} : { exchange: msg.exchange }) });
+      ...(msg.exchange === undefined ? {} : { exchange: msg.exchange }),
+      ...(msg.media === undefined ? {} : { media: msg.media }) });
   }
 
   /**
@@ -479,7 +502,8 @@ export class ContextRenderer {
       ...this.#appendBlocks.map((b) => (
         { role: b.role, content: b.content,
           ...(b.source === undefined ? {} : { source: b.source }),
-          ...(b.exchange === undefined ? {} : { exchange: b.exchange }) }
+          ...(b.exchange === undefined ? {} : { exchange: b.exchange }),
+          ...(b.media === undefined ? {} : { media: b.media }) }
       )),
     ];
   }
@@ -501,7 +525,7 @@ export class ContextRenderer {
    */
   assemblySnapshot()   
                                                                                          
-                                                                                                              
+                                                                                                                                                   
                                                                 
     {
     return {
@@ -511,6 +535,7 @@ export class ContextRenderer {
         role: b.role,
         content: b.content,
         ...(b.source === undefined ? {} : { source: b.source }),
+        ...(b.media === undefined ? {} : { media: b.media }),
       })),
       // 与 renderTail 逐块对齐：易变动态块（每请求重建）排在易变尾最前面。
       tail: [
@@ -636,7 +661,9 @@ export class ContextRenderer {
       if (next === null || next === b.content) return b;
       rewritten += 1;
       savedChars += b.content.length - next.length;
-      return { ...b, content: next };
+      // 内容被改写（掩码/降冷）时同时剥离附件块，避免旧图片仍被发送而文本已不在。
+      const { media: _media, ...rest } = b;
+      return { ...rest, content: next };
     });
     if (rewritten > 0) {
       const record                        = {

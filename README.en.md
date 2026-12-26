@@ -6,7 +6,7 @@ Run tools as the model streams its response in DeepSeek Harness. The agent sends
 
 | Component | Requirement |
 | --- | --- |
-| Version | `0.8.1` |
+| Version | `0.8.2` |
 | DeepSeek Harness | `>=0.2.2-rc.1` |
 | Node.js | `>=22.18` |
 
@@ -43,7 +43,13 @@ Open **Stream Agent** in the DSH sidebar. Compare current usage with the orange 
 | B · Review | Multi-file edits and revision checks | Full protocol, file version checks and more context after compression |
 | C · PTC | Combining tool calls in code | Calls host tools through `run_code` and requires the PTC runtime |
 
-Start a new session after switching modes. Native functions in A are `read_file`, `write_file`, `edit_file`, `shell`, `grep` and `peek`. Set `functionTools: false` in the plugin configuration to use the text protocol.
+Start a new session after switching modes. Mode A exposes `read_file`, `write_file`, `edit_file`, `shell`, `grep` and `peek`. A fresh DeepSeek V4 session uses A automatically when no mode, channel, tier or custom protocol has been selected. Saved settings are respected.
+
+In the runtime panel, check **Tool protocol** and **Protocol selection**. The values `functions` and `auto-v4` indicate automatic native routing for V4. In a legacy configuration, `mode: a` takes precedence over `tier: standard` in the same layer and selects `standard / light`. Remove `mode` to configure the axes independently. Set `functionTools: false` to use the text protocol.
+
+Native results are paired by call ID. The command appears once in the call. Use `peek` with a handle to retrieve omitted output. Windows StreamBash uses POSIX syntax. Prefer `python` for Python 3 there.
+
+Transient rate limits and server errors share a single recovery attempt per turn, preserving function history. Gateway retries are staggered and can be cancelled. An explicit rejection of tool support can switch the current turn to text. Private reasoning state stays with the original provider and model.
 
 Search settings, edit several fields and save together. Drafts survive tab switches. A conflict warning appears if another window changes the same field. Reset clears custom limits. Change locked settings at their source.
 
@@ -75,7 +81,7 @@ Ask the model to search archived history by keyword or retrieve a specific range
 
 ## Tool reference
 
-Windows builds include StreamBash 2.1.2 for common POSIX commands and pipelines. Some syntax can use a local Git Bash installation. Native commands can start local processes. Check [shell behavior and permissions](./docs/streambash.md) before running scripts.
+Windows builds include StreamBash 2.2.0. It runs common `.sh` scripts and supports `set -euo pipefail`, `grep -C`, `find -printf`, `sed -i` and `xargs -0`. Keep Git Bash installed for advanced features such as associative arrays. Native commands can start local processes. Check [shell behavior and permissions](./docs/streambash.md) before running scripts.
 
 <details>
 <summary>Show all 25 commands in the text protocol</summary>
@@ -129,7 +135,9 @@ npm run check
 node scripts/replay.mjs . --functions --long
 ```
 
-Build output in `dist/` 57 files. Regression suite · 1375 cases / 1374 passed (1 skipped by environment). The long replay uses synthetic streams. Measuring model accuracy and cost requires live runs.
+Build output in `dist/` 78 files. Regression suite · 1416 cases / 1416 passed. The long replay uses synthetic streams. Accuracy and cost require live runs.
+
+The [maintenance guide](./docs/architecture.md) documents request flow, configuration precedence and offline comparisons.
 
 When [filing an issue](https://github.com/54dsb1/dsh-stream-agent/issues), include your DSH version, operating system, mode and minimal reproduction. Remove credentials and private content first.
 

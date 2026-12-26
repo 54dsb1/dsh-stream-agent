@@ -4,7 +4,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { join,resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { zstdDecompressSync } from 'node:zlib';
+import { sessions } from './archived-sessions.mjs';
 import assert from 'node:assert/strict';
 const [pkg,...archives]=process.argv.slice(2);
 if (!archives.length) throw Error('Expected PACKAGE ARCHIVE...');
@@ -14,13 +14,9 @@ const {splitEditBody}=await load('parser');
 const rows=buf=>buf.toString('utf8').replace(/^\uFEFF/,'').trim().split(/\r?\n/).map(x=>JSON.parse(x));
 for(const root of archives){
  const counts={sessions:0,requests:0,wrappers:0,actions:0,roundTrips:0,kinds:{},unexpected:0};
- for(const {rid} of rows(readFileSync(join(root,'results_stream_r0.jsonl')))){
-   assert.match(rid,/^[a-f0-9]+$/i);
-   const dir=join(root,'_logs',rid,'session');
-   const files=readdirSync(dir,{recursive:true}).filter(f=>f.endsWith('session.v4.jsonl.zstd'));
-   assert.equal(files.length,1);
+ for(const events of sessions(root)) {
    counts.sessions++;
-   for(const {type,data} of rows(zstdDecompressSync(readFileSync(join(dir,files[0]))))){
+   for(const {type,data} of events){
      if(type==='plugin:tf-agent/note'&&data.note==='dsml-wrapper-ignored')counts.wrappers++;
      if(type!=='tool/call')continue;
      counts.actions++;

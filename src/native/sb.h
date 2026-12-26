@@ -20,7 +20,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 
-#define SB_VERSION L"2.1.2"
+#define SB_VERSION "2.2.0"
 #define SB_MAX_ARGS 8192
 #define SB_READ_CHUNK 65536
 
@@ -42,6 +42,7 @@ char *sbuf_take(Sbuf *b);
 
 /* --------------------------------------------------------------- strings */
 wchar_t *sb_wide(const char *s);
+wchar_t *sb_wappend(const wchar_t *base, const wchar_t *tail);
 char *sb_utf8(const wchar_t *w);
 int sb_ci_eq(const char *a, const char *b);
 int sb_ci_prefix(const char *s, const char *p);
@@ -82,6 +83,7 @@ typedef struct Redir {
   int fd;
   RedirKind kind;
   Word *target;
+  int clobber;
   int dup_fd;
   char *hd;          /* heredoc/herestring body (already expanded for << ) */
   int hd_expand;
@@ -193,7 +195,20 @@ typedef struct Func { char *name; char *def_src; Node *body; Redir *redirs; } Fu
 /* 只支持索引数组：a=(x y) / a[1]=v / ${a[1]} / ${a[@]}。 */
 typedef struct SbArray { char *name; char **vals; int n, cap; } SbArray;
 
+enum {
+  SB_NOGLOB=1, SB_NOCLOBBER=2, SB_DOTGLOB=4, SB_NULLGLOB=8,
+  SB_FAILGLOB=16, SB_NOCASEGLOB=32, SB_GLOBSTAR=64
+};
+int sb_option(Shell *,const char *,char,int,IO *);
+int bi_set(Shell *,char **,int,IO *);
+int bi_shopt(Shell *,char **,int,IO *);
+int bi_getopts(Shell *,char **,int,IO *);
+int bi_read(Shell *,char **,int,IO *);
+int bi_mapfile(Shell *,char **,int,IO *);
+
 struct Shell {
+  unsigned flags;
+  size_t option_offset;
   Var *vars; int nvars, vcap;
   SbArray *arrays; int narrays, acap;
   Func *funcs; int nfuncs, fcap;
@@ -274,7 +289,7 @@ int sb_file_readonly(const char *posix);
 char *sb_resolve_command(Shell *sh, const char *name);
 char *sb_find_git_bash(void);
 int sb_is_bat(const char *path);
-int sb_run_git_bash(Shell *sh, const char *script, size_t len, IO *io, int *status);
+int sb_run_git_bash(Shell *sh, const char *script, char **args, int count, IO *io, int *status);
 void sb_set_deadline(Shell *sh, DWORD ms);
 int sb_expired(Shell *sh);
 int sb_wait_handle(Shell *sh, HANDLE h, DWORD *code);

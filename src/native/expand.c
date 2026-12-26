@@ -727,10 +727,13 @@ static const char *special_value(Shell *sh, const char *name, size_t nlen, int *
     /* bash -c 的非交互缺省标志是 hBc（hashall/braceexpand/命令字符串）。 */
     Sbuf b;
     sbuf_init(&b);
-    sbuf_adds(&b, "hB");
     if (sh->opt_e) sbuf_addc(&b, 'e');
+    if (sh->flags & SB_NOGLOB) sbuf_addc(&b, 'f');
+    sbuf_addc(&b,'h');
     if (sh->opt_u) sbuf_addc(&b, 'u');
     if (sh->opt_x) sbuf_addc(&b, 'x');
+    sbuf_addc(&b,'B');
+    if (sh->flags & SB_NOCLOBBER) sbuf_addc(&b,'C');
     sbuf_addc(&b, 'c');
     return sbuf_take(&b);
   }
@@ -835,13 +838,14 @@ static void emit_array_value(Shell *sh, const char *name, const char *sub, size_
       if (!sb_array_get(sh, name, k)) continue;
       if (length) { present++; continue; }
       if (present++ > 0) {
-        if (quoted && sub[0] == '@') putc_m(out, mask, 0, Q_BREAK);
-        else putc_m(out, mask, ' ', quoted ? Q_SQ : Q_EXP);
+        if (sub[0]=='@') putc_m(out, mask, 0, Q_BREAK);
+        else if (*ifs_chars(sh)) putc_m(out,mask,*ifs_chars(sh),quoted?Q_SQ:Q_EXP);
       }
-      if (indirect) emit_value(out, mask, sb_strfmt("%d", k), quoted);
+      if (indirect) emit_value(out,mask,sb_strfmt("%d",k),quoted);
       else {
-        char *v = sb_array_get(sh, name, k);
-        emit_value(out, mask, v != NULL ? v : "", quoted);
+        const char *v=sb_array_get(sh,name,k);
+        if (quoted && !*v && sub[0]=='@') putc_m(out,mask,0,Q_EMPTY);
+        else emit_value(out,mask,v,quoted);
       }
     }
     if (length) emit_value(out, mask, sb_strfmt("%d", present), quoted);
@@ -1495,252 +1499,6 @@ static void split_fields(const char *s, size_t n, const unsigned char *m, const 
 
 /* --------------------------------------------------------------- globbing */
 
-typedef struct { wchar_t *p; unsigned char *esc; size_t len, cap; } WPat;
-
-static void wpat_add(WPat *wp, wchar_t c, int esc) {
-  if (wp->len + 2 >= wp->cap) {
-    wp->cap = wp->cap == 0 ? 64 : wp->cap * 2;
-    wchar_t *np = (wchar_t *)sb_alloc(sizeof(wchar_t) * wp->cap);
-    unsigned char *ne = (unsigned char *)sb_alloc(wp->cap);
-    if (wp->len > 0) { memcpy(np, wp->p, sizeof(wchar_t) * wp->len); memcpy(ne, wp->esc, wp->len); }
-    wp->p = np;
-    wp->esc = ne;
-  }
-  wp->p[wp->len] = c;
-  wp->esc[wp->len] = (unsigned char)esc;
-  wp->len++;
-  wp->p[wp->len] = 0;
-}
-
-/* bash 的 glob 区分大小写（Git Bash 在 Windows 上也是），不能做 ASCII 折叠。 */
-static int loweq(wchar_t a, wchar_t b) { return a == b; }
-
-static int posix_class_match(const wchar_t *name, size_t n, wchar_t c) {
-  if (n == 5 && wcsncmp(name, L"alpha", 5) == 0) return iswalpha((wint_t)c) != 0;
-  if (n == 5 && wcsncmp(name, L"digit", 5) == 0) return iswdigit((wint_t)c) != 0;
-  if (n == 5 && wcsncmp(name, L"alnum", 5) == 0) return iswalnum((wint_t)c) != 0;
-  if (n == 5 && wcsncmp(name, L"space", 5) == 0) return iswspace((wint_t)c) != 0;
-  if (n == 5 && wcsncmp(name, L"upper", 5) == 0) return iswupper((wint_t)c) != 0;
-  if (n == 5 && wcsncmp(name, L"lower", 5) == 0) return iswlower((wint_t)c) != 0;
-  if (n == 5 && wcsncmp(name, L"blank", 5) == 0) return c == L' ' || c == L'\t';
-  if (n == 5 && wcsncmp(name, L"punct", 5) == 0) return iswpunct((wint_t)c) != 0;
-  if (n == 6 && wcsncmp(name, L"xdigit", 6) == 0) return iswxdigit((wint_t)c) != 0;
-  if (n == 5 && wcsncmp(name, L"cntrl", 5) == 0) return iswcntrl((wint_t)c) != 0;
-  if (n == 5 && wcsncmp(name, L"graph", 5) == 0) return iswgraph((wint_t)c) != 0;
-  if (n == 5 && wcsncmp(name, L"print", 5) == 0) return iswprint((wint_t)c) != 0;
-  return 0;
-}
-
-static int wmatch(const wchar_t *pat, const unsigned char *esc, const wchar_t *str) {
-  while (*pat != 0) {
-    wchar_t p = *pat;
-    if (!*esc && p == L'*') {
-      pat++; esc++;
-      while (*pat == L'*' && !*esc) { pat++; esc++; }
-      if (*pat == 0) return 1;
-      for (const wchar_t *t = str; ; t++) {
-        if (wmatch(pat, esc, t)) return 1;
-        if (*t == 0) return 0;
-      }
-    }
-    if (!*esc && p == L'?') {
-      if (*str == 0) return 0;
-      pat++; esc++; str++;
-      continue;
-    }
-    if (!*esc && p == L'[') {
-      pat++; esc++;
-      int neg = 0;
-      if (*pat == L'!' || *pat == L'^') { neg = 1; pat++; esc++; }
-      int hit = 0, first = 1;
-      while (*pat != 0 && (*pat != L']' || first)) {
-        first = 0;
-        /* POSIX 字符类：[[:alpha:]] / [[:digit:]] … */
-        if (*pat == L'[' && pat[1] == L':') {
-          const wchar_t *q = pat + 2;
-          while (*q != 0 && !(*q == L':' && q[1] == L']')) q++;
-          if (*q == L':' && q[1] == L']') {
-            if (posix_class_match(pat + 2, (size_t)(q - (pat + 2)), *str)) hit = 1;
-            size_t adv = (size_t)((q + 2) - pat);
-            pat += adv;
-            esc += adv;
-            continue;
-          }
-        }
-        wchar_t lo = *pat;
-        if (pat[1] == L'-' && pat[2] != 0 && pat[2] != L']') {
-          wchar_t hi = pat[2];
-          if (*str >= lo && *str <= hi) hit = 1;
-          pat += 3; esc += 3;
-          continue;
-        }
-        if (loweq(*str, lo)) hit = 1;
-        pat++; esc++;
-      }
-      if (*pat == L']') { pat++; esc++; }
-      if (*str == 0) return 0;
-      if (hit == neg) return 0;
-      str++;
-      continue;
-    }
-    wchar_t c = *str;
-    if (*esc && p == L'\\' && pat[1] != 0) { p = pat[1]; pat++; esc++; }
-    if (!loweq(c, p)) return 0;
-    pat++; esc++; str++;
-  }
-  return *str == 0;
-}
-
-typedef struct { char **v; int n, cap; } SList;
-
-static void slist_push(SList *l, char *s) {
-  if (l->n + 1 >= l->cap) {
-    l->cap = l->cap == 0 ? 16 : l->cap * 2;
-    char **next = (char **)sb_alloc(sizeof(char *) * (size_t)l->cap);
-    if (l->n > 0) memcpy(next, l->v, sizeof(char *) * (size_t)l->n);
-    l->v = next;
-  }
-  l->v[l->n++] = s;
-}
-
-static int slist_cmp(const void *a, const void *b) {
-  return strcmp(*(const char *const *)a, *(const char *const *)b);
-}
-
-static int field_cmp(const void *a, const void *b) {
-  const Field *fa = (const Field *)a;
-  const Field *fb = (const Field *)b;
-  return strcmp(fa->v, fb->v);
-}
-
-/* Turn `/c/...` into `C:/...`, `/tmp/...` into the temp dir, `~` already handled. */
-static char *glob_rootify(const char *in) {
-  if (in[0] == '/' && in[1] != 0 && in[2] == '/' && ((in[1] >= 'a' && in[1] <= 'z') || (in[1] >= 'A' && in[1] <= 'Z'))) {
-    char drive = (char)((in[1] >= 'a' ? in[1] - 32 : in[1]));
-    return sb_strfmt("%c:%s", drive, in + 2);
-  }
-  if (strcmp(in, "/") == 0) {
-    char *cwd = sb_getcwd();
-    char drive = cwd[0];
-    return sb_strfmt("%c:/", drive);
-  }
-  if (strncmp(in, "/tmp/", 5) == 0) {
-    const char *t = sb_getenv("TEMP");
-    if (t == NULL) t = sb_getenv("TMP");
-    if (t != NULL) {
-      char *p = sb_strfmt("%s/%s", t, in + 5);
-      for (char *x = p; *x != 0; x++) if (*x == '\\') *x = '/';
-      return p;
-    }
-  }
-  if (in[0] == '/') {
-    char *cwd = sb_getcwd();
-    char drive = cwd[0];
-    return sb_strfmt("%c:%s", drive, in);
-  }
-  return sb_strdup(in);
-}
-
-/* Enumerate `dir` and return names matching `pat` (wide). */
-static int list_matches(const char *dir, const WPat *pat, SList *out) {
-  wchar_t *wdir = sb_wide(dir[0] == 0 ? "." : dir);
-  if (wdir == NULL) return 0;
-  wchar_t mask[MAX_PATH * 4];
-  swprintf(mask, MAX_PATH * 4, L"%ls\\*", wdir);
-  WIN32_FIND_DATAW fd;
-  HANDLE h = FindFirstFileW(mask, &fd);
-  if (h == INVALID_HANDLE_VALUE) return 0;
-  int count = 0;
-  do {
-    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-    if (fd.cFileName[0] == L'.' && (pat->len == 0 || pat->p[0] != L'.')) continue;
-    if (!wmatch(pat->p, pat->esc, fd.cFileName)) continue;
-    char *name = sb_utf8(fd.cFileName);
-    if (name == NULL) continue;
-    char *joined = dir[0] == 0 ? sb_strdup(name) : sb_strfmt("%s/%s", dir, name);
-    slist_push(out, joined);
-    count++;
-  } while (FindNextFileW(h, &fd));
-  FindClose(h);
-  return count;
-}
-
-int sb_glob_expand(Shell *sh, const char *pat, const unsigned char *mask, FieldList *out) {
-  (void)sh;
-  (void)mask;
-  char *rooted = glob_rootify(pat);
-  char *work = sb_strdup(rooted);
-  char *prefix = "";
-  if (work[0] != 0 && work[1] == ':' && (work[2] == '/' || work[2] == 0)) {
-    prefix = sb_strndup(work, 3);
-    work += 3;
-  } else if (work[0] == '/') {
-    prefix = "/";
-    work++;
-  }
-
-  SList cur;
-  memset(&cur, 0, sizeof(cur));
-  slist_push(&cur, prefix[0] == 0 ? sb_strdup("") : sb_strdup(prefix));
-
-  char *save = NULL;
-  for (char *comp = strtok_s(work, "/", &save); comp != NULL; comp = strtok_s(NULL, "/", &save)) {
-    WPat wp;
-    memset(&wp, 0, sizeof(wp));
-    const char *p = comp;
-    int has_wild = 0;
-    while (*p != 0) {
-      char c = *p;
-      if (c == '\\' && p[1] != 0) { wpat_add(&wp, (wchar_t)(unsigned char)p[1], 1); p += 2; continue; }
-      if (c == '*' || c == '?' || c == '[') has_wild = 1;
-      wpat_add(&wp, (wchar_t)(unsigned char)c, 0);
-      p++;
-    }
-    SList next;
-    memset(&next, 0, sizeof(next));
-    for (int i = 0; i < cur.n; i++) {
-      if (!has_wild) {
-        char *joined = cur.v[i][0] == 0 ? sb_strdup(comp) : sb_strfmt("%s%s%s", cur.v[i], cur.v[i][strlen(cur.v[i]) - 1] == '/' ? "" : "/", comp);
-        if (sb_dir_exists(joined) || sb_file_exists(joined)) slist_push(&next, joined);
-        else slist_push(&next, joined); /* existence checked on the final pass */
-        continue;
-      }
-      list_matches(cur.v[i], &wp, &next);
-    }
-    cur = next;
-  }
-
-  int produced = 0;
-  size_t pat_len = strlen(pat);
-  int want_slash = pat_len > 0 && pat[pat_len - 1] == '/';
-  for (int i = 0; i < cur.n; i++) {
-    const char *cand = cur.v[i];
-    if (cand[0] == 0) continue;
-    /* Strip the trailing slash introduced for roots when nothing follows. */
-    char *clean = sb_strdup(cand);
-    size_t cl = strlen(clean);
-    if (cl > 3 && clean[cl - 1] == '/') clean[cl - 1] = 0;
-    if (want_slash) {
-      /* glob 尾斜杠：只匹配目录，并保留尾斜杠。 */
-      if (!sb_dir_exists(clean)) continue;
-      char *withslash = sb_strfmt("%s/", clean);
-      field_push(out, withslash, NULL, strlen(withslash), 1);
-      produced++;
-      continue;
-    }
-    if (!sb_file_exists(clean) && !sb_dir_exists(clean)) continue;
-    if (strchr(pat, '/') == NULL && strchr(pat, '\\') == NULL) {
-      /* keep relative form */
-    }
-    field_push(out, sb_strdup(clean), NULL, strlen(clean), 1);
-    produced++;
-  }
-  if (produced > 1) {
-    /* Sort the tail we just appended. */
-    qsort(out->v + (out->n - produced), (size_t)produced, sizeof(Field), field_cmp);
-  }
-  return produced;
-}
 
 /* --------------------------------------------------------- brace expansion */
 
@@ -1929,13 +1687,13 @@ static void brace_expand_rec(const char *s, size_t n, const unsigned char *m,
 
 static int word_has_glob_chars(const char *s, size_t n, const unsigned char *m) {
   for (size_t i = 0; i < n; i++) {
-    if (m != NULL && m[i] != Q_NONE) continue;
+    if (m && m[i]!=Q_NONE && m[i]!=Q_EXP) continue;
     if (s[i] == '*' || s[i] == '?') return 1;
     /* 未闭合的 `[` 是普通字符（bash 同）：`[` 作为 test 命令名时不能触发
      * 目录枚举，否则每次循环都要扫一遍 cwd。 */
     if (s[i] == '[') {
       for (size_t j = i + 1; j < n; j++) {
-        if (m != NULL && m[j] != Q_NONE) continue;
+        if (m && m[j]!=Q_NONE && m[j]!=Q_EXP) continue;
         if (s[j] == ']') return 1;
       }
     }
@@ -2000,7 +1758,7 @@ void sb_expand_word(Shell *sh, const Word *w, FieldList *out) {
   for (int i = 0; i < raw.n; i++) {
     Field *f = &raw.v[i];
     if (!f->keep && f->len == 0) continue;
-    if (word_has_glob_chars(f->v, f->len, f->m)) {
+    if (!(sh->flags&SB_NOGLOB) && word_has_glob_chars(f->v,f->len,f->m)) {
       FieldList g;
       fields_init(&g);
       int count = sb_glob_expand(sh, f->v, f->m, &g);
@@ -2008,6 +1766,13 @@ void sb_expand_word(Shell *sh, const Word *w, FieldList *out) {
         for (int k = 0; k < g.n; k++) field_push(out, g.v[k].v, NULL, g.v[k].len, 1);
         continue;
       }
+      if (sh->flags&SB_FAILGLOB) {
+        io_eprintf(&SB_IO_STD,"streambash: no match: %s\n",f->v);
+        sh->exit_requested=1;
+        sh->exit_code=1;
+        return;
+      }
+      if (sh->flags&SB_NULLGLOB) continue;
     }
     field_push(out, sb_strdup(f->v), NULL, f->len, 1);
   }
@@ -2042,6 +1807,8 @@ char *sb_expand_assign(Shell *sh, const Word *w) {
   Sbuf r;
   sbuf_init(&r);
   for (size_t i = 0; i < v.len; i++) {
+    if (i<m.len && m.p[i]==Q_EMPTY) continue;
+    if (i<m.len && m.p[i]==Q_BREAK) { sbuf_addc(&r,' '); continue; }
     int at_seg = i > 0 && v.p[i - 1] == ':';
     int quoted = i < m.len && m.p[i] == Q_SQ;
     if (at_seg && !quoted && v.p[i] == '~' && home != NULL &&

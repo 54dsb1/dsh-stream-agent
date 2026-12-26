@@ -90,7 +90,7 @@ static int run_script(Shell *sh, const char *src, size_t len, int allow_fallback
       io_eprintf(&SB_IO_STD, "[streambash] %s\n", sb_parse_error != NULL ? sb_parse_error : "unsupported syntax");
       io_eprintf(&SB_IO_STD, "[streambash] delegating to Git Bash: %s\n", bash);
       int gst = 0;
-      if (sb_run_git_bash(sh, src, len, &SB_IO_STD, &gst)) return gst;
+      if (sb_run_git_bash(sh,sb_strndup(src,len),sh->pos,sh->npos,&SB_IO_STD,&gst)) return gst;
     }
   }
   print_parse_failure(src, len);
@@ -116,11 +116,12 @@ int main(void) {
   int is_sub = 0;
   int allow_fallback = 1;
   DWORD timeout_ms = 0;
+  Shell *sh = (Shell *)sb_alloc(sizeof(Shell));
   int i = 1;
   while (i < argc) {
     const char *a = argv[i];
     if (strcmp(a, "--version") == 0) {
-      wprintf(L"streambash %ls\n", SB_VERSION);
+      printf("streambash %s\n", SB_VERSION);
       return 0;
     }
     if (strcmp(a, "--print-native") == 0 || strcmp(a, "--print-self") == 0) {
@@ -155,18 +156,33 @@ int main(void) {
       i += 2;
       continue;
     }
-    if (strcmp(a, "--") == 0) { i++; break; }
-    if (a[0] == '-' && a[1] != 0) {
-      io_eprintf(&SB_IO_STD, "streambash: unknown option %s\n", a);
-      return 2;
+    if (strcmp(a, "--") == 0) {
+      i++;
+      if (!command && i<argc) script_file=argv[i++];
+      break;
     }
-    if (command != NULL) break; /* remaining args are positional */
+    if (command) break;
+    if ((a[0]=='-' || a[0]=='+') && a[1]) {
+      int on=a[0]=='-',cmd=0;
+      for (const char *p=a+1;*p;p++) {
+        if (*p=='c' && on) { cmd=1; continue; }
+        if (*p=='o') {
+          if (++i>=argc || sb_option(sh,argv[i],0,on,&SB_IO_STD)) return 2;
+        } else if (sb_option(sh,NULL,*p,on,&SB_IO_STD)) return 2;
+      }
+      if (cmd) {
+        if (++i>=argc) return 2;
+        command=argv[i];
+      }
+      i++;
+      continue;
+    }
     script_file = a;
     i++;
     break;
   }
 
-  Shell *sh = (Shell *)sb_alloc(sizeof(Shell));
+
   sh->arg0 = sb_strdup(script_file != NULL ? script_file : "streambash");
   sh->last_status = 0;
   sh->no_fallback = !allow_fallback;
@@ -183,6 +199,7 @@ int main(void) {
     FreeEnvironmentStringsW(envblock);
   }
   sb_var_set(sh, "IFS", " \t\n", 0);
+  sb_var_set(sh, "OPTIND", "1", 0);
   char *cwd = sb_getcwd();
   sb_var_set(sh, "PWD", cwd, 1);
   const char *home = sb_var_get(sh, "HOME");

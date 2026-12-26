@@ -1,7 +1,7 @@
 // scripts/build-streambash.mjs —— 增量编译原生 streambash（Windows x64）
 //
 // 为什么增量：本机安全软件会对每个新产出的 .o/.exe 做扫描，全量编译一次可达数分钟。
-// 这里按源文件 mtime 缓存 bin/.obj/*.o，只重编改过的文件；sb.h 变更时全量重编。
+// 按源码、共享头文件和编译参数缓存 bin/.obj/*.o，最多四个文件同时编译。
 //
 // 用法：
 //   npm run build:streambash              # 增量编译 + 冒烟
@@ -10,11 +10,11 @@
 //
 // 产物上限 200 KB（零依赖、无 MinGW DLL）。
 
-import { existsSync, statSync, readFileSync, mkdirSync } from 'node:fs';
+import { existsSync, statSync, readFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const srcDir = join(pkgRoot, 'src', 'native');
@@ -26,6 +26,7 @@ const force = process.argv.includes('--force');
 
 const SOURCES = [
   'util.c', 'lex.c', 'parse.c', 'expand.c', 'exec.c',
+  'glob.c', 'options.c', 'read.c', 'textio.c', 'grep.c', 'find.c', 'sed.c', 'xargs.c',
   'builtins.c', 'regex.c', 'utils.c', 'win.c', 'main.c',
 ];
 
@@ -45,7 +46,7 @@ function findGcc() {
   return undefined;
 }
 
-function report() {
+function report(output) {
   if (!existsSync(output)) {
     console.error(`[streambash] 缺少产物：${output}（先跑 npm run build:streambash）`);
     return false;
@@ -66,7 +67,7 @@ function report() {
 }
 
 if (checkOnly) {
-  process.exit(report() ? 0 : 1);
+  process.exit(report(output) ? 0 : 1);
 }
 if (process.platform !== 'win32') {
   console.log('[streambash] 非 Windows：跳过原生构建（bin/streambash.sh 提供 POSIX 入口）');
@@ -80,34 +81,42 @@ if (gcc === undefined) {
 }
 mkdirSync(objDir, { recursive: true });
 
-const header = join(srcDir, 'sb.h');
-const headerMtime = statSync(header).mtimeMs;
-const objects = [];
-for (const name of SOURCES) {
-  const src = join(srcDir, name);
-  const obj = join(objDir, name.replace(/\.c$/, '.o'));
-  objects.push(obj);
-  const stale = force || !existsSync(obj) ||
-    statSync(src).mtimeMs > statSync(obj).mtimeMs ||
-    headerMtime > statSync(obj).mtimeMs;
-  if (!stale) continue;
-  console.log(`[streambash] cc ${name}`);
-  const cc = spawnSync(gcc, ['-std=c11', '-Os', '-Isrc/native', '-c', src, '-o', obj], {
-    cwd: pkgRoot, stdio: 'inherit', windowsHide: true,
-  });
-  if (cc.status !== 0) {
-    console.error(`[streambash] 编译失败：${name} (exit ${cc.status})`);
-    process.exit(1);
+const version = spawnSync(gcc, ['-dumpfullversion'], { encoding: 'utf8', windowsHide: true }).stdout?.trim();
+const opt = Number.parseInt(version, 10) >= 12 ? '-Oz' : '-Os';
+const flags = ['-std=c11', opt, '-fno-ident', '-Werror=implicit-function-declaration', '-Isrc/native'];
+const common = createHash('sha256').update(JSON.stringify([gcc, version, flags]));
+for (const name of ['sb.h', 'tools.h']) common.update(readFileSync(join(srcDir, name)));
+const objects = SOURCES.map(name => join(objDir, name.replace(/\.c$/, '.o')));
+const queue = SOURCES.map((name, i) => ({ name, obj: objects[i] }));
+
+async function compile() {
+  while (queue.length) {
+    const { name, obj } = queue.shift();
+    const src = join(srcDir, name);
+    const stamp = obj + '.sha256';
+    const signature = common.copy().update(readFileSync(src)).digest('hex');
+    if (!force && existsSync(obj) && existsSync(stamp) && readFileSync(stamp, 'utf8') === signature) continue;
+    console.log('[streambash] cc ' + name);
+    const staged = obj + '.' + process.pid;
+    await new Promise((resolve, reject) => {
+      const cc = spawn(gcc, [...flags, '-c', src, '-o', staged], {
+        cwd: pkgRoot, stdio: 'inherit', windowsHide: true,
+      });
+      cc.once('error', reject);
+      cc.once('close', code => code === 0 ? resolve() : reject(new Error(name + ' exit ' + code)));
+    });
+    renameSync(staged, obj);
+    writeFileSync(stamp, signature);
   }
 }
+await Promise.all(Array.from({ length: 4 }, compile));
 
 console.log('[streambash] link');
+const stagedExe = join(objDir, 'streambash-' + process.pid + '.exe');
 const link = spawnSync(gcc, [
-  '-Os', '-s', '-static-libgcc', '-o', output, ...objects, '-ladvapi32', '-lshell32',
+  opt, '-s', '-static-libgcc', '-Wl,--no-insert-timestamp', '-o', stagedExe, ...objects, '-ladvapi32', '-lshell32',
 ], { cwd: pkgRoot, stdio: 'inherit', windowsHide: true });
-if (link.status !== 0) {
-  console.error(`[streambash] 链接失败：exit ${link.status}`);
-  process.exit(1);
-}
-if (!report()) process.exit(1);
-console.log('[streambash] 完成：热路径由插件直接 spawn 本 exe。');
+if (link.status !== 0) throw link.error ?? new Error('link exit ' + link.status);
+if (!report(stagedExe)) process.exit(1);
+renameSync(stagedExe, output);
+console.log('[streambash] 已更新 ' + output);

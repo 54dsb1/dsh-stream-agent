@@ -419,6 +419,98 @@ describe('HC5. agent.inject（dsh-user-approval setPolicy 的依赖面）', () =
     await agent.dispose();
     assert.throws(() => agent.inject({ role: 'user', content: [{ type: 'text', text: 'late' }] }), /inject after dispose/);
   });
+
+  it('HC5d. runMaintenance 转发 AbortSignal 与附加参数（dshmarket barrier 契约）', async () => {
+    const agent = new StreamLoopAgent({
+      id: 'hc5d-agent',
+      session: createFakeSession(),
+      driver: {} as SingleStreamDriver,
+      modelSelection: { provider: 'mock-provider', model: 'mock-model' },
+    });
+    const controller = new AbortController();
+    let received: unknown[] = [];
+    const returned = await agent.runMaintenance(((signal: AbortSignal, extra?: unknown) => {
+      received = [signal, extra];
+      return Promise.resolve(signal.aborted);
+    }) as (signal?: AbortSignal) => Promise<boolean>, controller.signal, 'extra');
+    assert.equal(returned, false);
+    assert.deepEqual(received, [controller.signal, 'extra'], '宿主参数必须原样转发，不能吞掉 AbortSignal');
+    controller.abort();
+    assert.equal(await agent.runMaintenance((signal?: AbortSignal) => signal?.aborted ?? false, controller.signal), true,
+      '维护任务必须能读取已中止的 signal');
+  });
+
+  it('HC5e. 用户消息中的图片/文件块透传到模型请求（含纯图片无文本）', async () => {
+    const imageRef = {
+      attachmentId: 'attachment-image-0001',
+      mediaType: 'image/png',
+      bytes: 1234,
+      width: 64,
+      height: 64,
+      name: 'shot.png',
+    };
+    const fileRef = { attachmentId: 'a'.repeat(64), name: 'notes.txt', bytes: 12 };
+    async function capture(content: readonly Record<string, unknown>[]): Promise<unknown[][]> {
+      const session = createFakeSession();
+      const scenario: Scenario = {
+        name: 'hc5e-image',
+        match: { model: 'mock-model' },
+        chunking: { charsPerChunk: 0, delayMs: 0 },
+        steps: [
+          { type: 'text', text: '已收到附件。\n' },
+          { type: 'commands', commands: ['<tf-final id="f1" summary="image-done"/>'] },
+          { type: 'finish', reason: 'stop' },
+        ],
+      };
+      const model = createMockModel({ scenarios: [scenario], provider: 'mock-provider' });
+      const captured: unknown[][] = [];
+      const driver = new SingleStreamDriver({
+        stream: (options) => {
+          captured.push([...options.messages] as unknown[]);
+          return normalizeStreamShim(model.adapter.stream({
+            provider: options.provider,
+            model: options.model,
+            messages: options.messages as never,
+            signal: options.signal,
+          }));
+        },
+        executeTools: createHostLikeTools(session),
+        onToolSettled: () => model.notifyToolResult(),
+      }, { provider: 'mock-provider', model: 'mock-model', streamIdleTimeoutMs: 30_000 });
+      const agent = new StreamLoopAgent({
+        id: 'hc5e-agent',
+        session,
+        driver,
+        modelSelection: { provider: 'mock-provider', model: 'mock-model' },
+      });
+      agent.followup({ role: 'user', content, source: { kind: 'user' } } as never);
+      await agent.whenIdle();
+      return captured;
+    }
+
+    const findImageUser = (messages: unknown[]) => messages.find((m) => {
+      const row = m as { role?: string; content?: Array<{ type?: string }> };
+      return row.role === 'user' && row.content?.some((b) => b.type === 'image');
+    }) as { content: Array<Record<string, unknown>> } | undefined;
+
+    const withText = await capture([
+      { type: 'text', text: '这张图里是什么？' },
+      { type: 'image', attachment: imageRef },
+      { type: 'file', attachment: fileRef },
+    ]);
+    const userWithText = findImageUser(withText.at(-1) ?? []);
+    assert.ok(userWithText !== undefined, '图片块必须出现在发往模型的 user 消息中');
+    assert.deepEqual(userWithText.content, [
+      { type: 'text', text: '这张图里是什么？' },
+      { type: 'image', attachment: imageRef },
+      { type: 'file', attachment: fileRef },
+    ]);
+
+    const imageOnly = await capture([{ type: 'image', attachment: imageRef }]);
+    const userImageOnly = findImageUser(imageOnly.at(-1) ?? []);
+    assert.ok(userImageOnly !== undefined, '纯图片消息也必须透传（不得因无文本被丢弃/拒绝）');
+    assert.deepEqual(userImageOnly.content, [{ type: 'image', attachment: imageRef }]);
+  });
 });
 
 // ---------------------------------------------------------------------------
