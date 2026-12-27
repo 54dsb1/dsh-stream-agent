@@ -4,6 +4,8 @@
 // BlobSink → DSH storage 桥。纪律与 loop.ts 一致：禁止 @deepseek-ai 静态 import，
 // 宿主依赖全部 duck-type；内核只 import 公开接口（state.ts 的 BlobSink/StateStore）。
 
+import { redactSecrets } from '../kernel/security.ts';
+import { getService } from './cordis-compat.ts';
 import { StateStore } from '../kernel/state.ts';
 import type { BlobSink } from '../kernel/state.ts';
 
@@ -28,19 +30,24 @@ export function detailString(detail: unknown): string {
   if (detail instanceof Error) return detail.message;
   if (typeof detail === 'string') return detail;
   try {
-    return JSON.stringify(detail);
+    return JSON.stringify(detail) ?? String(detail);
   } catch {
-    return String(detail);
+    try { return String(detail); } catch { return '[unprintable]'; }
   }
 }
 
 /** 告警出口：优先宿主 logger，否则 stderr（与 loop.ts 的 apply 同款，绝不静默）。 */
 export function makeWarn(ctx: HostCtxLike, tag: string): Warn {
   return (message, detail) => {
-    const logger = (ctx.get?.('logger') ?? null) as LoggerLike | null;
-    const text = `[${tag}] ${message}${detail === undefined ? '' : ` :: ${detailString(detail)}`}`;
-    if (logger?.warn !== undefined) logger.warn(text);
-    else console.error(text);
+    const logger = getService<LoggerLike>(ctx, 'logger');
+    const text = redactSecrets(`[${tag}] ${message}${detail === undefined ? '' : ` :: ${detailString(detail)}`}`);
+    try {
+      if (typeof logger?.warn === 'function') {
+        logger.warn(text);
+        return;
+      }
+    } catch { /* The host logger may already be detached during disposal. */ }
+    console.error(text);
   };
 }
 
@@ -128,7 +135,7 @@ export class DurableBlobSink implements BlobSink {
   readonly #warn: Warn;
   readonly #onFault: (kind: string, data: Record<string, unknown>) => void;
   #unit: KvUnitLike | undefined;
-  #pending: Array<Promise<void>> = [];
+  readonly #pending = new Set<Promise<void>>();
 
   constructor(warn: Warn, onFault: (kind: string, data: Record<string, unknown>) => void) {
     this.#warn = warn;
@@ -140,21 +147,27 @@ export class DurableBlobSink implements BlobSink {
   }
 
   attach(unit: KvUnitLike, hydrate: Array<[string, Uint8Array]>): void {
+    // Writes made while storage was opening are newer than the hydrated copy.
     this.#unit = unit;
-    for (const [key, data] of hydrate) this.#mem.set(key, data);
+    for (const [key, data] of this.#mem) this.#persist(unit, key, data);
+    for (const [key, data] of hydrate) if (!this.#mem.has(key)) this.#mem.set(key, data);
   }
 
   write(key: string, data: Uint8Array): void {
     this.#mem.set(key, data);
-    const unit = this.#unit;
-    if (unit === undefined) return;
+    if (this.#unit) this.#persist(this.#unit, key, data);
+  }
+
+  #persist(unit: KvUnitLike, key: string, data: Uint8Array): void {
     const put = unit
       .putRecord('blobs', safeKvKey(key), { b64: bytesToB64(data) })
       .catch((error) => {
         this.#onFault('persist-error', { key, error: String(error) });
         this.#warn(`blob ${key.slice(0, 12)} 持久化失败（内存继续服务）`, error);
       });
-    this.#pending.push(put);
+    this.#pending.add(put);
+    const settled = () => this.#pending.delete(put);
+    void put.then(settled, settled);
   }
 
   read(key: string): Uint8Array | undefined {
@@ -175,8 +188,7 @@ export class DurableBlobSink implements BlobSink {
   }
 
   async flush(): Promise<void> {
-    await Promise.allSettled([...this.#pending]);
-    this.#pending = [];
+    while (this.#pending.size > 0) await Promise.allSettled(this.#pending);
   }
 }
 

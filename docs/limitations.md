@@ -66,6 +66,10 @@
 - **取证**：`test/adapters.test.ts` A4（KvUnit 兜底 + 跨"重启" resume）、`test/fix-limits.test.ts` P1–P2。
 - **余留**：本地兜底的会话日志格式是插件私有的 JSONL，与宿主 zstd session log 不互通；
   宿主持久化在位时优先宿主。`persistFallback: false` / `localFallback: false` 可关闭（回内存降级）。
+- 本地 JSON 的事务覆盖同一份快照中的多张表。JSONL 以一次追加的整批记录为单位恢复。
+  独立进程通过 Node 内置的 `node:sqlite` 获取目录写锁。保留 `.stream-agent.lock.sqlite`，
+  运行期间请勿清理 `.dsh-tmp` 或 `.dsh-undo`。旧代句柄目录保存失败后需先读取并恢复最新代。
+  [事务边界与故障恢复](./architecture.md#本地存储的事务范围) 和 `test/local-transactions.test.ts` 说明了适用范围。
 
 ### 5b. `tf-code` 依赖宿主 PTC runtime（0.2.0 新增；0.3.0 默认关闭，fail-open）
 

@@ -122,6 +122,8 @@ Availability depends on the selected mode, enabled features and host permissions
 
 - **Missing takeover marker.** Confirm the active profile loads the plugin. Use the temporary patch separately from an installed copy.
 - **Different settings in the CLI and panel.** Check that both use the same `DSH_HOME` or `STREAM_AGENT_STATE_DIR` and look for explicit host overrides.
+- **A settings conflict appears.** Another process saved a change. Refresh the panel and reapply the fields you still want to change.
+- **Several processes use the same local directory.** Keep `.stream-agent.lock.sqlite` in place. The plugin uses it to coordinate writers on the same machine. Data stays in JSON and JSONL files. Leave `.dsh-tmp` and `.dsh-undo` files in place for recovery.
 - **Remove the plugin** with `dsh plugin remove @hugesb/dsh-stream-agent --profile stream` and restart that profile.
 
 ## Development
@@ -135,9 +137,9 @@ npm run check
 node scripts/replay.mjs . --functions --long
 ```
 
-Build output in `dist/` 79 files. Regression suite · 1427 cases / 1427 passed. The long replay uses synthetic streams. Accuracy and cost require live runs.
+Build output in `dist/` 145 files. Regression suite · 1504 cases / 1504 passed. The long replay uses synthetic streams. Accuracy and cost require live runs.
 
-The [maintenance guide](./docs/architecture.md) documents request flow, configuration precedence and offline comparisons.
+The [maintenance guide](./docs/architecture.md) describes the driver modules, configuration precedence, local transaction boundaries, crash recovery and offline comparisons.
 
 When [filing an issue](https://github.com/54dsb1/dsh-stream-agent/issues), include your DSH version, operating system, mode and minimal reproduction. Remove credentials and private content first.
 

@@ -1,0 +1,534 @@
+import { FUNCTION_TOOLS, functionStep, parseFunctions } from '../../kernel/function-tools.js';
+import { limitOf } from '../../kernel/limits.js';
+import { TfStreamParser } from '../../kernel/parser.js';
+import { repetitiveReasoning } from '../../kernel/progress.js';
+                                                            
+                                                                       
+import { nextDriverSeq,                    } from '../driver/journal.js';
+import { DSML_RUNAWAY_ABORT_CHARS } from '../driver/policy.js';
+                                                          
+                                                            
+             
+            
+            
+            
+                 
+                    
+               
+                            
+                                                                     
+import { NativeFeedback } from '../native-feedback.js';
+import { toWireMessages } from '../request-messages.js';
+import { debugTrace } from '../session-events.js';
+import { RequestUsage, StreamBlocks } from '../stream-blocks.js';
+                                                                                          
+                                                              
+                                                           
+import { REASONING_CHANNEL_NUDGE } from '../turn-feedback.js';
+                                                              
+import { StreamReader } from './stream-reader.js';
+
+class ResponseState {
+           usage = new RequestUsage();
+           blocks = new StreamBlocks();
+  reasoningChars = 0;
+  replayState         ;
+  finish                          = null;
+  dsmlRunaway = false;
+}
+
+// Stream one model response. Account for usage, route text and native tool calls, release the stream.
+
+                        
+                              
+                                  
+                                    
+                             
+                            
+                            
+                                    
+                                       
+                                  
+                                       
+                            
+                                       
+ 
+
+export class ModelStream {
+  #autoCommandNumber = 0;
+
+           #deps              ;
+
+  constructor(deps              ) {
+    this.#deps = deps;
+  }
+
+  // ------------------------------------------------------------------ 流消费
+
+  /** 诊断探针：会话对象的事件账面（内存事件数/末尾 seq）。 */
+  #sessionProbe()          {
+    const { env } = this.#deps;
+    const session = (
+      env.agentRef   
+                                                                                                   
+                   
+    )?.session;
+    if (session === undefined || typeof session.snapshotEvents !== 'function') return 'no-session-probe';
+    try {
+      const all = session.snapshotEvents(0) ?? [];
+      const last = all[all.length - 1];
+      return {
+        count: all.length,
+        lastSeq: last?.seq,
+        lastType: last?.type,
+        types: all.slice(-6).map(e => `${e.type ?? '?'}#${e.seq ?? '?'}`),
+      };
+    } catch (error) {
+      return `probe-error: ${String(error)}`;
+    }
+  }
+
+  async consumeStream(
+    turn        ,
+    step        ,
+    messages                          ,
+  )           
+                             
+                                                                        
+                                                                                                                   
+                                                                    
+                           
+                         
+                                                                     
+                         
+     {
+    const { env, settings, dispatch, frame, round } = this.#deps;
+    frame.begin();
+    dispatch.queue.beginStream();
+    round.truncation = null;
+    env.live.begin(turn, step, env.sessionId, env.agentRef);
+    if (settings.values.provider === '' || settings.values.model === '') {
+      // 无模型路由（桌面端未选择模型且无默认）：失败注入引导，不静默烧流
+      env.live.close();
+      return {
+        finish: {
+          kind: 'error'         ,
+          message: '未解析到可用模型路由（provider/model 为空）：请先在界面选择模型后重试',
+          code: 'NO_MODEL_ROUTE',
+        },
+        usage: null,
+        reasoningChars: 0,
+        dsmlRunaway: false,
+      };
+    }
+    const parser = new TfStreamParser({
+      branchPrewrite: settings.values.branchPrewrite.enabled,
+      // 解析器每步新建，幂等表跨步存在。匿名调用不能误命中上步的 cmd1。
+      nextAutoId: () => {
+        let id        ;
+        do {
+          id = 'cmd' + ++this.#autoCommandNumber;
+        } while (dispatch.commands.has(id));
+        return id;
+      },
+    });
+    const functions = settings.usingFunctions();
+    const response = new ResponseState();
+    const reader = new StreamReader(env.commandSignal(), {
+      firstTokenMs: settings.values.streamFirstTokenTimeoutMs,
+      idleMs: settings.values.streamIdleTimeoutMs,
+      warn: this.#deps.journal.warn,
+    });
+    let requestedMaxTokens = 0;
+    try {
+      const options = this.#wireOptions(messages, functions, reader.signal);
+      requestedMaxTokens = options.maxTokens ?? 0;
+      const stream = this.#start(turn, step, messages.length, options);
+      await reader.read(stream, chunk => {
+        this.#accept(turn, step, chunk, response, parser, functions);
+        if (response.dsmlRunaway) reader.abort('dsml-runaway-abort');
+      });
+    } catch (error) {
+      response.finish ??= {
+        kind: 'error',
+        code: 'ADAPTER_THROWN',
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+    const finish = this.#finishReason(reader, response);
+    const streamMs = reader.elapsedMs;
+    this.#recordSpeed(response.usage, streamMs, reader.firstContentMs);
+    debugTrace('stream.finish', finish);
+    const natives = this.#completeCalls(turn, step, parser, functions, response, finish);
+    const repetitive = this.#report(
+      turn,
+      step,
+      response,
+      finish,
+      streamMs,
+      reader.firstContentMs,
+      requestedMaxTokens,
+      natives,
+    );
+    settings.captureNotes(turn, step);
+    if (natives.length && !env.aborted) {
+      if (finish.kind === 'stop' || finish.kind === 'tool-calls') {
+        // The stream timeout no longer applies but cancellation still belongs to this turn.
+        await this.#deps.nativeCalls.executeNativeCalls(turn, step, natives, env.commandSignal());
+      } else {
+        this.#deps.journal.record({
+          seq: nextDriverSeq(),
+          kind: 'fault',
+          fault: 'native-calls-discarded',
+          detail: `finish=${finish.kind} calls=${natives.length}`,
+        });
+      }
+    }
+    return {
+      finish,
+      usage: response.usage.totals,
+      reasoningChars: response.reasoningChars,
+      repetitive,
+      dsmlRunaway: response.dsmlRunaway,
+    };
+  }
+
+  #wireOptions(messages                          , functions         , signal             )                       {
+    const { env, settings, timeline, hints } = this.#deps;
+    const effLimits = settings.limitsFor(settings.values.channel, settings.values.tier);
+    const wireMaxTokens = limitOf(effLimits, 'maxTokens');
+    const wireThinkingBudget = limitOf(effLimits, 'thinkingBudget');
+    const wireStreamUsage = limitOf(effLimits, 'streamUsage');
+    const wireMaxRetries = limitOf(effLimits, 'maxRetries');
+    const wireRetryBackoffMs = limitOf(effLimits, 'retryBackoffMs');
+    const rawWireTools = functions
+      ? FUNCTION_TOOLS
+      : settings.values.assemblyPolicy === 'plan'
+        ? timeline.lastPlan === null || timeline.lastPlan.tools === null
+          ? undefined
+          : timeline.lastPlan.tools
+        : settings.values.nativeTools &&
+            settings.currentSurface !== undefined &&
+            settings.currentSurface.schemas.length > 0
+          ? settings.currentSurface.schemas
+          : undefined;
+    // 0.5.4-P8 批次二（H2-⑦）：工具定义按需展开（nativeTools 通道；默认关 = 逐字节现状）。
+    // plan 投影模式不套用——它的声明面本就 ≤7 名（RA-3），索引无增益。
+    const wireTools =
+      functions || rawWireTools === undefined || settings.values.assemblyPolicy === 'plan'
+        ? rawWireTools
+        : (hints.toolIndexForWire(rawWireTools).tools                       );
+    const wireThinkingMode = settings.values.thinkingMode;
+    // xuxiang 默认 reasoning_effort='high'：思考开启且用户未显式给 effort 时补默认。
+    const wireEffort = settings.values.reasoningEffort ?? (wireThinkingMode === 'enabled' ? 'high' : undefined);
+    return {
+      provider: settings.values.provider,
+      model: settings.values.model,
+      reasoningEffort: wireEffort,
+      // 推理回传策略：drop-stale 剥离 replayState（回放状态不回传），provider-required 原样。
+      messages: toWireMessages(
+        messages,
+        settings.values.reasoningStrategy,
+        functions ? settings.functionHistory : undefined,
+        settings.modelSource(),
+      ),
+      ...(wireTools === undefined ? {} : { tools: wireTools, toolChoice: 'auto'          }),
+      ...(wireMaxTokens > 0 ? { maxTokens: wireMaxTokens } : {}),
+      ...(wireStreamUsage === 1 ? { streamOptions: { includeUsage: true } } : {}),
+      ...(wireThinkingMode === 'disabled' && wireThinkingBudget === 0
+        ? {}
+        : {
+            thinking: {
+              mode: wireThinkingMode,
+              ...(wireThinkingBudget > 0 ? { budgetTokens: wireThinkingBudget } : {}),
+            },
+          }),
+      ...(wireMaxRetries > 0 ? { maxRetries: wireMaxRetries } : {}),
+      ...(wireRetryBackoffMs > 0 ? { retryBackoffMs: wireRetryBackoffMs } : {}),
+      // 0.6.1 审计 P2：取消必须传导到本次请求——旧实现只挂本流内部 controller，
+      // turn cancel 发生在 surface.resolve 期间时仍会发出一次完整 LLM 请求（纯计费）。
+      signal,
+      sessionId: env.sessionId,
+    };
+  }
+
+  #start(turn        , step        , count        , wireOptions                      ) {
+    const { env, settings, memory, counters } = this.#deps;
+    if (env.aborted) throw new DOMException('turn cancelled before request', 'AbortError');
+    counters.requestCount += 1;
+    memory.taskRequestCount += 1;
+    const stream = env.ports.stream(wireOptions);
+    if (process.env.STREAM_LOOP_DEBUG === '1')
+      debugTrace('stream.call', {
+        turn,
+        step,
+        provider: settings.values.provider,
+        model: settings.values.model,
+        messages: count,
+        sessionProbe: this.#sessionProbe(),
+      });
+    env.live.startAttempt(turn, step);
+    return stream;
+  }
+
+  #accept(
+    turn        ,
+    step        ,
+    chunk                 ,
+    response               ,
+    parser                ,
+    functions         ,
+  )       {
+    const { journal, counters } = this.#deps;
+    const { blocks, usage } = response;
+    switch (chunk.type) {
+      case 'text-delta':
+        blocks.appendText(chunk.index, chunk.text);
+        this.#text(turn, step, chunk.index, chunk.text, parser, response);
+        break;
+      case 'reasoning-delta':
+        response.reasoningChars += chunk.text.length;
+        this.#reasoning(turn, step, chunk, functions);
+        break;
+      case 'tool-call-delta':
+        blocks.add(chunk, functions);
+        break;
+      case 'block-end':
+        if (chunk.block.type === 'text' && typeof chunk.block.text === 'string') {
+          const tail = blocks.endText(chunk.index, chunk.block.text, journal.warn);
+          if (tail) this.#text(turn, step, chunk.index, tail, parser, response);
+        } else blocks.add(chunk, functions);
+        break;
+      case 'usage':
+        usage.add(chunk.usage, counters.usage);
+        journal.record({
+          seq: nextDriverSeq(),
+          kind: 'usage',
+          turn,
+          inputTokens: chunk.usage.inputTokens,
+          outputTokens: chunk.usage.outputTokens,
+          ...(chunk.usage.cacheReadTokens === undefined ? {} : { cacheReadTokens: chunk.usage.cacheReadTokens }),
+          ...(chunk.usage.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: chunk.usage.cacheWriteTokens }),
+        });
+        break;
+      case 'finish':
+        response.finish = chunk.reason;
+        if (functions) response.replayState = chunk.replayState;
+        break;
+    }
+  }
+
+  #text(
+    turn        ,
+    step        ,
+    index        ,
+    text        ,
+    parser                ,
+    response               ,
+  )       {
+    const { env, journal, dispatcher } = this.#deps;
+    env.live.textIndex = index;
+    for (const event of parser.feed(text)) dispatcher.handleParserEvent(event, turn, step);
+    const pendingDsml = parser.pendingDsmlChars();
+    if (pendingDsml <= DSML_RUNAWAY_ABORT_CHARS || parser.pendingDsmlKnownCommand()) return;
+    response.dsmlRunaway = true;
+    response.finish = {
+      kind: 'aborted',
+      message: `dsml-runaway-abort：未闭合 DSML invoke ${pendingDsml} 字符`,
+      code: 'DSML_RUNAWAY',
+    };
+    journal.record({
+      seq: nextDriverSeq(),
+      kind: 'fault',
+      fault: 'dsml-runaway-abort',
+      detail: `未闭合 DSML invoke 超过 ${DSML_RUNAWAY_ABORT_CHARS} 字符（${pendingDsml}）→ 中止本请求，改用 tf-* 标签纠正`,
+    });
+    journal.write('plugin:tf-agent/fault', {
+      fault: 'dsml-runaway-abort',
+      chars: pendingDsml,
+      threshold: DSML_RUNAWAY_ABORT_CHARS,
+      turn,
+      step,
+    });
+  }
+
+  #reasoning(
+    turn        ,
+    step        ,
+    chunk                                                       ,
+    functions         ,
+  )       {
+    const { env, journal, round } = this.#deps;
+    if (!round.reasoningHit) {
+      const probe = round.reasoningProbeTail + chunk.text;
+      // 0.6.3（R54）：判据收窄到**真命令名**（旧判据只要出现 `<tf-` 就报——模型在思考里
+      // 讨论协议写法、或读 xlsx 的 `<c r="G10">` 时会误命中，纠正块恰好落在最贵那一步之前）。
+      // 台账仍记事实，但不为"想到了协议"注入噪声。
+      if (
+        /<tf-(final|write|edit|append|read|grep|glob|bash|peek|code|plan|call|ask|skill|changes|diff|revert|batch|verify|mv|rm|mkdir|stat|yield)\b/.test(
+          probe,
+        )
+      ) {
+        round.reasoningHit = true;
+        env.repairs.set(
+          'reasoning',
+          functions
+            ? 'Tool text in reasoning did not run. Use the provided functions for actions.'
+            : REASONING_CHANNEL_NUDGE,
+        );
+        journal.record({
+          seq: nextDriverSeq(),
+          kind: 'fault',
+          fault: 'protocol-error:reasoning-channel',
+          detail: 'reasoning-delta 命中 <tf-：思考通道不解析命令（0 执行），注入一次纠正',
+        });
+        journal.write('plugin:tf-agent/fault', { fault: 'protocol-error:reasoning-channel', turn, step });
+      }
+      round.reasoningProbeTail = probe.slice(-24);
+    }
+    env.live.pushReasoning(chunk.index, chunk.text);
+  }
+
+  #finishReason(reader              , response               )                   {
+    const { env, journal } = this.#deps;
+    if (env.aborted) return { kind: 'aborted', message: 'turn cancelled' };
+    if (reader.timeoutDetail) return { kind: 'error', code: 'STREAM_TIMEOUT', message: reader.timeoutDetail };
+    if (response.finish) return response.finish;
+    journal.warn('流未以 finish chunk 终止（按契约这是异常，已归一为 error）');
+    return { kind: 'error', message: 'stream ended without a finish chunk', code: 'NO_FINISH' };
+  }
+
+  #recordSpeed(usage              , streamMs        , firstContentMs         )       {
+    const { counters } = this.#deps;
+    const requestUsage = usage.totals;
+    if (requestUsage !== null) {
+      const requestPromptTokens =
+        requestUsage.inputTokens + requestUsage.cacheReadTokens + requestUsage.cacheWriteTokens;
+      if (requestPromptTokens > 0) counters.lastPromptTokens = requestPromptTokens;
+    }
+    if (firstContentMs !== undefined) {
+      counters.lastTtftMs = firstContentMs;
+      const decodeMs = Math.max(1, streamMs - firstContentMs);
+      if (requestUsage !== null && requestUsage.outputTokens > 0) {
+        counters.speedDecodeTokens += requestUsage.outputTokens;
+        counters.speedDecodeMs += decodeMs;
+        counters.lastTps = Math.round((requestUsage.outputTokens / (decodeMs / 1000)) * 10) / 10;
+      }
+    }
+  }
+
+  #completeCalls(
+    turn        ,
+    step        ,
+    parser                ,
+    functions         ,
+    response               ,
+    finish                  ,
+  ) {
+    const { env, journal, settings, round, frame, timeline, dispatch, dispatcher } = this.#deps;
+    const { blocks, replayState, reasoningChars } = response;
+    // 流终止：冲刷 parser（truncated / done）。
+    // v0.6.6：runaway 时 parser.end() 会再吐一条 `unclosed-dsml-invoke`——那次事实已经由
+    // `dsml-runaway-abort` 记过账，这里抑制重复的 truncated-command。
+    for (const event of parser.end()) dispatcher.handleParserEvent(event, turn, step);
+    const incoming = blocks.calls();
+    const natives = functions || settings.functionFallback ? [] : blocks.hostCalls(turn, step);
+    if (blocks.invalid || (settings.functionFallback && incoming.length)) frame.invalidInvoke = true;
+    // Incomplete or ambiguous native batches never reach the host executor.
+    if (functions && (finish.kind === 'tool-calls' || (finish.kind === 'stop' && incoming.length))) {
+      const calls = parseFunctions(incoming);
+      if (
+        !calls?.length ||
+        frame.stepCommandIds.length ||
+        frame.invalidInvoke ||
+        calls.some(c => dispatch.commands.has(c.id))
+      ) {
+        frame.invalidInvoke = true;
+        journal.write('plugin:tf-agent/fault', { fault: 'invalid-function-batch', turn, step, count: incoming.length });
+      } else {
+        frame.functionStep = new NativeFeedback(functionStep(calls, blocks.ordered(), replayState));
+        for (const c of calls) dispatcher.handleParserEvent({ type: 'command', command: c.cmd }, turn, step);
+      }
+    }
+    // v0.3.2：finish=max-tokens 本身就是"输出被截断"的硬信号（即使命令恰好闭合，
+    // 正文也可能停在半句）。与 parser 的 truncated 事件合并成一次续写事由。
+    if (finish.kind === 'max-tokens' && round.truncation === null) {
+      const onlyThought =
+        reasoningChars > 0 && !env.live.prose.trim() && !frame.stepCommandIds.length && !natives.length;
+      round.truncation = { reason: onlyThought ? 'reasoning-limit' : 'max-tokens', raw: env.live.prose };
+    }
+    // v0.6.6：runaway 早退不用"盲续写"——清掉截断事由（续写只会让模型把同一段原生
+    // DSML 再写一遍），改为一次格式纠正（每回合一次）驱动重入。
+    if (response.dsmlRunaway) {
+      round.truncation = null;
+    }
+    // 本步摘要：下一步请求装配前落追加区（#commitStepDigest）
+    frame.stepNatives =
+      finish.kind === 'stop' || finish.kind === 'tool-calls'
+        ? natives.map(c => ({ id: c.id, name: c.name ?? 'unknown', arguments: c.arguments }))
+        : [];
+    timeline.lastStepDigest = {
+      turn,
+      step,
+      prose: env.live.prose,
+      cmdIds: [...frame.stepCommandIds],
+      natives: [...frame.stepNatives],
+    };
+    return natives;
+  }
+
+  #report(
+    turn        ,
+    step        ,
+    response               ,
+    finish                  ,
+    streamMs        ,
+    firstContentMs                    ,
+    requestedMaxTokens        ,
+    natives                                       ,
+  )          {
+    const { env, journal, frame, counters } = this.#deps;
+    const { usage, reasoningChars } = response;
+    const requestUsage = usage.totals;
+    const nativeCallsWillRun = (finish.kind === 'stop' || finish.kind === 'tool-calls') && natives.length > 0;
+    const nativeAds                          = nativeCallsWillRun
+      ? natives.map(c => ({ id: c.id, name: c.name ?? 'unknown', arguments: c.arguments || '{}' }))
+      : [];
+    // 0.6.2（第四轮）：流中工具派发已把"本段思考/正文"随广告落盘（游标已推进）——
+    // 流末消息只写尚未落盘的尾部，思考链不再整段重复出现（桌面端重复/错序的根因）。
+    const { reasoning: liveReasoning, reasoningTail: reasoningText, proseTail } = env.live.close();
+    const repetitive = reasoningChars >= 8192 && repetitiveReasoning(liveReasoning);
+    let settlement                                                 ;
+    try {
+      // v0.3.2：落盘正文归一化（去纯空白消息 / 压缩连续空行）——0.3.1 常见 "\n\n\n\n"
+      // 空气泡，桌面端过程区看起来就是"被截断的空白"。
+      settlement = env.ports.events?.assistantMessage(turn, step, proseTail, {
+        finish,
+        usage: usage.event(),
+        toolCalls: nativeAds,
+        ...(reasoningText !== '' ? { reasoning: reasoningText } : {}),
+      });
+    } catch (error) {
+      journal.warn('assistant 事件写入失败', error);
+    }
+    env.live.endAttempt(settlement);
+    journal.write('plugin:tf-agent/step', {
+      turn,
+      step,
+      reasoningChars,
+      request: counters.requestCount,
+      ...(repetitive ? { reasoningRepetitive: true } : {}),
+      finish: finish.kind,
+      usageReported: requestUsage !== null,
+      streamMs,
+      firstContentMs,
+      usageChunks: usage.chunks,
+      requestedMaxTokens,
+      ...(requestUsage === null ? {} : { requestUsage: { ...requestUsage } }),
+      commandCount: frame.stepCommandIds.length,
+      nativeCalls: natives.length,
+      proseChars: env.live.prose.length,
+    });
+    return repetitive;
+  }
+}

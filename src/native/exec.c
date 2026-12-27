@@ -1872,6 +1872,23 @@ static int cond_is_op(CondState *c, const char *s) {
   return t->kind == TK_OP && strcmp(t->op, s) == 0;
 }
 
+/* test, [ and [[ share Bash's variable-existence semantics. A set element
+ * may have an empty value; an unsubscripted array tests element zero. */
+int sb_var_is_set(Shell *sh, const char *expr) {
+  const char *bracket = strchr(expr, '[');
+  if (!bracket) return sb_var_get(sh, expr) != NULL;
+  const char *sub = bracket + 1;
+  size_t len = strlen(sub);
+  if (bracket == expr || len < 2 || sub[len - 1] != ']') return 0;
+  const char *name = sb_ref_target(sh, sb_strndup(expr, bracket - expr), NULL);
+  if (!name) return 0;
+  const char *key = sb_ref_key(sh, name, sb_strndup(sub, len - 1));
+  if (sb_assoc_p(sh, name)) return sb_assoc_get(sh, name, key) != NULL;
+  if (!strcmp(key, "@") || !strcmp(key, "*")) return sb_array_len(sh, name) > 0;
+  const char *idx = sb_eval_arith_text(sh, key);
+  return idx && sb_array_get(sh, name, (int)strtol(idx, NULL, 10)) != NULL;
+}
+
 static int cond_unary(CondState *c, const char *op, Word *w) {
   char *p = sb_expand_assign(c->sh, w);
   if (strcmp(op, "-z") == 0) return p[0] == 0;
@@ -1902,22 +1919,7 @@ static int cond_unary(CondState *c, const char *op, Word *w) {
     return 0;
   }
   if (!strcmp(op,"-R")) return (sb_attr_get(c->sh,p)&VA_NAMEREF) && sb_ref_raw(c->sh,p);
-  if (strcmp(op, "-v") == 0) {
-    /* Variable (scalar, array element or array) is set. */
-    char *name = sb_strndup(p, strcspn(p, "["));
-    if (strchr(p, '[') != NULL) {
-      const char *ib = strchr(p, '[') + 1;
-      size_t len=strlen(ib);
-      name=(char *)sb_ref_target(c->sh,name,NULL);
-      if (!name || len<2 || ib[len-1]!=']') return 0;
-      const char *key=sb_ref_key(c->sh,name,sb_strndup(ib,len-1));
-      if (sb_assoc_p(c->sh,name)) return sb_assoc_get(c->sh,name,key)!=NULL;
-      if (!strcmp(key,"@") || !strcmp(key,"*")) return sb_array_len(c->sh,name)>0;
-      const char *idx=sb_eval_arith_text(c->sh,key);
-      return idx && sb_array_get(c->sh,name,(int)strtol(idx,NULL,10))!=NULL;
-    }
-    return sb_var_get(c->sh, name) != NULL;
-  }
+  if (!strcmp(op, "-v")) return sb_var_is_set(c->sh, p);
   io_eprintf(c->io, "streambash: [[: unknown unary operator %s\n", op);
   c->err = 1;
   return 0;

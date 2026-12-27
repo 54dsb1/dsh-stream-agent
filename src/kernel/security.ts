@@ -75,6 +75,11 @@ export function secretPathInArgs(bodyJson: string): string | null {
   } catch {
     return null;
   }
+  return secretPathInObject(parsed);
+}
+
+/** Shared by a raw tf-call body and already decoded batch arguments. */
+export function secretPathInObject(parsed: unknown): string | null {
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const obj = parsed as Record<string, unknown>;
   for (const key of PATH_ARG_KEYS) {

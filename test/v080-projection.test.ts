@@ -390,3 +390,44 @@ describe('P7c 验收 8：非法 re: 正则 = 结构化失败（失败可见，�
     }
   });
 });
+
+describe('tf-peek 取回一致性', () => {
+  it('预览同一窗口后仍可切换筛选条件、取回全文', async () => {
+    const commands = [
+      '<tf-read path="a.txt" id="r1" head="1"/>',
+      '<tf-peek handle="obs:read:r1@v1" head="1" id="p1"/>',
+      '<tf-peek handle="obs:read:r1@v1" select="ERROR" id="p2"/>',
+      '<tf-peek handle="obs:read:r1@v1" id="p3"/>',
+    ];
+    const h = makeHarness({ task: '预览、筛选与全文', script: i => say(commands[i] ?? FINAL) });
+    try {
+      await h.driver.runTurn();
+      assert.match(h.prompts[3]!.split('[tf-stream:peek').at(-1)!, /l4 ERROR beta/);
+      assert.match(h.prompts[4]!.split('[tf-stream:peek').at(-1)!, /l5 tail/);
+    } finally { h.cleanup(); }
+  });
+
+  for (const [attrs, expected] of [
+    ['offset_chars="10" limit_chars="4"', /chars 10-14.*\nl2 E(?:\n|$)/],
+    ['query="beta" limit="8"', /chars \d+-\d+.*\n.{0,2}beta(?:\n|$)/],
+  ] as const) {
+    it(`同流尚未就绪的句柄按 ${attrs} 取回，依赖项在同一步执行`, async () => {
+      const h = makeHarness({
+        task: '同流按字符取回',
+        script: i => say(i === 0 ? [
+          '<tf-read path="a.txt" id="r1" head="1"/>',
+          `<tf-peek handle="obs:read:r1@v1" ${attrs} id="p1"/>`,
+          '<tf-read path="a.txt" id="r2" depends_on="p1" head="1"/>',
+        ].join('\n') : FINAL),
+      });
+      try {
+        await h.driver.runTurn();
+        assert.match((h.prompts[1] ?? '').split('[tf-stream:peek').at(-1)!, expected);
+        const records = h.driver.snapshot().records;
+        for (const id of ['p1', 'r2']) {
+          assert.equal(records.filter(r => r.kind === 'command' && r.id === id && r.status === 'ok').length, 1, id);
+        }
+      } finally { h.cleanup(); }
+    });
+  }
+});

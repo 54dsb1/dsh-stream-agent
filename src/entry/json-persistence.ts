@@ -1,23 +1,29 @@
 // entry/json-persistence.ts —— 插件本地持久化兜底（修复已知限制 3 / 4）
 //
 // 职责：宿主缺 storage backend、缺 sessionPersistence、或 dsh-session 模块不可达
-// （bundle 形态 bare import 解析不到宿主同一副本）时，提供零依赖的本地文件持久化面：
+// （bundle 形态 bare import 解析不到宿主同一副本）时，使用 Node 内置文件系统和 SQLite 锁提供本地持久化：
 //   ① JsonFileKvUnit      —— KvUnit 的本地 JSON 文件实现（state-handle 降级用：
 //                            句柄目录 + blob 落盘，resume 可重建，不再是易失内存）；
 //   ② createJsonlPersistence —— 会话事件 JSONL 持久化（AgentFactory.create/resume 的
 //                            persistence 降级实现；headless 未挂 sessionPersistence 时
 //                            跨会话 resume 真正可用）；
-//   ③ FileLedgerSink      —— plugin:tf-agent/* 台账的 JSONL 落点（bundle 形态 plugin
+//   ③ FileLedgerFallback  —— plugin:tf-agent/* 台账的 JSONL 落点（bundle 形态 plugin
 //                            record 通道降级时的可重放落点，不再是易失内存台账）；
 //   ④ withEventCapture    —— 会话 append 代理：事件镜像进 ② 的 JSONL（仅降级路径用）。
 //
 // 纪律（与 adapter-kit 一致）：零 @deepseek-ai 依赖；fail-open（红线 5）——
 // IO 失败向上抛错或走告警出口，绝不静默吞事实。
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
+import { backupCorrupt, readTextIfPresent, synchronous, updateSnapshot } from './storage/local-files.ts';
+import { appendLog, readLog } from './storage/local-log.ts';
 import type { KvUnitLike, Warn } from './adapter-kit.ts';
+import { sessionFileName } from './storage/local-session.ts';
+import { safeFileName } from './storage/local-key.ts';
+export { safeFileName };
+export { createJsonlPersistence, type JsonlSessionHandle, type JsonlPersistence } from './storage/local-session.ts';
 
 // ---------------------------------------------------------------------------
 // 状态目录
@@ -39,234 +45,137 @@ export function resolveStateDir(configDir?: string): string {
   return join(homedir(), '.dsh-stream-agent');
 }
 
-/** 文件名安全化（session id 可能含 ':' '/' 等路径字符）。 */
-export function safeFileName(id: string): string {
-  return id.replace(/[^a-zA-Z0-9._-]/g, '_') || 'session';
-}
-
 // ---------------------------------------------------------------------------
 // ① KvUnit —— JSON 文件实现（镜像 adapter-kit.KvUnitLike）
 // ---------------------------------------------------------------------------
 
-interface JsonKvFile {
-  tables: Record<string, Record<string, unknown>>;
-}
+type Records = Record<string, unknown>;
+type Tables = Record<string, Records>;
 
-function loadJsonKv(file: string, warn: Warn): JsonKvFile {
-  if (!existsSync(file)) return { tables: {} };
-  try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<JsonKvFile>;
-    return { tables: (raw.tables ?? {}) as Record<string, Record<string, unknown>> };
-  } catch (error) {
-    // 0.6.0 审查 P2：坏文件先备份再按空库打开——否则下一次 putRecord 的全量重写会
-    // 静默覆盖唯一的原始数据（此前文案说"原文件保留"，实际并未落任何备份）。
-    const backup = existsSync(`${file}.corrupt`) ? `${file}.corrupt-${Date.now()}` : `${file}.corrupt`;
-    try {
-      renameSync(file, backup);
-    } catch (backupError) {
-      warn(`本地 KvUnit 文件损坏且备份失败（原文件 ${file}）`, backupError);
-    }
-    warn(`本地 KvUnit 文件损坏，已备份到 ${backup} 并按空库打开`, error);
-    return { tables: {} };
+function parseKv(text: string): { tables: Tables } {
+  const data = JSON.parse(text);
+  const object = (v: unknown) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (!object(data) || !object(data.tables) || !Object.values(data.tables).every(object)) {
+    throw new SyntaxError('invalid KV tables');
   }
+  return data;
 }
 
-/** 原子写：tmp + rename，避免半截 JSON。tmp 名带 pid+随机，避免两个实例互踩同一临时文件。 */
-function flushJsonKv(file: string, data: JsonKvFile): void {
-  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data), 'utf8');
-  renameSync(tmp, file);
-}
-
-/**
- * 写前合并磁盘上其它实例新增的键（本实例未持有该键时采纳磁盘值）。
- * 不做删除合并：KvUnit 本身没有删除语义。文件坏/读失败时跳过合并（不阻断本次写）。
- */
-function mergeNewKeysFromDisk(file: string, cache: JsonKvFile): void {
-  try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<JsonKvFile>;
-    const disk = (raw.tables ?? {}) as Record<string, Record<string, unknown>>;
-    for (const [tableName, entries] of Object.entries(disk)) {
-      const local = cache.tables[tableName] ?? (cache.tables[tableName] = {});
-      for (const [key, value] of Object.entries(entries)) {
-        if (!(key in local)) local[key] = value;
-      }
+function encodeKv(data: { tables: Tables }): string {
+  return JSON.stringify(data, (_key, value) => {
+    if (
+      value === undefined ||
+      typeof value === 'function' ||
+      typeof value === 'symbol' ||
+      (typeof value === 'number' && !Number.isFinite(value))
+    ) {
+      throw new TypeError('invalid JSON value in KV transaction');
     }
-  } catch {
-    // 并发写窗口里可能读到半截；下一次写会再合并。
-  }
+    return value;
+  });
 }
 
-/**
- * 本地 JSON 文件 KvUnit。open 时创建目录并真实写一次（可写性探针失败即抛，
- * 由调用方走最终内存降级——绝不带着假 durable 面）。putRecord 走串行队列
- * 防读改写竞态；每次写全量重写文件（插件规模的状态量下足够，简单优先）。
- */
+/** All draft operations in one callback see each other's changes, across tables. */
+export interface JsonKvTransaction {
+  get(table: string, key: string): unknown;
+  put(table: string, key: string, value: unknown): void;
+  delete(table: string, key: string): void;
+  replaceTable(table: string, records: Records): void;
+}
+
+function draft(tables: Tables): JsonKvTransaction {
+  const tableOf = (name: string) => (Object.hasOwn(tables, name) ? tables[name] : undefined);
+  const set = (records: Records, key: string, value: unknown) => {
+    // All keys, including "__proto__", are data.
+    Object.defineProperty(records, key, { value, enumerable: true, configurable: true, writable: true });
+  };
+  return {
+    get(table, key) {
+      const row = tableOf(table);
+      return row && Object.hasOwn(row, key) ? row[key] : undefined;
+    },
+    put(table, key, value) {
+      let row = tableOf(table);
+      if (!row) set(tables, table, (row = {}));
+      set(row, key, value);
+    },
+    delete(table, key) {
+      const row = tableOf(table);
+      if (row && Object.hasOwn(row, key)) delete row[key];
+    },
+    replaceTable(table, records) {
+      if (!records || typeof records !== 'object' || Array.isArray(records)) throw new TypeError('invalid KV table');
+      set(tables, table, { ...records });
+    },
+  };
+}
+
 export class JsonFileKvUnit implements KvUnitLike {
   readonly #file: string;
-  readonly #cache: JsonKvFile;
-  #queue: Promise<void> = Promise.resolve();
   #closed = false;
 
-  constructor(dir: string, name: string, warn: Warn) {
-    mkdirSync(dir, { recursive: true });
+  constructor(dir: string, name: string, warn: Warn, legacyFile?: string) {
     this.#file = join(dir, `${safeFileName(name)}.json`);
-    // 可写性探针：文件缺失时落一次空库（rename 原子性同时验证目录可写）
-    if (!existsSync(this.#file)) flushJsonKv(this.#file, { tables: {} });
-    this.#cache = loadJsonKv(this.#file, warn);
+    const notice = updateSnapshot<{ message: string; error?: unknown } | undefined>(this.#file, (text, path) => {
+      if (text === undefined) {
+        const legacy = legacyFile ? readTextIfPresent(legacyFile) : undefined;
+        if (legacy !== undefined) {
+          try {
+            parseKv(legacy);
+            return { text: legacy, value: { message: `已迁入旧版本地 KvUnit（${legacyFile} → ${path}）` } };
+          } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error;
+            return { text: '{"tables":{}}', value: { message: `旧版 KvUnit 损坏，原件保留在 ${legacyFile}`, error } };
+          }
+        }
+        return { text: '{"tables":{}}', value: undefined };
+      }
+      try {
+        parseKv(text);
+        return { value: undefined };
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        const backup = backupCorrupt(path);
+        return {
+          text: '{"tables":{}}',
+          value: { message: `本地 KvUnit 文件损坏，已备份到 ${backup} 并按空库打开`, error },
+        };
+      }
+    });
+    if (notice) warn(notice.message, notice.error);
   }
 
-  /** 实际落盘文件路径（排障/日志用）。 */
   get file(): string {
     return this.#file;
   }
 
-  async loadAll(): Promise<{ tables: Record<string, Record<string, unknown>>; global: unknown }> {
-    return { tables: this.#cache.tables, global: null };
+  async loadAll(): Promise<{ tables: Tables; global: unknown }> {
+    // A rename publishes a complete immutable version. A read needs no writer lock.
+    return { tables: parseKv(readFileSync(this.#file, 'utf8')).tables, global: null };
+  }
+
+  /** No asynchronous gap between reading the latest version and committing it. */
+  transaction<T>(change: (tx: JsonKvTransaction) => T): T {
+    if (this.#closed) throw new Error('kv unit closed');
+    return updateSnapshot(this.#file, text => {
+      if (text === undefined) throw new Error('kv unit disappeared');
+      const data = parseKv(text);
+      const value = synchronous(change(draft(data.tables)));
+      return { value, text: encodeKv(data) };
+    });
   }
 
   async putRecord(table: string, key: string, value: unknown): Promise<void> {
-    const op = this.#queue.then(() => {
-      if (this.#closed) throw new Error('kv unit closed');
-      const t = this.#cache.tables[table] ?? (this.#cache.tables[table] = {});
-      t[key] = value;
-      // 0.6.1 审计 P2：多窗口/重载重叠时，各自持有整文件缓存，后写者会抹掉对方新增
-      // 的 blob/句柄。写前合并磁盘上本实例没有的键（同键仍 last-wins）。
-      mergeNewKeysFromDisk(this.#file, this.#cache);
-      flushJsonKv(this.#file, this.#cache);
-    });
-    this.#queue = op.catch(() => {}); // 队列不因单次失败卡死；错误由 await 侧上抛
-    await op;
+    this.transaction(tx => tx.put(table, key, value));
+  }
+
+  async replaceTable(table: string, records: Records): Promise<void> {
+    this.transaction(tx => tx.replaceTable(table, records));
   }
 
   async close(): Promise<void> {
-    await this.#queue;
     this.#closed = true;
   }
-}
-
-// ---------------------------------------------------------------------------
-// ② 会话事件 JSONL 持久化（AgentFactory.create/resume 的 persistence 降级实现）
-// ---------------------------------------------------------------------------
-
-const HEADER_KIND = '__tf_agent_header__';
-
-export interface JsonlSessionHandle {
-  close(): Promise<void>;
-  append(events: readonly unknown[]): Promise<void>;
-  read(from: number): Promise<{ events: readonly unknown[]; eventState?: unknown }>;
-  header: unknown;
-  inheritedEventCount?: number;
-}
-
-export interface JsonlPersistence {
-  create(header: unknown, opts?: { inheritedEventCount?: number; signal?: AbortSignal }): Promise<JsonlSessionHandle>;
-  open(id: string, mode: string, opts?: { signal?: AbortSignal }): Promise<JsonlSessionHandle>;
-}
-
-/**
- * 逐会话一个 JSONL 文件：<sessionsDir>/<sessionId>.jsonl。
- * 首行 header（kind=__tf_agent_header__），后续每行一个会话事件（原样对象）。
- * append 同步落盘（appendFileSync；会话事件频度低，简单优先于缓冲）。
- */
-class JsonlSessionFile {
-  readonly #file: string;
-  readonly #warn: Warn;
-  readonly #sessionId: string;
-  #header: unknown = undefined;
-  #inheritedEventCount: number | undefined = undefined;
-  #events: unknown[] = [];
-  #loaded = false;
-
-  constructor(sessionsDir: string, sessionId: string, warn: Warn) {
-    this.#warn = warn;
-    this.#sessionId = sessionId;
-    mkdirSync(sessionsDir, { recursive: true });
-    this.#file = join(sessionsDir, `${safeFileName(sessionId)}.jsonl`);
-  }
-
-  /** create 路径：写 header 行（已存在文件 → 抛错，上层转 resume 语义打开）。 */
-  initHeader(header: unknown, inheritedEventCount?: number): void {
-    if (existsSync(this.#file)) {
-      throw new Error(`session already exists: ${this.#sessionId}`);
-    }
-    appendFileSync(this.#file, `${JSON.stringify({ kind: HEADER_KIND, header, inheritedEventCount })}\n`, 'utf8');
-    this.#header = header;
-    this.#inheritedEventCount = inheritedEventCount;
-    this.#loaded = true;
-  }
-
-  /** open 路径：冷读全部行（坏行跳过 + 告警，不静默吞事件）。 */
-  load(): void {
-    this.#events = [];
-    if (!existsSync(this.#file)) {
-      throw new Error(`session log not found: ${this.#sessionId}`);
-    }
-    const lines = readFileSync(this.#file, 'utf8').split('\n');
-    let first = true;
-    for (const line of lines) {
-      if (line.trim() === '') continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch (error) {
-        this.#warn(`会话 JSONL 坏行跳过（${this.#file}）`, error);
-        continue;
-      }
-      const rec = parsed as { kind?: unknown; header?: unknown; inheritedEventCount?: unknown };
-      if (first && rec?.kind === HEADER_KIND) {
-        this.#header = rec.header;
-        this.#inheritedEventCount = typeof rec.inheritedEventCount === 'number' ? rec.inheritedEventCount : undefined;
-        first = false;
-        continue;
-      }
-      first = false;
-      this.#events.push(parsed);
-    }
-    this.#loaded = true;
-  }
-
-  async append(events: readonly unknown[]): Promise<void> {
-    if (!this.#loaded) throw new Error('session jsonl not initialized');
-    for (const event of events) {
-      appendFileSync(this.#file, `${JSON.stringify(event)}\n`, 'utf8');
-      this.#events.push(event);
-    }
-  }
-
-  async read(from: number): Promise<{ events: readonly unknown[]; eventState?: unknown }> {
-    if (!this.#loaded) throw new Error('session jsonl not initialized');
-    const start = Math.max(0, Math.floor(from));
-    return { events: this.#events.slice(start) };
-  }
-
-  async close(): Promise<void> {
-    // appendFileSync 直写，无需 flush
-  }
-
-  get header(): unknown {
-    return this.#header;
-  }
-
-  get inheritedEventCount(): number | undefined {
-    return this.#inheritedEventCount;
-  }
-}
-
-/** 创建 per-session 的 JSONL persistence 工厂（AgentFactory 降级接驳点）。 */
-export function createJsonlPersistence(sessionsDir: string, sessionId: string, warn: Warn): JsonlPersistence {
-  return {
-    async create(header, opts) {
-      const f = new JsonlSessionFile(sessionsDir, sessionId, warn);
-      f.initHeader(header, opts?.inheritedEventCount);
-      return f;
-    },
-    async open(id) {
-      const f = new JsonlSessionFile(sessionsDir, id, warn);
-      f.load();
-      return f;
-    },
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -280,21 +189,21 @@ export interface FileLedgerFallback {
 }
 
 export function ledgerFileOf(stateDir: string, sessionId: string): string {
-  return join(stateDir, 'ledger', `${safeFileName(sessionId)}.jsonl`);
+  return join(stateDir, 'ledger', sessionFileName(join(stateDir, 'sessions'), sessionId) + '.jsonl');
 }
 
 /** 追加一条台账记录（同步落盘；目录缺则建）。IO 失败向上抛——驱动器侧告警不静默。 */
 export function appendLedgerRecord(file: string, type: string, data: unknown): void {
-  mkdirSync(dirname(file), { recursive: true });
-  appendFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), type, data })}\n`, 'utf8');
+  appendLog(file, JSON.stringify({ at: new Date().toISOString(), type, data }) + '\n');
 }
 
 /** 读回台账记录（resume 重放用；坏行跳过并计数，由调用方决定是否告警）。 */
 export function loadLedgerRecords(file: string): { records: Array<{ type: string; data: unknown }>; skipped: number } {
-  if (!existsSync(file)) return { records: [], skipped: 0 };
+  const text = readLog(file);
+  if (text === undefined) return { records: [], skipped: 0 };
   const records: Array<{ type: string; data: unknown }> = [];
   let skipped = 0;
-  for (const line of readFileSync(file, 'utf8').split('\n')) {
+  for (const line of text.split('\n')) {
     if (line.trim() === '') continue;
     try {
       const rec = JSON.parse(line) as { type?: unknown; data?: unknown };
@@ -324,13 +233,13 @@ export function withEventCapture(
   if (session === null || typeof session !== 'object') return session;
   const target = session as { append?: (type: string, data: unknown, opts?: unknown) => unknown };
   if (typeof target.append !== 'function') return session;
-  const wrapped = Object.create(session) as Record<string, unknown>;
-  wrapped.append = (type: string, data: unknown, opts?: unknown) => {
+  const append = (type: string, data: unknown, opts?: unknown) => {
     const appended = target.append!(type, data, opts);
     // 落盘对象：宿主返回的完整事件优先（保真 seq/type/data），拿不到事件对象则用最小形状
-    const event = appended !== null && typeof appended === 'object'
-      ? { type, data, ...(appended as Record<string, unknown>) }
-      : { type, data };
+    const event =
+      appended !== null && typeof appended === 'object'
+        ? { type, data, ...(appended as Record<string, unknown>) }
+        : { type, data };
     try {
       sink.appendEvents([event]);
     } catch (error) {
@@ -338,5 +247,15 @@ export function withEventCapture(
     }
     return appended;
   };
-  return wrapped;
+  // Private class fields require the original host instance as receiver.
+  const bound = new WeakMap<Function, Function>();
+  return new Proxy(target, {
+    get(host, key) {
+      if (key === 'append') return append;
+      const member = Reflect.get(host, key, host);
+      if (typeof member !== 'function' || key === 'constructor') return member;
+      if (!bound.has(member)) bound.set(member, member.bind(host));
+      return bound.get(member);
+    },
+  });
 }

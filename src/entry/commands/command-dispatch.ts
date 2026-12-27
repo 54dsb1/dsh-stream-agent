@@ -1,0 +1,193 @@
+import type { ParserEvent } from '../../kernel/parser.ts';
+import { redactSecrets } from '../../kernel/security.ts';
+import type { CommandExecutor } from './command-executor.ts';
+import { nextDriverSeq, type DriverJournal } from '../driver/journal.ts';
+import type { DriverSession } from '../driver/session.ts';
+import type { DriverSettings } from '../driver/settings.ts';
+import type { TaskState, TurnState, StepState, CommandState } from '../driver/state.ts';
+import type { CommandRecord, DispatchBatch } from '../driver/types.ts';
+import type { ReadPrefetch } from '../context/read-prefetch.ts';
+import type { TurnProgress } from '../turn/turn-progress.ts';
+import { CommandIntake } from './command-intake.ts';
+import { CommandBranch } from './command-branch.ts';
+import { ProtocolRepair } from './protocol-repair.ts';
+
+interface Dependencies {
+  readonly env: DriverSession;
+  readonly journal: DriverJournal;
+  readonly settings: DriverSettings;
+  readonly memory: TaskState;
+  readonly round: TurnState;
+  readonly frame: StepState;
+  readonly dispatch: CommandState;
+  readonly progressMeter: TurnProgress;
+  readonly prefetcher: ReadPrefetch;
+  readonly executor: CommandExecutor;
+}
+
+type Phase = 'inline' | 'drain';
+
+/** Scheduling owns in-flight promises and dispatch waves. Command identity,
+ * diagnostics and branch parsing never start work themselves. */
+export class CommandDispatch {
+  readonly #deps: Dependencies;
+  readonly #intake: CommandIntake;
+  readonly #repairs: ProtocolRepair;
+  readonly #branch: CommandBranch;
+  readonly #inFlight = new Set<Promise<void>>();
+  #batchSeq = 0;
+  #currentBatch: DispatchBatch | null = null;
+
+  constructor(deps: Dependencies) {
+    this.#deps = deps;
+    this.#intake = new CommandIntake(deps);
+    this.#repairs = new ProtocolRepair(deps);
+    this.#branch = new CommandBranch(deps);
+  }
+
+  handleParserEvent(event: ParserEvent, turn: number, step: number): void {
+    const { env, frame } = this.#deps;
+    switch (event.type) {
+      case 'text':
+        env.live.pushText(event.text);
+        break;
+      case 'command':
+        frame.streamParsedNames.add(event.command.name);
+        frame.lastCommand = this.#intake.register(event.command, turn, step);
+        if (frame.lastCommand) this.dispatchReady(turn, step);
+        break;
+      case 'on':
+        if (this.#branch.attach(event, frame.lastCommand) && frame.lastCommand) {
+          this.#branchAfter(frame.lastCommand, turn, step);
+          this.dispatchReady(turn, step);
+        }
+        break;
+      case 'done':
+        break;
+      default:
+        this.#repairs.handle(event);
+    }
+  }
+
+  dispatchReady(turn: number, step: number, phase: Phase = 'inline'): void {
+    const { env, journal, settings, frame, dispatch, progressMeter } = this.#deps;
+    if (env.aborted) return;
+    for (const rec of dispatch.queue.ready(dispatch.commands)) {
+      if (this.#inFlight.size >= settings.values.maxParallelToolCalls) return;
+      dispatch.queue.dispatch(rec);
+      if (progressMeter.isContentMutation(rec)) frame.stepWrites.push(rec);
+      const batch = this.#openBatch(turn, step, phase);
+      batch.cmdIds.push(rec.cmd.id);
+      batch.maxParallel = Math.max(batch.maxParallel, this.#inFlight.size + 1);
+      rec.batchId = batch.batchId;
+      journal.record({
+        seq: nextDriverSeq(),
+        kind: 'command',
+        id: rec.cmd.id,
+        name: rec.cmd.name,
+        status: 'dispatched',
+      });
+      const task: Promise<void> = this.#run(rec, turn, step).finally(() => {
+        dispatch.queue.settle(rec);
+        this.#inFlight.delete(task);
+        env.notifySettled();
+        if (this.#inFlight.size === 0) this.#closeBatch();
+        if (env.turnNumber === turn) this.dispatchReady(turn, step, phase);
+      });
+      this.#inFlight.add(task);
+    }
+  }
+
+  async #run(rec: CommandRecord, turn: number, step: number): Promise<void> {
+    const { journal, executor } = this.#deps;
+    try {
+      await executor.executeCommand(rec, turn, step);
+    } catch (error) {
+      rec.status = 'failed';
+      rec.detail = error instanceof Error ? error.message : String(error);
+      executor.dropStreamWrite(rec, 'exception');
+      journal.command(rec);
+      journal.warn(`命令 ${rec.cmd.id} 执行异常`, error);
+    }
+    this.#branchAfter(rec, turn, step);
+  }
+
+  #branchAfter(rec: CommandRecord, turn: number, step: number): void {
+    const { env, journal } = this.#deps;
+    if (env.aborted || !rec.cmd.on) return;
+    try {
+      // Install all child writes before any later read can pass the barrier.
+      const children = this.#branch.expand(rec);
+      for (const [i, child] of children.entries()) {
+        const position = rec.streamSeq === undefined ? undefined : rec.streamSeq + (i + 1) / (children.length + 1);
+        this.#intake.register(child, turn, step, position);
+      }
+    } catch (error) {
+      const detail = redactSecrets(error instanceof Error ? error.message : String(error));
+      journal.record({ seq: nextDriverSeq(), kind: 'fault', fault: 'branch-prewrite-error', detail });
+      journal.write('plugin:tf-agent/fault', {
+        fault: 'branch-prewrite-error',
+        cmdId: rec.cmd.id,
+        detail: detail.slice(0, 200),
+      });
+      journal.warn(`命令 ${rec.cmd.id} 的分支预写异常（barrier 结论不变）`, error);
+    }
+  }
+
+  // A wave spans the interval from the first running command until the last
+  // settles. Calls closed in separate parser events can share the same wave.
+  #openBatch(turn: number, step: number, phase: Phase): DispatchBatch {
+    if (this.#currentBatch !== null) return this.#currentBatch;
+    this.#currentBatch = {
+      batchId: `b${turn}-${step}-${++this.#batchSeq}`,
+      turn,
+      step,
+      cmdIds: [],
+      dispatchedAtMs: Date.now(),
+      maxParallel: 0,
+      phase,
+    };
+    return this.#currentBatch;
+  }
+
+  #closeBatch(): void {
+    const { journal, prefetcher } = this.#deps;
+    const batch = this.#currentBatch;
+    if (batch === null) return;
+    this.#currentBatch = null;
+    if (batch.cmdIds.length === 0) return;
+    const settledAtMs = Date.now();
+    journal.write('plugin:tf-agent/batch', {
+      batchId: batch.batchId,
+      turn: batch.turn,
+      step: batch.step,
+      cmdIds: [...batch.cmdIds],
+      dispatchedAtMs: batch.dispatchedAtMs,
+      settledAtMs,
+      maxParallel: batch.maxParallel,
+      waitedMs: settledAtMs - batch.dispatchedAtMs,
+      // S3-7：drain 兜底派发开的波补 phase 标记（inline 波不带，台账面保持现状字节）。
+      ...(batch.phase === 'drain' ? { phase: 'drain' } : {}),
+    });
+    // 0.5.4（P7a）：批次读落定 → 按置信源预取下一步高概率读取（默认关；关闭时零代码路径）。
+    prefetcher.maybePrefetchBatch(batch);
+  }
+
+  resolveBlocked(): boolean {
+    const { journal, dispatch } = this.#deps;
+    return dispatch.queue.resolveBlocked(dispatch.commands, (rec, missing) => {
+      rec.status = 'failed';
+      rec.missingDependencies = missing;
+      rec.detail = '依赖未满足：' + missing.join(', ');
+      journal.command(rec);
+    });
+  }
+
+  async drain(step: number): Promise<void> {
+    const { env } = this.#deps;
+    while (this.#inFlight.size > 0) {
+      await Promise.allSettled([...this.#inFlight]);
+      this.dispatchReady(env.turnNumber, step, 'drain');
+    }
+  }
+}

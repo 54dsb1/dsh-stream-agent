@@ -15,10 +15,18 @@ import { isStreamWriteCommand } from './tool-results.js';
 export class CommandQueue                          {
            #waiting = new Set   ();
            #writes = new Map           ();
+           #barriers = new Set   ();
 
   add(record   )       {
     this.#waiting.add(record);
+    if (record.cmd.on) this.trackBranch(record);
     if (isStreamWriteCommand(record.cmd.name)) this.#writes.set(record.cmd.id, record);
+  }
+
+  /** A branch can attach after the host has already started the command.
+   * Keep only unfinished barriers in this stream, never scan session history. */
+  trackBranch(record   )       {
+    if (record.cmd.name === 'tf-code' || record.cmd.name === 'tf-bash') this.#barriers.add(record);
   }
 
   *ready(history                        )               {
@@ -34,16 +42,63 @@ export class CommandQueue                          {
 
   #earlierWritePending(seq         )          {
     if (seq === undefined) return false;
+    for (const barrier of this.#barriers) {
+      if (
+        barrier.streamSeq !== undefined &&
+        barrier.streamSeq < seq &&
+        (barrier.status === 'pending' || barrier.status === 'dispatched' || barrier.status === 'ok')
+      )
+        return true;
+    }
     for (const write of this.#writes.values()) {
-      if (write.streamSeq !== undefined && write.streamSeq < seq
-        && (write.status === 'pending' || write.status === 'dispatched')) return true;
+      if (
+        write.streamSeq !== undefined &&
+        write.streamSeq < seq &&
+        (write.status === 'pending' || write.status === 'dispatched')
+      )
+        return true;
     }
     return false;
+  }
+
+  /**
+   * Only after the stream, running tools and deferred peeks have settled.
+   * Release missing/failed dependencies first. With no such edge and no
+   * runnable work, an explicit dependency conflicts with stream ordering
+   * (or forms a cycle). Fail one blocked edge and re-evaluate the queue.
+   */
+  resolveBlocked(history                        , fail                                        )          {
+    let first                                              ;
+    let changed = false;
+    const reject = (record   , missing          ) => {
+      this.#waiting.delete(record);
+      this.settle(record);
+      fail(record, missing);
+      changed = true;
+    };
+    for (const record of this.#waiting) {
+      if (record.status !== 'pending' || history.get(record.cmd.id) !== record) {
+        this.#waiting.delete(record);
+        this.settle(record);
+        continue;
+      }
+      const missing = record.cmd.depends_on.filter(id => history.get(id)?.status !== 'ok');
+      if (!missing.length) continue;
+      if (missing.some(id => history.get(id)?.status !== 'pending')) reject(record, missing);
+      else first ??= { record, missing };
+    }
+    if (!changed && first) reject(first.record, first.missing);
+    return changed;
   }
 
   dispatch(record   )       {
     this.#waiting.delete(record);
     record.status = 'dispatched';
+  }
+
+  settle(record   )       {
+    this.#barriers.delete(record);
+    this.settleWrite(record);
   }
 
   settleWrite(record   )          {
@@ -53,10 +108,11 @@ export class CommandQueue                          {
 
   beginStream()       {
     this.#writes.clear();
+    this.#barriers.clear();
   }
 
   cancel()       {
     this.#waiting.clear();
-    this.#writes.clear();
+    this.beginStream();
   }
 }

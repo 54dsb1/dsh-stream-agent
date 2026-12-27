@@ -79,6 +79,12 @@ test('80 observations trigger compaction and allow exact history recall',async()
  const masks=x.events.filter(([,v])=>v.event==='stage1-mask').map(([,v])=>v);
  console.log('mask estimates',masks.map(m=>[m.estimatedBefore,m.estimatedAfter]));
  assert.ok(masks.length&&masks.every(m=>m.estimatedAfter<m.estimatedBefore&&fs.existsSync(m.archivePath)));
+ for (const m of masks) {
+  assert.equal(m.mode,'feedback');
+  assert.equal(m.triggerRatio,m.highWater);
+  assert.ok(m.highWater>m.lowWater && m.lowWater>0);
+  assert.equal(m.targetTokens,Math.floor(m.lowWater*120000));
+ }
  const msg=JSON.stringify(x.calls.at(-1).messages);
  assert.match(msg,/FOCUS-728/);assert.match(msg,/proof-80-end/);
  assert.ok(msg.includes('tf-stream:history id=h2') && msg.split('tf-stream:history id=h2').at(-1).includes('secretanswer42'));
@@ -373,4 +379,12 @@ test('R3 timing window expires and ignores invalid pipeline samples and unmeasur
  assert.equal(w.observe(good),null);
  assert.match(w.observe(good),/本机计时/);
  assert.equal(w.observe(good),null);
+});
+
+test('successful shell stdout quoting compiler diagnostics is ordinary content', async () => {
+  const x = await run('read example', [bash(1, "python3 -c 'print(1)'"), done], {}, () => ({
+    content: 'Documentation example: command not found, syntax error, unexpected EOF',
+  }));
+  assert.ok(!x.faults.includes('shell-quoting-guidance'));
+  assert.ok(!x.faults.includes('shell-python3-alias'));
 });

@@ -1,0 +1,162 @@
+import { ProgressAdvice } from '../../kernel/progress.ts';
+import type { CommandDispatch } from '../commands/command-dispatch.ts';
+import type { ContextCompactor } from '../context/context-compactor.ts';
+import { nextDriverSeq, type DriverJournal } from '../driver/journal.ts';
+import type { DriverSession } from '../driver/session.ts';
+import type { DriverSettings } from '../driver/settings.ts';
+import type { TaskState, TurnState, DriverCounters, CommandState } from '../driver/state.ts';
+import type { ModelStream } from './model-stream.ts';
+import type { PeekExecutor } from '../commands/peek-executor.ts';
+import type { ReadPrefetch } from '../context/read-prefetch.ts';
+import { extractUserMessageContent } from '../session-events.ts';
+import type { TurnEndReason } from '../stream-contracts.ts';
+import { StreamRecovery } from '../stream-recovery.ts';
+import type { TurnProgress } from './turn-progress.ts';
+import type { RequestPipeline } from './request-pipeline.ts';
+import type { StepDecision } from './step-decision.ts';
+import type { StepContinuation, StepDraft } from './step-continuation.ts';
+
+// A request only reaches continuation.commit after model output, command settlement and the stop decision.
+interface Dependencies {
+  readonly env: DriverSession;
+  readonly journal: DriverJournal;
+  readonly settings: DriverSettings;
+  readonly memory: TaskState;
+  readonly round: TurnState;
+  readonly counters: DriverCounters;
+  readonly dispatch: CommandState;
+  readonly compactor: ContextCompactor;
+  readonly progressMeter: TurnProgress;
+  readonly upstream: ModelStream;
+  readonly dispatcher: CommandDispatch;
+  readonly prefetcher: ReadPrefetch;
+  readonly peeks: PeekExecutor;
+  readonly requests: RequestPipeline;
+  readonly decision: StepDecision;
+  readonly continuation: StepContinuation;
+}
+
+export class StepRunner {
+  readonly #deps: Dependencies;
+
+  constructor(deps: Dependencies) {
+    this.#deps = deps;
+  }
+
+  async turnLoop(turn: number): Promise<TurnEndReason> {
+    const { env, journal, settings, compactor, upstream, requests, decision, continuation } = this.#deps;
+    settings.functionHistory.clear();
+    if (settings.functionFallback) {
+      settings.functionFallback = false;
+      settings.syncFunctionProtocol(false);
+    }
+    let step = 0;
+    const recovery = new StreamRecovery();
+    const progress = new ProgressAdvice(settings.values.mode === 'a');
+    let reason: TurnEndReason;
+
+    for (;;) {
+      if (!settings.values.governance.enabled) await compactor.maybeCompactForInputBudget(turn, step);
+      if (env.aborted) {
+        reason = { kind: 'aborted' };
+        break;
+      }
+      this.#applySteers();
+      step++;
+      let draft: StepDraft;
+      try {
+        try {
+          env.ports.events?.stepStart(turn, step);
+        } catch (error) {
+          journal.warn('step/start 事件写入失败', error);
+        }
+
+        const plan = await requests.prepare(turn, step);
+        if (plan.kind === 'retry') continue;
+        if (plan.kind === 'stop') {
+          reason = plan.reason;
+          break;
+        }
+        const response = await upstream.consumeStream(turn, step, plan.messages);
+        requests.account(turn, response, plan.record);
+        await this.#settleCommands(turn, step);
+        draft = continuation.preview(turn, step, response, progress);
+        const end = await decision.decide(turn, step, response, draft, recovery);
+        if (end) {
+          reason = end;
+          break;
+        }
+      } finally {
+        try {
+          env.ports.events?.stepEnd(turn, step);
+        } catch (error) {
+          journal.warn('step/end 事件写入失败', error);
+        }
+      }
+      continuation.commit(turn, step, draft);
+    }
+    return this.#finish(turn, step, reason);
+  }
+
+  #applySteers(): void {
+    const { env, settings, memory, round } = this.#deps;
+    if (env.pendingSteers.length > 0) {
+      const steers = env.pendingSteers.splice(0);
+      round.askPending = null;
+      for (const s of steers) {
+        const content = `[tf-stream:steer]\n${s.text}\n（用户在回合进行中插入的指令；与本回合后续工作冲突时，以本指令为准）`;
+        memory.activeSteerBlocks.add(content);
+        const steerMedia = extractUserMessageContent((s.message as { content?: unknown } | undefined)?.content).media;
+        settings.renderer.appendHistory({
+          role: 'user',
+          content,
+          ...(steerMedia.length > 0 ? { media: steerMedia } : {}),
+        });
+      }
+    }
+  }
+
+  async #settleCommands(turn: number, step: number): Promise<void> {
+    const { env, dispatch, dispatcher, peeks } = this.#deps;
+    for (;;) {
+      await dispatcher.drain(step);
+      if (env.aborted) return;
+      if (dispatch.deferredPeeks.length) peeks.resolveDeferredPeeks();
+      else if (!dispatcher.resolveBlocked()) return;
+      dispatcher.dispatchReady(turn, step, 'drain');
+    }
+  }
+
+  #finish(turn: number, step: number, reason: TurnEndReason): TurnEndReason {
+    const { env, journal, memory, counters, progressMeter, prefetcher } = this.#deps;
+    if (reason.kind === 'blocked' || reason.kind === 'error' || (reason.kind === 'aborted' && !env.aborted)) {
+      progressMeter.deliverFallbackFinal(
+        turn,
+        step,
+        reason.kind === 'blocked' ? (reason.detail ?? 'blocked') : reason.kind,
+      );
+    }
+    prefetcher.dropPrefetchAtTurnEnd();
+    journal.record({ seq: nextDriverSeq(), kind: 'turn-end', reason });
+    // v0.4.2：回合台账带缓存口径（hit 比 = cacheRead / 计费输入；适配器未上报时省略——
+    // 不把缺数据写成 0%）。缓存命中是 O6 前缀单调性的直接收益，必须可观测可对账。
+    const cacheHitRatio = counters.billedInput > 0 ? (counters.cacheHitRatio ?? 0) : undefined;
+    journal.write('plugin:tf-agent/step', {
+      turn,
+      steps: step,
+      requests: counters.requestCount,
+      taskRequests: memory.taskRequestCount,
+      taskUsage: {
+        inputTokens: counters.usage.inputTokens - memory.usageBase.inputTokens,
+        outputTokens: counters.usage.outputTokens - memory.usageBase.outputTokens,
+        cacheReadTokens: counters.usage.cacheReadTokens - memory.usageBase.cacheReadTokens,
+        cacheWriteTokens: counters.usage.cacheWriteTokens - memory.usageBase.cacheWriteTokens,
+      },
+      usage: { ...counters.usage },
+      ...(cacheHitRatio === undefined ? {} : { cacheHitRatio }),
+      reason: reason.kind,
+      progress: progressMeter.turnProgress(),
+    });
+    return reason;
+  }
+}

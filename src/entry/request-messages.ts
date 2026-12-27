@@ -4,20 +4,39 @@ import type { RenderMessage } from '../kernel/render.ts';
 import type { ModelSourceInfo } from './session-events.ts';
 import type { StreamChunkLike, StreamRequestOptions, StreamWireContentBlock } from './stream-contracts.ts';
 
-/**
- * v0.4.3（P0-7①）：prompt token 本地估算——Σ 消息 content 字符数 / 4 上取整。
- * 与 #injectedChars 折算（Math.ceil(chars/4)，budgetLevel O5 阶梯）同一启发式，确定性好
- * （同输入同字节）；只做交叉校验，权威值是 providerInputTokens（升级清单 E9：估算与
- * provider 回报差 10-20%，跨 provider 不可比）。
- */
+/** Calibrated by provider usage downstream. A supplementary code point counts once. */
 export function contentTokenWeight(content: string): number {
   let units = 0;
-  for (const ch of content) units += ch.codePointAt(0)! >= 0x2e80 ? 14 : 5;
+  for (let i = 0; i < content.length; i++) {
+    const code = content.charCodeAt(i);
+    units += code >= 0x2e80 ? 14 : 5;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = content.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i++;
+    }
+  }
   return units / 20;
 }
 
+// Stable messages have the same object identity until a deliberate rewrite.
+// Values never hold history alive. Read native replay costs on every call
+// because FunctionHistory.clear() zeroes them even for old stable blocks.
+const textWeights = new WeakMap<RenderMessage, number>();
+
+function textWeight(message: RenderMessage): number {
+  const cached = textWeights.get(message);
+  if (cached !== undefined) return cached;
+  const weight = contentTokenWeight(message.content);
+  if (Object.isFrozen(message)) textWeights.set(message, weight);
+  return weight;
+}
+
+export function messageTokenWeight(message: RenderMessage): number {
+  return textWeight(message) + (message.exchange?.tokens ?? 0);
+}
+
 export function promptContentTokens(messages: readonly RenderMessage[]): number {
-  return messages.reduce((total, message) => total + contentTokenWeight(message.content) + (message.exchange?.tokens ?? 0), 0);
+  return messages.reduce((total, message) => total + textWeight(message) + (message.exchange?.tokens ?? 0), 0);
 }
 
 export function estimatePromptTokens(messages: readonly RenderMessage[], extraChars = 0): number {

@@ -122,7 +122,7 @@ test('V065-4 modeA：未读的已存在文件整文件覆盖被放行（read_req
 test('V065-7 inline python 落盘脚本带 sys.path 引导（本地模块可 import）', async () => {
   let materialized: string | null = null;
   const h = harness({
-    config: { mode: 'a' },
+    config: { mode: 'a', shellTool: 'pwsh' },
     steps: [
       [text('<tf-bash cmd="python -c &quot;import solution&quot;" id="b1"/>\n'), stop()],
       [text('完成'), stop()],

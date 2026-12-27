@@ -1,8 +1,22 @@
 # 架构与维护指南
 
+## 主驱动的边界
+
+`src/entry/loop.ts` 负责 DSH 插件注册、接管和卸载。`agent-factory.ts` 管理创建与恢复的先后顺序。`single-stream-driver.ts` 连接各模块并保留原来的调用接口。下面的路径都相对于 `src/entry/`。
+
+| 目录 | 入口与职责 | 修改时注意 |
+| --- | --- | --- |
+| `session/` | `session-driver` 管理会话归属，`agent-storage` 管理打开、追加与关闭，`session-journal` 记录写前意图和变更回执 | 创建失败时释放已获得的资源。关闭前等候事件写完 |
+| `control/` | `control-edit` 解析编辑，`runtime-control` 校验、保存并通知活动驱动，`control-status` 生成页面数据 | 面板的一次保存只修改指定字段。版本冲突时运行中的驱动保持原状 |
+| `driver/` | `settings` 和 `values` 处理配置，`session` 管理端口与取消，`state` 划分会话、任务、回合和单步状态，`journal` 与 `report` 统计用量 | 按生命周期清理状态。重放同一用量记录不会重复累计 |
+| `turn/` | `turn-runner` 负责回合，`step-runner` 调用请求装配、读流、工具结算、反馈预览与结束判定 | 只有续跑才提交反馈草稿。每个开始的步骤都有对应的结束事件 |
+| `commands/` | `command-intake` 登记命令，`command-dispatch` 调度依赖，`command-executor` 检查准入并派发，`tool-transport` 对齐结果 ID | 写入前捕获旧内容，结束后结算。缺少工具结果时保留原调用 ID 和失败信息 |
+| `context/` | `compaction-trigger` 判断水位，`compaction-planner` 比较方案，`context-compactor` 归档并提交换基 | 保留消息、工具定义与回放成本计入投影。改写后重新计算文本权重 |
+| `storage/` | `local-files` 串行化读改写，`local-log` 处理成批追加和崩溃恢复，`local-session` 校验会话，`state-catalog` 校验整代句柄 | 进程间互斥覆盖读取旧值、修改与发布的全过程 |
+
 ## 一条消息经过哪里
 
-`src/entry/loop.ts` 是 DSH 的接入点，负责注册服务、创建驱动器和提供控制页接口。旧代码可以继续从这里导入公开接口。修改实现时，直接导入下表中负责该行为的模块。构建后的文件在 `dist/`，由源码生成。
+原有入口继续导出公开接口。修改实现时，直接导入负责该行为的模块。构建后的 `dist/` 由源码生成。
 
 | 位置 | 负责的行为 | 出问题时先查 |
 | --- | --- | --- |
@@ -13,7 +27,10 @@
 | `entry/native-feedback.ts` | 按原生调用 ID 配对回灌结果，合并句柄变更与提示 | 调用 ID、工具状态和新增或失效的观测 |
 | `entry/workspace-changes.ts` | 记录写入前后状态、生成差异和回滚 | 快照上限、原始字节、当前文件版本 |
 | `entry/workspace-results.ts` | 保存长输出原文和缓存预览 | 工作区真实目录、文件名冲突和 UTF-8 字节占用 |
-| `entry/single-stream-driver.ts` | 消费模型流，协调工具派发、反馈、归档和回合结束 | 当前步骤的命令、观测和中止原因 |
+| `entry/peek-retrieval.ts`、`kernel/obs.ts` | 按行、字符、查询或符号取回观测，计算已投递区间 | 是否只返回过预览，最近一次压缩是否清空投递记录 |
+| `entry/shell-runtime.ts`、`entry/streambash.ts` | 选择执行器、生成命令诊断、调用原生程序或 Git Bash | 最终命中的执行器、退出码和命令是否被改写 |
+| `entry/state-handle.ts`、`entry/adapter-kit.ts`、`entry/json-persistence.ts` | 等待存储挂载，持久化句柄、正文和会话事件 | 挂载前写入、目录代号、日志末行和存储告警 |
+| `entry/turn/model-stream.ts`、`stream-reader.ts` | 消费模型流，处理无响应超时与取消，忽略迟到的数据 | 当前请求和回合的中止原因 |
 | `entry/command-queue.ts`、`tool-mapping.ts`、`workspace-files.ts` | 选择就绪命令，映射到宿主工具，处理工作区路径和本地操作 | 显式依赖、未完成的写入、工作区根目录 |
 | `entry/tool-results.ts`、`turn-feedback.ts`、`kernel/progress.ts` | 结果提取、回显与格式纠正、重复推理和计时信号 | 是否存在对应的工具观测，是否已经提醒过 |
 | `entry/request-messages.ts`、`assistant-stream.ts`、`session-events.ts` | 组装下一请求，向桌面端传递文本和事件 | 消息来源、工具调用 ID、回放签名和附件 |
@@ -42,7 +59,36 @@
 
 控制栏和 UI 先于驱动加载。接管结果由 `takeover-registry` 记录。`ui/package.json` 单独声明桌面客户端，主包可由多个入口引用。卸载补丁后恢复宿主原有的会话工厂。
 
-普通会话保持原生百万窗口。动态水位、固定水位和用户设置的优先级见 [上下文与上限](./limits.md)。观测压缩后按句柄或历史索引取回。更改压缩算法时需检查完整的工具调用组、附件和档案可恢复性。
+直接调用 `driver.dispose()` 会取消活动回合并等待在途工具落定，再释放 PTC 状态。宿主卸载工厂时仍由持有 Agent 句柄的调用方决定会话的生命周期。等待状态插件返回的清理函数即可等待挂载、目录保存与关闭。
+
+普通会话保持原生百万窗口。动态水位、固定水位和用户设置的优先级见 [上下文与上限](./limits.md)。观测压缩后按句柄或历史索引取回。默认治理按完整请求选择裁剪目标。显式关闭 `compactionGovernance` 时，旧模式的裁剪目标另给近期保留段留出余量，用量报告照常计入全部历史。更改压缩算法时需检查完整的工具调用组、附件和档案可恢复性。
+
+## 本地存储的事务范围
+
+插件优先使用宿主提供的持久化服务。本地存储使用 Node.js 22.18 及以上版本自带的 `node:sqlite` 获取操作系统文件锁。每个数据目录的 `.stream-agent.lock.sqlite` 只用于互斥，业务数据仍在 JSON 和 JSONL 中。请保留锁文件。进程被强制结束后锁会由操作系统释放。锁竞争最多等待 10 秒，超时会报告错误。锁模块不可用时拒绝无锁写入。
+
+| 操作 | 提交点和恢复行为 |
+| --- | --- |
+| `JsonFileKvUnit.transaction(fn)` | 在锁内读取最新快照。同步函数可以跨表读取、写入、删除和整表替换。写入临时文件并同步后，原子替换同一目录里的旧快照。异常、异步回调和无效 JSON 值都不会提交 |
+| `state-handle` | 句柄、代号和所需正文在同一份 KV 快照中发布。对已有目录先 `resume()`。旧代写入会收到 `STATE_CONFLICT`，用新快照恢复后再应用需要保留的变动 |
+| 控制页、控制栏和 CLI | 字段补丁在锁内合并。页面携带 `expectedUpdatedAt` 做条件保存，过期时刷新并重新编辑。`null` 表示仅在尚无版本时提交 |
+| 会话事件、账本、意图 | 整批追加前同步 `.dsh-undo`，写完并同步数据后删除标记提交。下次访问若发现未提交批次，先校验文件身份与长度，再撤销该批次。无法安全撤销时保留现场并报错 |
+| 会话身份 | 默认使用小写可移植文件名。特殊字符、大小写冲突和设备名采用摘要键。旧会话头和旧意图中的原始 ID 可证明归属。替换同名会话后，已打开的旧句柄会拒绝写入 |
+
+意图日志的新行带有 `seqFormat: 1`，表示序号在持有写锁期间分配，并且大于先前所有有效序号。追加时探测末尾 8 KiB。遇到旧版、超长或破损的尾行时扫描已有记录，按最大有效序号继续。人工核对按原始会话 ID 选择，在确认前重查待处理项。
+
+单次 KV 事务示例。回调只操作该快照，在返回前完成所有修改。
+
+```ts
+const next = unit.transaction(tx => {
+  const count = Number(tx.get('stats', 'writes') ?? 0) + 1
+  tx.put('stats', 'writes', count)
+  tx.put('events', String(count), { type: 'write' })
+  return count
+})
+```
+
+这些保证适用于在同一台机器、同一本地文件系统上遵守上述协议的进程。一次操作的边界是一份快照或一个日志批次。跨文件联动、外部编辑器、旧版无锁写入者、网络文件系统及断电故障不在此范围。宿主存储遵循自己的事务规则。写前意图用于核对真实工具效果，崩溃后不会自动重放工具。
 
 ## 在源码仓库验证
 
@@ -51,7 +97,21 @@ npm run build
 npm test
 npm run check
 node scripts/replay.mjs . --functions --long
+node scripts/replay.mjs . --long
 ```
+
+独立进程测试覆盖并发读改写、旧版本冲突、日志回滚和写入途中强制终止。测试默认使用 4 个子进程。在 PowerShell 中可用下列命令将争用测试扩到 8 个进程，每进程写 40 轮，并在写入期间反复核对完整的快照和事件批次。
+
+```powershell
+$env:STREAM_AGENT_TX_STRESS = '1'
+try {
+  node --test --test-name-pattern='独立进程争用' test/local-transactions.test.ts
+} finally {
+  Remove-Item Env:STREAM_AGENT_TX_STRESS
+}
+```
+
+`node scripts/bench-context.mjs . /path/to/reference/package` 对照稳定历史组装与上下文估算。它核对每步结果并报告 5 次测量的中位数，计时不含网络、模型生成和工具执行。
 
 下列离线检查按需运行。适配器检查需要让 `DSH_HOST_MODULES` 指向含有 `dsh-llm-pi-ai` 的宿主模块目录。第二个参数可传另一份已构建包的目录，比较同一模拟响应下的三次请求，忽略时间戳。若要比较不同提示版本，追加 `--contract`。该选项先检查模拟观测内容，再跳过系统提示和工具正文的逐字比较，仍检查工具定义、参数、角色、调用 ID、错误标记和推理签名。
 

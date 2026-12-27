@@ -811,38 +811,28 @@ static void expand_raw(Shell *sh, const char *s, size_t n, const unsigned char *
     }
     if (c == '"' && qq != Q_SQ) {
       size_t j = i + 1;
-      Word sub;
-      sub.s = (char *)s;
-      sub.q = (unsigned char *)q;
-      sub.len = n;
-      sub.quoted = 1;
       size_t k = j;
       while (k < n) {
         if (s[k] == '\\' && k + 1 < n) { k += 2; continue; }
         if (s[k] == '"') break;
         if (s[k] == '$') {
-          size_t save = k;
           size_t e = sb_skip_dollar(s, n, k);
           if (e == 0) { k++; continue; }
           k = e;
-          (void)save;
           continue;
         }
         k++;
       }
-      Word inner;
-      inner.s = (char *)s + j;
-      inner.q = (unsigned char *)q + j;
-      inner.len = k - j;
-      inner.quoted = 1;
       Sbuf tmp, tm;
       sbuf_init(&tmp);
       sbuf_init(&tm);
       /* Re-mark the inner range as double quoted (the raw slice has no mask). */
-      Word view = inner;
-      unsigned char *qq2 = (unsigned char *)sb_alloc(inner.len + 1);
-      for (size_t x = 0; x < inner.len; x++) qq2[x] = Q_DQ;
-      view.q = qq2;
+      Word view = {0};
+      view.s = (char *)s + j;
+      view.len = k - j;
+      view.quoted = 1;
+      view.q = (unsigned char *)sb_alloc(view.len + 1);
+      memset(view.q, Q_DQ, view.len);
       expand_core(sh, &view, &tmp, &tm);
       put(out, mask, tmp.p == NULL ? "" : tmp.p, tmp.len, Q_SQ);
       free(tmp.p);
@@ -2052,7 +2042,6 @@ static void expand_dollar(Shell *sh, const Word *w, size_t *ip, Sbuf *out, Sbuf 
     *ip = i + 1;
     return;
   }
-  size_t nlen = 0;
   if (c == '@' || c == '*') {
     if (quoted) emit_positional(sh, out, mask, 1, c == '*');
     else emit_positional(sh, out, mask, 0, c == '*');

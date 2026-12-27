@@ -674,3 +674,34 @@ describe('07 composed E2E', () => {
     }
   });
 });
+
+describe('storage 启动和落盘时序', () => {
+  it('挂载未完成时写入并立即销毁，重开仍能恢复目录与正文', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'tf-early-state-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const first = applyStateHandle(makeFakeCtx().ctx as never, { stateDir: dir });
+    const handle = first.service.store.put('early text', { kind: 'file', path: 'start.txt' });
+    await first.dispose();
+    const next = applyStateHandle(makeFakeCtx().ctx as never, { stateDir: dir });
+    try {
+      const resumed = await next.service.resume();
+      assert.equal(resumed.rebuilt, 1);
+      assert.equal(next.service.store.get(handle), 'early text');
+      assert.ok(next.service.sink.read(handle.hash));
+    } finally { await next.dispose(); }
+  });
+
+  it('挂载前的写入优先于旧快照，flush 等待增量写入完成', async () => {
+    const unit = new MemKvUnit(['blobs', 'handles']);
+    unit.tables.blobs!.key = { b64: 'b2xk' };
+    const host = makeFakeCtx();
+    host.services.set('storage', makeStorage(unit));
+    const instance = applyStateHandle(host.ctx as never, {});
+    try {
+      instance.service.sink.write('key', Buffer.from('new'));
+      await instance.service.flush();
+      assert.deepEqual(unit.tables.blobs!.key, { b64: 'bmV3' });
+      assert.equal(Buffer.from(instance.service.sink.read('key')!).toString(), 'new');
+    } finally { await instance.dispose(); }
+  });
+});

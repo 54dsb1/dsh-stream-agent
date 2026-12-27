@@ -1,0 +1,36 @@
+=== consistency-variable-test stderr=empty
+a=([2]=two [5]='')
+for v in 'a[2]' 'a[3]' 'a[5]' 'a[-1]' 'a[@]' 'a[*]' 'a'; do
+  test -v "$v"; echo "$v:$?"
+  [ -v "$v" ]; echo "$v:$?"
+  [[ -v $v ]]; echo "$v:$?"
+done
+
+=== consistency-assoc-test stderr=empty
+declare -A dict=([key]=value [empty]='')
+declare -n ref=dict
+for v in 'dict[key]' 'dict[empty]' 'dict[absent]' 'ref[key]' 'ref[absent]'; do
+  [ -v "$v" ]; echo "$v:$?"
+  [[ -v $v ]]; echo "$v:$?"
+done
+
+=== consistency-case-as-argument stderr=empty
+echo "$(printf '%s' case)"
+echo "$(echo case in print)"
+echo "$(echo esac)"
+echo "$(echo case) / $(echo one)"
+cat <(echo case)
+
+=== consistency-case-real stderr=empty
+echo "$(case x in x) printf '%s' case;; esac)"
+echo "$(if true; then case v in v) echo esac;; esac; fi)"
+echo "$(echo hi | case y in y) echo case;; esac)"
+
+=== consistency-case-nested stderr=empty
+echo "$(case x in x) case y in y) echo yes;; esac;; esac)"
+echo "$(case x in x) echo "$(echo case)";; esac)"
+
+=== consistency-case-empty stderr=empty
+echo "$(case x in esac)"
+echo "$(case x in x) printf '%s\n' esac;; esac)"
+echo "$(case z in (z) case a in (a) echo ok;; esac;; esac)"

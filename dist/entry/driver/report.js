@@ -1,0 +1,509 @@
+import {
+  MAX_DECLARED_TOOLS,
+  projectAssembly,
+                    
+                        
+} from '../../kernel/assembly.js';
+                                                                        
+import { observeBudget } from '../../kernel/governor.js';
+                                                          
+                                                                          
+import { resolveRuntimeWindow,                        } from '../compaction-runtime.js';
+import { nextDriverSeq,                    } from './journal.js';
+import { MAX_PREFIX_AUTO_CONTINUES } from './policy.js';
+                                                  
+                                                    
+                                                                                          
+                                                 
+                                                             
+                                                                      
+                                                                                        
+import { writeFileSync } from 'node:fs';
+
+// Read-only status projections, budget accounting and runtime digest delivery.
+
+                        
+                              
+                                  
+                                    
+                             
+                            
+                                    
+                                       
+                                     
+ 
+
+                                
+                     
+               
+                                                       
+                   
+                           
+                          
+                                      
+                              
+                                         
+                                                                                                              
+                   
+                  
+                                                  
+                    
+                   
+                  
+              
+                     
+                           
+                                                 
+                            
+                            
+                       
+                            
+                            
+                                    
+                          
+                         
+                            
+                              
+                                 
+                              
+                                         
+                           
+                         
+                        
+                        
+    
+                                    
+                      
+                                                              
+                             
+                                               
+                             
+                                                                                     
+                                                
+             
+                            
+                      
+                                     
+                              
+                                        
+    
+                                                      
+               
+                               
+                                                   
+                      
+                     
+                                    
+                              
+                                
+                    
+                     
+                             
+                     
+                            
+                     
+                      
+                          
+                             
+                                  
+                                    
+                                   
+                        
+                                                         
+    
+                                                 
+                
+                       
+                           
+                          
+                         
+                     
+    
+          
+                        
+                         
+                            
+                             
+                        
+    
+            
+                          
+                                             
+                                  
+                                   
+                   
+                           
+    
+                                                         
+                      
+                                                       
+ 
+
+export class DriverReport {
+  /** S5 快照贡献端口（apply() 注入 systemPrompt.context；代码通道的状态摘要注入通道）。 */
+  #runtimeContextPort                                       = undefined;
+  /** 最近一次 S5 状态摘要文本（去重：同文本不重发）。 */
+  #lastDigestSent                = null;
+  /** 最近一次随回灌注入的状态摘要（去重：同文本不重复占请求体积）。 */
+  lastDigestInjected                = null;
+
+           #deps              ;
+
+  constructor(deps              ) {
+    this.#deps = deps;
+  }
+
+  /** v0.4.2：运行时缓存口径快照（控制页/对账用）。口径与 dsh-llm Usage 一致：
+   *  计费输入 = 未命中输入 + 缓存读 + 缓存写。适配器从未上报缓存字段（离线 mock /
+   *  旧宿主）时 cacheHitRatio 为 null——不把缺数据渲染成 0%。
+   *  v0.4.3（P0-7①）：cacheHitRatio 是 **diagnostic-only**（分母随总量压缩收缩，比值
+   *  不可跨实验比较——升级清单 §0.5）；对账主口径是聚合三元组 providerInputSum / requests /
+   *  resetCount，全部可从 request 记录外部复算（providerInputSum = Σ providerInputTokens，
+   *  requests = request 记录数，resetCount = 最后一条记录的 resetSeq）。 */
+  cacheStats()   
+                        
+                         
+                            
+                             
+                        
+                                 
+                                                                         
+                             
+                     
+                       
+    {
+    const { journal, counters } = this.#deps;
+    // The rolling journal can discard old records. Use the same cumulative
+    // counters before and after a trim, including late provider usage.
+    return {
+      ...counters.usage,
+      billedInput: counters.billedInput,
+      cacheHitRatio: counters.cacheHitRatio,
+      ...journal.requestTotals,
+    };
+  }
+
+  runtimeStatus()                {
+    const { settings, memory, round, counters, timeline, assembly } = this.#deps;
+    const peek = settings.obs.peekMetrics();
+    const executor =
+      settings.values.channel === 'code'
+        ? settings.codeSource === 'preset'
+          ? 'ptc-preset'
+          : settings.codeSource === 'bridge'
+            ? 'ptc-bridge'
+            : 'none'
+        : 'native';
+    const surface =
+      settings.values.channel === 'code'
+        ? settings.codeSource === 'preset'
+          ? 'preset 原样（不注册不裁剪）'
+          : '仅 tf-code'
+        : settings.values.surfacePolicy === 'reserved-only'
+          ? '透传（tf-* 保留）'
+          : 'profile（回退演练）';
+    const compaction = this.#compaction();
+    const window = resolveRuntimeWindow({
+      model: settings.values.model,
+      configuredMaxInput: settings.effectiveLimits().maxInputTokens,
+      highWater: compaction.highWater,
+      governance: settings.values.governance,
+    });
+    return {
+      channel: settings.values.channel,
+      tier: settings.values.tier,
+      ...(settings.values.mode === undefined ? {} : { mode: settings.values.mode }),
+      ...settings.toolRoute(),
+      codeSource: settings.values.channel === 'code' ? settings.codeSource : undefined,
+      channelFallback: settings.channelFallback,
+      requestedChannel: settings.requestedChannel,
+      // wire 推理/思考诊断面（面板/CLI status 可见）：
+      reasoning: {
+        strategy: settings.values.reasoningStrategy,
+        thinkingMode: settings.values.thinkingMode,
+        ...(settings.values.reasoningEffort === undefined ? {} : { reasoningEffort: settings.values.reasoningEffort }),
+      },
+      requests: memory.taskRequestCount,
+      rebases: memory.rebasesTask,
+      redundantPeeks: {
+        hits: Math.max(0, peek.redundantHits - memory.peekMetricsBase.hits),
+        total: Math.max(0, peek.peekRequests - memory.peekMetricsBase.total),
+      },
+      summaries: counters.summaryBlocks,
+      executor,
+      surface,
+      effective: settings.effectiveParams(),
+      limits: settings.values.limits,
+      ...(settings.ptcDescriptor === undefined ? {} : { ptc: settings.ptcDescriptor }),
+      assembly: {
+        policy: settings.values.assemblyPolicy,
+        fallbacks: assembly.assemblyFallbacks,
+        lastFallback: assembly.assemblyFallbackReason,
+        systemHash: timeline.lastPlan === null ? null : timeline.lastPlan.system.hash,
+        estimatedInputTokens: timeline.lastPlan === null ? null : timeline.lastPlan.budget.estimatedInputTokens,
+      },
+      prefixAuto: {
+        attempts: round.prefixAutoContinues,
+        max: MAX_PREFIX_AUTO_CONTINUES,
+        remaining: Math.max(0, MAX_PREFIX_AUTO_CONTINUES - round.prefixAutoContinues),
+        enabled: settings.values.autoContinueOnPrefixFail === true,
+      },
+      compaction,
+      ...this.#performance(),
+      governance: { ...timeline.governance.snapshot(window), enabled: settings.values.governance.enabled },
+    };
+  }
+
+  #compaction()                              {
+    const { settings, timeline } = this.#deps;
+    const mode = settings.values.compaction.mode ?? 'fixed';
+    const effective = settings.effectiveWatermarks();
+    return {
+      mode,
+      highWater: effective.highWater,
+      lowWater: effective.lowWater,
+      sustainedRequests: timeline.compactionFeedback.sustainedRequests,
+      samples: timeline.compactionFeedback.samples,
+      lastRatio: timeline.compactionFeedback.lastRatio,
+      maxRatio: timeline.compactionFeedback.maxRatio,
+      overflows: timeline.compactionFeedback.overflows,
+      overflowPending: timeline.compactionFeedback.overflowPending,
+      learnedHighWater: timeline.compactionFeedback.highWater,
+      learnedLowWater: timeline.compactionFeedback.lowWater,
+      basedOn: timeline.lastCompactionBasis,
+    };
+  }
+
+  #performance()                                                           {
+    const { settings, counters } = this.#deps;
+    const window = settings.contextWindowTokens();
+    const providerTokens = counters.lastPromptTokens;
+    const estimatedTokens = counters.lastWireEstimate;
+    const tokens = providerTokens ?? estimatedTokens;
+    const source                                   =
+      providerTokens !== null ? 'provider' : estimatedTokens !== null ? 'estimate' : 'none';
+    const averageTps =
+      counters.speedDecodeMs > 0
+        ? Math.round((counters.speedDecodeTokens / (counters.speedDecodeMs / 1000)) * 10) / 10
+        : null;
+    const billedInput = counters.billedInput;
+    return {
+      performance: {
+        tps: averageTps,
+        lastTps: counters.lastTps,
+        ttftMs: counters.lastTtftMs,
+        decodeTokens: counters.speedDecodeTokens,
+        decodeMs: counters.speedDecodeMs,
+      },
+      usage: {
+        ...counters.usage,
+        totalTokens: billedInput + counters.usage.outputTokens,
+      },
+      context: {
+        tokens,
+        source,
+        providerTokens,
+        estimatedTokens,
+        window,
+        percent: tokens !== null && window > 0 ? Math.round((tokens / window) * 1000) / 10 : null,
+      },
+    };
+  }
+
+  /** F7：按句柄取回观测原文（段边界丢弃的旧段原文、命令产出等）；未知句柄返回 null。
+   *  只读通道，不进上下文——供排障/回取与评测断言使用。 */
+  peekHandle(handle        , fromLine = 1, toLine = Number.MAX_SAFE_INTEGER)                {
+    const { settings } = this.#deps;
+    return settings.obs.peek(handle, fromLine, toLine);
+  }
+
+  /** v0.4.0（P5）：当前冻结工具面的工具名（tf-code 全绑定生成用）。无面 = 空数组（0.3.x 行为）。 */
+  surfaceNames()                    {
+    const { settings } = this.#deps;
+    return settings.currentSurface?.names ?? [];
+  }
+
+  /** 0.6.0（RA-1）：最近一次成功投影的 AssemblyPlan（dry-run 对账用；null = 尚未投影）。
+   *  返回不可变快照语义：调用方只读，不得改写（内部对象不对外暴露写路径）。 */
+  lastAssemblyPlan()                      {
+    const { timeline } = this.#deps;
+    return timeline.lastPlan;
+  }
+
+  /** 0.6.0（RA-1）：dry-run —— 用当前状态投影一次但不发送、不改变任何状态。
+   *  与真实请求逐字段 diff 用它（同一状态两次投影必须逐字节一致）。 */
+  assemblyDryRun()                      {
+    const { settings, memory } = this.#deps;
+    const snap = settings.renderer.assemblySnapshot();
+    const firstRequest = memory.taskRequestCount === 0;
+    const surface = settings.currentSurface;
+    const decls                            =
+      settings.values.nativeTools && !firstRequest && surface !== undefined && surface.schemas.length > 0
+        ? // 0.6.0 复查修复（assembly.ts 契约）：先按名字典序排序、再截断——此前按宿主 schemas
+          // 数组顺序截前 N 个，projectToolDecls 内部的第二次截断成为空操作；宿主返回顺序
+          // 不稳定时声明面（进而 system 前缀）漂移，触发前缀断言 → plan 模式整体回退。
+          [...surface.schemas]
+            .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+            .slice(0, MAX_DECLARED_TOOLS)
+            .map(d => ({ name: d.name, description: d.description, parameters: d.parameters }))
+        : null;
+    const asRole = (role        )                                  =>
+      role === 'assistant' ? 'assistant' : role === 'system' ? 'system' : 'user';
+    return projectAssembly({
+      channel: snap.parts.system,
+      protocol: snap.parts.protocol,
+      toolsBlock: snap.parts.toolSchemas,
+      tools: decls,
+      invariants: snap.parts.invariants,
+      state: '',
+      history: snap.append.map(b => ({
+        role: asRole(b.role),
+        content: b.content,
+        ...(b.source === undefined ? {} : { source: b.source }),
+      })),
+      tail: snap.tail.map(b => ({ role: asRole(b.role), content: b.content })),
+      reasoning: settings.values.reasoningStrategy,
+      budgetLimit: settings.effectiveLimits().maxInputTokens,
+    });
+  }
+
+  /** 0.6.0（RA-3）：工具名可达性（声明面之外的按名调用仍应可用）。 */
+  toolReachable(name        )          {
+    const { settings } = this.#deps;
+    return settings.surface.validateCallName(name) === null;
+  }
+
+  snapshot()                 {
+    const { journal, settings, counters } = this.#deps;
+    const obs = settings.obs;
+    return {
+      records: [...journal.records],
+      counters: () => {
+        const c = obs.counters();
+        return { injected: c.injected, produced: c.produced, peeked: c.peeked, injectedRatio: obs.injectedRatio() };
+      },
+      usage: { ...counters.usage },
+      requestCount: counters.requestCount,
+      stableHashes: [...counters.stableHashes],
+      channel: () => ({
+        channel: settings.values.channel,
+        requestedChannel: settings.requestedChannel,
+        tier: settings.values.tier,
+        codeSource: settings.values.channel === 'code' ? settings.codeSource : undefined,
+        channelFallback: settings.channelFallback,
+      }),
+      peekMetrics: () => obs.peekMetrics(),
+      rebaseCounts: () => ({
+        planned: journal.records.filter(
+          r => r.kind === 'cache-reset' && (r.cause === 'compaction' || r.cause === 'channel-switch'),
+        ).length,
+        appendDrift: journal.records.filter(r => r.kind === 'fault' && r.fault === 'prefix-reset').length,
+        session: counters.rebasesSession,
+      }),
+    };
+  }
+
+  // ------------------------------------------------------------------ 评测 dump（08 号 METRICS.md M3）
+
+  /**
+   * env STREAM_LOOP_EVAL_DUMP 门控：turn 结束把 snapshot 落 JSON 文件（<prefix>-turn<N>.json）。
+   * injected_ratio 权威口径的取证来源（07 号 §3.2 裁定：驱动器 snapshot 为准）；
+   * 写入失败只告警不抛（fail-open，红线 5——记账不毁任务）。未设 env 时零开销直返。
+   */
+  dumpEval(turn        , reason               )       {
+    const { env, journal } = this.#deps;
+    const prefix = process.env.STREAM_LOOP_EVAL_DUMP;
+    if (prefix === undefined || prefix === '') return;
+    try {
+      const snap = this.snapshot();
+      writeFileSync(
+        `${prefix}-turn${turn}.json`,
+        JSON.stringify(
+          {
+            sessionId: env.sessionId,
+            taskId: env.taskId,
+            turn,
+            turnEndReason: reason,
+            requestCount: snap.requestCount,
+            usage: snap.usage,
+            stableHashes: snap.stableHashes,
+            counters: snap.counters(),
+            records: snap.records,
+          },
+          null,
+          2,
+        ),
+      );
+    } catch (error) {
+      journal.warn('eval dump 写入失败（fail-open）', error);
+    }
+  }
+
+  // ------------------------------------------------------------------ O5 阶梯（0.5.0：任务级基数）
+
+  /** Compatibility field for request telemetry. */
+  budgetLevel()              {
+    return 'normal';
+  }
+
+  /** 任务级花费（严格口径：input + output + 注入折算；观测告警与报表用，不含 cacheRead）。 */
+  taskSpentTokens()         {
+    const { memory, counters } = this.#deps;
+    const input = Math.max(0, counters.usage.inputTokens - memory.usageBase.inputTokens);
+    const output = Math.max(0, counters.usage.outputTokens - memory.usageBase.outputTokens);
+    const injected = Math.max(0, counters.injectedChars - memory.injectedCharsBase);
+    return input + output + Math.ceil(injected / 4);
+  }
+
+  /** 0.5.0 观测预算判定（budgetTokens 降为观测项——D7；超阈值 warn + 台账，不改行为）。 */
+  observeBudgetOnce(turn        )       {
+    const { journal, settings, memory } = this.#deps;
+    const result = observeBudget(this.taskSpentTokens(), settings.values.observeBudgetTokens);
+    if (result === null || !result.warn || memory.budgetWarned) return;
+    memory.budgetWarned = true;
+    const detail =
+      `观测预算：本任务花费 ${this.taskSpentTokens()} tokens ≥ 90% × ${settings.values.observeBudgetTokens}` +
+      `（观测告警，不改变执行行为；cacheRead 未按 1:1 计入——D7）`;
+    journal.record({ seq: nextDriverSeq(), kind: 'fault', fault: 'budget-observe', detail });
+    journal.write('plugin:tf-agent/fault', {
+      fault: 'budget-observe',
+      spent: this.taskSpentTokens(),
+      threshold: settings.values.observeBudgetTokens,
+      ratio: result.ratio,
+      turn,
+    });
+    journal.warn(`[stream-loop] ${detail}`);
+  }
+
+  /** S5 快照贡献端口（apply() 注入；代码通道的状态摘要注入通道，U10 探针面）。 */
+  setRuntimeContextPort(port                        )       {
+    this.#runtimeContextPort = port;
+  }
+
+  /** 当前语义状态摘要行（控制页 / S5 贡献共用同一投影；无计划时 null）。 */
+  stateDigestLine()                {
+    const { settings, memory } = this.#deps;
+    if (!settings.values.stateDigest) return null;
+    return memory.plan ? '清单 v' + memory.plan.revision + ' · ' + memory.plan.items.size + ' 项' : null;
+  }
+
+  // ------------------------------------------------------------------ 账本
+
+  /**
+   * 0.5.0 S5 快照贡献（§2.4 接缝 5 / §5.6(2)）：systemPrompt.context 由宿主 loop 渲染成
+   * runtime-context 快照消息并 supersede 旧快照——语义自带版本替换，不造成前缀无限增长。
+   * 端口缺席（离线/宿主未接）时静默跳过（标准通道的摘要已走回灌通道）；同文本不重发。
+   */
+  pushRuntimeContext(text        )       {
+    const { journal } = this.#deps;
+    if (this.#runtimeContextPort === undefined) return;
+    if (this.#lastDigestSent === text) return;
+    this.#lastDigestSent = text;
+    try {
+      this.#runtimeContextPort(text);
+      journal.write('plugin:tf-agent/cache', { kind: 's5-context', chars: text.length });
+    } catch (error) {
+      journal.warn('S5 runtime context 贡献失败（fail-open：标准通道回灌不受影响）', error);
+    }
+  }
+}

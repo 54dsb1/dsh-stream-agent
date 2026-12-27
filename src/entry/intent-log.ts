@@ -12,10 +12,11 @@
 //   { type:'receipt', seq, at, intentSeq, ok, detail? }
 //   { type:'ack',     seq, at, intentSeqs, note? }   —— 人工核对后的确认（CLI intents --ack）
 
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { firstLine, lastCompleteLine, readLog, updateLog } from './storage/local-log.ts';
 import { createHash } from 'node:crypto';
-import { dirname, join } from 'node:path';
-import { safeFileName } from './json-persistence.ts';
+import { join } from 'node:path';
+import { readdirSync } from 'node:fs';
+import { logKey } from './storage/local-key.ts';
 
 /** 写前意图记录（写入发生前 fsync 落盘）。 */
 export interface IntentRecord {
@@ -60,37 +61,102 @@ export function intentFingerprint(content: string): string {
 
 /** 会话的意图日志路径：<stateRoot>/intents/<sessionId>.jsonl（sessionId 安全化，防路径字符）。 */
 export function intentFileOf(stateRoot: string, sessionId: string): string {
-  return join(stateRoot, 'intents', `${safeFileName(sessionId)}.jsonl`);
+  // Host sessions may have no local event header. The intent itself is
+  // authoritative, including when a legacy ID such as 'a/b' was stored as 'a_b'.
+  const dir = join(stateRoot, 'intents');
+  const key = logKey(dir, sessionId, path =>
+    updateLog(path, (read, file) => {
+      const first = parseRecords(firstLine(file)).records[0];
+      const prior = first?.type === 'intent' ? first : parseRecords(read()).records.find(r => r.type === 'intent');
+      return { value: prior?.sessionId };
+    }),
+  );
+  return join(dir, key + '.jsonl');
 }
 
-/** 追加一条记录并 fsync（崩溃安全的关键：写入发生前意图必须已到盘）。 */
-export function appendIntentRecord(file: string, record: IntentLogRecord): void {
-  mkdirSync(dirname(file), { recursive: true });
-  const fd = openSync(file, 'a');
-  try {
-    writeFileSync(fd, `${JSON.stringify(record)}\n`, { encoding: 'utf8' });
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+interface IntentSnapshot {
+  records: IntentLogRecord[];
+  badLines: number;
+}
+
+function validRecord(r: IntentLogRecord): boolean {
+  if (!Number.isSafeInteger(r?.seq) || r.seq < 1) return false;
+  switch (r.type) {
+    case 'intent':
+      return (
+        typeof r.cmdId === 'string' &&
+        typeof r.path === 'string' &&
+        typeof r.sessionId === 'string' &&
+        ['write', 'edit', 'append'].includes(r.op)
+      );
+    case 'receipt':
+      return Number.isSafeInteger(r.intentSeq) && typeof r.ok === 'boolean';
+    case 'ack':
+      return Array.isArray(r.intentSeqs) && r.intentSeqs.every(Number.isSafeInteger);
+    default:
+      return false;
   }
 }
 
-/** 读取全部记录（坏行如实跳过并计数，不中断——崩溃可能截断最后一行）。 */
-export function loadIntentRecords(file: string): { records: IntentLogRecord[]; badLines: number } {
-  if (!existsSync(file)) return { records: [], badLines: 0 };
+function parseRecords(text: string | undefined): IntentSnapshot {
+  if (!text) return { records: [], badLines: 0 };
   const records: IntentLogRecord[] = [];
   let badLines = 0;
-  for (const line of readFileSync(file, 'utf8').split('\n')) {
+  for (const line of text.split('\n')) {
     if (line.trim() === '') continue;
     try {
-      const parsed = JSON.parse(line) as IntentLogRecord;
-      if (parsed.type === 'intent' || parsed.type === 'receipt' || parsed.type === 'ack') records.push(parsed);
-      else badLines += 1;
+      const parsed = JSON.parse(line) as IntentLogRecord & { seqFormat?: number };
+      if (validRecord(parsed)) {
+        delete parsed.seqFormat;
+        records.push(parsed);
+      } else badLines += 1;
     } catch {
       badLines += 1;
     }
   }
   return { records, badLines };
+}
+
+export function loadIntentRecords(file: string): IntentSnapshot {
+  return parseRecords(readLog(file));
+}
+
+// A row written with seqFormat=1 was assigned under the directory lock,
+// strictly above every previous valid sequence. Old files may be unordered.
+// A tail without this marker must scan the log once to establish a maximum.
+function sequenceBase(path: string, read: () => string | undefined): readonly IntentLogRecord[] {
+  const line = lastCompleteLine(path);
+  if (line) {
+    try {
+      const row = JSON.parse(line) as IntentLogRecord & { seqFormat?: number };
+      if (row?.seqFormat === 1 && validRecord(row)) return [row];
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+  return parseRecords(read()).records;
+}
+
+function encodeIntent(record: IntentLogRecord): string {
+  return JSON.stringify({ ...record, seqFormat: 1 }) + '\n';
+}
+
+function nextSequence(records: readonly IntentLogRecord[], atLeast: number): number {
+  const last = records.reduce((n, r) => Math.max(n, r.seq), 0);
+  const next = Math.max(last + 1, atLeast);
+  if (!Number.isSafeInteger(next)) throw new RangeError('intent sequence out of range');
+  return next;
+}
+
+/** seq is a lower bound (0 = automatic). The returned sequence is the one
+ * actually published, including when a second process won the next slot. */
+export function appendIntentRecord(file: string, record: IntentLogRecord): number {
+  return updateLog(file, (read, path) => {
+    const seq = nextSequence(sequenceBase(path, read), record.seq);
+    const assigned = { ...record, seq };
+    if (!validRecord(assigned)) throw new TypeError('invalid intent record');
+    return { value: seq, lines: encodeIntent(assigned) };
+  });
 }
 
 export interface PendingIntent {
@@ -121,23 +187,56 @@ export function pendingIntents(records: readonly IntentLogRecord[]): PendingInte
   return out;
 }
 
-/**
- * v0.4.3（P0-6⑤）：最小对账——把 pending 意图整批 ack 标记 unknown。
- * 语义写死（与 0.5.1 P0-8 的完整三态一致）：**只解除恢复锁，不重放工具，不声称回滚**——
- * "写入可能已发生"这个事实由 note 如实携带，0.4.3 不做状态判定。
- * seqState 由调用方持有（与会话其余意图记录共用单调 seq）；返回 ack 的意图数。
- */
-export function reconcilePendingIntents(file: string, cause: string, seqState: { seq: number }): number {
-  const { records } = loadIntentRecords(file);
-  const pending = pendingIntents(records).filter((p) => p.state === 'pending');
-  if (pending.length === 0) return 0;
-  seqState.seq += 1;
-  appendIntentRecord(file, {
-    type: 'ack',
-    seq: seqState.seq,
-    at: new Date().toISOString(),
-    intentSeqs: pending.map((p) => p.intent.seq),
-    note: `${cause}：最小对账把 pending 意图标记 unknown——只解除恢复锁，不重放工具，不声称回滚（P0-8/0.5.1 补完整三态）`,
+/** Select and acknowledge under one writer lock. Automatic reconciliation
+ * may address only the intents owned by the driver doing the reconciliation. */
+export function acknowledgePendingIntents(
+  file: string,
+  note: string,
+  owned?: ReadonlySet<number>,
+  seqState?: { seq: number },
+): number {
+  if (owned?.size === 0) return 0;
+  const result = updateLog(file, read => {
+    const { records } = parseRecords(read());
+    const intentSeqs = pendingIntents(records)
+      .filter(p => p.state === 'pending' && (!owned || owned.has(p.intent.seq)))
+      .map(p => p.intent.seq);
+    if (!intentSeqs.length) return { value: { count: 0, seq: 0 } };
+    const seq = nextSequence(records, (seqState?.seq ?? 0) + 1);
+    const ack: IntentAckRecord = { type: 'ack', seq, at: new Date().toISOString(), intentSeqs, note };
+    return { value: { count: intentSeqs.length, seq }, lines: encodeIntent(ack) };
   });
-  return pending.length;
+  if (seqState && result.count) seqState.seq = result.seq;
+  return result.count;
+}
+
+/** The original ID wins over an older log's lossy filename. Never close
+ * intents from another owner, or ones appended after selection. */
+export function acknowledgeSessionIntents(dir: string, target: string): number | undefined {
+  let alias: { file: string; seqs: Set<number> } | undefined;
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith('.jsonl')) continue;
+    const file = join(dir, name);
+    const intents = loadIntentRecords(file).records.filter(r => r.type === 'intent');
+    const exact = intents.filter(i => i.sessionId === target);
+    if (exact.length) return acknowledgePendingIntents(file, 'cli --ack', new Set(exact.map(i => i.seq)));
+    if (name === target + '.jsonl' && new Set(intents.map(i => i.sessionId)).size === 1) {
+      alias = { file, seqs: new Set(intents.map(i => i.seq)) };
+    }
+  }
+  return alias && acknowledgePendingIntents(alias.file, 'cli --ack', alias.seqs);
+}
+
+export function reconcilePendingIntents(
+  file: string,
+  cause: string,
+  seqState?: { seq: number },
+  owned?: ReadonlySet<number>,
+): number {
+  return acknowledgePendingIntents(
+    file,
+    `${cause}：pending 意图标记 unknown，只解除恢复锁，不重放工具，不声称回滚`,
+    owned,
+    seqState,
+  );
 }

@@ -1,5 +1,5 @@
 // Host agent lifecycle and user message delivery.
-import type { DshScopeLike } from './agent-factory.ts';
+import type { DshScopeLike } from './session/agent-contracts.ts';
 import { debugTrace, extractUserMessageContent } from './session-events.ts';
 import type { SingleStreamDriver } from './single-stream-driver.ts';
 
@@ -54,7 +54,8 @@ export class StreamLoopAgent {
   readonly #inbox: Array<{ text: string; message: unknown }> = [];
   #status: 'idle' | 'running' = 'idle';
   #running: Promise<void> | undefined;
-  #cancelCause: { cause: unknown; keepInbox: boolean } | undefined;
+  #stopRequested = false;
+  #disposing?: Promise<void>;
   #selection: { provider: string; model: string; reasoningEffort?: string };
   #disposeScope: (() => Promise<void>) | undefined;
   #disposed = false;
@@ -117,6 +118,8 @@ export class StreamLoopAgent {
     // 会话落盘（user/message 是 surface 事件，须 surfaceOp:'append'；镜像内建 :865）
     this.#appendSessionEvent('user/message', message, { surfaceOp: 'append' });
     this.#inbox.push({ text, message });
+    // Input arriving after a cancellation is a new request to run.
+    this.#stopRequested = false;
     if (this.#status === 'idle') this.#startNextTurn();
   }
 
@@ -130,11 +133,12 @@ export class StreamLoopAgent {
     if (text.trim() === '' && media.length === 0) throw new Error(`agent "${this.id}": steer 消息没有文本或附件内容`);
     debugTrace('steer', { id: this.id, chars: text.length, running: this.#status === 'running' });
     this.#appendSessionEvent('user/message', message, { surfaceOp: 'append' });
-    if (this.#status === 'running') {
+    if (this.#status === 'running' && !this.#stopRequested) {
       this.#driver.pushSteer(text, message);
       return;
     }
     this.#inbox.unshift({ text, message });
+    this.#stopRequested = false;
     if (this.#status === 'idle') this.#startNextTurn();
   }
 
@@ -153,11 +157,9 @@ export class StreamLoopAgent {
     this.#driver.pushSteer(text, message);
   }
 
-  /** 桌面端空内容续跑路径读取的 inbox 面（prompt:37548）。修复限制 2 后：
-   *  nextStep 如实暴露尚未消费的 steer（已注入装配历史的从队列移除）；
-   *  nextTurn 恒为空（单流没有跨回合排队注入）。 */
+  /** Return snapshots. The host can inspect paused input without mutating our queue. */
   get inbox(): { nextTurn: unknown[]; nextStep: unknown[] } {
-    return { nextTurn: [], nextStep: [...this.#driver.pendingSteerMessages] };
+    return { nextTurn: this.#inbox.map(item => item.message), nextStep: [...this.#driver.pendingSteerMessages] };
   }
 
   /** 桌面端维护包裹（prompt/agent 生命周期路径）。无独立维护面 → 直通透传。
@@ -176,16 +178,19 @@ export class StreamLoopAgent {
   /** dsh-agent runtime-types.d.ts:184 cancel。keepInbox 缺省 true（保留待处理输入）。 */
   cancel(cause: unknown, options?: { keepInbox?: boolean }): void {
     const keepInbox = options?.keepInbox ?? true;
-    this.#cancelCause = { cause, keepInbox };
-    this.#driver.cancel(cause);
+    this.#stopRequested = this.#status === 'running';
+    this.#driver.cancel(cause, { keepInbox });
     if (!keepInbox) this.#inbox.length = 0;
   }
 
   /** 取消并释放（工厂 dispose 的内部路径）。 */
-  async dispose(): Promise<void> {
-    if (this.#disposed) return;
+  dispose(): Promise<void> {
+    return this.#disposing ??= this.#dispose();
+  }
+
+  async #dispose(): Promise<void> {
     this.#disposed = true;
-    if (this.#cancelCause === undefined) this.cancel(new Error(`agent "${this.id}" lifecycle disposed`), { keepInbox: true });
+    if (!this.#stopRequested) this.cancel(new Error(`agent "${this.id}" lifecycle disposed`), { keepInbox: true });
     try {
       await this.#running;
     } catch (error) {
@@ -224,36 +229,41 @@ export class StreamLoopAgent {
     }
   }
 
-  /** 开下一回合（inbox 逐条串行驱动）。 */
+  /** Publish one completion promise before notifying listeners. A followup
+   * submitted while the driver runs belongs to this same serial drain. */
   #startNextTurn(): void {
-    const next = this.#inbox.shift();
-    if (next === undefined) return;
+    if (this.#running || !this.#inbox.length || this.#disposed) return;
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const completion = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
+    this.#running = completion;
+    // The host may only listen for status events. Keep the original rejected
+    // promise for whenIdle callers, even when nobody awaits a particular run.
+    void completion.catch(() => {});
     this.#setStatus('running');
-    this.#running = (async () => {
-      try {
-        // 0.5.0（§4.6）：透传 message——pushUserTask 读取 message.source.tfBudget
-        //（结构化任务级预算），不再像 0.4.x 那样丢弃 message。
-        this.#driver.pushUserTask(next.text, next.message);
-        await this.#driver.runTurn();
-      } catch (error) {
-        // fail-open：回合异常必须浮出（headless 靠 whenIdle 拒绝感知失败）；告警出口保证有日志
-        this.#warning(`agent "${this.id}": 回合异常上抛`, error);
-        throw error;
-      } finally {
-        this.#running = undefined;
-        if (this.#cancelCause !== undefined) {
-          this.#setStatus('idle');
-          if (!this.#cancelCause.keepInbox) this.#inbox.length = 0;
-          this.#cancelCause = undefined;
-          return;
+    void this.#drainInbox().then(resolve, reject);
+  }
+
+  async #drainInbox(): Promise<void> {
+    let failure: { error: unknown } | undefined;
+    try {
+      while (!this.#disposed && !this.#stopRequested) {
+        const next = this.#inbox.shift();
+        if (!next) break;
+        try {
+          this.#driver.pushUserTask(next.text, next.message);
+          await this.#driver.runTurn();
+        } catch (error) {
+          this.#warning(`agent "${this.id}": 回合异常上抛`, error);
+          if (!this.#stopRequested) failure ??= { error };
         }
-        if (this.#inbox.length > 0 && !this.#disposed) {
-          this.#startNextTurn();
-          return;
-        }
-        this.#setStatus('idle');
       }
-    })();
+      if (failure) throw failure.error;
+    } finally {
+      this.#running = undefined;
+      this.#stopRequested = false;
+      this.#setStatus('idle');
+    }
   }
 
   #appendSessionEvent(type: string, data: unknown, opts?: { surfaceOp?: 'append' }): void {

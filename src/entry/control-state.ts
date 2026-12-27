@@ -1,25 +1,13 @@
-// entry/control-state.ts —— 控制栏状态的落盘与解析（0.5.2：channel + tier + lang + limits）
-//
-// state 只有一个文件：<stateDir>/control.json（默认 $DSH_HOME/stream-agent/control.json；
-// 无 DSH_HOME 时 ~/.dsh-stream-agent/control.json；STREAM_AGENT_STATE_DIR 可改）。内容刻意极小，便于用户手改与排障：
-//   { "schema": 4, "channel": "standard", "tier": "standard", "lang": "zh",
-//     "limits": { "maxSteps": 40, "maxInputTokens": 1000000 },
-//     "contextFold": true, "contextRaw": false,
-//     "updatedAt": "2026-11-22T13:00:00.000Z" }
-//
-// 读写纪律：
-//   · 读：任何异常（不存在 / 坏 JSON / 未知值）一律 fail-open 回默认值，并给出可选告警。
-//     插件装载期不能因为一个"配置文件坏了"而失败——v0.2.0 事故的直接教训。
-//   · 旧值迁移（0.5.0 计划书 §4.4）：读到旧字段 `mode`（balanced/lean/compat/power）时按
-//     LEGACY_MODE_ALIAS 映射为 (channel, tier)，输出一行 warn；映射在 0.5.x 保留，
-//     0.6.0 移除。
-//   · limits（0.5.2）：用户自定义行为上限。未出现的键 = 不限制；非法键/值丢弃并告警
-//     （绝不静默）；0 = 用户显式选择"不限制"。
-//   · 写：先写临时文件再 rename（原子替换）；同时写 `mode` 反向别名一个 minor 供回滚
-//     （升级到 0.5.0 后回滚到 0.4.x，control.json 仍可被旧代码读取）。
-//   · 优先级（高 → 低）：装配显式 config > 环境变量 > control.json > 内置默认。
-
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+// The control snapshot is shared by the runtime, desktop page and CLI.
+// Precedence: assembly > environment > persisted preferences > built-in defaults.
+// Legacy modes are decoded on read. Only user preferences are persisted.
+import {
+  backupCorrupt,
+  LocalConflictError,
+  readTextIfPresent,
+  synchronous,
+  updateSnapshot,
+} from './storage/local-files.ts';
 import { join } from 'node:path';
 import { DEFAULT_LANG, isLang } from '../kernel/control-bar.ts';
 import type { ControlState, Lang } from '../kernel/control-bar.ts';
@@ -111,11 +99,7 @@ function readSwitchEnv(name: string, onWarning?: (message: string, detail?: unkn
   return parsed;
 }
 
-/** 读取落盘状态；文件缺失/损坏/字段非法一律回默认（不抛错）。 */
-export function readPersistedControl(
-  stateDir?: string,
-  onWarning?: (message: string, detail?: unknown) => void,
-): {
+export interface ControlSnapshot {
   state: ControlState;
   found: boolean;
   file: string;
@@ -123,101 +107,165 @@ export function readPersistedControl(
   aliased: boolean;
   legacyMode?: LegacyModeId;
   limits: LimitValues;
-} {
+}
+
+function decodeControl(raw: Partial<PersistedControl>, file: string, onWarning?: WarnControl): ControlSnapshot {
+  const fallback = emptyControl(file).state;
+  let channel: ChannelId | undefined = isChannelId(raw.channel) ? raw.channel : undefined;
+  let tier: TierId | undefined = isTierId(raw.tier) ? raw.tier : undefined;
+  let aliased = false;
+  let legacyMode: LegacyModeId | undefined;
+  // 旧字段迁移（§4.4）：channel/tier 缺位而 mode 在位 → 别名映射 + warn（不静默）。
+  // 只在轴字段缺位时映射——显式写的新轴值永远压过旧字段。
+  if ((channel === undefined || tier === undefined) && isLegacyModeId(raw.mode)) {
+    const mapped = LEGACY_MODE_ALIAS[raw.mode];
+    legacyMode = raw.mode;
+    aliased = true;
+    if (channel === undefined) channel = mapped.channel;
+    if (tier === undefined) tier = mapped.tier;
+    onWarning?.(
+      `[control] control.json 使用旧模式字段 mode="${raw.mode}"，已按别名映射为 channel=${channel}/tier=${tier}` +
+        `（建议改写为 channel/tier 字段）`,
+    );
+  }
+  const sanitized = sanitizeLimitPatch(raw.limits, `control.json:${file}`);
+  for (const message of sanitized.warnings) onWarning?.(`[control] ${message}`);
+  const agentMode = normalizeAgentMode(raw.agentMode);
+  if (agentMode !== undefined) {
+    const spec = getAgentMode(agentMode)!;
+    channel = spec.channel;
+    tier = spec.tier;
+  }
+  const contextFold = parseSwitchValue(raw.contextFold);
+  if (raw.contextFold !== undefined && contextFold === undefined) {
+    onWarning?.(
+      `[control] control.json 的 contextFold=${JSON.stringify(raw.contextFold)} 不是布尔值，已按默认 true 处理`,
+    );
+  }
+  const contextRaw = parseSwitchValue(raw.contextRaw);
+  if (raw.contextRaw !== undefined && contextRaw === undefined) {
+    onWarning?.(
+      `[control] control.json 的 contextRaw=${JSON.stringify(raw.contextRaw)} 不是布尔值，已按默认 false 处理`,
+    );
+  }
+  // 0.6.1：行为预设已移除——旧文件的 preset 标记不再有语义，如实告警后忽略。
+  if (raw.preset !== undefined) {
+    onWarning?.(
+      `[control] control.json 的 preset=${JSON.stringify(raw.preset)} 来自已移除的行为预设系统（0.6.1），已忽略；上限请直接写 limits`,
+    );
+  }
+  const state: ControlState = {
+    channel: channel ?? fallback.channel,
+    tier: tier ?? fallback.tier,
+    lang: isLang(raw.lang) ? raw.lang : fallback.lang,
+    ...(Object.keys(sanitized.values).length === 0 ? {} : { limits: sanitized.values }),
+    ...(contextFold === undefined ? {} : { contextFold }),
+    ...(contextRaw === undefined ? {} : { contextRaw }),
+    ...(agentMode === undefined ? {} : { mode: agentMode }),
+  };
+  return {
+    state,
+    found: true,
+    file,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined,
+    aliased,
+    ...(legacyMode === undefined ? {} : { legacyMode }),
+    limits: sanitized.values,
+  };
+}
+
+export type ControlPatch = Omit<Partial<ControlState>, 'mode'> & {
+  mode?: AgentMode | LegacyModeId;
+  limitsReplace?: boolean;
+};
+
+export interface ControlWriteOptions {
+  stateDir?: string;
+  /** undefined: merge unconditionally. null: require no previous revision. */
+  expectedUpdatedAt?: string | null;
+}
+
+type WarnControl = (message: string, detail?: unknown) => void;
+
+function emptyControl(file: string): ControlSnapshot {
+  const state = { channel: DEFAULT_CHANNEL, tier: DEFAULT_TIER, lang: DEFAULT_LANG };
+  return { state, found: false, file, aliased: false, limits: {} };
+}
+
+function parsePayload(text: string): Partial<PersistedControl> {
+  const raw = JSON.parse(text);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new SyntaxError('invalid control object');
+  return raw;
+}
+
+export function readPersistedControl(stateDir?: string, onWarning?: WarnControl): ControlSnapshot {
   const file = controlFileOf(stateDir);
-  const fallback: ControlState = { channel: DEFAULT_CHANNEL, tier: DEFAULT_TIER, lang: DEFAULT_LANG };
-  if (!existsSync(file)) return { state: fallback, found: false, file, aliased: false, limits: {} };
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<PersistedControl>;
-    let channel: ChannelId | undefined = isChannelId(raw.channel) ? raw.channel : undefined;
-    let tier: TierId | undefined = isTierId(raw.tier) ? raw.tier : undefined;
-    let aliased = false;
-    let legacyMode: LegacyModeId | undefined;
-    // 旧字段迁移（§4.4）：channel/tier 缺位而 mode 在位 → 别名映射 + warn（不静默）。
-    // 只在轴字段缺位时映射——显式写的新轴值永远压过旧字段。
-    if ((channel === undefined || tier === undefined) && isLegacyModeId(raw.mode)) {
-      const mapped = LEGACY_MODE_ALIAS[raw.mode];
-      legacyMode = raw.mode;
-      aliased = true;
-      if (channel === undefined) channel = mapped.channel;
-      if (tier === undefined) tier = mapped.tier;
-      onWarning?.(
-        `[control] control.json 使用旧模式字段 mode="${raw.mode}"，已按别名映射为 channel=${channel}/tier=${tier}`
-        + `（建议改写为 channel/tier 字段）`,
-      );
-    }
-    const sanitized = sanitizeLimitPatch(raw.limits, `control.json:${file}`);
-    for (const message of sanitized.warnings) onWarning?.(`[control] ${message}`);
-    const agentMode = normalizeAgentMode(raw.agentMode);
-    if (agentMode !== undefined) {
-      const spec = getAgentMode(agentMode)!;
-      channel = spec.channel;
-      tier = spec.tier;
-    }
-    const contextFold = parseSwitchValue(raw.contextFold);
-    if (raw.contextFold !== undefined && contextFold === undefined) {
-      onWarning?.(`[control] control.json 的 contextFold=${JSON.stringify(raw.contextFold)} 不是布尔值，已按默认 true 处理`);
-    }
-    const contextRaw = parseSwitchValue(raw.contextRaw);
-    if (raw.contextRaw !== undefined && contextRaw === undefined) {
-      onWarning?.(`[control] control.json 的 contextRaw=${JSON.stringify(raw.contextRaw)} 不是布尔值，已按默认 false 处理`);
-    }
-    // 0.6.1：行为预设已移除——旧文件的 preset 标记不再有语义，如实告警后忽略。
-    if (raw.preset !== undefined) {
-      onWarning?.(`[control] control.json 的 preset=${JSON.stringify(raw.preset)} 来自已移除的行为预设系统（0.6.1），已忽略；上限请直接写 limits`);
-    }
-    const state: ControlState = {
-      channel: channel ?? fallback.channel,
-      tier: tier ?? fallback.tier,
-      lang: isLang(raw.lang) ? raw.lang : fallback.lang,
-      ...(Object.keys(sanitized.values).length === 0 ? {} : { limits: sanitized.values }),
-      ...(contextFold === undefined ? {} : { contextFold }),
-      ...(contextRaw === undefined ? {} : { contextRaw }),
-      ...(agentMode === undefined ? {} : { mode: agentMode }),
-    };
-    return {
-      state,
-      found: true,
-      file,
-      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined,
-      aliased,
-      ...(legacyMode === undefined ? {} : { legacyMode }),
-      limits: sanitized.values,
-    };
+    const text = readTextIfPresent(file);
+    return text === undefined ? emptyControl(file) : decodeControl(parsePayload(text), file, onWarning);
   } catch (error) {
-    // 坏文件不阻断装载，也不静默：告警后回默认值（下次写入会修复它）
     onWarning?.(`控制栏状态文件不可解析，已回默认通道/档位/语言：${file}`, error);
-    return { state: fallback, found: false, file, aliased: false, limits: {} };
+    return emptyControl(file);
   }
 }
 
-/** 原子写入（tmp + rename）；返回落盘路径。失败抛错由 CLI 呈现给用户。 */
-export function writePersistedControl(state: ControlState, stateDir?: string): string {
-  const file = controlFileOf(stateDir);
-  mkdirSync(resolveStateDir(stateDir), { recursive: true });
-  // 0.6.0：保留未知字段（外部工具/未来版本写入的键不因本插件写回而丢失）。
-  const known = new Set(['schema', 'channel', 'tier', 'lang', 'limits', 'contextFold', 'finalCheck', 'contextRaw', 'preset', 'mode', 'agentMode', 'updatedAt']);
-  let previousRevision = NaN;
-  const extras: Record<string, unknown> = {};
-  if (existsSync(file)) {
-    try {
-      const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-      if (typeof raw.updatedAt === 'string') previousRevision = Date.parse(raw.updatedAt);
-      for (const [key, value] of Object.entries(raw)) {
-        if (!known.has(key)) extras[key] = value;
-      }
-    } catch {
-      // 0.6.1 审计 P2：坏文件不能直接覆盖——先备份，保留用户原始数据（与 JsonFileKv 同口径）。
-      try {
-        renameSync(file, `${file}.corrupt-${Date.now()}`);
-      } catch {
-        /* 备份失败不阻断写回；读路径已告警 */
-      }
+/** Resolve one edit against the latest snapshot. Never copy environment or
+ * assembly overrides back to the file when saving an unrelated field. */
+export function patchControlState(base: ControlState, patch: ControlPatch): ControlState {
+  const spec = isLegacyModeId(patch.mode) ? resolveLegacyMode(patch.mode) : getAgentMode(patch.mode);
+  const channel = patch.channel ?? spec?.channel ?? base.channel;
+  const tier = patch.tier ?? spec?.tier ?? base.tier;
+  const mode =
+    patch.mode !== undefined
+      ? normalizeAgentMode(patch.mode)
+      : patch.channel !== undefined || patch.tier !== undefined
+        ? undefined
+        : base.mode;
+  const lang = patch.lang ?? base.lang;
+  const contextRaw = patch.contextRaw ?? (patch.contextFold === true ? false : base.contextRaw === true);
+  const contextFold = !contextRaw && (patch.contextFold ?? base.contextFold ?? true);
+  const limits = mergeLimits(patch.limitsReplace ? undefined : base.limits, patch.limits);
+  if (patch.limits?.compactionHighPercent !== undefined || patch.limits?.compactionLowPercent !== undefined) {
+    const high = limits.compactionHighPercent ?? 100;
+    const low = limits.compactionLowPercent;
+    if (high < 1 || high > 100 || (low !== undefined && (low < 1 || low >= high))) {
+      throw new RangeError('Expected 0 < compactionLowPercent < compactionHighPercent ≤ 100');
     }
   }
-  // 回滚兼容（§4.4）：保留旧 mode 字段一个 minor——0.4.x 代码读 control.json 不炸。
+  return {
+    channel,
+    tier,
+    lang,
+    contextRaw,
+    contextFold,
+    ...(mode !== undefined && getAgentMode(mode)?.channel === channel && getAgentMode(mode)?.tier === tier
+      ? { mode }
+      : {}),
+    ...(Object.keys(limits).length ? { limits } : {}),
+  };
+}
+
+const known = new Set([
+  'schema',
+  'channel',
+  'tier',
+  'lang',
+  'limits',
+  'contextFold',
+  'finalCheck',
+  'contextRaw',
+  'preset',
+  'mode',
+  'agentMode',
+  'updatedAt',
+]);
+
+function encodeControl(state: ControlState, raw: Partial<PersistedControl>): PersistedControl {
+  const extras = Object.fromEntries(Object.entries(raw).filter(([key]) => !known.has(key)));
+  const previousRevision = Date.parse(raw.updatedAt ?? '');
+  const next = Number.isFinite(previousRevision) && previousRevision < 8.64e15 ? previousRevision + 1 : 0;
   const legacy = reverseLegacyMode(state.channel, state.tier);
-  const payload: PersistedControl = {
+  return {
     schema: CONTROL_SCHEMA,
     ...extras,
     channel: state.channel,
@@ -227,30 +275,73 @@ export function writePersistedControl(state: ControlState, stateDir?: string): s
     contextFold: state.contextRaw !== true && state.contextFold !== false,
     contextRaw: state.contextRaw === true,
     ...(legacy === undefined ? {} : { mode: legacy }),
-    ...(state.mode && getAgentMode(state.mode)?.channel === state.channel && getAgentMode(state.mode)?.tier === state.tier
-      ? { agentMode: state.mode } : {}),
-    updatedAt: new Date(Math.max(Date.now(), Number.isFinite(previousRevision) && previousRevision < 8.64e15 ? previousRevision + 1 : 0)).toISOString(),
+    ...(state.mode &&
+    getAgentMode(state.mode)?.channel === state.channel &&
+    getAgentMode(state.mode)?.tier === state.tier
+      ? { agentMode: state.mode }
+      : {}),
+    updatedAt: new Date(Math.max(Date.now(), next)).toISOString(),
   };
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-  renameSync(tmp, file);
-  return file;
 }
 
-/**
- * 只改写 limits（读-合并-写），保留 channel/tier/lang 与非本函数负责的字段。
- * CLI `dsh-stream-agent limits --set ...` 与桌面控制页共用。
- */
+function commitControl(
+  edit: (current: ControlState) => ControlState,
+  options: ControlWriteOptions,
+  onWarning?: WarnControl,
+): ControlSnapshot {
+  const file = controlFileOf(options.stateDir);
+  return updateSnapshot(file, (text, path) => {
+    let raw: Partial<PersistedControl> = {};
+    let current = emptyControl(file);
+    if (text !== undefined) {
+      try {
+        raw = parsePayload(text);
+        current = decodeControl(raw, file, onWarning);
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        if (options.expectedUpdatedAt !== undefined) throw new LocalConflictError(file);
+        const backup = backupCorrupt(path);
+        onWarning?.(`控制栏状态文件损坏，已备份到 ${backup}`, error);
+      }
+    }
+    if (options.expectedUpdatedAt !== undefined && (current.updatedAt ?? null) !== options.expectedUpdatedAt) {
+      throw new LocalConflictError(file);
+    }
+    const payload = encodeControl(synchronous(edit(current.state)), raw);
+    return { text: JSON.stringify(payload, null, 2) + '\n', value: decodeControl(payload, file) };
+  });
+}
+
+/** Explicit full replacement for imports. Interactive callers use field edits. */
+export function writePersistedControl(state: ControlState, stateDir?: string): string {
+  return commitControl(() => state, { stateDir }).file;
+}
+
+export function updatePersistedControl(
+  patch: ControlPatch | ((current: Readonly<ControlState>) => ControlPatch),
+  options: ControlWriteOptions = {},
+  onWarning?: WarnControl,
+): ControlSnapshot {
+  return commitControl(
+    base => {
+      const change = typeof patch === 'function' ? synchronous(patch(base)) : patch;
+      return patchControlState(base, change);
+    },
+    options,
+    onWarning,
+  );
+}
+
 export function updatePersistedLimits(
   patch: LimitValues,
-  options: { stateDir?: string; replace?: boolean } = {},
-  onWarning?: (message: string, detail?: unknown) => void,
+  options: ControlWriteOptions & { replace?: boolean } = {},
+  onWarning?: WarnControl,
 ): { file: string; limits: LimitValues } {
-  const current = readPersistedControl(options.stateDir, onWarning);
-  const base = options.replace === true ? {} : current.limits;
-  const limits = mergeLimits(base, patch);
-  // 0.6.1（与 limits.ts 契约对齐）：手工修改上限 = 用户自定义，覆盖 thinkflow 对齐默认层。
-  const file = writePersistedControl({ ...current.state, limits }, options.stateDir);
+  const { file, limits } = updatePersistedControl(
+    { limits: patch, limitsReplace: options.replace },
+    options,
+    onWarning,
+  );
   return { file, limits };
 }
 
@@ -268,15 +359,20 @@ export function updatePersistedLimits(
  */
 export function resolveControlState(
   explicit: {
-    channel?: string; tier?: string; lang?: string; mode?: string; limits?: unknown;
-    contextFold?: unknown; contextRaw?: unknown;
+    channel?: string;
+    tier?: string;
+    lang?: string;
+    mode?: string;
+    limits?: unknown;
+    contextFold?: unknown;
+    contextRaw?: unknown;
     /** 旧装配字段（0.6.1 起无语义）：行为预设已移除，读到即告警 + 忽略（红线 5 不静默） */
     preset?: unknown;
   } = {},
   stateDir?: string,
   onWarning?: (message: string, detail?: unknown) => void,
+  persisted: ControlSnapshot = readPersistedControl(stateDir, onWarning),
 ): ControlStateWithSource {
-  const persisted = readPersistedControl(stateDir, onWarning);
   const envChannel = process.env.STREAM_AGENT_CHANNEL;
   const envTier = process.env.STREAM_AGENT_TIER;
   const envLang = process.env.STREAM_AGENT_LANG;
@@ -286,7 +382,9 @@ export function resolveControlState(
   // 0.6.1：行为预设系统已移除（STREAM_AGENT_PRESET 环境变量与 config.preset 不再被读取）；
   // 默认数值面 = THINKFLOW_ALIGNED_LIMITS（kernel/limits.ts），用户 limits 逐层覆盖。
   if (explicit.preset !== undefined) {
-    onWarning?.(`[control] 装配 config.preset=${JSON.stringify(explicit.preset)} 来自已移除的行为预设系统（0.6.1），已忽略；默认面 = thinkflow 对齐层，上限请写 config.limits`);
+    onWarning?.(
+      `[control] 装配 config.preset=${JSON.stringify(explicit.preset)} 来自已移除的行为预设系统（0.6.1），已忽略；默认面 = thinkflow 对齐层，上限请写 config.limits`,
+    );
   }
 
   // —— 落盘值为基线（含旧字段别名迁移）——
@@ -315,7 +413,9 @@ export function resolveControlState(
     aliased = true;
     legacyMode = envMode;
     channelSource = 'env';
-    onWarning?.(`[control] 环境变量 STREAM_AGENT_MODE="${envMode}" 是旧模式值，已按别名映射为 channel=${mapped.channel}/tier=${mapped.tier}`);
+    onWarning?.(
+      `[control] 环境变量 STREAM_AGENT_MODE="${envMode}" 是旧模式值，已按别名映射为 channel=${mapped.channel}/tier=${mapped.tier}`,
+    );
     if (tierSource === 'file' || tierSource === 'default') {
       tier = mapped.tier;
       tierSource = 'env';
@@ -334,7 +434,9 @@ export function resolveControlState(
     const oldChannel = configMode ? explicit.channel : envChannel;
     const oldTier = configMode ? explicit.tier : envTier;
     if ((isChannelId(oldChannel) && oldChannel !== spec.channel) || (isTierId(oldTier) && oldTier !== spec.tier)) {
-      onWarning?.(`[control] ${source} mode=${selectedMode} 生效为 ${spec.channel}/${spec.tier}，忽略同层冲突的 channel/tier。单独指定通道或档位时请移除 mode。`);
+      onWarning?.(
+        `[control] ${source} mode=${selectedMode} 生效为 ${spec.channel}/${spec.tier}，忽略同层冲突的 channel/tier。单独指定通道或档位时请移除 mode。`,
+      );
     }
     channel = spec.channel;
     tier = spec.tier;
@@ -346,7 +448,9 @@ export function resolveControlState(
     aliased = true;
     legacyMode = explicit.mode;
     channelSource = 'config';
-    onWarning?.(`[control] 装配 config.mode="${explicit.mode}" 是旧模式值，已按别名映射为 channel=${mapped.channel}/tier=${mapped.tier}（建议改用 config.channel/config.tier）`);
+    onWarning?.(
+      `[control] 装配 config.mode="${explicit.mode}" 是旧模式值，已按别名映射为 channel=${mapped.channel}/tier=${mapped.tier}（建议改用 config.channel/config.tier）`,
+    );
     if (tierSource !== 'config' && !isTierId(explicit.tier)) {
       tier = mapped.tier;
       tierSource = 'config';
@@ -361,8 +465,13 @@ export function resolveControlState(
     tierSource = 'config';
   }
   // 显式旧别名或更高层的轴覆盖后，清除不再匹配的模式。
-  if (agentMode && (getAgentMode(agentMode)?.channel !== channel || getAgentMode(agentMode)?.tier !== tier
-      || isLegacyModeId(explicit.mode))) agentMode = undefined;
+  if (
+    agentMode &&
+    (getAgentMode(agentMode)?.channel !== channel ||
+      getAgentMode(agentMode)?.tier !== tier ||
+      isLegacyModeId(explicit.mode))
+  )
+    agentMode = undefined;
 
   let lang = persisted.state.lang;
   let langSource: ControlStateWithSource['langSource'] = persisted.found ? 'file' : 'default';
@@ -377,16 +486,17 @@ export function resolveControlState(
 
   // —— 0.6.0 行为开关：落盘 → 环境变量 → 装配显式（默认 true）——
   let contextFold = persisted.state.contextFold ?? true;
-  let contextFoldSource: ControlStateWithSource['contextFoldSource'] = persisted.state.contextFold === undefined
-    ? 'default'
-    : 'file';
+  let contextFoldSource: ControlStateWithSource['contextFoldSource'] =
+    persisted.state.contextFold === undefined ? 'default' : 'file';
   if (envContextFold !== undefined) {
     contextFold = envContextFold;
     contextFoldSource = 'env';
   }
   const explicitFold = parseSwitchValue(explicit.contextFold);
   if (explicit.contextFold !== undefined && parseSwitchValue(explicit.contextFold) === undefined) {
-    onWarning?.(`[control] 装配 config.contextFold=${JSON.stringify(explicit.contextFold)} 不是 on/off，已按落盘值处理`);
+    onWarning?.(
+      `[control] 装配 config.contextFold=${JSON.stringify(explicit.contextFold)} 不是 on/off，已按落盘值处理`,
+    );
   }
   if (explicitFold !== undefined) {
     contextFold = explicitFold;
@@ -395,9 +505,8 @@ export function resolveControlState(
 
   // —— 0.6.0 正式版：上下文原样（默认 false）——
   let contextRaw = persisted.state.contextRaw ?? false;
-  let contextRawSource: ControlStateWithSource['contextRawSource'] = persisted.state.contextRaw === undefined
-    ? 'default'
-    : 'file';
+  let contextRawSource: ControlStateWithSource['contextRawSource'] =
+    persisted.state.contextRaw === undefined ? 'default' : 'file';
   if (envContextRaw !== undefined) {
     contextRaw = envContextRaw;
     contextRawSource = 'env';
@@ -416,18 +525,19 @@ export function resolveControlState(
   // —— limits：落盘 → 环境变量 → 装配显式（后层覆盖前层；纯用户层）——
   // 0.6.1：THINKFLOW_ALIGNED_LIMITS（thinkflow 对齐默认层）**不进本函数**——control.json
   // 只存用户显式定义的键（默认层随版本更新可传播，不被物化进文件）；默认层的注入点在
-  // 驱动器 #limitsFor（loop.ts）与桌面降级视图的 effective 投影。
+  // 驱动器 DriverSettings.limitsFor（driver/settings.ts）与桌面降级视图的 effective 投影。
   const envLimits = sanitizeLimitPatch(process.env.STREAM_AGENT_LIMITS, 'env:STREAM_AGENT_LIMITS');
   const explicitLimits = sanitizeLimitPatch(explicit.limits, 'config.limits');
   for (const message of [...envLimits.warnings, ...explicitLimits.warnings]) onWarning?.(`[control] ${message}`);
   const limits = mergeLimits(persisted.limits, envLimits.values, explicitLimits.values);
-  const limitsSource: ControlStateWithSource['limitsSource'] = Object.keys(explicitLimits.values).length > 0
-    ? 'config'
-    : Object.keys(envLimits.values).length > 0
-      ? 'env'
-      : Object.keys(persisted.limits).length > 0
-        ? 'file'
-        : 'default';
+  const limitsSource: ControlStateWithSource['limitsSource'] =
+    Object.keys(explicitLimits.values).length > 0
+      ? 'config'
+      : Object.keys(envLimits.values).length > 0
+        ? 'env'
+        : Object.keys(persisted.limits).length > 0
+          ? 'file'
+          : 'default';
 
   return {
     channel,

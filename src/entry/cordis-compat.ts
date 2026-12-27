@@ -86,10 +86,14 @@ export function hasMethod(service: unknown, method: string): boolean {
  *   const handle = { service, dispose };
  *   return asPluginEffect(handle);   // typeof 返回值 === 'function'
  */
-export function asPluginEffect<T extends object>(handle: T): T & (() => void) {
-  const disposer = (): void => {
+export function asPluginEffect<T extends object>(handle: T): T & (() => Disposal<T>) {
+  const disposer = () => {
     const dispose = (handle as { dispose?: unknown }).dispose;
-    if (typeof dispose === 'function') (dispose as () => void)();
+    // Cordis awaits the return value. Preserve both the receiver and the
+    // completion of async persistence, even when called as a bare function.
+    if (typeof dispose === 'function') return Reflect.apply(dispose, handle, []);
   };
-  return Object.assign(disposer, handle) as T & (() => void);
+  return Object.assign(disposer, handle) as T & (() => Disposal<T>);
 }
+
+type Disposal<T> = T extends { dispose(): infer Result } ? Result : void;

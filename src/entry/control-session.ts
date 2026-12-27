@@ -17,11 +17,12 @@ import { createControlState, interpretKey, moveFocus, otherLang, renderHelp, ren
 import type { ControlState, FocusTarget, Lang } from '../kernel/control-bar.ts';
 import { formatLimitsLine, mergeLimits, sanitizeLimitPatch } from '../kernel/limits.ts';
 import type { LimitValues } from '../kernel/limits.ts';
+import type { ControlPatch } from './control-state.ts';
 import { VERSION } from '../version.ts';
 
 export interface ControlSessionDeps {
   /** 落盘当前状态；返回文件路径（失败抛错，由会话转成一行提示） */
-  save(state: ControlState): string;
+  save(state: ControlState, patch: ControlPatch): string | { state: ControlState; file: string };
   /** 终端列数（undefined = 未知，按默认宽度排版） */
   columns(): number | undefined;
   version?: string;
@@ -40,6 +41,13 @@ export class ControlSession {
     this.state = createControlState(initial);
     this.focus = { kind: 'channel', id: this.state.channel };
     this.#deps = deps;
+  }
+
+  #save(change: ControlPatch): string {
+    const saved = this.#deps.save(this.state, change);
+    if (typeof saved === 'string') return saved;
+    this.state = saved.state;
+    return saved.file;
   }
 
   get version(): string {
@@ -68,7 +76,7 @@ export class ControlSession {
     this.focus = { kind: 'channel', id: this.state.channel };
     const lang = this.state.lang;
     try {
-      const file = this.#deps.save(this.state);
+      const file = this.#save({ channel: this.state.channel });
       const spec = getChannel(channel);
       this.note = `${t('saved', lang)}: ${t('blockA', lang)} ${spec.label[lang]} (${spec.id}) | ${file}`;
     } catch (error) {
@@ -82,7 +90,7 @@ export class ControlSession {
     this.focus = { kind: 'tier', id: this.state.tier };
     const lang = this.state.lang;
     try {
-      const file = this.#deps.save(this.state);
+      const file = this.#save({ tier: this.state.tier });
       const spec = getTier(tier);
       this.note = `${t('saved', lang)}: ${t('blockB', lang)} ${spec.label[lang]} (${spec.id}) | ${file}`;
     } catch (error) {
@@ -110,7 +118,7 @@ export class ControlSession {
   #saveSwitch(label: 'fold' | 'raw', on: boolean): void {
     const lang = this.state.lang;
     try {
-      const file = this.#deps.save(this.state);
+      const file = this.#save(label === 'fold' ? { contextFold: on } : { contextRaw: on });
       this.note = `${t('saved', lang)}: ${label}=${on ? t('switchOn', lang) : t('switchOff', lang)} | ${file}`;
     } catch (error) {
       this.note = `${t('writeFailed', lang)}: ${String(error)}`;
@@ -121,7 +129,7 @@ export class ControlSession {
   toggleLang(): void {
     this.state = { ...this.state, lang: otherLang(this.state.lang) as Lang };
     try {
-      this.#deps.save(this.state);
+      this.#save({ lang: this.state.lang });
       this.note = t(this.state.lang === 'zh' ? 'noteLangZh' : 'noteLangEn', this.state.lang);
     } catch (error) {
       this.note = `${t('writeFailed', this.state.lang)}: ${String(error)}`;
@@ -142,7 +150,7 @@ export class ControlSession {
     };
     this.focus = { kind: 'channel', id: this.state.channel };
     try {
-      const file = this.#deps.save(this.state);
+      const file = this.#save({ channel: DEFAULT_CHANNEL, tier: DEFAULT_TIER, limitsReplace: true });
       this.note = `${t('saved', this.state.lang)}: ${file}`;
     } catch (error) {
       this.note = `${t('writeFailed', this.state.lang)}: ${String(error)}`;
@@ -167,7 +175,7 @@ export class ControlSession {
         ...(this.state.contextRaw === undefined ? {} : { contextRaw: this.state.contextRaw }),
       };
       try {
-        const file = this.#deps.save(this.state);
+        const file = this.#save({ limitsReplace: true });
         this.note = `${t('limitsCleared', lang)} | ${file}`;
       } catch (error) {
         this.note = `${t('writeFailed', lang)}: ${String(error)}`;
@@ -182,7 +190,7 @@ export class ControlSession {
     const merged: LimitValues = mergeLimits(this.state.limits, parsed.values);
     this.state = { ...this.state, limits: merged };
     try {
-      const file = this.#deps.save(this.state);
+      const file = this.#save({ limits: parsed.values });
       const warn = parsed.warnings.length > 0 ? ` (${parsed.warnings.join('; ')})` : '';
       this.note = `${t('limitsApplied', lang)}: ${formatLimitsLine(merged, lang)}${warn} | ${file} ${t('limitsNeedRuntime', lang)}`;
     } catch (error) {

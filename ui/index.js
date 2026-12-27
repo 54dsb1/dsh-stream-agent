@@ -17,11 +17,15 @@
 //
 // 刻意不引入任何 npm 依赖：只 import 本包 dist/ 里已有的内核模块。
 
-import { readPersistedControl, writePersistedControl, parseSwitchValue } from '../dist/entry/control-state.js';
-import { isChannelId, isTierId, isLegacyModeId, normalizeAgentMode, getAgentMode, publicChannelCatalog, publicTierCatalog, publicLegacyModeCatalog, publicModeCatalog, getTier } from '../dist/kernel/modes.js';
+import { readPersistedControl, patchControlState, updatePersistedControl, parseSwitchValue } from '../dist/entry/control-state.js';
+import { parseControlEdit } from '../dist/entry/control/control-edit.js';
+import {
+  isChannelId, isTierId, isLegacyModeId, normalizeAgentMode, publicChannelCatalog,
+  publicTierCatalog, publicLegacyModeCatalog, publicModeCatalog, getTier,
+} from '../dist/kernel/modes.js';
 import { isLang, switchSummaryLine } from '../dist/kernel/control-bar.js';
 // 0.5.2：降级视图要给"生效参数"报账，语义必须与运行时同源（0 = 不限制）
-import { limitOf, mergeLimits, publicLimitCatalog, sanitizeLimitPatch, THINKFLOW_ALIGNED_LIMITS } from '../dist/kernel/limits.js';
+import { limitOf, mergeLimits, publicLimitCatalog, THINKFLOW_ALIGNED_LIMITS } from '../dist/kernel/limits.js';
 // v0.4.0（P4）：预设路由（空白会话三向切换的唯一入口；locked 具名识别）
 import { createPresetRouter, isPresetLockedError } from '../dist/entry/preset-router.js';
 import { VERSION } from '../dist/version.js';
@@ -109,7 +113,7 @@ function fallbackStatus() {
 
 function currentStatus(ctx) {
   const runtime = ctx.get?.('streamAgentRuntime');
-  if (runtime !== undefined && typeof runtime.status === 'function') {
+  if (typeof runtime?.status === 'function') {
     try {
       return runtime.status();
     } catch {
@@ -258,246 +262,99 @@ export async function handleControlRequest(ctx, req, res, peer) {
     conflict(res, live);
     return;
   }
-
-  // 0.5.0 两区块 POST 面：channel（区块 A）/ tier（区块 B）/ lang / budget / mode（0.5.x 别名）
-  const wantsChannel = body.channel !== undefined;
-  const wantsTier = body.tier !== undefined;
-  const wantsBudget = body.budget !== undefined && body.budget !== null;
-  const wantsLang = body.lang !== undefined;
-  const wantsMode = body.mode !== undefined;
-  // 0.5.3（区块 C）：上限由用户定义——`limits` 为增量补丁，`limitsReplace` 为整组替换，
-  // `limits: {}` + limitsReplace 等价于"清空为全部不限制"。
-  const wantsLimits = body.limits !== undefined;
-  const limitsReplace = body.limitsReplace === true || body.limits === null;
-  // 0.6.0 正式版：三个行为开关（与终端/CLI 同源）。0.6.1：行为预设已移除。
-  const switchPatch = {};
-  for (const key of ['contextFold', 'contextRaw']) {
-    if (body[key] !== undefined) switchPatch[key] = body[key];
-  }
-  const wantsSwitches = Object.keys(switchPatch).length > 0;
-  if (!wantsChannel && !wantsTier && !wantsLang && !wantsMode && !wantsBudget && !wantsLimits && !wantsSwitches) {
-    sendJson(res, 400, { ok: false, error: { code: 'empty', message: 'channel, tier, budget, limits, switches or lang required' }, status: live });
-    return;
-  }
-  for (const [key, raw] of Object.entries(switchPatch)) {
-    if (typeof raw !== 'boolean' && parseSwitchValue(raw) === undefined) {
-      sendJson(res, 400, { ok: false, error: { code: 'invalid-switch', message: `${key} must be a boolean (on/off)` }, status: live });
-      return;
-    }
-  }
-  if (wantsChannel && !isChannelId(body.channel)) {
-    sendJson(res, 400, { ok: false, error: { code: 'invalid-channel', message: `unknown channel: ${String(body.channel)}（valid: standard | code）` }, status: live });
-    return;
-  }
-  if (wantsTier && !isTierId(body.tier)) {
-    sendJson(res, 400, { ok: false, error: { code: 'invalid-tier', message: `unknown tier: ${String(body.tier)}（valid: light | standard | deep）` }, status: live });
-    return;
-  }
-  if (wantsBudget && (typeof body.budget !== 'object' || Array.isArray(body.budget))) {
-    sendJson(res, 400, { ok: false, error: { code: 'invalid-budget', message: 'budget must be an object: { maxSteps?, maxInputTokens? }' }, status: live });
-    return;
-  }
-  if (wantsMode && typeof body.mode !== 'string') {
-    sendJson(res, 400, { ok: false, error: { code: 'invalid-mode', message: `mode must be a string (a|b|c, or legacy balanced|lean|compat|power)` }, status: live });
-    return;
-  }
-  if (wantsMode && normalizeAgentMode(body.mode) === undefined && !isLegacyModeId(body.mode)) {
-    sendJson(res, 400, { ok: false, error: { code: 'invalid-mode', message: `unknown mode: ${String(body.mode)}（valid: a | b | c）` }, status: live });
-    return;
-  }
-  if (wantsLang && !isLang(body.lang)) {
-    sendJson(res, 400, { ok: false, error: { code: 'invalid-lang', message: `unknown language: ${String(body.lang)}` }, status: live });
-    return;
-  }
-  // 上限校验走内核 sanitize（与 CLI / control.json 同一套规则：未知键/非整数/负数一律拒绝并回报）
-  let limitsPatch = {};
-  let limitsWarnings = [];
-  if (wantsLimits) {
-    if (body.limits !== null && (typeof body.limits !== 'object' || Array.isArray(body.limits))) {
-      sendJson(res, 400, { ok: false, error: { code: 'invalid-limits', message: 'limits must be an object: { maxSteps?: 40, ... }' }, status: live });
-      return;
-    }
-    const parsed = sanitizeLimitPatch(body.limits ?? {}, 'control-page');
-    limitsWarnings = parsed.warnings;
-    // A replacement is atomic. Invalid fields must never clear a previously valid override.
-    const high = parsed.values.compactionHighPercent ?? (limitsReplace ? undefined : live.limits?.compactionHighPercent);
-    const low = parsed.values.compactionLowPercent ?? (limitsReplace ? undefined : live.limits?.compactionLowPercent);
-    if ((high !== undefined && (high < 1 || high > 100)) || (low !== undefined && (low < 1 || low >= (high ?? 100)))) {
-      limitsWarnings.push('Expected 0 < compactionLowPercent < compactionHighPercent ≤ 100');
-    }
-    if (limitsWarnings.length > 0) {
-      sendJson(res, 400, {
-        ok: false,
-        error: { code: 'invalid-limits', message: limitsWarnings.join('; ') || 'limits 没有可用的键（未识别的键已被忽略）' },
-        status: live,
-      });
-      return;
-    }
-    limitsPatch = parsed.values;
-  }
-
-  // 锁定判断放在路由层：运行时服务即使实现有出入，也不会绕过装配配置/环境变量。
-  // 0.6.1 审计 P2：开关必须**按键**判锁。旧实现把三个来源聚合成 switchesLocked，
-  const switchSourceOf = (key) => (key === 'contextFold' ? live.contextFoldSource
-    : live.contextRawSource);
-  const lockedSwitchKeys = Object.keys(switchPatch).filter((key) => (
-    ['env', 'config'].includes(switchSourceOf(key))
-    || (switchSourceOf(key) === undefined && live.switchesLocked === true)
-  ));
-  if ((wantsChannel && live.channelLocked === true) || (wantsTier && live.tierLocked === true)
-    || (wantsMode && (live.channelLocked === true || live.tierLocked === true))
-    || (wantsLang && live.langLocked === true)
-    || lockedSwitchKeys.length > 0) {
-    sendJson(res, 409, {
-      ok: false,
-      error: {
-        code: 'locked',
-        message: lockedSwitchKeys.length > 0
-          ? `以下开关由装配配置或环境变量锁定：${lockedSwitchKeys.join(', ')}`
-          : '当前值由装配配置或环境变量锁定',
-      },
-      status: live,
-    });
-    return;
-  }
-
-  // 运行时在位：走服务，通道/档位立即对新会话生效并落盘（会话内切换排队到任务边界）。
-  if (runtime != null) {
-    const missing = [[wantsMode,'setMode'],[wantsChannel,'setChannel'],[wantsTier,'setTier'],[wantsLang,'setLang'],
-      [wantsBudget,'setBudget'],[wantsSwitches,'setSwitches'],[wantsLimits && (limitsReplace ||
-        Object.keys(limitsPatch).some(k => k !== 'maxSteps' && k !== 'maxInputTokens') || typeof runtime.setBudget !== 'function'),'setLimits']]
-      .find(([needed,key]) => needed && typeof runtime[key] !== 'function');
-    if (missing) {
-      sendJson(res, 400, { ok: false, error: { code: 'unsupported', message: 'Runtime does not support ' + missing[1] }, status: live });
-      return;
-    }
-    let result = { ok: true, persisted: true };
-    if (wantsMode && typeof runtime.setMode === 'function') result = runtime.setMode(body.mode);
-    if (result.ok !== false && wantsChannel) result = runtime.setChannel(body.channel);
-    if (result.ok !== false && wantsTier) result = runtime.setTier(body.tier);
-    if (result.ok !== false && wantsBudget && typeof runtime.setBudget === 'function') result = runtime.setBudget(body.budget);
-    // 0.5.3：上限优先走 setLimits（0.6.0 起 24 个键全落点）；老运行时只有 setBudget 时退化为那两个键
-    if (result.ok !== false && wantsLimits) {
-      if (typeof runtime.setLimits === 'function') {
-        const applied = runtime.setLimits(limitsPatch, { replace: limitsReplace });
-        if (applied !== null && typeof applied === 'object' && applied.ok === false) {
-          result = applied;
-        } else {
-          const accepted = (applied !== null && typeof applied === 'object' && (applied.accepted ?? applied.limits)) || limitsPatch;
-          result = {
-            ok: true,
-            // 0.6.0（审查 P3）：落盘失败必须如实回报（运行期生效但重启会丢）。
-            persisted: applied === null || typeof applied !== 'object' || applied.persisted !== false,
-            limits: accepted,
-            ...(applied !== null && typeof applied === 'object' && applied.ignored !== undefined
-              ? { ignored: applied.ignored }
-              : {}),
-          };
-        }
-      } else if (typeof runtime.setBudget === 'function') {
-        const budgetPatch = {};
-        if (limitsPatch.maxSteps !== undefined) budgetPatch.maxSteps = limitsPatch.maxSteps;
-        if (limitsPatch.maxInputTokens !== undefined) budgetPatch.maxInputTokens = limitsPatch.maxInputTokens;
-        if (Object.keys(budgetPatch).length > 0) result = runtime.setBudget(budgetPatch);
-      }
-    }
-    if (result.ok !== false && wantsSwitches) {
-      if (typeof runtime.setSwitches === 'function') {
-        const applied = runtime.setSwitches(switchPatch);
-        if (applied !== null && typeof applied === 'object') result = applied;
-      } else {
-        result = { ok: false, code: 'unsupported', detail: '运行时没有 setSwitches（请升级插件运行时）' };
-      }
-    }
-    if (result.ok !== false && wantsLang) result = runtime.setLang(body.lang);
-    if (result.ok === false) {
-      const statusCode = result.code === 'locked' ? 409 : result.code === 'rebase-limit' ? 409 : 400;
-      sendJson(res, statusCode, {
-        ok: false,
-        error: { code: result.code ?? 'refused', message: result.detail ?? (result.code === 'locked' ? '当前值由装配配置或环境变量锁定' : 'invalid value') },
-        status: currentStatus(ctx),
-      });
-      return;
-    }
-    if (limitsWarnings.length > 0 || result.ignored !== undefined) {
-      sendJson(res, 200, {
-        ok: true,
-        persisted: result.persisted !== false,
-        limits: result.limits ?? limitsPatch,
-        warnings: [...limitsWarnings, ...(result.ignored ?? [])],
-        status: currentStatus(ctx),
-      });
-      return;
-    }
-    sendJson(res, 200, { ok: true, persisted: result.persisted !== false, status: currentStatus(ctx) });
-    return;
-  }
-
-  // 降级：loop 没接管（装载失败/headless），只改状态文件，并明确告知需要重启。
-  const agentMode = wantsMode ? normalizeAgentMode(body.mode)
-    : wantsChannel || wantsTier ? undefined : normalizeAgentMode(live.mode);
-  const modeSpec = agentMode === undefined ? undefined : getAgentMode(agentMode);
-  const next = {
-    ...(agentMode === undefined ? {} : { mode: agentMode }),
-    channel: modeSpec
-      ? modeSpec.channel
-      : (wantsMode
-        ? ({ balanced: 'standard', lean: 'light', compat: 'deep', power: 'code' }[body.mode] !== undefined
-          ? (body.mode === 'power' ? 'code' : 'standard')
-          : live.channel)
-        : (wantsChannel ? body.channel : live.channel)),
-    tier: modeSpec
-      ? modeSpec.tier
-      : (wantsMode
-        ? ({ balanced: 'standard', lean: 'light', compat: 'deep', power: 'standard' }[body.mode] ?? live.tier)
-        : (wantsTier ? body.tier : live.tier)),
-    lang: wantsLang ? body.lang : live.lang,
-  };
-  // BUGFIX（0.5.3）：降级分支此前只写 channel/tier/lang —— 用户定义的上限会在
-  // "loop 未接管时改一次通道"时被整组抹掉（writePersistedControl 收到没有 limits 的对象
-  // 就按"没有上限"落盘）。这里必须把生效的 limits 一起带上。
-  if (wantsLimits) {
-    next.limits = limitsReplace ? limitsPatch : mergeLimits(live.limits, limitsPatch);
-  } else if (live.limits !== undefined) {
-    next.limits = live.limits;
-  }
-  // 0.6.0（审查 P3）：降级分支此前把 budget 当合法请求却什么都不写——静默 no-op。
-  // 没有 runtime 时把 maxSteps/maxInputTokens 落进用户上限层（与 setBudget 同义）。
-  if (wantsBudget) {
-    const budgetPatch = {};
-    if (typeof body.budget?.maxSteps === 'number') budgetPatch.maxSteps = body.budget.maxSteps;
-    if (typeof body.budget?.maxInputTokens === 'number') budgetPatch.maxInputTokens = body.budget.maxInputTokens;
-    if (Object.keys(budgetPatch).length > 0) next.limits = mergeLimits(next.limits ?? live.limits, budgetPatch);
-  }
-  // 0.6.0：同样的坑在行为开关上——writePersistedControl 对缺字段按默认 true 落盘，
-  // 降级分支只写 channel/tier/lang 会把关掉的 contextFold/finalCheck 重置回开。
-  if (live.contextFold !== undefined) next.contextFold = live.contextFold;
-  if (live.contextRaw !== undefined) next.contextRaw = live.contextRaw;
-  // 0.6.1：行为预设应用分支已移除；开关手工修改直接生效。
-  if (wantsSwitches) {
-    for (const [key, raw] of Object.entries(switchPatch)) {
-      next[key] = typeof raw === 'boolean' ? raw : parseSwitchValue(raw);
-    }
-  }
   try {
-    writePersistedControl(next);
-  } catch (error) {
-    sendJson(res, 500, {
-      ok: false,
-      error: { code: 'write-failed', message: String(error?.message ?? error) },
-      status: live,
+    const edit = validateEdit(live, body);
+    if (!edit.ok) return refused(res, live, edit);
+    const options = { expectedUpdatedAt: body.expectedUpdatedAt };
+    const { patch, budget } = edit;
+    if (runtime == null) {
+      // The desktop may load without the loop. Use the same locked edit as the CLI.
+      const change = budget ? { ...patch, limits: mergeLimits(budget, patch.limits) } : patch;
+      const saved = updatePersistedControl(change, options);
+      return sendJson(res, 200, {
+        ok: true, persisted: true, degraded: true, limits: saved.limits,
+        notice: 'loop 未接管：已写入状态文件，修复装载后重启生效',
+        status: currentStatus(ctx),
+      });
+    }
+    const result = typeof runtime.applyControlPatch === 'function'
+      ? runtime.applyControlPatch({ ...patch, budget }, options)
+      : applyLegacyEdit(runtime, edit);
+    if (!result.ok) return refused(res, currentStatus(ctx), result);
+    sendJson(res, 200, {
+      ok: true,
+      persisted: result.persisted !== false,
+      ...(result.ignored ? { limits: result.accepted ?? patch.limits, warnings: result.ignored } : {}),
+      status: currentStatus(ctx),
     });
-    return;
+  } catch (error) {
+    if (error?.code === 'STATE_CONFLICT') return conflict(res, currentStatus(ctx));
+    return refused(res, live, {
+      code: error instanceof RangeError ? 'invalid-limits' : 'write-failed',
+      detail: String(error?.message ?? error),
+    });
   }
-  sendJson(res, 200, {
-    ok: true,
-    persisted: true,
-    degraded: true,
-    limits: next.limits ?? {},
-    ...(limitsWarnings.length > 0 ? { warnings: limitsWarnings } : {}),
-    notice: 'loop 未接管：已写入状态文件，修复装载后重启生效',
-    status: currentStatus(ctx),
-  });
+}
+
+function refused(res, status, result) {
+  const code = result.code ?? 'refused';
+  if (code === 'stale') return conflict(res, status);
+  const http = code === 'locked' || code === 'rebase-limit' ? 409 : code === 'write-failed' ? 500 : 400;
+  const message = result.detail ?? code;
+  sendJson(res, http, { ok: false, error: { code, message }, status });
+}
+
+function validateEdit(live, body) {
+  for (const key of ['budget', 'limits']) {
+    const value = body[key];
+    if (value != null && (typeof value !== 'object' || Array.isArray(value))) {
+      return { ok: false, code: 'invalid-' + key, detail: key + ' must be an object' };
+    }
+  }
+  // Old runtime versions may only report a lock bit.
+  const source = { ...live };
+  for (const key of ['channel', 'tier', 'lang']) {
+    if (live[key + 'Locked']) source[key + 'Source'] = 'config';
+  }
+  if (live.switchesLocked) {
+    source.contextFoldSource ??= 'config';
+    source.contextRawSource ??= 'config';
+  }
+  const edit = parseControlEdit(body, source);
+  if (!edit.ok && edit.code === 'invalid-limit') edit.code = 'invalid-limits';
+  if (edit.ok) patchControlState(live, edit.patch); // Validate merged compaction watermarks before any setter.
+  return edit;
+}
+
+// Compatibility with a separately installed pre-transaction runtime. Validate
+// the complete set of methods before invoking the first legacy setter.
+function applyLegacyEdit(runtime, { patch, budget }) {
+  const calls = [];
+  if (patch.mode !== undefined) calls.push(['setMode', patch.mode]);
+  if (patch.channel !== undefined) calls.push(['setChannel', patch.channel]);
+  if (patch.tier !== undefined) calls.push(['setTier', patch.tier]);
+  if (budget) calls.push(['setBudget', budget]);
+  if (patch.limits) {
+    const budgetOnly = !patch.limitsReplace && Object.keys(patch.limits).every(k => k === 'maxSteps' || k === 'maxInputTokens');
+    if (typeof runtime.setLimits !== 'function' && budgetOnly) calls.push(['setBudget', patch.limits]);
+    else calls.push(['setLimits', patch.limits, { replace: patch.limitsReplace }]);
+  }
+  const switches = Object.fromEntries(Object.entries(patch).filter(([key]) => key === 'contextFold' || key === 'contextRaw'));
+  if (Object.keys(switches).length) calls.push(['setSwitches', switches]);
+  if (patch.lang !== undefined) calls.push(['setLang', patch.lang]);
+  const missing = calls.find(([name]) => typeof runtime[name] !== 'function');
+  if (missing) return { ok: false, code: 'unsupported', detail: 'Runtime does not support ' + missing[0] };
+  const result = { ok: true, persisted: true };
+  for (const [name, ...args] of calls) {
+    const reply = runtime[name](...args);
+    if (reply?.ok === false) return reply;
+    if (reply?.persisted === false) result.persisted = false;
+    if (reply?.ignored) {
+      result.ignored = reply.ignored;
+      result.accepted = reply.accepted ?? reply.limits;
+    }
+  }
+  return result;
 }
 
 /** Cordis 宿主插件体：webServer 是可选的（headless 组合里没有它）。 */

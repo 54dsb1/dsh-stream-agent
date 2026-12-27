@@ -231,3 +231,38 @@ test('streambash 的 POSIX 方言事实进入 no-final 稳定前缀', async () =
     harness.cleanup();
   }
 });
+
+for (const [shellTool, names, expected, dialect] of [
+  ['auto', ['pwsh', 'streambash'], 'streambash', 'bash'],
+  ['pwsh', ['streambash', 'pwsh'], 'pwsh', 'PowerShell 5.1'],
+  ['streambash', ['pwsh'], 'pwsh', 'PowerShell 5.1'],
+] as const) {
+  test(`${shellTool} → ${expected} 的实际路由、首步提示和 python -c 处理一致`, async () => {
+    const command = "python -c 'print(1)'";
+    const h = makeHarness([[text(`<tf-bash cmd="${command}" id="b"/>\n`), stop()], finalTurn],
+      { shellTool, toolsHint: true, functionTools: false }, names);
+    try {
+      h.driver.pushUserTask('检查实际 shell');
+      await h.driver.runTurn();
+      assert.equal(h.dispatched[0]?.name, expected);
+      assert.ok(h.prompts[0]!.includes(`tf-bash 由 ${dialect} 执行`));
+      if (expected === 'streambash') {
+        assert.equal(h.dispatched[0]!.args.command, command);
+        assert.doesNotMatch(h.prompts[0]!, /宿主 shell 是 PowerShell/);
+      } else {
+        assert.match(String(h.dispatched[0]!.args.command), /\.tf-py/);
+        assert.doesNotMatch(h.prompts[0]!, /tf-bash 由 POSIX shell/);
+      }
+    } finally { h.cleanup(); }
+  });
+}
+
+test('PowerShell 复合命令不作为单个 Python 脚本落盘', async () => {
+  const cmd = "python -c 'print(1)'; echo 'next'";
+  const h = makeHarness([[text(`<tf-bash cmd="${cmd}" id="b"/>\n`), stop()], finalTurn], { shellTool: 'pwsh' }, ['pwsh']);
+  try {
+    h.driver.pushUserTask('两条命令');
+    await h.driver.runTurn();
+    assert.equal(h.dispatched[0]!.args.command, cmd);
+  } finally { h.cleanup(); }
+});

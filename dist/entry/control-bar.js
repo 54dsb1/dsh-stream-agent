@@ -17,7 +17,7 @@ import { getAgentMode, getChannel, getTier, isChannelId, isLegacyModeId, isTierI
 import { VERSION } from '../version.js';
 import { asPluginEffect } from './cordis-compat.js';
                                                     
-import { readPersistedControl, resolveControlState, writePersistedControl } from './control-state.js';
+import {                    readPersistedControl, resolveControlState, updatePersistedControl } from './control-state.js';
 import { isTakeoverActive, takeover, onTakeover } from './takeover-registry.js';
 
                                    
@@ -87,9 +87,9 @@ export default function apply(ctx             , config                   = {})  
   });
   const file = resolved.file;
 
-  const persist = ()       => {
+  const persist = (patch              )       => {
     try {
-      writePersistedControl(state, config.stateDir);
+      updatePersistedControl(patch, { stateDir: config.stateDir }, warn);
     } catch (error) {
       warn(`控制栏状态写入失败（本次运行内仍然生效）：${file}`, error);
     }
@@ -101,19 +101,19 @@ export default function apply(ctx             , config                   = {})  
     tier: () => getTier(state.tier),
     setChannel: (channel, shouldPersist = true) => {
       state = { ...state, mode: undefined, channel: getChannel(channel).id };
-      if (shouldPersist) persist();
+      if (shouldPersist) persist({ channel: state.channel });
       return { ...state };
     },
     setTier: (tier, shouldPersist = true) => {
       state = { ...state, mode: undefined, tier: getTier(tier).id };
-      if (shouldPersist) persist();
+      if (shouldPersist) persist({ tier: state.tier });
       return { ...state };
     },
     setMode: (mode, shouldPersist = true) => {
       const spec = getAgentMode(mode);
       if (spec) {
         state = { ...state, mode: spec.id, channel: spec.channel, tier: spec.tier };
-        if (shouldPersist) persist();
+        if (shouldPersist) persist({ mode: spec.id });
         return { ...state };
       }
       if (!isLegacyModeId(mode)) {
@@ -123,12 +123,12 @@ export default function apply(ctx             , config                   = {})  
       const mapped = resolveLegacyMode(mode);
       warn(`setMode("${mode}") 是旧模式值，已按别名映射为 channel=${mapped.channel}/tier=${mapped.tier}（0.5.x 保留别名，0.6.0 移除）`);
       state = { ...state, mode: undefined, channel: mapped.channel, tier: mapped.tier };
-      if (shouldPersist) persist();
+      if (shouldPersist) persist({ mode });
       return { ...state };
     },
     setLang: (lang, shouldPersist = true) => {
       state = { ...state, lang: lang === 'en' ? 'en' : 'zh' };
-      if (shouldPersist) persist();
+      if (shouldPersist) persist({ lang: state.lang });
       return { ...state };
     },
     statusLine: (active) => renderStatusBar(state, {

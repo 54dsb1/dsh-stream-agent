@@ -238,10 +238,14 @@ export function historyCall(cmd: TfCommand, full: boolean, remaining: number): s
     && commandFingerprint(only.command) === commandFingerprint(cmd) ? call : null;
 }
 
-/** 命令指纹（重复 id 幂等判定）：名称 + 属性 + 正文（tf-write）。确定性序列化。 */
+/** A command may outlive its body. The digest stays fixed in size and JSON
+ * framing keeps adjacent attribute names and embedded delimiters unambiguous. */
 export function commandFingerprint(cmd: TfCommand): string {
-  const attrs = Object.keys(cmd.attrs).sort().map((k) => `${k}=${cmd.attrs[k]}`).join('&');
-  return `${cmd.name}|${attrs}|${cmd.body ?? ''}`;
+  const attrs = Object.keys(cmd.attrs).sort().map(key => [key, cmd.attrs[key]]);
+  return createHash('sha256')
+    .update(JSON.stringify([cmd.name, attrs, cmd.depends_on]))
+    .update(cmd.body ?? '', 'utf16le')
+    .digest('hex');
 }
 
 /** tf-read 成功反馈的完整原文默认上限（字符）——超过则头尾保留、中段省略。

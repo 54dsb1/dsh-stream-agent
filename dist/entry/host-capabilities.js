@@ -269,12 +269,4 @@ export function safeHasEmit(ctx         )          {
   }
 }
 
-export function detailString(detail         )         {
-  if (detail instanceof Error) return detail.message;
-  if (typeof detail === 'string') return detail;
-  try {
-    return JSON.stringify(detail);
-  } catch {
-    return String(detail);
-  }
-}
+export { detailString } from './adapter-kit.js';

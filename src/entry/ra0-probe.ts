@@ -17,7 +17,7 @@ import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import type { StreamChunkLike, StreamRequestOptions } from './loop.ts';
+import type { StreamChunkLike, StreamRequestOptions } from './stream-contracts.ts';
 
 export type Ra0Verdict = 'supported' | 'unsupported' | 'unknown';
 
@@ -195,7 +195,7 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
       ],
       evidence: [
         findEvidence('entry/stream-contracts.ts', 'stream(options: StreamRequestOptions): AsyncIterable<StreamChunkLike>'),
-        findEvidence('entry/single-stream-driver.ts', 'toWireMessages(messages, this.#cfg.reasoningStrategy,'),
+        findEvidence('entry/turn/model-stream.ts', 'toWireMessages('),
       ],
     });
   }
@@ -259,7 +259,7 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
       requests: snaps,
       diff: [`每请求声明工具数 ${declared.join(' → ')}（宿主面共 ${schemas.length} 个）`],
       evidence: [
-        findEvidence('entry/single-stream-driver.ts', 'this.#lastPlan.tools'),
+        findEvidence('entry/turn/model-stream.ts', 'timeline.lastPlan.tools'),
         findEvidence('kernel/assembly.ts', 'export function projectToolDecls('),
       ],
     });
@@ -286,7 +286,7 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
       requests: snaps,
       diff: ['3 个请求均无 reasoning 块（hasReasoningBlocks=false）'],
       evidence: [
-        findEvidence('entry/single-stream-driver.ts', "case 'reasoning-delta': {"),
+        findEvidence('entry/turn/model-stream.ts', "case 'reasoning-delta':"),
         findEvidence('kernel/assembly.ts', "reasoning: 'provider-required' | 'drop-stale';"),
       ],
     });
@@ -348,7 +348,7 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
       ],
       evidence: [
         findEvidence('kernel/render.ts', 'stableMessages(): RenderMessage[]'),
-        findEvidence('entry/single-stream-driver.ts', 'toWireMessages(messages, this.#cfg.reasoningStrategy,'),
+        findEvidence('entry/turn/model-stream.ts', 'toWireMessages('),
       ],
     });
   }
@@ -428,8 +428,8 @@ export async function runRa0Probes(): Promise<Ra0ProbeResult[]> {
       requests: snaps,
       diff: requests.slice(0, 3).map((r, i) => `请求 ${i + 1}: providerInput=${r.providerInputTokens} cacheRead=${r.cacheRead} cacheWrite=${r.cacheWrite}`),
       evidence: [
-        findEvidence('entry/single-stream-driver.ts', 'requestRecord.cacheRead = u.cacheReadTokens;'),
-        findEvidence('entry/single-stream-driver.ts', 'providerInputTokens = u.inputTokens'),
+        findEvidence('entry/driver/journal.ts', 'record.cacheRead = usage.cacheReadTokens;'),
+        findEvidence('entry/driver/journal.ts', 'usage.inputTokens + usage.cacheReadTokens'),
       ],
     });
   }

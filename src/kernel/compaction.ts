@@ -92,7 +92,8 @@ export function summarizeCompactItems(items: readonly CompactItem[], opts: Compa
 /** Scan bounded summaries and choose the smallest cut meeting the target, or the largest actual gain. */
 export function planCompactionPrefix(input: {
   items: readonly CompactItem[];
-  blocks: readonly { content: string }[];
+  /** Optional measured weight includes any tool replay data removed with the block. */
+  blocks: readonly { content: string; tokens?: number }[];
   preserveIndices: ReadonlySet<number>;
   options: CompactOptions;
   totalTokens: number;
@@ -113,7 +114,7 @@ export function planCompactionPrefix(input: {
   let best = { dropCount: 0, projected: Number.POSITIVE_INFINITY, first: 0, count: 0 };
   for (const [index, block] of input.blocks.entries()) {
     if (input.preserveIndices.has(index)) continue;
-    remaining -= input.measure(block.content);
+    remaining -= block.tokens ?? input.measure(block.content);
     const header = summaryHeader(count + 1);
     chars += sizes[count]!;
     summaryTokens += weights[count]!;

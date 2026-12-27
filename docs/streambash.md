@@ -1,6 +1,6 @@
 # StreamBash
 
-Windows 版随包提供 C11 实现的 POSIX shell 子集，`bin/streambash.exe` 为 244 KiB。独立内建命令在当前进程执行，管道各段通过子进程隔离。部分未实现的语法可回退到本机 Git Bash。
+Windows 版随包提供 C11 实现的 POSIX shell 子集，`bin/streambash.exe` 为 244.5 KiB。独立内建命令在当前进程执行，管道各段通过子进程隔离。部分未实现的语法可回退到本机 Git Bash。
 
 ## 2.3.0 的适用范围
 
@@ -20,6 +20,12 @@ Windows 版随包提供 C11 实现的 POSIX shell 子集，`bin/streambash.exe` 
 - `cut` 支持 `-b -c -f`、`--complement` 和 `--output-delimiter`。`-c` 与 `-b` 均按字节选择。`tr` 分块处理，支持 ASCII 字符类、八进制转义、补集、删除和选择性压缩。多字节字符集不保证与所有区域设置一致。
 - `od` 支持单输入流、`-An -c -b -x -v -j -N -w` 和常用 `-t` 无符号、八进制、十六进制格式。`base64` 支持解码、忽略无关字节和自定义折行，包括 `-w0`。这两个工具都保留二进制输入。
 - 插件校验工作目录参数，以规范化后的路径组件判断网络共享目录。UTF-16 读取回退遵守 `offset` 与 `limit`，遇到残缺编码或嵌入空字符会保留原始读取错误。
+
+### 插件如何选择执行器
+
+在 `shellTool: auto` 下，工具列表里有 `streambash` 时优先选用它。实际选中 PowerShell 时，插件才会把单独的 `python -c` 命令转为临时脚本，避免二次解析引号。带独立工作目录、外层多段引号或其他命令的调用保留原命令。每份脚本使用独立文件名，同一工作区内的多个会话可以同时运行。
+
+`test -v`、`[ -v … ]` 和 `[[ -v … ]]` 共用变量判断逻辑。数组元素即使是空字符串也算已设置。命令替换、进程替换中，`printf '%s' case` 的最后一个参数按普通文本处理。
 
 ### 后台启动与终端
 
@@ -91,8 +97,7 @@ find src -type f -name '*.ts' -print0 | xargs -0 -r grep -nC2 'timeoutMs'
 - `head`、`tail` 对文件和管道都保留末行原字节，支持带符号的行数和字节数。普通文件按需读取，管道保留尚不能输出的尾部，超长行仍会增加内存。 `wc` 分块计数，多个文件的字符数纳入合计，读失败返回非零。
 - `sed -i` 先解析整组脚本，写到同目录的临时文件后再替换原文件。按单个文件提交，不支持带备份后缀的 `-i`、二进制 NUL 文本或重解析点。编辑模式仍需缓存该文件的输出。建议先在副本上核对改写范围。
 - 工具回传的单流字节预算包含省略标记。配置的最长超时覆盖默认超时。测试结果含明确错误或截断信号时停止提示验证通过。
-- 在 Windows 上运行 `python scripts/check-native-cases.py
-python scripts/native-diff.py --corpus test/native-cases` 检查 184 项对照用例。使用 `python scripts/bench-review.py <旧版exe> <新版exe> 15` 复现同机对照，要求 Windows、Python 3.10+。命令仅使用自建的临时文件。
+- 在 Windows 上使用 `python scripts/bench-review.py <旧版exe> <新版exe> 15` 复现同机对照，需要 Python 3.10 或更高版本。使用自建的临时文件。
 
 ### 2.1.0 行为与边界
 
@@ -323,3 +328,16 @@ python scripts/check-git-bash.py     # 需 Git for Windows，可用 --bash 指�
 - `set -o pipefail` 返回最右侧非零状态，默认取最后一段退出码。
 - 管道内建命令通过 `--sub` 子 shell 执行：变量修改不回流（与 bash 一致），cwd 修改同样不回流。
 - 输出编码按字节透传；`cmd /c dir` 这类 OEM 代码页输出不会自动转 UTF-8（现代工具均为 UTF-8）。
+
+## 原生实现的回归检查
+
+在仓库根目录用 PowerShell 执行。三套检查包含重叠场景，分别报告结果。
+
+```powershell
+node scripts/build-streambash.mjs --check
+python scripts/native-diff.py --sb bin/streambash-host.exe --jobs 6
+python scripts/check-native-cases.py bin/streambash-host.exe
+python scripts/check-git-bash.py --native bin/streambash-host.exe
+```
+
+`native-diff.py` 为每个用例创建独立目录，禁用 StreamBash 的自动回退，对比退出码和输出。需要检查文件或错误输出的用例会额外声明相应断言。比较前分别统一工作目录和 HOME 的路径表示。命令超时、筛选没有命中用例时都按失败返回。

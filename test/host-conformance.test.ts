@@ -715,3 +715,67 @@ describe('HC8. 宿主真校验器可选通道（DSH_HOST_MODULES 在位时启用
     }
   });
 });
+
+describe('StreamLoopAgent 队列生命周期', () => {
+  const msg = (text: string) => ({ content: [{ type: 'text', text }] });
+  function queued(run: (text: string) => Promise<void>, emitStatus?: (event: {status: string}) => void) {
+    let current = '';
+    const driver = {
+      pushUserTask(text: string) { current = text; },
+      runTurn: () => run(current),
+      pendingSteerMessages: [],
+      cancel() {},
+      async dispose() { return { failed: [] }; },
+    } as unknown as SingleStreamDriver;
+    return new StreamLoopAgent({ id: 'queued', driver, session: {}, emitStatus });
+  }
+
+  it('whenIdle 等待所有已排队回合，包含从 running 通知中订阅的等待者', async () => {
+    const seen: string[] = [];
+    let subscribed: Promise<void> | undefined;
+    let agent: StreamLoopAgent;
+    agent = queued(async text => {
+      await new Promise(resolve => setImmediate(resolve));
+      seen.push(text);
+    }, ({ status }) => {
+      if (status === 'running') subscribed = agent.whenIdle().then(() => { seen.push('notified'); });
+    });
+    agent.followup(msg('first'));
+    agent.followup(msg('second'));
+    const pending = agent.inbox.nextTurn;
+    await Promise.all([agent.whenIdle(), subscribed]);
+    assert.deepEqual(seen, ['first', 'second', 'notified']);
+    assert.deepEqual(pending, [msg('second')]);
+    assert.equal(agent.status, 'idle');
+  });
+
+  it('回合异常继续传给等待者，后续回合不会掩盖异常', async () => {
+    const seen: string[] = [];
+    const agent = queued(async text => {
+      seen.push(text);
+      if (text === 'bad') throw new Error('test failure');
+    });
+    agent.followup(msg('bad'));
+    agent.followup(msg('ok'));
+    await assert.rejects(agent.whenIdle(), /test failure/);
+    assert.deepEqual(seen, ['bad', 'ok']);
+    assert.equal(agent.status, 'idle');
+  });
+
+  it('空闲取消不阻止后续新回合，取消清空后新输入不被二次清除', async () => {
+    const seen: string[] = [];
+    const agent = queued(async text => { seen.push(text); });
+    agent.cancel('idle');
+    agent.followup(msg('one'));
+    agent.followup(msg('two'));
+    await agent.whenIdle();
+    assert.deepEqual(seen, ['one', 'two']);
+    agent.followup(msg('active'));
+    agent.followup(msg('drop'));
+    agent.cancel('interrupt', { keepInbox: false });
+    agent.followup(msg('fresh'));
+    await agent.whenIdle();
+    assert.equal(seen.at(-1), 'fresh');
+    assert.ok(!seen.includes('drop'));
+  });
+});

@@ -87,7 +87,7 @@ const OP_TOOL_KEYS = ['path', 'pattern', 'include', 'offset', 'limit']         ;
  * 宽容项：ops 元素的未知键忽略（与协议属性"未知降级丢弃"同纪律）；tool 缺失/非白名单
  * 不是解析失败——它是**逐操作**的 inline 错误（其余操作照常），由调用方判。
  */
-export function parseBatchBody(body        )              {
+export function parseBatchBody(body        , defaultHead = TOOL_BATCH_DEFAULTS.defaultHead)              {
   const trimmed = body.trim();
   if (trimmed === '') return { ok: false, error: 'body 为空：tf-batch 正文必须是 JSON 对象（含非空 ops 数组）' };
   let parsed         ;
@@ -105,7 +105,7 @@ export function parseBatchBody(body        )              {
   if (!Array.isArray(rawOps)) return { ok: false, error: 'ops 必须是数组' };
   if (rawOps.length === 0) return { ok: false, error: 'ops 不能为空数组（一次批量至少声明 1 个操作）' };
 
-  let head = TOOL_BATCH_DEFAULTS.defaultHead;
+  let head = Number.isSafeInteger(defaultHead) && defaultHead > 0 ? defaultHead : TOOL_BATCH_DEFAULTS.defaultHead;
   if (src['head'] !== undefined) {
     const h = src['head'];
     if (typeof h === 'number' && Number.isInteger(h) && h > 0) head = h;
@@ -124,6 +124,9 @@ export function parseBatchBody(body        )              {
     for (const key of OP_TOOL_KEYS) {
       const v = o[key];
       if (typeof v === 'string' && v !== '') attrs[key] = v;
+      else if ((key === 'offset' || key === 'limit') && typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) {
+        attrs[key] = String(v);
+      }
     }
     const op              = { tool, attrs };
     if (typeof o['select'] === 'string' && o['select'] !== '') op.select = o['select'];

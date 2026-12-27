@@ -323,6 +323,15 @@ describe('v0.6.6 P0：窗口 / 地板 / 掩码 / WAL', () => {
       const masked = ledgerOf(h, 'plugin:tf-agent/compaction').filter((d) => d['event'] === 'stage1-mask');
       assert.ok(masked.length > 0, `应有 stage1-mask 事件：${JSON.stringify(ledgerOf(h, 'plugin:tf-agent/compaction'))}`);
       assert.ok(Number(masked[0]!['savedChars']) > 0, '掩码确实省字符');
+      // The replay checks the real trigger even if no head blocks were dropped.
+      for (const event of masked) {
+        assert.equal(event['mode'], 'fixed');
+        assert.equal(event['basedOn'], 'estimate');
+        assert.equal(event['highWater'], 0.75);
+        assert.equal(event['lowWater'], 0.5);
+        assert.equal(event['targetTokens'], 20_000);
+        assert.equal(event['estimated'], event['estimatedBefore']);
+      }
       const joined = h.wireRequests.map((r) => r.contentTexts.join('\n')).join('\n');
       assert.ok(joined.includes('[retired tool-result') || joined.includes('[masked tool-result'), '历史里出现退役/掩码占位行');
     } finally { h.cleanup(); }

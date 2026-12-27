@@ -153,10 +153,15 @@ const presetRows = insertRows(join(pkgRoot, 'preset.yml'));
 
 // ---- 检查 4：README 数字（测试数 / dist 文件数 / 命令表）----
 {
-  const distEntries = existsSync(join(pkgRoot, 'dist'))
-    ? readdirSync(join(pkgRoot, 'dist'), { withFileTypes: true }).flatMap((d) =>
-        d.isDirectory() ? readdirSync(join(pkgRoot, 'dist', d.name)).map((f) => `${d.name}/${f}`) : [d.name])
-    : [];
+  function builtFiles(dir, prefix = '') {
+    return readdirSync(dir, { withFileTypes: true }).flatMap(item => {
+      const file = prefix + item.name;
+      if (item.isDirectory()) return builtFiles(join(dir, item.name), file + '/');
+      return item.isFile() ? [file] : [];
+    });
+  }
+  const distDir = join(pkgRoot, 'dist');
+  const distEntries = existsSync(distDir) ? builtFiles(distDir) : [];
   const distCount = distEntries.length;
   // Check runtime edges after TS erases type imports. Only static relative ESM
   // imports and re-exports participate. Lazy probes may import the public entry.

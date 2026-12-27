@@ -122,6 +122,8 @@ Windows 随包提供 StreamBash 2.3.0。可以直接运行常见的 `.sh` 脚本
 
 - **没看到接管标记**　检查启动时指定的 profile，确认其中加载了该插件。临时补丁与已安装的插件分开使用。
 - **面板和终端设置不同**　确认二者使用相同的 `DSH_HOME` 或 `STREAM_AGENT_STATE_DIR`。检查宿主是否显式指定了对应配置。
+- **面板提示版本冲突**　有其他进程保存了设置。刷新面板，确认最新值后再提交需要调整的字段。
+- **多进程使用同一状态目录**　请保留 `.stream-agent.lock.sqlite`。同机运行的插件进程用它协调本地写入，数据仍保存在 JSON 和 JSONL 中。故障恢复期间不要清理 `.dsh-tmp` 或 `.dsh-undo`。
 - **卸载**　执行 `dsh plugin remove @hugesb/dsh-stream-agent --profile stream`，然后重启该 profile。
 
 ## 开发与验证
@@ -135,9 +137,9 @@ npm run check
 node scripts/replay.mjs . --functions --long
 ```
 
-本版构建包含 `dist/` 79 个文件。回归结果为 1427 用例 / 1427 通过。长对话回放使用合成流，模型正确率和费用需另行实测。
+本版构建包含 `dist/` 145 个文件。回归结果为 1504 用例 / 1504 通过。长对话回放使用合成流，模型正确率和费用需另行实测。
 
-[架构与维护指南](./docs/architecture.md) 说明请求路径、配置优先级及离线对照方法。
+[架构与维护指南](./docs/architecture.md) 说明主驱动分工、配置优先级、本地事务边界、崩溃恢复及离线对照方法。
 
 [报告问题](https://github.com/54dsb1/dsh-stream-agent/issues) 时请附带 DSH 版本、操作系统、模式和最短复现步骤，先移除凭据与私有内容。
 

@@ -84,6 +84,21 @@ static size_t skip_dquote(const char *s, size_t len, size_t i) {
   return 0;
 }
 
+/* Only unquoted reserved words in command position start a case statement.
+ * Treating "case" in printf arguments as grammar consumes the closing ')'. */
+static int sub_keyword(const char *s, size_t left, const char *word) {
+  size_t n = strlen(word);
+  return left >= n && !memcmp(s, word, n)
+    && (left == n || strchr(" \t\r\n;&|()", s[n]));
+}
+
+static size_t sub_command_prefix(const char *s, size_t left) {
+  static const char *const prefixes[] = { "if", "then", "elif", "else", "while", "until", "do", "!", "{", "time" };
+  for (size_t i = 0; i < sizeof(prefixes) / sizeof(*prefixes); i++)
+    if (*s == *prefixes[i] && sub_keyword(s, left, prefixes[i])) return strlen(prefixes[i]);
+  return 0;
+}
+
 /* Skip a dollar expansion or a process substitution starting at <( or >(. */
 size_t sb_skip_dollar(const char *s, size_t len, size_t i) {
   if (i + 1 >= len) return i + 1;
@@ -133,45 +148,80 @@ size_t sb_skip_dollar(const char *s, size_t len, size_t i) {
       return 0;
     }
     int depth = 1;
+    enum { SUBJECT, IN_WORD, PATTERN, ARM } phase[64];
     int case_depth = 0, case_level[64];
+    int command_start = 1;
     size_t j = i + 2;
     while (j < len) {
       char c = s[j];
-      if (c == '\\' && j + 1 < len) { j += 2; continue; }
-      if (c == '\'') { size_t e = skip_squote(s, len, j); if (e == 0) return 0; j = e; continue; }
-      if (c == '"') { size_t e = skip_dquote(s, len, j); if (e == 0) return 0; j = e; continue; }
-      if (c == '`') { size_t e = sb_skip_backtick(s, len, j); if (e == 0) return 0; j = e; continue; }
-      /* `$(case x in x) ... esac)`：case 模式里的 `)` 不是命令替换的右括号。
-       * 只有在词首（前一字节是分隔符）出现的 case/esac 才算关键字。 */
-      if (c == 'c' || c == 'e') {
-        int boundary = j == 0 || s[j - 1] == ' ' || s[j - 1] == '\t' || s[j - 1] == '\n'
-          || s[j - 1] == ';' || s[j - 1] == '|' || s[j - 1] == '&' || s[j - 1] == '('
-          || s[j - 1] == ')' || s[j - 1] == '{' || s[j - 1] == '}';
-        if (boundary && c == 'c' && j + 4 <= len && memcmp(s + j, "case", 4) == 0
-            && (j + 4 == len || s[j + 4] == ' ' || s[j + 4] == '\t' || s[j + 4] == '\n'
-                || s[j + 4] == ')')) {
+      if (c == ' ' || c == '\t' || c == '\r') { j++; continue; }
+      int top = case_depth - 1;
+      int in_case = top >= 0 && depth == case_level[top];
+      if (c == '\n' || c == ';' || c == '|' || c == '&') {
+        if (in_case && c == ';' && j+1 < len && (s[j+1] == ';' || s[j+1] == '&'))
+          phase[top] = PATTERN;
+        command_start = 1;
+        j++;
+        continue;
+      }
+      if (in_case && phase[top] == SUBJECT && c != '#') {
+        phase[top] = IN_WORD;
+        command_start = 0;
+      } else if (in_case && phase[top] == IN_WORD && c == 'i'
+                 && strchr(" \t\r\n", s[j-1]) && sub_keyword(s+j, len-j, "in")) {
+        phase[top] = PATTERN;
+        command_start = 1;
+        j += 2;
+        continue;
+      }
+      if (c == '\\' && j + 1 < len) {
+        if (s[j+1] != '\n') command_start = 0;
+        j += 2;
+        continue;
+      }
+      if (command_start) {
+        size_t prefix = (!in_case || phase[top] == ARM) ? sub_command_prefix(s + j, len - j) : 0;
+        if (prefix) { j += prefix; continue; }
+        if ((!in_case || phase[top] == ARM) && c == 'c' && sub_keyword(s + j, len - j, "case")
+            && j + 4 < len && strchr(" \t\r\n", s[j+4])) {
           if (case_depth == 64) return 0;
+          phase[case_depth] = SUBJECT;
           case_level[case_depth++] = depth;
+          command_start = 0;
           j += 4;
           continue;
         }
-        if (boundary && c == 'e' && j + 4 <= len && memcmp(s + j, "esac", 4) == 0
-            && (j + 4 == len || s[j + 4] == ' ' || s[j + 4] == '\t' || s[j + 4] == '\n'
-                || s[j + 4] == ')' || s[j + 4] == ';')) {
-          if (case_depth > 0) case_depth--;
+        if (in_case && (phase[top] == PATTERN || phase[top] == ARM) && c == 'e'
+            && sub_keyword(s + j, len - j, "esac")) {
+          case_depth--;
+          command_start = 0;
           j += 4;
           continue;
         }
       }
+      if (in_case && phase[top] == PATTERN && command_start && c == '(') {
+        command_start = 0;
+        j++;
+        continue;
+      }
+      command_start = 0;
+      if (c == '\'') { size_t e = skip_squote(s, len, j); if (e == 0) return 0; j = e; continue; }
+      if (c == '"') { size_t e = skip_dquote(s, len, j); if (e == 0) return 0; j = e; continue; }
+      if (c == '`') { size_t e = sb_skip_backtick(s, len, j); if (e == 0) return 0; j = e; continue; }
       /* `#` at a word start opens a comment inside $(...) too. */
       if (c == '#' && (j == i + 2 || s[j - 1] == ' ' || s[j - 1] == '\t' || s[j - 1] == '\n'
           || s[j - 1] == ';' || s[j - 1] == '|' || s[j - 1] == '&' || s[j - 1] == '(')) {
         while (j < len && s[j] != '\n') j++;
         continue;
       }
-      if (c == '(') { depth++; j++; continue; }
+      if (c == '(') { depth++; command_start = 1; j++; continue; }
       if (c == ')') {
-        if (case_depth && depth == case_level[case_depth-1]) { j++; continue; }
+        if (in_case && phase[top] == PATTERN) {
+          phase[top] = ARM;
+          command_start = 1;
+          j++;
+          continue;
+        }
         depth--;
         j++;
         if (depth == 0) return j;

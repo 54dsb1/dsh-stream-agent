@@ -145,7 +145,7 @@ function withShellBinding(text: string, shellTool: string): string {
 export function composeChannelTexts(
   channel: ChannelId,
   codeSource: 'preset' | 'bridge' | 'none' | undefined,
-  cfg: { codeEnabled: boolean; callCommand: boolean; nativeTools: boolean; enablePlan: boolean; toolsHint: boolean; shellTool: 'auto' | 'bash' | 'pwsh' | 'cmd' | 'streambash' | 'custom'; noteLog: { enabled: boolean; section: boolean }; contentIdentity: { enabled: boolean } },
+  cfg: { codeEnabled: boolean; callCommand: boolean; nativeTools: boolean; enablePlan: boolean; toolsHint: boolean; dynamicShellHint?: boolean; shellTool: 'auto' | 'bash' | 'pwsh' | 'cmd' | 'streambash' | 'custom'; noteLog: { enabled: boolean; section: boolean }; contentIdentity: { enabled: boolean } },
   config: StreamDriverConfig,
   descriptor?: PtcRuntimeDescriptor,
 ): { system: string; protocol: string; toolSchemas: string; invariants: string } {
@@ -242,7 +242,9 @@ export function composeChannelTexts(
     + (cfg.codeEnabled && config.codeLoop?.enabled === true ? `\n\n${DEFAULT_CODE_LOOP_PROTOCOL_SECTION}` : '')
     + (cfg.callCommand ? `\n\n${config.callProtocolText ?? DEFAULT_CALL_PROTOCOL_SECTION}` : '')
     + (config.protocolAppend ? `\n\n${config.protocolAppend}` : '');
-  const shellHintOn = (cfg.toolsHint || cfg.shellTool !== 'auto') && process.platform === 'win32' && cfg.shellTool !== 'custom';
+  // A live tool surface is resolved just before step one. Its hint describes
+  // the actual fallback route without rewriting an already cached prefix.
+  const shellHintOn = !cfg.dynamicShellHint && (cfg.toolsHint || cfg.shellTool !== 'auto') && process.platform === 'win32' && cfg.shellTool !== 'custom';
   const shellDialect = cfg.shellTool === 'bash' || cfg.shellTool === 'streambash'
     ? 'posix'
     : cfg.shellTool === 'pwsh'

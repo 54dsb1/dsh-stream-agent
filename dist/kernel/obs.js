@@ -478,7 +478,7 @@ export function staleLine(
 export class ObservationLedger {
                    threshold        ;
                    sink          ;
-                   spanLedgerEnabled         ;
+           spanLedgerEnabled         ;
                    redactEnabled         ;
 
           seqCounter = 0;
@@ -618,7 +618,7 @@ export class ObservationLedger {
    *  - 无重叠（或账本关闭）→ 正常返回正文；
    *  - 未知句柄 → null（调用方上报，内核不静默吞）。
    */
-  peekWithLedger(handle        , fromLine        , toLine        , _requestSeq        , options                             )                        {
+  peekWithLedger(handle        , fromLine        , toLine        , _requestSeq        , options                                                        )                        {
     handle = this.resolveHandle(handle);
     const content = this.contentByHandle.get(handle);
     if (content === undefined) return null;
@@ -635,7 +635,7 @@ export class ObservationLedger {
     if (from > to) return { kind: 'content', handle, from, to, text: '', note: '空区间' };
     const currentHash = this.hashByHandle.get(handle) ?? hashContent(content);
     // 有效账本 = 同内容哈希的投递记录（正文已变化的历史投递不算数）
-    const spans = this.spanLedgerEnabled
+    const spans = this.spanLedgerEnabled && !options?.ignoreDelivered
       ? (this.deliveredSpans.get(handle) ?? []).filter((s) => s.contentHash === currentHash)
       : [];
     const fullyCovered = spans.some((s) => s.from <= from && s.to >= to);
@@ -886,14 +886,18 @@ export class ObservationLedger {
    * 0.6.2（第四轮）：覆盖已登记句柄的**取回正文**（tf-peek 的唯一读取源）。
    *
    * 只用于"工具回包 ≠ 工具产出"的形态：写类命令的宿主回包是 `Wrote N bytes`，而模型
-   * 需要的是落盘后的文件内容（回验纪律/压缩后恢复都指引 tf-peek）。不新增观测、不改
-   * hash/目录/span 账本——分类、[unchanged] 与写→读去重仍按登记时的工具回包口径。
+   * 需要的是落盘后的文件内容。观测分类和目录沿用回执，取回哈希与投递区间跟随可见正文。
    * 未知句柄（未登记/已淘汰）直接忽略，不制造内容。
    */
   overrideRetrievedContent(handle        , content        )       {
     const resolved = this.resolveHandle(handle);
-    if (!this.contentByHandle.has(resolved)) return;
-    this.contentByHandle.set(resolved, content);
+    const previous = this.contentByHandle.get(resolved);
+    if (previous === undefined) return;
+    const visible = this.redactEnabled ? redactSecrets(content) : content;
+    if (visible === previous) return;
+    this.contentByHandle.set(resolved, visible);
+    this.hashByHandle.set(resolved, hashContent(visible));
+    this.deliveredSpans.delete(resolved);
   }
 
   /**

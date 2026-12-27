@@ -46,7 +46,7 @@ def parse_cases(path):
     cases = []
     lines = path.read_text(encoding='utf-8').split('\n')
     current = None
-    for line in lines:
+    for number, line in enumerate(lines, start=1):
         if line.startswith('=== '):
             if current is not None:
                 cases.append(current)
@@ -55,7 +55,7 @@ def parse_cases(path):
             for item in parts[1:]:
                 key, _, value = item.partition('=')
                 attrs[key] = value
-            current = {'id': parts[0], 'attrs': attrs, 'body': [], 'line': len(cases) + 1}
+            current = {'id': parts[0], 'attrs': attrs, 'body': [], 'line': number}
         elif current is not None:
             current['body'].append(line)
     if current is not None:
@@ -111,16 +111,20 @@ class Runner:
         rest = fwd[2:]
         posix_sb = '/' + drive.lower() + rest
         posix_ref = self.cyg_prefix + '/' + drive.lower() + rest
-        return [win_dir, fwd, posix_sb, posix_ref]
+        forms = [win_dir, fwd, posix_sb, posix_ref]
+        # An existing MSYS runtime can retain the host TEMP mount even when
+        # the child gets a different TMP. Match only this exact fixture path,
+        # including the randomized suite directory, never a generic /tmp.
+        relative = Path(win_dir).relative_to(tempfile.gettempdir())
+        forms.append('/tmp/' + relative.as_posix())
+        return forms
 
     def normalize(self, data, forms):
         text = data
-        for form in sorted(forms, key=len, reverse=True):
-            if not form:
-                continue
-            for variant in (form, form.replace('\\', '/'), form.upper(), form.lower()):
-                if variant:
-                    text = text.replace(variant.encode('utf-8'), b'<TMP>')
+        for form, token in forms:
+            variants = {form, form.replace('\\', '/'), form.upper(), form.lower()}
+            for variant in sorted(variants, key=len, reverse=True):
+                text = text.replace(variant.encode('utf-8'), token)
         return text
 
     def run(self, case, tmp_base):
@@ -173,7 +177,8 @@ class Runner:
                 code, out, err = proc.returncode, proc.stdout, proc.stderr
             except subprocess.TimeoutExpired:
                 code, out, err = 'timeout', b'', b''
-            forms = self.forms(str(data)) + self.forms(str(home))
+            forms = [(p, b'<CWD>') for p in self.forms(str(data))]
+            forms.extend((p, b'<HOME>') for p in self.forms(str(home)))
             outputs[side] = {
                 'code': code,
                 'stdout': self.normalize(out, forms),
@@ -182,6 +187,8 @@ class Runner:
             }
         ref, sb = outputs['ref'], outputs['sb']
         result = {}
+        if 'timeout' in (ref['code'], sb['code']):
+            return 'fail', 'timeout', {'code': (ref['code'], sb['code'])}
         if ref['code'] != sb['code']:
             result['code'] = (ref['code'], sb['code'])
         if ref['stdout'] != sb['stdout']:
@@ -235,12 +242,20 @@ def main():
     with tempfile.TemporaryDirectory(prefix='sb-diff-') as tmp:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futures = {}
+            workspaces = set()
             for path in files:
                 for case in parse_cases(path):
                     if args.only and args.only not in case['id'] and args.only not in path.name:
                         continue
                     work = Path(tmp) / ('%s-%s' % (path.stem, re.sub(r'[^A-Za-z0-9_.-]', '_', case['id'])))
+                    if any(part in ('', '.', '..') for part in (path.stem, case['id'])):
+                        sys.exit(f"invalid case ID in {path}:{case['line']}")
+                    if work in workspaces:
+                        sys.exit(f"duplicate case path {work.name} in {path}:{case['line']}")
+                    workspaces.add(work)
                     futures[pool.submit(runner.run, case, work)] = (path, case)
+            if not futures:
+                sys.exit('no cases matched the requested filter')
             for future in concurrent.futures.as_completed(futures):
                 path, case = futures[future]
                 status, aspects, result = future.result()

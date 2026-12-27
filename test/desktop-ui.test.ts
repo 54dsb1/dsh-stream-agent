@@ -592,3 +592,106 @@ test('0.8.1 invalid limit replacements and unsupported controls refuse before an
   assert.equal((await invoke(legacy,postBody({mode:'a'}))).status,400);
   assert.equal((await invoke(legacy,postBody({limits:null}))).status,400);
 });
+
+test('真实运行时一次提交模式、语言、开关和上限，旧页面冲突不修改活动会话', async t => {
+  const { default: applyLoop } = await import('../src/entry/loop.ts');
+  const { updatePersistedControl, readPersistedControl } = await import('../src/entry/control-state.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-control-tx-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'control.json');
+  const original = '2099-01-01T00:00:00.000Z';
+  writeFileSync(file, JSON.stringify({ updatedAt: original, limits: { maxInputTokens: 1_000_000 } }));
+  const services: Record<string, any> = {
+    agents: { setFactory: () => () => {} },
+    tools: { execute: async () => ({ results: [] }) },
+    llm: { async *stream() { throw new Error('test must not make any model request'); } },
+    sessions: {
+      prepare(id: string) {
+        return { id, header: { id }, append() {}, snapshotEvents: () => [] };
+      },
+    },
+    logger: { warn() {} },
+  };
+  const ctx = { ...ctxWith(services), provide(key: string, value: unknown) { services[key] = value; } };
+  const loop = applyLoop(ctx, { stateDir: dir, persistFallback: false });
+  t.after(() => loop.dispose());
+  const session = await loop.factory.createAgent(ctx, { sessionId: 'live', agentOptions: { provider: 'offline', model: 'test' } });
+  t.after(() => session.dispose());
+  const runtime = services.streamAgentRuntime;
+  const first = await invoke(ctx, postBody({
+    mode: 'b', contextFold: false, lang: 'en', limits: { maxSteps: 23 }, expectedUpdatedAt: original,
+  }));
+  assert.equal(first.status, 200, first.payload);
+  const a = readPersistedControl(dir);
+  assert.equal(a.updatedAt, '2099-01-01T00:00:00.001Z');
+  assert.equal(a.state.mode, 'b');
+  assert.equal(a.state.lang, 'en');
+  assert.equal(a.state.contextFold, false);
+  assert.deepEqual(a.limits, { maxSteps: 23, maxInputTokens: 1_000_000 });
+  assert.equal(runtime.status().runtime.effective.maxSteps, 23);
+
+  // Deterministically insert a competing CLI change after the HTTP read.
+  const submit = runtime.applyControlPatch;
+  runtime.applyControlPatch = (...args: unknown[]) => {
+    updatePersistedControl({ lang: 'zh' }, { stateDir: dir });
+    return submit(...args);
+  };
+  const conflict = await invoke(ctx, postBody({
+    lang: 'en', limits: { maxSteps: 7 }, tier: 'deep', expectedUpdatedAt: a.updatedAt,
+  }));
+  assert.equal(conflict.status, 409);
+  const latest = JSON.parse(conflict.payload);
+  assert.equal(latest.error.code, 'stale');
+  assert.equal(latest.status.lang, 'zh');
+  assert.equal(latest.status.updatedAt, '2099-01-01T00:00:00.002Z');
+  assert.equal(runtime.status().runtime.effective.maxSteps, 23);
+  assert.equal(readPersistedControl(dir).state.mode, 'b');
+  runtime.applyControlPatch = submit;
+
+  const before = readFileSync(file);
+  for (const patch of [
+    { mode: 'c', lang: 'en' },
+    { lang: 'en', tier: 'deep', limits: { maxSteps: 25, bogus: 3 } },
+    { lang: 'en', budget: { maxSteps: -1 } },
+  ]) {
+    const rejected = await invoke(ctx, postBody(patch));
+    assert.equal(rejected.status, 400, rejected.payload);
+    assert.deepEqual(readFileSync(file), before);
+    assert.equal(runtime.status().runtime.effective.maxSteps, 23);
+  }
+  assert.equal(runtime.setMode('lean').ok, true);
+  assert.equal(readPersistedControl(dir).updatedAt, '2099-01-01T00:00:00.003Z', 'legacy is one write too');
+});
+
+test('控制状态不泄漏配置覆盖值，卸载只释放一次，注册生命周期失败能撤销接管', async t => {
+  const { default: applyLoop } = await import('../src/entry/loop.ts');
+  const { updatePersistedControl, readPersistedControl } = await import('../src/entry/control-state.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-control-lifecycle-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  updatePersistedControl({ lang: 'en', mode: 'a', contextFold: false }, { stateDir: dir });
+  let calls = 0;
+  let runtime: any;
+  const host = {
+    agents: { setFactory: () => () => { calls++; } },
+    tools: { execute: async () => ({ results: [] }) },
+    llm: { async *stream() {} },
+    logger: { warn() {} },
+    provide(name: string, service: unknown) { if (name === 'streamAgentRuntime') runtime = service; },
+  };
+  const config = { stateDir: dir, lang: 'zh', contextFold: true, limits: { maxSteps: 55 } };
+  const loop = applyLoop(host, config);
+  try {
+    assert.equal(runtime.applyControlPatch({ lang: 'en', limits: { maxSteps: 1 } }).code, 'locked');
+    assert.equal(runtime.setSwitches({ contextRaw: true }).code, 'locked');
+    assert.equal(runtime.setLimits({ keepRecent: 20 }).ok, true);
+    const saved = readPersistedControl(dir);
+    assert.equal(saved.state.lang, 'en');
+    assert.equal(saved.state.contextFold, false);
+    assert.equal(saved.state.mode, 'a');
+    assert.deepEqual(saved.limits, { keepRecent: 20 });
+    assert.equal(runtime.status().effective.maxSteps, 55);
+  } finally { loop.dispose(); loop.dispose(); }
+  assert.equal(calls, 1);
+  assert.throws(() => applyLoop({ ...host, effect() { throw new Error('registration failed'); } }, config), /registration failed/);
+  assert.equal(calls, 2);
+});

@@ -342,3 +342,32 @@ describe('0.5.0 取回：指标口径（§7.4）', () => {
     }
   });
 });
+
+describe('写入回执和文件正文的生命周期', () => {
+  it('回执取回过也不能折叠后来补入的文件正文，替换只失效该句柄', () => {
+    const obs = new ObservationLedger();
+    const handle = obs.observe({ tool: 'tf-write', ok: true, key: 'a', content: 'saved', callId: 'w' }).handle!;
+    const other = obs.observe({ tool: 'tf-read', ok: true, key: 'b', content: 'other', callId: 'r' }).handle!;
+    obs.recordDelivered(handle, 1, 1, 1);
+    obs.recordDelivered(other, 1, 1, 1);
+    obs.overrideRetrievedContent(handle, 'new content');
+    const changed = obs.peekWithLedger(handle, 1, 1, 2);
+    assert.ok(changed?.kind === 'content' && changed.text === 'new content');
+    assert.equal(obs.peekWithLedger(other, 1, 1, 2)?.kind, 'unchanged');
+    obs.recordDelivered(handle, 1, 1, 2);
+    obs.overrideRetrievedContent(handle, 'new content');
+    assert.equal(obs.peekWithLedger(handle, 1, 1, 3)?.kind, 'unchanged');
+  });
+
+  it('补入的正文遵守与普通读取相同的脱敏配置', () => {
+    const body = 'api_key="test_placeholder_123456789"';
+    for (const redact of [true, false]) {
+      const obs = new ObservationLedger({ redact });
+      const handle = obs.observe({ tool: 'tf-write', ok: true, key: 'a', content: 'saved', callId: 'w' }).handle!;
+      const other = obs.observe({ tool: 'tf-read', ok: true, key: 'b', content: body, callId: 'r' }).handle!;
+      obs.overrideRetrievedContent(handle, body);
+      assert.equal(obs.contentOf(handle), obs.contentOf(other));
+      assert.equal(obs.contentOf(handle)!.includes('[REDACTED]'), redact);
+    }
+  });
+});

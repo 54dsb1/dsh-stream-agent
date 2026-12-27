@@ -15,10 +15,11 @@
 // 保证 CLI 与插件装载横幅的中英文案、宽度、语义完全一致）。
 
 import { readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { CHANNEL_SPECS, TIER_SPECS, getChannel, getTier, getAgentMode, normalizeAgentMode, isChannelId, isLegacyModeId, isTierId, resolveLegacyMode } from '../kernel/modes.js';
 import { PROTOCOL_LEVELS, PROTOCOL_SECTION_IDS, protocolPreview, SECTION_TEXTS } from '../kernel/protocol.js';
                                                                                                       
-import { DEFAULT_CODE_PROTOCOL_SECTION, DEFAULT_CALL_PROTOCOL_SECTION } from './loop.js';
+import { DEFAULT_CODE_PROTOCOL_SECTION, DEFAULT_CALL_PROTOCOL_SECTION } from './stream-prompts.js';
 import {
   createControlState,
   isLang,
@@ -30,7 +31,7 @@ import {
 } from '../kernel/control-bar.js';
                                                                    
 import { VERSION } from '../version.js';
-import { controlFileOf, parseSwitchValue, readPersistedControl, updatePersistedLimits, writePersistedControl } from './control-state.js';
+import { controlFileOf, parseSwitchValue, readPersistedControl, updatePersistedControl, updatePersistedLimits } from './control-state.js';
 import {
   LIMIT_SPECS,
   THINKFLOW_ALIGNED_LIMITS,
@@ -44,7 +45,7 @@ import {
                                                                  
 import { ControlSession } from './control-session.js';
 import { resolveStateDir } from './json-persistence.js';
-import { appendIntentRecord, intentFileOf, loadIntentRecords, pendingIntents } from './intent-log.js';
+import { acknowledgeSessionIntents, loadIntentRecords, pendingIntents } from './intent-log.js';
 
 const CLEAR = '\x1b[2J\x1b[H';
 
@@ -55,10 +56,6 @@ function columns()         {
 function loadState()               {
   const { state } = readPersistedControl();
   return createControlState(state);
-}
-
-function save(state              )         {
-  return writePersistedControl(state);
 }
 
 function print(lines                   )       {
@@ -97,7 +94,7 @@ function usage(lang      )           {
 
 function runInteractive(initial              )       {
   const session = new ControlSession(initial, {
-    save: (next) => save(next),
+    save: (_next, patch) => updatePersistedControl(patch),
     columns: () => process.stdout.columns,
   });
 
@@ -403,8 +400,7 @@ function main(argv                   )         {
         print([t('unknownChannel', state.lang)]);
         return 2;
       }
-      const next               = { ...state, mode: undefined, channel: target };
-      const file = save(next);
+      const { state: next, file } = updatePersistedControl({ channel: target });
       if (json) {
         process.stdout.write(`${renderJson(next, { version: VERSION })}\n`);
       } else {
@@ -425,8 +421,7 @@ function main(argv                   )         {
         print([t('unknownTier', state.lang)]);
         return 2;
       }
-      const next               = { ...state, mode: undefined, tier: target };
-      const file = save(next);
+      const { state: next, file } = updatePersistedControl({ tier: target });
       if (json) {
         process.stdout.write(`${renderJson(next, { version: VERSION })}\n`);
       } else {
@@ -439,25 +434,19 @@ function main(argv                   )         {
     case 'fold':
     case 'raw': {
       // 0.6.0 区块 D：布尔开关（on/off/toggle；缺省 = toggle）。手工修改清除预设标记。
-      const current = command === 'fold'
-        ? state.contextFold !== false
-          : state.contextRaw === true;
       const target = rest[1];
-      let next         ;
-      if (target === undefined || target === 'toggle') {
-        next = !current;
-      } else {
-        const parsed = parseSwitchValue(target);
-        if (parsed === undefined) {
-          print([`${command}: on|off|toggle（${state.lang === 'zh' ? '当前' : 'current'} ${current ? 'on' : 'off'}）`]);
-          return 2;
-        }
-        next = parsed;
+      const toggle = target === undefined || target === 'toggle';
+      const parsed = parseSwitchValue(target);
+      if (!toggle && parsed === undefined) {
+        const current = command === 'fold' ? state.contextFold !== false : state.contextRaw === true;
+        print([`${command}: on|off|toggle（${state.lang === 'zh' ? '当前' : 'current'} ${current ? 'on' : 'off'}）`]);
+        return 2;
       }
-      const nextState               = command === 'fold'
-        ? { ...state, contextFold: next }
-          : { ...state, contextRaw: next };
-      const file = save(nextState);
+      const { file, state: nextState } = updatePersistedControl(current =>
+        command === 'fold'
+          ? { contextFold: parsed ?? current.contextFold === false }
+          : { contextRaw: parsed ?? current.contextRaw !== true });
+      const next = command === 'fold' ? nextState.contextFold !== false : nextState.contextRaw === true;
       const label = command === 'fold'
         ? t('foldLabel', state.lang)
           : t('rawLabel', state.lang);
@@ -480,8 +469,7 @@ function main(argv                   )         {
       const agentMode = normalizeAgentMode(target);
       if (agentMode !== undefined) {
         const spec = getAgentMode(agentMode) ;
-        const next               = { ...state, channel: spec.channel, tier: spec.tier, mode: agentMode };
-        const file = save(next);
+        const { state: next, file } = updatePersistedControl({ mode: agentMode });
         if (json) process.stdout.write(`${renderJson(next, { version: VERSION })}\n`);
         else print([`mode=${agentMode} (${spec.label[state.lang]}) → channel=${spec.channel} tier=${spec.tier}`, `${t('saved', state.lang)}: ${file}`]);
         return 0;
@@ -491,8 +479,7 @@ function main(argv                   )         {
         return 2;
       }
       const mapped = resolveLegacyMode(target);
-      const next               = { ...state, mode: undefined, channel: mapped.channel, tier: mapped.tier };
-      const file = save(next);
+      const { state: next, file } = updatePersistedControl({ mode: target });
       if (json) {
         process.stdout.write(`${renderJson(next, { version: VERSION })}\n`);
       } else {
@@ -508,8 +495,7 @@ function main(argv                   )         {
         print([t('unknownLang', state.lang)]);
         return 2;
       }
-      const next               = { ...state, lang: target };
-      save(next);
+      const { state: next } = updatePersistedControl({ lang: target });
       print([renderStatusBar(next, { version: VERSION, columns: columns() })]);
       return 0;
     }
@@ -532,43 +518,29 @@ function main(argv                   )         {
         return 0;
       }
       if (ackTarget !== undefined) {
-        // 0.6.1 审计 P3：列表显示的是安全化文件名，用户拿原始 sessionId --ack 会失败。
-        // 先在文件名命中；未命中则按记录里的原始 sessionId 反查（含 ':'/'/' 的 id 必走这条）。
-        let matchedSession = sessions.includes(ackTarget) ? ackTarget : undefined;
-        if (matchedSession === undefined) {
-          for (const session of sessions) {
-            const { records } = loadIntentRecords(intentFileOf(stateRoot, session));
-            if (records.some((r) => r.type === 'intent' && r.sessionId === ackTarget)) {
-              matchedSession = session;
-              break;
-            }
-          }
-        }
-        if (matchedSession === undefined) {
-          print([zh ? `未知会话：${ackTarget}` : `Unknown session: ${ackTarget}`]);
+        const count = acknowledgeSessionIntents(intentsDir, ackTarget);
+        if (count === undefined) {
+          print([zh ? `会话不存在或文件名有歧义，请使用原始会话 ID：${ackTarget}` : `Unknown or ambiguous session, use its original ID: ${ackTarget}`]);
           return 2;
         }
-        const file = intentFileOf(stateRoot, matchedSession);
-        const { records } = loadIntentRecords(file);
-        const open = pendingIntents(records).filter((p) => p.state === 'pending');
-        if (open.length === 0) {
+        if (count === 0) {
           print([zh ? `会话 ${ackTarget} 没有待核对的意图。` : `Session ${ackTarget} has no pending intents.`]);
           return 0;
         }
-        appendIntentRecord(file, { type: 'ack', seq: records.length + 1, at: new Date().toISOString(), intentSeqs: open.map((p) => p.intent.seq), note: 'cli --ack' });
         print([zh
-          ? `已确认 ${open.length} 条意图（会话 ${ackTarget}）：下一次 resume 不再停机核对。`
-          : `Acked ${open.length} intent(s) for session ${ackTarget}: next resume will not halt.`]);
+          ? `已确认 ${count} 条意图（会话 ${ackTarget}）：下一次 resume 不再停机核对。`
+          : `Acked ${count} intent(s) for session ${ackTarget}: next resume will not halt.`]);
         return 0;
       }
       const lines           = [zh ? '写前意图核对（F6）：' : 'Intent triage (F6):'];
       for (const session of sessions) {
-        const { records, badLines } = loadIntentRecords(intentFileOf(stateRoot, session));
-        const pending = pendingIntents(records).filter((p) => p.state === 'pending');
-        const failed = pendingIntents(records).filter((p) => p.state === 'failed');
+        const { records, badLines } = loadIntentRecords(join(intentsDir, session + '.jsonl'));
+        const open = pendingIntents(records);
+        const pending = open.filter(p => p.state === 'pending');
+        const failed = open.filter(p => p.state === 'failed');
         lines.push(`  ${session}: ${zh ? '待核对' : 'pending'} ${pending.length} · ${zh ? '失败已闭合' : 'failed(closed)'} ${failed.length}${badLines > 0 ? ` · ${zh ? '坏行' : 'bad lines'} ${badLines}` : ''}`);
         for (const p of pending) {
-          lines.push(`    - [seq ${p.intent.seq}] ${p.intent.op} ${p.intent.path} (cmd=${p.intent.cmdId} fp=${p.intent.fingerprint} at=${p.intent.at})`);
+          lines.push(`    - [seq ${p.intent.seq}] ${p.intent.op} ${p.intent.path} (session=${JSON.stringify(p.intent.sessionId)} cmd=${p.intent.cmdId} fp=${p.intent.fingerprint} at=${p.intent.at})`);
         }
       }
       lines.push('', zh

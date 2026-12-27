@@ -10,7 +10,12 @@ export class AssistantStream {
   #reasoningLastIndex: number | null = null;
   prose = '';
 
-  constructor(ports: DriverPorts) { this.#ports = ports; }
+  readonly #warn: DriverPorts['onWarning'];
+
+  constructor(ports: DriverPorts, warn = ports.onWarning) {
+    this.#ports = ports;
+    this.#warn = warn;
+  }
 
   begin(turn: number, step: number, sessionId: string | undefined, agent: unknown): void {
     this.#sessionId = sessionId;
@@ -102,7 +107,7 @@ export class AssistantStream {
       this.#ports.emitHostEvent('agent/assistant-stream', { agent: this.#agentRef, frame });
     } catch (error) {
       this.#frameBroken = true;
-      this.#ports.onWarning?.('assistant-stream 实时帧发射失败（已熔断，本会话不再发）', error);
+      this.#warn?.('assistant-stream 实时帧发射失败（已熔断，本会话不再发）', error);
     }
   }
 
@@ -234,7 +239,7 @@ export class AssistantStream {
         ...(live.reasoning === undefined ? {} : { reasoning: live.reasoning }),
       });
     } catch (error) {
-      this.#ports.onWarning?.('流中内部操作前的 assistant 消息写入失败（fail-open，内容留给流末消息）', error);
+      this.#warn?.('流中内部操作前的 assistant 消息写入失败（fail-open，内容留给流末消息）', error);
     }
     if (settlement !== undefined && settlement.seq !== undefined) this.commitSegment(live);
     this.endAttempt(settlement);

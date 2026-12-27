@@ -602,7 +602,7 @@ static int test_primary(TestP *t) {
   if ((!strcmp(a,"-R") || !strcmp(a,"-v")) && t->i+1<t->argc) {
     const char *var=t->argv[t->i+1];
     t->i+=2;
-    return a[1]=='R' ? (sb_attr_get(t->sh,var)&VA_NAMEREF) && sb_ref_raw(t->sh,var) : sb_var_get(t->sh,var)!=NULL;
+    return a[1]=='R' ? (sb_attr_get(t->sh,var)&VA_NAMEREF) && sb_ref_raw(t->sh,var) : sb_var_is_set(t->sh, var);
   }
   if (strcmp(a, "(") == 0) {
     t->i++;

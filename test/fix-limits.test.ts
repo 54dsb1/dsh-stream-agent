@@ -616,3 +616,52 @@ it('JSONL 降级存储恢复时保留会话头和继承事件数', async () => {
     } finally { await reader.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+describe('本地降级存储的写入一致性', () => {
+  it('旧窗口更新其他键不能回退已更新的同名键', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'tf-kv-windows-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const open = () => new JsonFileKvUnit(dir, 'shared', () => {});
+    const first = open();
+    await first.putRecord('handles', 'a', 1);
+    const second = open();
+    await first.putRecord('handles', 'a', 2);
+    await second.putRecord('handles', 'b', 3);
+    assert.deepEqual((await open().loadAll()).tables.handles, { a: 2, b: 3 });
+  });
+
+  it('失败的写入不污染后续队列或可见快照', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'tf-kv-rollback-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const kv = new JsonFileKvUnit(dir, 'unit', () => {});
+    await assert.rejects(kv.putRecord('blobs', 'bad', 1n));
+    await kv.putRecord('blobs', 'ok', 42);
+    assert.deepEqual((await kv.loadAll()).tables.blobs, { ok: 42 });
+  });
+
+  it('恢复无尾换行或损坏的日志后，追加的第一条事件仍能读回', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'tf-jsonl-tail-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    for (const [id, tail, expected] of [['valid', '{"i":1}', [{ i: 1 }, { i: 2 }]], ['torn', '{"i":', [{ i: 2 }]]] as const) {
+      const store = createJsonlPersistence(dir, id, () => {});
+      await store.create({ id });
+      const file = join(dir, id + '.jsonl');
+      writeFileSync(file, readFileSync(file, 'utf8') + tail);
+      await (await store.open(id, 'rw')).append([{ i: 2 }]);
+      assert.deepEqual((await (await store.open(id, 'r')).read(0)).events, expected);
+    }
+  });
+
+  it('镜像 append 不改变宿主私有字段方法和 getter 的接收者', () => {
+    class Session {
+      #n = 0;
+      append() { return { seq: ++this.#n }; }
+      get seq() { return this.#n; }
+      snapshotEvents() { return [this.#n]; }
+    }
+    const session = withEventCapture(new Session(), { appendEvents() {} }, () => {}) as Session;
+    session.append();
+    assert.equal(session.seq, 1);
+    assert.deepEqual(session.snapshotEvents(), [1]);
+  });
+});

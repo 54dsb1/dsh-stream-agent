@@ -287,6 +287,7 @@ char *sb_capture(Shell *sh, const char *src, size_t len);
 
 /* --------------------------------------------------------------- vars */
 const char *sb_var_get(Shell *sh, const char *name);
+int sb_var_is_set(Shell *sh, const char *expr);
 void sb_var_set(Shell *sh, const char *name, const char *value, int exported);
 void sb_var_unset(Shell *sh, const char *name);
 void sb_elem_unset(Shell *sh, const char *name, const char *sub);   /* unset a[k]: keeps the array */

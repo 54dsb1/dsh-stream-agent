@@ -312,16 +312,21 @@ export function renderHash(messages                          )         {
                                                                   
 
                        
-                        
-                    
-                  
-                                                             
-                               
-                                                                                          
-                                
-                             
-                                      
+                                 
+                                                                                      
+                                            
  
+
+function appendBlock(kind                 , msg               )              {
+  const message = Object.freeze({
+    role: msg.role,
+    content: msg.content,
+    ...(msg.source === undefined ? {} : { source: msg.source }),
+    ...(msg.exchange === undefined ? {} : { exchange: msg.exchange }),
+    ...(msg.media === undefined ? {} : { media: msg.media }),
+  });
+  return { kind, message };
+}
 
                      
                     
@@ -411,10 +416,7 @@ export class ContextRenderer {
       throw new Error('appendHistory 不接受 system 消息：system 属于稳定前缀');
     }
     // v0.4.2：source 必须保留（assistant 块不带 source = 请求在宿主 forAdapter 崩溃）。
-    this.#appendBlocks.push({ kind: 'history', role: msg.role, content: msg.content,
-      ...(msg.source === undefined ? {} : { source: msg.source }),
-      ...(msg.exchange === undefined ? {} : { exchange: msg.exchange }),
-      ...(msg.media === undefined ? {} : { media: msg.media }) });
+    this.#appendBlocks.push(appendBlock('history', msg));
   }
 
   /**
@@ -424,11 +426,7 @@ export class ContextRenderer {
   appendHandleDelta(delta                      )          {
     const content = renderHandleDelta(delta);
     if (content === null) return false;
-    this.#appendBlocks.push({
-      kind: 'handle-delta',
-      role: 'user',
-      content,
-    });
+    this.#appendBlocks.push(appendBlock('handle-delta', { role: 'user', content }));
     return true;
   }
 
@@ -461,7 +459,7 @@ export class ContextRenderer {
         '[回合冻结动态段 O4：取值于本回合，此后字节不变]',
         ...keys.map((k) => `${k}: ${dynamics[k]}`),
       ].join('\n');
-      this.#appendBlocks.push({ kind: 'turn-frozen', role: 'user', content });
+      this.#appendBlocks.push(appendBlock('turn-frozen', { role: 'user', content }));
     }
   }
 
@@ -489,7 +487,7 @@ export class ContextRenderer {
 
   /** 追加区总字符数（段边界只看增长部分；system 前缀恒定不计入）。 */
   get appendChars()         {
-    return this.#appendBlocks.reduce((n, b) => n + b.content.length, 0);
+    return this.#appendBlocks.reduce((n, b) => n + b.message.content.length, 0);
   }
 
   // ------------------------------------------------------------------- 装配
@@ -497,15 +495,9 @@ export class ContextRenderer {
   /** 稳定段 = 稳定前缀 ++ 追加区（不含易变尾）。v0.4.2：assistant 块的 source 随装配
    *  透传（宿主 forAdapter 读 assistant 消息的 source.replayState，缺失即崩）。 */
   stableMessages()                  {
-    return [
-      ...this.#prefix,
-      ...this.#appendBlocks.map((b) => (
-        { role: b.role, content: b.content,
-          ...(b.source === undefined ? {} : { source: b.source }),
-          ...(b.exchange === undefined ? {} : { exchange: b.exchange }),
-          ...(b.media === undefined ? {} : { media: b.media }) }
-      )),
-    ];
+    // The list is private to the caller. Reusing immutable entries allows
+    // cost estimates to skip rescanning old text on each request.
+    return [...this.#prefix, ...this.#appendBlocks.map(b => b.message)];
   }
 
   /** 尚未进入稳定段、但会随下一请求发送的内容。 */
@@ -530,12 +522,12 @@ export class ContextRenderer {
     {
     return {
       parts: { ...this.#prefixParts },
-      append: this.#appendBlocks.map((b) => ({
-        kind: b.kind,
-        role: b.role,
-        content: b.content,
-        ...(b.source === undefined ? {} : { source: b.source }),
-        ...(b.media === undefined ? {} : { media: b.media }),
+      append: this.#appendBlocks.map(({ kind, message }) => ({
+        kind,
+        role: message.role,
+        content: message.content,
+        ...(message.source === undefined ? {} : { source: message.source }),
+        ...(message.media === undefined ? {} : { media: message.media }),
       })),
       // 与 renderTail 逐块对齐：易变动态块（每请求重建）排在易变尾最前面。
       tail: [
@@ -619,7 +611,7 @@ export class ContextRenderer {
     const end = Math.max(0, Math.min(dropCount, this.#appendBlocks.length));
     const prefix = this.#appendBlocks.slice(0, end);
     const preserved = prefix.filter((_block, index) => opts.preserveIndices?.has(index) === true);
-    const dropped = prefix.filter((_block, index) => opts.preserveIndices?.has(index) !== true).map((block) => block.content);
+    const dropped = prefix.filter((_block, index) => opts.preserveIndices?.has(index) !== true).map(block => block.message.content);
     const n = dropped.length;
     this.#appendBlocks = [...preserved, ...this.#appendBlocks.slice(end)];
     this.#lastStable = null;
@@ -657,13 +649,13 @@ export class ContextRenderer {
     let rewritten = 0;
     let savedChars = 0;
     this.#appendBlocks = this.#appendBlocks.map((b, index) => {
-      const next = fn(b, index);
-      if (next === null || next === b.content) return b;
+      const { kind, message: { role, content, source } } = b;
+      const next = fn({ kind, role, content }, index);
+      if (next === null || next === content) return b;
       rewritten += 1;
-      savedChars += b.content.length - next.length;
-      // 内容被改写（掩码/降冷）时同时剥离附件块，避免旧图片仍被发送而文本已不在。
-      const { media: _media, ...rest } = b;
-      return { ...rest, content: next };
+      savedChars += content.length - next.length;
+      // The old native exchange and attachments no longer match rewritten text.
+      return appendBlock(kind, { role, content: next, source });
     });
     if (rewritten > 0) {
       const record                        = {
