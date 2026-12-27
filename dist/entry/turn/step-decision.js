@@ -149,7 +149,7 @@ export class StepDecision {
   }
 
   #finish(turn        , step        , end               , rawProse        )                {
-    const { env, journal, frame } = this.#deps;
+    const { env, journal, frame, progressMeter } = this.#deps;
     if (end.kind === 'completed') {
       const answer = frame.stepFinal?.trim() || rawProse;
       if (answer) {
@@ -161,6 +161,15 @@ export class StepDecision {
       }
     } else if (end.kind === 'blocked') {
       journal.record({ seq: nextDriverSeq(), kind: 'fault', fault: 'turn-blocked', detail: end.detail });
+    }
+    // DSH validates assistant/message against the open step when reloading.
+    // StepRunner closes it in finally as soon as decide() returns.
+    if (end.kind === 'blocked' || end.kind === 'error' || (end.kind === 'aborted' && !env.aborted)) {
+      progressMeter.deliverFallbackFinal(
+        turn,
+        step,
+        end.kind === 'blocked' ? (end.detail ?? 'blocked') : end.kind,
+      );
     }
     return end;
   }

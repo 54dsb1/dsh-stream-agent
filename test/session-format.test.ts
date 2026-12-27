@@ -17,7 +17,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { SingleStreamDriver, normalizeStreamShim, createSessionEventWriter, lastRecordedTurn } from '../src/entry/loop.ts';
-import type { ToolBatchInputLike, ToolBatchResultLike } from '../src/entry/loop.ts';
+import type { StreamChunkLike, ToolBatchInputLike, ToolBatchResultLike } from '../src/entry/loop.ts';
 import { createMockModel } from '../src/entry/mock-provider.ts';
 import type { MockModel, Scenario } from '../src/entry/mock-provider.ts';
 
@@ -147,13 +147,18 @@ function assertToolLifecycle(events: readonly FakeEvent[]): void {
       continue;
     }
     if (event.type === 'turn/end') {
+      assert.equal(step, null, 'turn/end 不得先于 step/end');
+      assert.equal(data.turn, turn);
       turn = null;
       step = null;
       continue;
     }
-    if (event.type === 'assistant/message') {
+    if (['assistant/message', 'assistant/attempt', 'assistant/chunk', 'tool/call', 'tool/result'].includes(event.type)) {
+      assert.notEqual(step, null, event.type + '#' + event.seq + ' 不得写在步骤外');
       assert.equal(data.turn, turn, `${event.type}#${event.seq} 必须属于当前 turn`);
       assert.equal(data.step, step, `${event.type}#${event.seq} 必须落在打开的 step 内（step/end 之后不得再写）`);
+    }
+    if (event.type === 'assistant/message') {
       const message = (event.data as { message?: { content?: Array<{ type?: string; id?: string; name?: unknown; arguments?: unknown }> } }).message;
       for (const block of message?.content ?? []) {
         if (block.type !== 'tool-call') continue;
@@ -274,4 +279,79 @@ describe('S. 会话日志 v4 工具生命周期（v0.3.0 回归）', () => {
       .map((e) => `${e.type}:${String((e.data as { turn?: unknown }).turn)}`);
     assert.deepEqual(boundaries, ['turn/start:1', 'turn/end:1'], '停机核对也必须保持 turn 事件成对');
   });
+});
+
+// Re-read serialized events. The host checks turn/step relationships on load,
+// even when every individual append succeeded.
+describe('异常结束后的会话重载', () => {
+  for (const [scenario, expected, steps, notices] of [
+    ['EMPTY_RESPONSE', 'error', 2, 1],
+    ['maxSteps', 'blocked', 1, 1],
+    ['provider abort', 'aborted', 2, 1],
+    ['user cancel', 'aborted', 1, 0],
+    ['recovered', 'completed', 2, 0],
+    ['overflow', 'error', 2, 1],
+  ] as const) {
+    it(scenario + ' 保持事件边界，下一回合仍可续写', async () => {
+      const session = createFakeSession();
+      let attempts = 0;
+      let nextTurn = false;
+      const driver: SingleStreamDriver = new SingleStreamDriver({
+        events: createSessionEventWriter(session),
+        executeTools: createHostLikeTools(session),
+        async *stream(): AsyncGenerator<StreamChunkLike> {
+          attempts++;
+          if (nextTurn || (scenario === 'recovered' && attempts > 1)) {
+            yield { type: 'text-delta', index: 0, text: 'ok' };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+            return;
+          }
+          if (scenario === 'provider abort' || scenario === 'user cancel') {
+            if (scenario === 'user cancel') driver.cancel('user');
+            yield { type: 'finish', reason: { kind: 'aborted' } };
+            return;
+          }
+          yield { type: 'reasoning-delta', index: 0, text: 'partial' };
+          if (scenario === 'maxSteps') {
+            yield { type: 'finish', reason: { kind: 'stop' } };
+            return;
+          }
+          const code = scenario === 'overflow' ? 'CONTEXT_LENGTH_EXCEEDED' : 'EMPTY_RESPONSE';
+          yield { type: 'finish', reason: { kind: 'error', failure: { code, message: code } } };
+        },
+      }, { provider: 'mock', model: 'mock', maxSteps: scenario === 'maxSteps' ? 1 : 4 });
+      driver.attachLedger({ record: (type, data) => { session.append(type, data); } });
+      try {
+        driver.pushUserTask('first');
+        const result = await driver.runTurn();
+        assert.equal(result.kind, expected);
+        if (scenario === 'EMPTY_RESPONSE') {
+          assert.deepEqual(result, { kind: 'error', error: { code: 'EMPTY_RESPONSE', message: 'EMPTY_RESPONSE' } });
+          assert.equal(attempts, 2);
+          assert.equal(session.events.filter(e => e.data.fault === 'stream-error-exhausted').length, 1);
+        }
+        nextTurn = true;
+        driver.pushUserTask('next');
+        assert.equal((await driver.runTurn()).kind, 'completed');
+        const events: FakeEvent[] = JSON.parse(JSON.stringify(session.events));
+        assertToolLifecycle(events);
+        const first = events.filter(e => e.data.turn === 1);
+        const ends = first.filter(e => e.type === 'step/end');
+        assert.equal(ends.length, steps);
+        const fallback = events.filter(e => e.type === 'assistant/message' &&
+          (e.data.message as { content: { text?: string }[] }).content.some(b => b.text === '本回合已中止。'));
+        const faults = events.filter(e => e.data.fault === 'fallback-final');
+        assert.equal(fallback.length, notices);
+        assert.equal(faults.length, notices);
+        if (notices) {
+          const message = fallback[0]!;
+          assert.equal(message.data.turn, 1);
+          assert.equal(message.data.step, steps);
+          assert.ok(message.seq < faults[0]!.seq && faults[0]!.seq < ends.at(-1)!.seq);
+        }
+      } finally {
+        await driver.dispose();
+      }
+    });
+  }
 });

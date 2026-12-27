@@ -6,7 +6,7 @@ Run tools as the model streams its response in DeepSeek Harness. The agent sends
 
 | Component | Requirement |
 | --- | --- |
-| Version | `0.8.2` |
+| Version | `0.8.3` |
 | DeepSeek Harness | `>=0.2.2-rc.1` |
 | Node.js | `>=22.18` |
 
@@ -137,7 +137,7 @@ npm run check
 node scripts/replay.mjs . --functions --long
 ```
 
-Build output in `dist/` 145 files. Regression suite · 1504 cases / 1504 passed. The long replay uses synthetic streams. Accuracy and cost require live runs.
+Build output in `dist/` 145 files. Regression suite · 1510 cases / 1510 passed. The long replay uses synthetic streams. Accuracy and cost require live runs.
 
 The [maintenance guide](./docs/architecture.md) describes the driver modules, configuration precedence, local transaction boundaries, crash recovery and offline comparisons.
 

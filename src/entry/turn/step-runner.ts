@@ -128,14 +128,7 @@ export class StepRunner {
   }
 
   #finish(turn: number, step: number, reason: TurnEndReason): TurnEndReason {
-    const { env, journal, memory, counters, progressMeter, prefetcher } = this.#deps;
-    if (reason.kind === 'blocked' || reason.kind === 'error' || (reason.kind === 'aborted' && !env.aborted)) {
-      progressMeter.deliverFallbackFinal(
-        turn,
-        step,
-        reason.kind === 'blocked' ? (reason.detail ?? 'blocked') : reason.kind,
-      );
-    }
+    const { journal, memory, counters, progressMeter, prefetcher } = this.#deps;
     prefetcher.dropPrefetchAtTurnEnd();
     journal.record({ seq: nextDriverSeq(), kind: 'turn-end', reason });
     // v0.4.2：回合台账带缓存口径（hit 比 = cacheRead / 计费输入；适配器未上报时省略——
