@@ -113,7 +113,7 @@ function assertMessageEventShapes(events: readonly FakeEvent[]): void {
     const type = event.type;
     if (!(type in expectedRole)) continue;
     const data = event.data as { message?: { id?: unknown; role?: unknown; source?: { kind?: unknown; provider?: unknown; model?: unknown; callId?: unknown }; content?: unknown; toolCallId?: unknown } };
-    const message = type === 'user/message' ? (event.data as Record<string, unknown>) : data.message;
+    const message = type === 'user/message' ? (event.data as typeof data.message) : data.message;
     assert.ok(message !== null && typeof message === 'object', `${type}#${event.seq} 缺 message`);
     assert.equal(typeof message.id, 'string', `${type}#${event.seq} 缺非空 id`);
     assert.notEqual((message.id as string).length, 0, `${type}#${event.seq} id 不得为空`);
@@ -342,13 +342,15 @@ describe('HC5. agent.inject（dsh-user-approval setPolicy 的依赖面）', () =
       source: { kind: 'user-approval' },
     });
     assert.equal(agent.status, 'idle', '通知型注入不得自己开回合（镜像内建 send(...,false)）');
-    assert.equal(session.events.filter((e) => e.type === 'user/message').length, 1, '注入必须落盘 user/message');
+    assert.equal(session.events.filter(e => e.type === 'agent/inbox/spliced').length, 1, '注入必须记录到待处理队列');
+    assert.equal(session.events.filter(e => e.type === 'user/message').length, 0, '未消费的输入仍可编辑，不提前固化到对话');
     assert.equal((driver.pendingSteerMessages as unknown[]).length, 1, '注入并入下一请求装配（next-step）');
     assert.equal(agent.inbox.nextStep.length, 1, 'inbox 面如实暴露待消费注入');
     // 下一回合首请求消费注入（runTurn 每次请求前 splice pendingSteers）
     agent.followup({ role: 'user', content: [{ type: 'text', text: '注入演练：直接收尾。' }] });
     await agent.whenIdle();
     assert.equal((driver.pendingSteerMessages as unknown[]).length, 0, '下一回合首请求消费注入');
+    assert.equal(session.events.filter(e => e.type === 'user/message' && (e.data as { id?: string }).id === 'notice-1').length, 1);
   });
 
   it('HC5b. 运行中 inject：并入下一请求（不掐当前流），消费后清空', async () => {
@@ -420,7 +422,7 @@ describe('HC5. agent.inject（dsh-user-approval setPolicy 的依赖面）', () =
     assert.throws(() => agent.inject({ role: 'user', content: [{ type: 'text', text: 'late' }] }), /inject after dispose/);
   });
 
-  it('HC5d. runMaintenance 转发 AbortSignal 与附加参数（dshmarket barrier 契约）', async () => {
+  it('HC5d. runMaintenance 兼容旧调用方显式传入的 AbortSignal 与附加参数', async () => {
     const agent = new StreamLoopAgent({
       id: 'hc5d-agent',
       session: createFakeSession(),
@@ -429,13 +431,15 @@ describe('HC5. agent.inject（dsh-user-approval setPolicy 的依赖面）', () =
     });
     const controller = new AbortController();
     let received: unknown[] = [];
-    const returned = await agent.runMaintenance(((signal: AbortSignal, extra?: unknown) => {
+    const returned = await agent.runMaintenance((signal, extra) => {
       received = [signal, extra];
       return Promise.resolve(signal.aborted);
-    }) as (signal?: AbortSignal) => Promise<boolean>, controller.signal, 'extra');
+    }, controller.signal, 'extra');
     assert.equal(returned, false);
-    assert.deepEqual(received, [controller.signal, 'extra'], '宿主参数必须原样转发，不能吞掉 AbortSignal');
+    assert.ok(received[0] instanceof AbortSignal);
+    assert.equal(received[1], 'extra');
     controller.abort();
+    assert.equal(received[0].reason, controller.signal.reason);
     assert.equal(await agent.runMaintenance((signal?: AbortSignal) => signal?.aborted ?? false, controller.signal), true,
       '维护任务必须能读取已中止的 signal');
   });
@@ -583,7 +587,7 @@ describe('HC6. 会话事件类型清单（未知/拼错类型 = 宿主拒整条�
 // HC7/HC8：修复脚本集成回归（fixture 驱动 CLI 全链路；脚本是用户数据写入者，必须有回归）
 // ---------------------------------------------------------------------------
 
-interface FixtureEvent {
+interface FixtureEvent extends Record<string, unknown> {
   type: string;
   seq: number;
   time: number;

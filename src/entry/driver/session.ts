@@ -12,6 +12,7 @@ import type {
 } from '../stream-contracts.ts';
 import { WorkspaceChanges } from '../workspace-changes.ts';
 import { WorkspaceFiles } from '../workspace-files.ts';
+import type { AgentInbox } from '../session/agent-inbox.ts';
 import { resolve } from 'node:path';
 
 // Host ports, cancellation and workspace resources live for the lifetime of one session.
@@ -36,6 +37,7 @@ export class DriverSession {
   // request commits them. Bound the queue by cause, even across many turns.
   readonly repairs = new Map<'attribute' | 'closer' | 'reasoning', string>();
   /** Steers arriving during a turn are appended to the next model request. */
+  inbox?: AgentInbox;
   pendingSteers: Array<{ text: string; message: unknown }> = [];
   turnNumber = 0;
   #turn?: { controller: AbortController; done: Promise<void>; finish: () => void };
@@ -200,7 +202,7 @@ export class DriverSession {
 
   /** 尚未消费（未进装配历史）的 steer 的原始消息（Agent.inbox.nextStep 的如实暴露面）。 */
   get pendingSteerMessages(): readonly unknown[] {
-    return this.pendingSteers.map(s => s.message);
+    return [...this.pendingSteers.map(s => s.message), ...(this.inbox?.nextStep ?? [])];
   }
 
   /** 外部取消（Agent.cancel 的入口）：中断当前流与在途请求，并 abort 回合 signal

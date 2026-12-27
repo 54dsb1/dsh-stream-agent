@@ -12,6 +12,7 @@ import { ShellRuntime } from '../shell-runtime.js';
                                 
 import { WorkspaceChanges } from '../workspace-changes.js';
 import { WorkspaceFiles } from '../workspace-files.js';
+                                                            
 import { resolve } from 'node:path';
 
 // Host ports, cancellation and workspace resources live for the lifetime of one session.
@@ -36,6 +37,7 @@ export class DriverSession {
   // request commits them. Bound the queue by cause, even across many turns.
            repairs = new Map                                              ();
   /** Steers arriving during a turn are appended to the next model request. */
+  inbox             ;
   pendingSteers                                            = [];
   turnNumber = 0;
   #turn                                                                           ;
@@ -200,7 +202,7 @@ export class DriverSession {
 
   /** 尚未消费（未进装配历史）的 steer 的原始消息（Agent.inbox.nextStep 的如实暴露面）。 */
   get pendingSteerMessages()                     {
-    return this.pendingSteers.map(s => s.message);
+    return [...this.pendingSteers.map(s => s.message), ...(this.inbox?.nextStep ?? [])];
   }
 
   /** 外部取消（Agent.cancel 的入口）：中断当前流与在途请求，并 abort 回合 signal

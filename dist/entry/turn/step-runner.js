@@ -61,7 +61,8 @@ export class StepRunner {
         reason = { kind: 'aborted' };
         break;
       }
-      this.#applySteers();
+      settings.applyPendingSelection();
+      this.#applySteers(turn);
       step++;
       let draft           ;
       try {
@@ -98,10 +99,11 @@ export class StepRunner {
     return this.#finish(turn, step, reason);
   }
 
-  #applySteers()       {
+  #applySteers(turn        )       {
     const { env, settings, memory, round } = this.#deps;
-    if (env.pendingSteers.length > 0) {
+    if (env.pendingSteers.length || env.inbox?.stepCount) {
       const steers = env.pendingSteers.splice(0);
+      if (env.inbox) steers.push(...env.inbox.claimSteers(turn));
       round.askPending = null;
       for (const s of steers) {
         const content = `[tf-stream:steer]\n${s.text}\n（用户在回合进行中插入的指令；与本回合后续工作冲突时，以本指令为准）`;

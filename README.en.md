@@ -6,7 +6,7 @@ Run tools as the model streams its response in DeepSeek Harness. The agent sends
 
 | Component | Requirement |
 | --- | --- |
-| Version | `0.8.3` |
+| Version | `0.8.4` |
 | DeepSeek Harness | `>=0.2.2-rc.1` |
 | Node.js | `>=22.18` |
 
@@ -32,6 +32,8 @@ dsh --profile headless --patch ./patches/takeover.yml headless "List the immedia
 ```
 
 <a id="control-bar"></a>
+
+**Upgrading from 0.8.3 or earlier**  If the market keeps waiting for an idle agent, save your work and close sessions still using the old plugin before retrying. In 0.8.4 the market can claim idle agents for maintenance. New prompts wait in the queue until maintenance ends.
 
 ## Control panel
 
@@ -137,7 +139,7 @@ npm run check
 node scripts/replay.mjs . --functions --long
 ```
 
-Build output in `dist/` 145 files. Regression suite · 1510 cases / 1510 passed. The long replay uses synthetic streams. Accuracy and cost require live runs.
+Build output in `dist/` 147 files. Regression suite · 1524 cases / 1524 passed. The long replay uses synthetic streams. Accuracy and cost require live runs.
 
 The [maintenance guide](./docs/architecture.md) describes the driver modules, configuration precedence, local transaction boundaries, crash recovery and offline comparisons.
 

@@ -151,6 +151,7 @@ export interface AgentHandleLike {
 }
 
 export interface DshScopeLike {
+  scopeTarget?(base: unknown, key: unknown): unknown;
   createScope(
     ctx: unknown,
     key: unknown,

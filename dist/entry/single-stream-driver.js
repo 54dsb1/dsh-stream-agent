@@ -398,6 +398,12 @@ export class SingleStreamDriver {
     this.#intake.pushUserTask(text, message);
   }
 
+  bindInbox(inbox                                               )       {
+    this.#env.inbox = inbox;
+  }
+
+  get nextTurnNumber()         { return this.#env.turnNumber + 1; }
+
   /** 运行中回合的 steer 入口（修复限制 2）：下一请求装配时进追加区（对齐内建
    *  "注入运行中回合的下一步"）；流内不打断的前提不变——当前流跑完才装配。 */
   pushSteer(text        , message          ) {

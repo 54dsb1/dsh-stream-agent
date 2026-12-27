@@ -1,12 +1,18 @@
 // Host agent lifecycle and user message delivery.
-import type { DshScopeLike } from './session/agent-contracts.ts';
+import type { AgentOptionsLike, DshScopeLike } from './session/agent-contracts.ts';
 import { debugTrace, extractUserMessageContent } from './session-events.ts';
 import type { SingleStreamDriver } from './single-stream-driver.ts';
+import { AgentModel } from './session/agent-model.ts';
+import { AgentInbox, type AgentMessage, type InboxTarget } from './session/agent-inbox.ts';
 
-// ---------------------------------------------------------------------------
-// ③ StreamLoopAgent —— duck-typed Agent（dsh-agent/lib/types/runtime-types.d.ts 的运行面）
-// ---------------------------------------------------------------------------
+type Activity =
+  | { kind: 'turn'; done: Promise<void> }
+  | { kind: 'maintenance'; done: Promise<void>; abort: AbortController; wakeRequested: boolean };
+
 export interface StreamLoopAgentDeps {
+  options?: AgentOptionsLike;
+  seed?: readonly unknown[];
+  emitInbox?: (name: string, payload: { agent: StreamLoopAgent; message: AgentMessage; turn?: number }) => void;
   id: string;
   session: unknown; // 真实宿主 = dsh-session Session（duck-type：.id / .append / .seq）
   driver: SingleStreamDriver;
@@ -51,12 +57,12 @@ export class StreamLoopAgent {
   readonly #driver: SingleStreamDriver;
   readonly #storedHandle?: { close?(): Promise<void> };
   readonly #warning: (message: string, detail?: unknown) => void;
-  readonly #inbox: Array<{ text: string; message: unknown }> = [];
-  #status: 'idle' | 'running' = 'idle';
-  #running: Promise<void> | undefined;
+  readonly options: AgentOptionsLike;
+  readonly inbox: AgentInbox;
+  #activity: Activity | undefined;
+  readonly model: AgentModel;
   #stopRequested = false;
   #disposing?: Promise<void>;
-  #selection: { provider: string; model: string; reasoningEffort?: string };
   #disposeScope: (() => Promise<void>) | undefined;
   #disposed = false;
   /** v0.4.1-beta.2：agent/status 发射出口（宿主事件总线；缺省 = 不发）。 */
@@ -69,7 +75,26 @@ export class StreamLoopAgent {
     this.#storedHandle = deps.storedHandle;
     this.#warning = deps.onWarning ?? (() => {});
     this.#emitStatus = deps.emitStatus;
-    this.#selection = deps.modelSelection ?? { provider: '', model: '' };
+    this.options = deps.options ?? deps.modelSelection ?? {};
+    const seed = deps.seed ?? [];
+    this.model = new AgentModel(
+      this.options, seed,
+      selection => this.#driver.applySelection({ ...selection, reasoningEffort: selection.reasoningEffort }),
+      selection => this.#appendSessionEvent('model/selection', selection),
+    );
+    this.inbox = new AgentInbox(
+      splice => this.#appendSessionEvent('agent/inbox/spliced', splice),
+      message => this.#appendSessionEvent('user/message', message, { surfaceOp: 'append' }),
+      (event, message, turn) => {
+        try {
+          deps.emitInbox?.('agent/inbox/' + event, { agent: this, message, ...(turn === undefined ? {} : { turn }) });
+        } catch (error) {
+          this.#warning('agent/inbox 事件发送失败', error);
+        }
+      },
+      seed,
+    );
+    this.#driver.bindInbox?.(this.inbox);
     // 作用域 key = agent 实例本身（镜像内建 createScope(loopCtx, this)）。宿主工具执行器
     // selectExecutor(input.agent) 与守卫 chainLayers(exec.agent) 都按 scopeChainOf(agent)
     // 选层（dsh-tools / dsh-tools-guards rc.3）：key 用别的对象时永远解析到根层——
@@ -90,109 +115,106 @@ export class StreamLoopAgent {
   }
 
   get status(): 'idle' | 'running' {
-    return this.#status;
+    return this.#activity?.kind === 'turn' ? 'running' : 'idle';
   }
 
-  /** dsh-agent runtime-types.d.ts:46-64 Model 面。 */
-  get model(): {
-    current(): Readonly<{ provider: string; model: string; reasoningEffort?: string }> | undefined;
-    select(selection: { provider: string; model: string; reasoningEffort?: string }): void;
-  } {
-    return {
-      current: () => (this.#selection.provider === '' ? undefined : { ...this.#selection }),
-      select: (selection) => {
-        this.#selection = { ...selection };
-        this.#driver.applySelection(selection);
-        // model/selection 是 known-event 类型（dsh-session known-event-types.js）；shape = ModelSelection
-        this.#appendSessionEvent('model/selection', { ...selection });
-      },
-    };
-  }
+  followup(message: AgentMessage): void { this.send(message, 'next-turn', true); }
+  steer(message: AgentMessage): void { this.send(message, 'next-step', true); }
+  inject(message: AgentMessage): void { this.send(message, 'next-step', false); }
 
-  /** 提交一条用户消息（headless:361 的入口）。语义：入队 → 空闲时开新回合。 */
-  followup(message: { content: readonly { type: string; text?: string; attachment?: unknown }[]; source?: unknown; id?: string; role?: string }): void {
-    if (this.#disposed) throw new Error(`agent "${this.id}": followup after dispose`);
+  send(message: AgentMessage, target: InboxTarget, wakeup: boolean): void {
+    const action = !wakeup ? 'inject' : target === 'next-turn' ? 'followup' : 'steer';
+    if (this.#disposed) throw new Error(`agent "${this.id}": ${action} after dispose`);
     const { text, media } = extractUserMessageContent(message.content);
-    if (text.trim() === '' && media.length === 0) throw new Error(`agent "${this.id}": followup 消息没有文本或附件内容`);
-    debugTrace('followup', { id: this.id, chars: text.length });
-    // 会话落盘（user/message 是 surface 事件，须 surfaceOp:'append'；镜像内建 :865）
-    this.#appendSessionEvent('user/message', message, { surfaceOp: 'append' });
-    this.#inbox.push({ text, message });
-    // Input arriving after a cancellation is a new request to run.
-    this.#stopRequested = false;
-    if (this.#status === 'idle') this.#startNextTurn();
+    // Desktop continuation is an identified empty followup admitted inside
+    // runMaintenance after the controller checks the previous failed turn.
+    const retry = target === 'next-turn' && message.content.length === 0 && message.id &&
+      this.#activity?.kind === 'maintenance';
+    if (!text.trim() && !media.length && !retry) {
+      if (!wakeup) return;
+      throw new Error(`agent "${this.id}": ${action} 消息没有文本或附件内容`);
+    }
+    debugTrace(action, { id: this.id, chars: text.length, running: this.status === 'running' });
+    const afterAbort = this.#stopRequested ||
+      (this.#activity?.kind === 'maintenance' && this.#activity.abort.signal.aborted);
+    this.inbox.append(wakeup && afterAbort ? 'next-turn' : target, message);
+    if (wakeup) this.wake();
   }
 
-  /** 桌面端 prompt(mode:'steer') 入口（dsh-api-session-controller prompt:38770）。
-   *  修复限制 2（对齐内建语义）：回合运行中 → 注入运行中回合的下一步（下一请求装配时
-   *  进追加区，[tf-stream:steer] 用户块）；单流"流内不打断"前提不变——不掐当前流。
-   *  空闲 → 与内建一致按新回合任务处理（插队队首）。 */
-  steer(message: { content: readonly { type: string; text?: string; attachment?: unknown }[]; source?: unknown; id?: string; role?: string }): void {
-    if (this.#disposed) throw new Error(`agent "${this.id}": steer after dispose`);
-    const { text, media } = extractUserMessageContent(message.content);
-    if (text.trim() === '' && media.length === 0) throw new Error(`agent "${this.id}": steer 消息没有文本或附件内容`);
-    debugTrace('steer', { id: this.id, chars: text.length, running: this.#status === 'running' });
-    this.#appendSessionEvent('user/message', message, { surfaceOp: 'append' });
-    if (this.#status === 'running' && !this.#stopRequested) {
-      this.#driver.pushSteer(text, message);
+  wake(): void {
+    if (this.#disposed || !this.inbox.hasPending) return;
+    if (this.#activity?.kind === 'maintenance') {
+      this.#activity.wakeRequested = true;
       return;
     }
-    this.#inbox.unshift({ text, message });
     this.#stopRequested = false;
-    if (this.#status === 'idle') this.#startNextTurn();
+    if (!this.#activity) this.#startNextTurn();
   }
 
-  /** v0.4.1-beta.2：桌面端命令路径的通知注入（dsh-user-approval setPolicy:127 实测调用
-   *  `agent.inject(...)`——0.4.1-beta.1 缺这个方法，改审批策略的命令以
-   *  "agent.inject is not a function" 报错收场）。镜像内建 send(input,'next-step',false)：
-   *  落盘 + 并入"下一步"装配，但**不唤醒空闲 agent**（通知型注入不该自己开回合）。
-   *  pendingSteers 在 runTurn 的每次请求前消费（含下一回合首请求）——无论运行中还是
-   *  空闲都走同一通道，下一请求必然可见；steer/inject 的区别只在唤醒，与内建一致。 */
-  inject(message: { content: readonly { type: string; text?: string; attachment?: unknown }[]; source?: unknown; id?: string; role?: string }): void {
-    if (this.#disposed) throw new Error(`agent "${this.id}": inject after dispose`);
-    const { text, media } = extractUserMessageContent(message.content);
-    debugTrace('inject', { id: this.id, chars: text.length, running: this.#status === 'running' });
-    this.#appendSessionEvent('user/message', message, { surfaceOp: 'append' });
-    if (text.trim() === '' && media.length === 0) return;
-    this.#driver.pushSteer(text, message);
+  // Claim synchronously: dshmarket distinguishes a busy agent (throw) from
+  // a claimed one (Promise). Maintenance keeps the public status idle.
+  runMaintenance<T, Args extends unknown[] = []>(
+    operation: (signal: AbortSignal, ...args: Args) => T | Promise<T>,
+    external?: AbortSignal,
+    ...args: Args
+  ): Promise<T> {
+    if (this.#disposed) throw new Error(`agent "${this.id}" disposed`);
+    if (this.#activity) throw new Error(`agent "${this.id}" already has active work`);
+    const abort = new AbortController();
+    const signal = external === undefined ? abort.signal : AbortSignal.any([abort.signal, external]);
+    const done = Promise.withResolvers<void>();
+    const maintenance: Activity = { kind: 'maintenance', abort, done: done.promise, wakeRequested: false };
+    this.#setActivity(maintenance);
+    return (async () => {
+      try {
+        return await operation(signal, ...args);
+      } finally {
+        this.#setActivity(undefined);
+        if (maintenance.wakeRequested && signal.reason?.kind !== 'disposed') this.wake();
+        done.resolve();
+      }
+    })();
   }
 
-  /** Return snapshots. The host can inspect paused input without mutating our queue. */
-  get inbox(): { nextTurn: unknown[]; nextStep: unknown[] } {
-    return { nextTurn: this.#inbox.map(item => item.message), nextStep: [...this.#driver.pendingSteerMessages] };
+  async whenIdle(): Promise<void> {
+    let observed: Activity | undefined;
+    do {
+      observed = this.#activity;
+      await observed?.done;
+    } while (this.#activity && this.#activity !== observed);
   }
 
-  /** 桌面端维护包裹（prompt/agent 生命周期路径）。无独立维护面 → 直通透传。
-   *  必须转发宿主传入的参数（尤其是 AbortSignal）：dshmarket barrier 等调用方会按契约读取
-   *  signal.aborted，丢弃参数会让其同步抛 TypeError 并永远无法取得 agent。 */
-  runMaintenance<T>(operation: (signal?: AbortSignal) => T | Promise<T>, ...rest: unknown[]): T | Promise<T> {
-    return (operation as (...args: unknown[]) => T | Promise<T>)(...rest);
-  }
-
-  /** dsh-agent runtime-types.d.ts:191 whenIdle：回合与队列全部落定后 resolve。 */
-  whenIdle(): Promise<void> {
-    if (this.#running !== undefined) return this.#running;
-    return Promise.resolve();
-  }
-
-  /** dsh-agent runtime-types.d.ts:184 cancel。keepInbox 缺省 true（保留待处理输入）。 */
   cancel(cause: unknown, options?: { keepInbox?: boolean }): void {
-    const keepInbox = options?.keepInbox ?? true;
-    this.#stopRequested = this.#status === 'running';
-    this.#driver.cancel(cause, { keepInbox });
-    if (!keepInbox) this.#inbox.length = 0;
+    const keepInbox = options?.keepInbox ?? false;
+    const activity = this.#activity;
+    try {
+      if (!keepInbox) this.inbox.clear();
+    } finally {
+      if (activity?.kind === 'maintenance') {
+        if (!keepInbox) activity.wakeRequested = false;
+        activity.abort.abort(cause);
+      } else if (activity?.kind === 'turn') {
+        this.#stopRequested = true;
+        this.#driver.cancel(cause, { keepInbox });
+      }
+    }
   }
 
-  /** 取消并释放（工厂 dispose 的内部路径）。 */
   dispose(): Promise<void> {
-    return this.#disposing ??= this.#dispose();
+    if (!this.#disposing) {
+      // An abort listener may synchronously re-enter dispose().
+      const done = Promise.withResolvers<void>();
+      this.#disposing = done.promise;
+      this.#disposed = true;
+      void this.#dispose().then(done.resolve, done.reject);
+    }
+    return this.#disposing;
   }
 
   async #dispose(): Promise<void> {
-    this.#disposed = true;
-    if (!this.#stopRequested) this.cancel(new Error(`agent "${this.id}" lifecycle disposed`), { keepInbox: true });
+    if (!this.#stopRequested) this.cancel({ kind: 'disposed' }, { keepInbox: true });
     try {
-      await this.#running;
+      await this.whenIdle();
     } catch (error) {
       this.#warning(`agent "${this.id}": 回合协程退出异常（dispose 吸收并告警，不静默）`, error);
     }
@@ -217,41 +239,37 @@ export class StreamLoopAgent {
     }
   }
 
-  /** v0.4.1-beta.2：运行态转换统一出口（只在真正变化时发 agent/status，镜像内建 setPhase 语义）。
-   *  发射失败不阻断回合（fail-open，告警不静默）。 */
-  #setStatus(next: 'idle' | 'running'): void {
-    if (this.#status === next) return;
-    this.#status = next;
+  #setActivity(next: Activity | undefined): void {
+    const previous = this.status;
+    this.#activity = next;
+    if (previous === this.status) return;
     try {
-      this.#emitStatus?.({ agent: this, status: next });
+      this.#emitStatus?.({ agent: this, status: this.status });
     } catch (error) {
-      this.#warning(`agent "${this.id}": agent/status 发射失败（不阻断回合）`, error);
+      this.#warning('agent/status 事件发送失败', error);
     }
   }
 
-  /** Publish one completion promise before notifying listeners. A followup
-   * submitted while the driver runs belongs to this same serial drain. */
   #startNextTurn(): void {
-    if (this.#running || !this.#inbox.length || this.#disposed) return;
-    let resolve!: () => void;
-    let reject!: (error: unknown) => void;
-    const completion = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
-    this.#running = completion;
-    // The host may only listen for status events. Keep the original rejected
-    // promise for whenIdle callers, even when nobody awaits a particular run.
-    void completion.catch(() => {});
-    this.#setStatus('running');
-    void this.#drainInbox().then(resolve, reject);
+    const done = Promise.withResolvers<void>();
+    // Status-only clients may never call whenIdle. Observe errors here while
+    // preserving the rejection on the original promise for active waiters.
+    void done.promise.catch(() => {});
+    this.#setActivity({ kind: 'turn', done: done.promise });
+    void this.#drainInbox().then(done.resolve, done.reject);
   }
 
   async #drainInbox(): Promise<void> {
     let failure: { error: unknown } | undefined;
+    let first = true;
     try {
-      while (!this.#disposed && !this.#stopRequested) {
-        const next = this.#inbox.shift();
+      while (!this.#disposed && !this.#stopRequested && (first || this.inbox.turnCount)) {
+        first = false;
+        const next = this.inbox.claimTask(this.#driver.nextTurnNumber ?? 1);
         if (!next) break;
         try {
-          this.#driver.pushUserTask(next.text, next.message);
+          const text = extractUserMessageContent(next.content).text;
+          this.#driver.pushUserTask(text, next);
           await this.#driver.runTurn();
         } catch (error) {
           this.#warning(`agent "${this.id}": 回合异常上抛`, error);
@@ -260,20 +278,15 @@ export class StreamLoopAgent {
       }
       if (failure) throw failure.error;
     } finally {
-      this.#running = undefined;
       this.#stopRequested = false;
-      this.#setStatus('idle');
+      this.#setActivity(undefined);
     }
   }
 
   #appendSessionEvent(type: string, data: unknown, opts?: { surfaceOp?: 'append' }): void {
     const session = this.session as { append?: (t: string, d: unknown, o?: unknown) => unknown } | undefined;
-    if (session === undefined || typeof session.append !== 'function') return;
-    try {
-      const appended = session.append(type, data, opts);
-      debugTrace('session.append', { type, seq: (appended as { seq?: number } | undefined)?.seq });
-    } catch (error) {
-      this.#warning(`agent "${this.id}": 会话事件 ${type} 写入失败（fail-open 继续，事实见内存台账）`, error);
-    }
+    if (typeof session?.append !== 'function') return;
+    const appended = session.append(type, data, opts);
+    debugTrace('session.append', { type, seq: (appended as { seq?: number } | undefined)?.seq });
   }
 }

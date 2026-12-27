@@ -65,7 +65,7 @@ export class StepDecision {
       intentOnlyProse,
     } = this.#classify(turn, step, streamOutcome, draft);
     this.#noteRepeatedFailure(turn, streamOutcome, injections, finalSeen);
-    const pendingSteerCount = env.pendingSteers.length;
+    const pendingSteerCount = env.pendingSteers.length + (env.inbox?.stepCount ?? 0);
     // A command-only step always gets a result round trip, including same-ID replays.
     // Pending user input takes priority over an answer generated before that input.
     // An incidental history, cache or observation block is never a reason to call the model.

@@ -1,5 +1,11 @@
 # 架构与维护指南
 
+## 宿主维护与输入队列
+
+`stream-agent.ts` 在回合和维护之间互斥。维护对外显示 `idle`，但此时再次调用 `runMaintenance` 会同步抛错。维护任务持有独立的 AbortSignal，返回值和异常只传给调用方。`whenIdle` 还会追踪释放维护时启动的工作。
+
+`session/agent-inbox.ts` 负责桌面端编辑和持久化。消费前只追加队列变更，取出时才写用户消息。普通输入按回合排队，插话由下一步读取，通知默认不唤醒。宿主已宣布会话后才恢复中断时尚未进入步骤的输入。`session/agent-model.ts` 从模型选择和请求头恢复路由。
+
 ## 主驱动的边界
 
 `src/entry/loop.ts` 负责 DSH 插件注册、接管和卸载。`agent-factory.ts` 管理创建与恢复的先后顺序。`single-stream-driver.ts` 连接各模块并保留原来的调用接口。下面的路径都相对于 `src/entry/`。

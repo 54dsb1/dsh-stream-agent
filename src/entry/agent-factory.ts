@@ -63,21 +63,23 @@ class AgentRegistration {
     this.#warn = warn;
   }
 
-  async announce(ctx: unknown, agent: StreamLoopAgent, prepared: Prepared, request: LaunchRequest): Promise<void> {
+  async announce(ctx: unknown, agent: StreamLoopAgent, prepared: Prepared, request: LaunchRequest, signal: AbortSignal): Promise<void> {
     const sessions = sessionScope(agent, prepared.sessions);
     this.#detachSession = sessions.enter?.(prepared.raw);
     await sessions.announce?.(prepared.raw);
-    request.signal?.throwIfAborted();
+    signal.throwIfAborted();
+    agent.inbox.restoreInterrupted();
 
     const setup = (await request.setup?.(agent.ctx, agent)) as { commit?(): unknown } | undefined;
+    signal.throwIfAborted();
     if (typeof setup?.commit === 'function') await setup.commit();
-    request.signal?.throwIfAborted();
+    signal.throwIfAborted();
 
     const agents = getService<AgentsRegistryLike>(ctx, 'agents');
     this.#detachAgent = agents?.enter?.(agent, 'parentAgent' in request ? request.parentAgent : undefined);
     const restoring = request.kind === 'resume' || (request.kind === 'data' && request.mode === 'restore');
-    await agents?.announce?.(agent, restoring ? 'resume' : 'startup', request.signal);
-    request.signal?.throwIfAborted();
+    await agents?.announce?.(agent, restoring ? 'resume' : 'startup', signal);
+    signal.throwIfAborted();
     debugTrace('agent.announced');
   }
 
@@ -147,6 +149,12 @@ async function launch(
 
     const scopeCtx = (await deps.resolveScopeCtx?.()) ?? deps.ctx;
     request.signal?.throwIfAborted();
+    const emit = (name: string, payload: { agent: unknown }) => {
+      const ctx = deps.ctx as { emit(...args: unknown[]): void };
+      const target = scopeModule?.scopeTarget?.(payload.agent, payload.agent);
+      if (target === undefined) ctx.emit(name, payload);
+      else ctx.emit(target, name, payload);
+    };
     const agent = new StreamLoopAgent({
       id,
       session,
@@ -155,6 +163,8 @@ async function launch(
       scopeCtx,
       scopeModule,
       storedHandle: storage,
+      options,
+      seed,
       modelSelection: {
         provider: options.provider ?? '',
         model: options.model ?? '',
@@ -162,8 +172,8 @@ async function launch(
       },
       ...(safeHasEmit(deps.ctx)
         ? {
-            emitStatus: payload =>
-              (deps.ctx as { emit(name: string, value: unknown): void }).emit('agent/status', payload),
+            emitInbox: emit,
+            emitStatus: payload => emit('agent/status', payload),
           }
         : {}),
       onWarning: warn,
@@ -172,7 +182,15 @@ async function launch(
     driver.setAgent(agent);
     await storage.flushPrepared();
     request.signal?.throwIfAborted();
-    await registration.announce(deps.ctx, agent, prepared, request);
+    await agent.runMaintenance(async signal => {
+      try {
+        const live = request.signal ? AbortSignal.any([signal, request.signal]) : signal;
+        await registration.announce(deps.ctx, agent, prepared, request, live);
+      } catch (error) {
+        agent.cancel({ kind: 'disposed' }, { keepInbox: true });
+        throw error;
+      }
+    });
     return { agent, dispose: registration.dispose };
   } catch (error) {
     await registration.dispose();

@@ -241,6 +241,17 @@ export class DriverSettings {
       this.pendingSelection = { ...this.pendingSelection, ...selection };
       return;
     }
+    this.#select(selection);
+  }
+
+  applyPendingSelection(): void {
+    const next = this.pendingSelection;
+    if (!next) return;
+    this.pendingSelection = undefined;
+    this.#select(next);
+  }
+
+  #select(selection: { provider?: string; model?: string; reasoningEffort?: string }): void {
     const previous = this.usingFunctions();
     const model = selection.model ?? this.values.model;
     const provider = selection.provider ?? this.values.provider;
@@ -253,7 +264,7 @@ export class DriverSettings {
       this.source = { ...this.source, model, provider };
       this.syncFunctionProtocol(previous);
     }
-    if (selection.reasoningEffort !== undefined) this.values.reasoningEffort = selection.reasoningEffort;
+    if ('reasoningEffort' in selection) this.values.reasoningEffort = selection.reasoningEffort;
   }
 
   /** v0.4.2：assistant 消息宿主来源的实时值（写入时取，不缓存；applySelection 后随动）。

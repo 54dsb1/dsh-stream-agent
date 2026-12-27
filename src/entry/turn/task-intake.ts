@@ -44,6 +44,9 @@ export class TaskIntake {
 
     timeline.segmentKeepFrom = settings.renderer.appendBlockCount;
     const taskMedia = extractUserMessageContent((message as { content?: unknown } | undefined)?.content).media;
+    // DSH admits an empty, identified message for retrying the previous
+    // request. Keep the durable marker out of the model's text input.
+    if (!text && !taskMedia.length && (message as { id?: string } | undefined)?.id) return;
     settings.renderer.appendHistory({
       role: 'user',
       content: text,

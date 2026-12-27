@@ -305,11 +305,7 @@ export class TurnRunner {
     } finally {
       env.endTurn();
     }
-    if (settings.pendingSelection) {
-      const pending = settings.pendingSelection;
-      settings.pendingSelection = undefined;
-      settings.applySelection(pending);
-    }
+    settings.applyPendingSelection();
   }
 
   /** 取消回合收尾：终结所有未落定命令并记录台账（不静默）。 */
