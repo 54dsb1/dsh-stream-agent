@@ -103,8 +103,10 @@ test('百万输入窗口保持不变，默认模式、显式 feedback 和 fixed 
     try {
       assert.equal(h.driver.effectiveLimits().maxInputTokens, 1_000_000);
       const status = h.driver.runtimeStatus();
-      assert.equal(status.compaction.highWater, 0.5);
-      assert.equal(status.governance.window.highWaterTokens, 500_000);
+      assert.equal(status.compaction.highWater, 0.45);
+      // Dynamic targets cannot exceed half the effective high watermark.
+      assert.equal(status.compaction.lowWater, 'mode' in config && config.mode === 'b' ? 0.225 : 0.2);
+      assert.equal(status.governance.window.highWaterTokens, 450_000);
     } finally { h.cleanup(); }
   }
 });
@@ -123,6 +125,6 @@ test('面板更新及清空压缩百分比后当前会话立即同步，装配�
     h.driver.setLimits({}, { replace: true });
     const restored = h.driver.runtimeStatus();
     assert.equal(restored.compaction.mode, 'feedback');
-    assert.equal(restored.governance.window.highWaterTokens, 500_000);
+    assert.equal(restored.governance.window.highWaterTokens, 450_000);
   } finally { h.cleanup(); explicit.cleanup(); }
 });

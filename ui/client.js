@@ -11,6 +11,10 @@ window.__ModuleLoader__.load({
       refresh:["刷新状态","Refresh"], loading:["读取状态中…","Loading…"], retry:["重试","Retry"], stale:["同步中断，显示上次数据","Offline · last snapshot"],
       lang:["切换语言","Change language"], overview:["会话概览","Overview"], limits:["参数设置","Limits"], details:["运行详情","Details"],
       perfTitle:["会话表现","Performance"], perfContext:["上下文窗口","Context window"], perfTps:["生成速度","Speed"],
+      startup:["启动与执行","Startup & execution"],agentInit:["会话初始化","Agent startup"],
+      firstRequest:["回合到首请求","Turn to first request"],firstContent:["回合到首个内容","Turn to first content"],
+      streaming:["模型流耗时","Model streams"],toolTime:["工具活跃时间","Tool activity"],
+      turnTime:["回合用时","Turn duration"],measurements:["计时步数","Measured steps"],sameResult:["重复观测步数","Repeated observations"],
       ttft:["首字延迟","First token"], requests:["本轮请求","Requests"], hit:["缓存命中","Cache hit"],
       target:["压缩目标","Target"], trigger:["触发水位","Trigger"], live:["动态压缩","Adaptive"], fixed:["固定水位","Fixed"],
       pending:["等待首个请求","Awaiting first request"], off:["压缩已关闭","Compaction off"], unavailable:["暂无数据","Unavailable"],
@@ -187,13 +191,17 @@ window.__ModuleLoader__.load({
     }
 
     function Details({model}) {
-      const {status:s,t,presets}=model, r=s.runtime, c=r?.compaction, u=r?.usage;
+      const {status:s,t,presets}=model, r=s.runtime, c=r?.compaction, u=r?.usage, d=r?.diagnostics;
       const group=(title,rows)=>div("sa-panel sa-facts",h("h2",null,title),
         ...rows.map(([key,value],i)=>h("div",{key:i},h("span",null,key),h("b",null,value??"—"))));
       const fmt=n=>Number.isFinite(n)?number(n):"—";
       return div("sa-details",
         group(t.usage,[[t.total,fmt(u?.totalTokens)],[t.input,fmt(u?.inputTokens)],[t.output,fmt(u?.outputTokens)],
           [t.cacheRead,fmt(u?.cacheReadTokens)],[t.cacheWrite,fmt(u?.cacheWriteTokens)],[t.avg,Number.isFinite(r?.performance?.tps)?speed(r.performance.tps)+" tok/s":"—"]]),
+        d && group(t.startup,[[t.agentInit,duration(d.startup?.agentMs)],[t.firstRequest,duration(d.firstRequestMs)],
+          [t.firstContent,duration(d.firstContentMs)],[t.streaming,duration(d.streamMs)],
+          [t.toolTime,duration(d.toolActiveMs)],[t.turnTime,duration(d.wallMs)],
+          [t.measurements,fmt(d.experiments?.measuredSteps)],[t.sameResult,fmt(d.experiments?.repeatedSteps)]]),
         group(t.summary,[[t.source,({provider:t.measured,estimate:t.estimate})[r?.context?.source]],
           [t.watermark,c?pct(c.highWater)+" → "+pct(c.lowWater):null],[t.streak,fmt(c?.sustainedRequests)],
           [t.samples,fmt(c?.samples)],[t.overflow,fmt(c?.overflows)],[t.compressions,fmt(r?.summaries)],

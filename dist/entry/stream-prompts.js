@@ -133,7 +133,7 @@ export function nativeShellNote(shell        , platform = process.platform)     
   if (shell === 'pwsh') return 'Shell uses PowerShell syntax.';
   if (shell === 'cmd') return 'Shell uses cmd.exe syntax.';
   if (platform === 'win32' && shell === 'streambash') {
-    return 'StreamBash uses POSIX syntax on Windows. Use python for Python 3 and the shell time keyword for timings.';
+    return 'StreamBash uses POSIX syntax on Windows. Use python for Python 3.';
   }
   return '';
 }

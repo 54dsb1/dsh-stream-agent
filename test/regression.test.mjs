@@ -57,10 +57,18 @@ test('queueing is allowed longer than a midstream gap',async()=>{
  const x=await run('summarize',[wait(40)],{streamFirstTokenTimeoutMs:500,streamIdleTimeoutMs:10});
  assert.equal(x.calls.length,1);assert.equal(x.result.kind,'completed');
 });
-test('timeouts retain phase and attempted request count without usage',async()=>{
+test('timeouts retain phase and attempted request count without usage',{timeout:10_000},async()=>{
+ // Model a genuinely stalled stream. Competing 10 ms and 40 ms timers can
+ // both expire during a busy test run and fail to exercise cancellation.
+ const stalled=({signal})=>new Promise(resolve=>{
+   if(signal.aborted) resolve(done);
+   else signal.addEventListener('abort',()=>resolve(done),{once:true});
+ });
  for(const phase of ['first-token','idle']){
- const x=await run('summarize',[phase==='idle'?[wait(40)]:wait(40),done],{streamFirstTokenTimeoutMs:10,streamIdleTimeoutMs:10});
- assert.ok(x.snap.records.some(r=>r.fault==='stream-error'&&r.detail.includes(phase)));
+ const x=await run('summarize',[phase==='idle'?[stalled]:stalled,done],{streamFirstTokenTimeoutMs:10,streamIdleTimeoutMs:10});
+ assert.ok(x.snap.records.some(r=>r.fault==='stream-error'&&r.detail.includes(phase)),phase);
+ assert.equal(x.calls[0].signal.aborted,true);
+ assert.equal(x.result.kind,'completed');
  assert.equal(x.calls.length,2);
  assert.equal(x.events.filter(([k,v])=>k.endsWith('/step')&&v.usageReported===false).length,2);
  }

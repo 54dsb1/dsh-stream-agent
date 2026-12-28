@@ -34,6 +34,7 @@ import { writeFileSync } from 'node:fs';
  
 
                                 
+                                                     
                      
                
                                                        
@@ -223,6 +224,7 @@ export class DriverReport {
         thinkingMode: settings.values.thinkingMode,
         ...(settings.values.reasoningEffort === undefined ? {} : { reasoningEffort: settings.values.reasoningEffort }),
       },
+      diagnostics: this.#deps.env.diagnostics.snapshot(),
       requests: memory.taskRequestCount,
       rebases: memory.rebasesTask,
       redundantPeeks: {
@@ -377,6 +379,7 @@ export class DriverReport {
     const { journal, settings, counters } = this.#deps;
     const obs = settings.obs;
     return {
+      diagnostics: this.#deps.env.diagnostics.snapshot(),
       records: [...journal.records],
       counters: () => {
         const c = obs.counters();
@@ -425,6 +428,7 @@ export class DriverReport {
             turn,
             turnEndReason: reason,
             requestCount: snap.requestCount,
+            diagnostics: snap.diagnostics,
             usage: snap.usage,
             stableHashes: snap.stableHashes,
             counters: snap.counters(),

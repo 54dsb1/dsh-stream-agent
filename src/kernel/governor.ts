@@ -58,7 +58,7 @@ export interface CompactionWatermarks {
 
 export const DEFAULT_COMPACTION_WATERMARKS: Readonly<CompactionWatermarks> = Object.freeze({
   mode: 'feedback',
-  highWater: 0.5,
+  highWater: 0.45,
   lowWater: 0.2,
 });
 

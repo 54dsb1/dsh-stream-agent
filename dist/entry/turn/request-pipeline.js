@@ -53,13 +53,16 @@ export class RequestPipeline {
 
   async prepare(turn        , step        )                       {
     const { env, settings, compactor, archiveIndex, hints } = this.#deps;
+    const start = performance.now();
     await this.#resolveSurface();
+    env.diagnostics.surface(performance.now() - start);
     if (env.aborted) return { kind: 'stop', reason: { kind: 'aborted' } };
     if (step === 1) {
       const firstHint = hints.toolsHint();
       if (firstHint !== null) settings.renderer.appendHistory({ role: 'user', content: firstHint });
     }
     if (settings.values.governance.enabled) await compactor.maybeCompactForInputBudget(turn, step - 1);
+    archiveIndex.prepareFunctions();
     if (step === 1) archiveIndex.appendFocusedHistory(turn);
     if (env.aborted) return { kind: 'stop', reason: { kind: 'aborted' } };
     return this.#render(turn, step);

@@ -119,7 +119,7 @@ export interface StreamDriverConfig {
    *  0.5.4 调整批次：配了 `compaction` 时触发/目标改由压缩区间决定，本项只影响摘要强度。 */
   compactAggressiveness?: CompactAggressiveness;
   /** 压缩水位。
-   *  - `mode: 'feedback'`（默认）：按校准后的估算触发，默认上限 50%，持续高占用时提前。
+   *  - `mode: 'feedback'`（默认）：按校准后的估算触发，默认上限 45%，持续高占用时提前。
    *  - `mode: 'fixed'`（显式写 highWater/lowWater 且未写 mode 时自动落到这里）：旧语义——
    *    输入估算 ≥ highWater × maxInputTokens 触发，压到 ≤ lowWater × maxInputTokens。
    *  两值须 0 < low < high ≤ 1；非法回默认 + 告警。

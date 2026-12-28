@@ -6,7 +6,7 @@ import {
   type HistoryDoc,
   type HistoryIndex,
 } from '../../kernel/history-index.ts';
-import { archiveHistoryDocument, recoverSessionHistory, resolveRuntimeWindow } from '../compaction-runtime.ts';
+import { archiveHistoryDocument, hasSessionArchive, recoverSessionHistory, resolveRuntimeWindow } from '../compaction-runtime.ts';
 import type { DriverJournal } from '../driver/journal.ts';
 import type { DriverSession } from '../driver/session.ts';
 import type { DriverSettings } from '../driver/settings.ts';
@@ -27,11 +27,28 @@ export class HistoryArchive {
   historyDocs: HistoryDoc[] = [];
   historyIndex: HistoryIndex | null = null;
   historyRecovered = false;
+  #checked = false;
 
   readonly #deps: Dependencies;
 
   constructor(deps: Dependencies) {
     this.#deps = deps;
+  }
+
+  reset(): void {
+    this.historyDocs = [];
+    this.historyIndex = null;
+    this.historyRecovered = this.#checked = false;
+    this.#deps.settings.historyAvailable = false;
+  }
+
+  prepareFunctions(): void {
+    const { env, settings } = this.#deps;
+    const g = settings.values.governance;
+    if (this.#checked || settings.historyAvailable || !settings.usingFunctions() ||
+        !g.enabled || !g.history || !g.wal || !env.sessionId) return;
+    this.#checked = true;
+    settings.historyAvailable = hasSessionArchive(env.files.root, g.archiveDir, env.sessionId);
   }
 
   /** P1-3：把被压缩/退役的块追加进 BM25F 索引（懒构建；上限 512 篇）。 */
@@ -50,6 +67,7 @@ export class HistoryArchive {
     }
     if (this.historyDocs.length > 512) this.historyDocs = this.historyDocs.slice(-512);
     this.historyIndex = null;
+    if (this.historyDocs.length) this.#deps.settings.historyAvailable = true;
   }
 
   historySearchIndex(): HistoryIndex {
@@ -61,15 +79,21 @@ export class HistoryArchive {
     const { env, settings } = this.#deps;
     if (this.historyRecovered || env.sessionId === undefined || !settings.values.governance.wal) return;
     this.historyRecovered = true;
+    if (this.#checked && !settings.historyAvailable) return;
     const disk = recoverSessionHistory(env.files.root, settings.values.governance.archiveDir, env.sessionId);
     this.historyDocs = [...new Map([...disk, ...this.historyDocs].map(doc => [doc.handle, doc])).values()].slice(-512);
     this.historyIndex = null;
+    if (this.historyDocs.length) settings.historyAvailable = true;
   }
 
   appendFocusedHistory(turn: number): void {
     const { journal, settings, memory } = this.#deps;
     const governance = settings.values.governance;
     if (!settings.values.surfaceCompaction || !governance.enabled || !governance.history) return;
+    // With no session archive there is no evidence to budget. Avoid walking
+    // and estimating an entire stable prefix on each ordinary followup.
+    if (!this.historyDocs.length && (this.historyRecovered || !governance.wal ||
+        (this.#checked && !settings.historyAvailable))) return;
     const queries = historyRecallQueries(memory.taskPromptText);
     if (queries.length === 0) return;
     const stable = settings.renderer.stableMessages();

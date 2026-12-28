@@ -502,12 +502,12 @@ function archiveNamespace(sessionId                    )         {
   return `${safeName(sessionId).slice(0, 40)}-${sha256Text(sessionId ?? '').slice(0, 24)}`;
 }
 
-function checkpointNameMatches(name        , sessionId        )          {
+function checkpointNameMatches(name        , sessionId        , namespace = archiveNamespace(sessionId))          {
   const accepts = (namespace        )          => {
     const prefix = `${namespace}-t`;
     return name.startsWith(prefix) && /^\d+(?:-[\w.-]+)?\.checkpoint\.json$/.test(name.slice(prefix.length));
   };
-  if (accepts(archiveNamespace(sessionId))) return true;
+  if (accepts(namespace)) return true;
   return sessionId !== '' && sessionId === safeName(sessionId) && accepts(sessionId);
 }
 
@@ -616,9 +616,25 @@ export function recoverSessionHistory(projectDir        , dir        , sessionId
   }
 }
 
+// Discover a resumable archive without reading the full conversation or building
+// the search index. Hash the namespace once even in a shared checkpoint folder.
+export function hasSessionArchive(projectDir        , dir        , sessionId        )          {
+  if (!sessionId) return false;
+  try {
+    const root = safeArchiveDir(projectDir, dir);
+    if (!existsSync(root)) return false;
+    const namespace = archiveNamespace(sessionId);
+    return readdirSync(root).some(name =>
+      name.endsWith('.checkpoint.json') && checkpointNameMatches(name, sessionId, namespace) &&
+      (completedArchive(projectDir, dir, sessionId, name)?.total ?? 0) > 0);
+  } catch { return false; }
+}
+
 function completedArchives(projectDir        , dir        , sessionId        )                               {
   const root = safeArchiveDir(projectDir, dir);
+  const namespace = archiveNamespace(sessionId);
   return readdirSync(root).flatMap((name) => {
+    if (!name.endsWith('.checkpoint.json') || !checkpointNameMatches(name, sessionId, namespace)) return [];
     const record = completedArchive(projectDir, dir, sessionId, name);
     return record === null ? [] : [record];
   }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.archivePath.localeCompare(a.archivePath));

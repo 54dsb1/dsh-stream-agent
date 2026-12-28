@@ -1,3 +1,7 @@
+import { ExperimentBook } from './experiments.js';
+                                                    
+export { TimingWindow, shellTimings, isTimingProbe,                  } from './experiments.js';
+
 // Repeated 32-character windows, sampled against the preceding text. Bounded,
 // request-local, no text retained. This signal alone cannot stop generation.
 export function repetitiveReasoning(text        )          {
@@ -88,76 +92,9 @@ export function dependencyHints(files                           )         {
   return lines.size ? '[tf-stream:dependencies] 已观察的引用候选，按需 tf-peek\n' + [...lines].join('\n') : '';
 }
 
-/** Observe explicit shell timings, never task text. Each group is one actual
- * successful shell result. Keep only the numeric bounds, not command lines.
- * Different inputs, programs and redirections need not be comparable. */
-                                                                         
-
-export function shellTimings(command        , output        )                     {
-  if (!/(?:^|[;&|\n])[ \t]*(?:do[ \t]+)?time[ \t]+/m.test(command)) return null;
-  const stderr = /^(?:\[stderr\])\r?\n/m.exec(output);
-  if (!stderr) return null;
-  const body = output.slice(stderr.index + stderr[0].length);
-  // A pipeline may exit successfully after an earlier redirection failed.
-  if (/^streambash:|cannot open for redirection/m.test(body)) return null;
-  let count = 0, low = Infinity, high = 0;
-  for (const match of body.matchAll(/^real[ \t]+(\d{1,6})m([0-5]?\d\.\d{1,6})s\r?$/gm)) {
-    const seconds = Number(match[1]) * 60 + Number(match[2]);
-    if (seconds <= 0) continue;
-    count++;
-    low = Math.min(low, seconds);
-    high = Math.max(high, seconds);
-  }
-  return count >= 2 ? { count, low, high } : null;
-}
-
-// A successful inline timer or profiler must actually produce numeric output.
-// Do not interpret task text, save commands, or infer elapsed seconds from it.
-export function isTimingProbe(command        , output        )          {
-  const cmd = command.slice(0, 32_768);
-  if (!/\d+\.\d+/.test(output.slice(0, 8192))) return false;
-  if (!/(?:^|[;&|(\n])[ \t]*(?:(?:\w+=\S+|time|env)[ \t]+)*(?:[^\s"'|;&]*[\\/])?(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?[ \t]+/i.test(cmd)) return false;
-  if (/(?:^|\s)-m\s+(?:cProfile|timeit)\b/.test(cmd)) return true;
-  if (!/\b(?:import\s+time|from\s+time\s+import|,\s*time\b)/.test(cmd)) return false;
-  // A single call often just prints a timestamp. Paired calls measure elapsed time.
-  const timer = /\b(?:perf_counter|process_time|monotonic|time\.time)(?:_ns)?\s*\(/g;
-  return timer.test(cmd) && timer.test(cmd);
-}
-
-export class TimingWindow {
-  #recent                                                                            = [];
-  #reported = false;
-
-  #afterChange = false;
-
-  observe(group                    , profile = false, reasoning = 0, changed = false)                {
-    // Separate exploration from measurements of a newly written implementation.
-    // Re-arm at most once, after a real mutation. Never count the same samples twice.
-    if (this.#reported && changed && !this.#afterChange) {
-      this.#afterChange = true;
-      this.#reported = false;
-      this.#recent.length = 0;
-    }
-    if (this.#reported) return null;
-    this.#recent.push({ group, profile, reasoning });
-    if (this.#recent.length > 10) this.#recent.shift();
-    if (!group && !profile) return null;
-    const batches = this.#recent.flatMap(step => step.group ?? []);
-    if (group && batches.length >= 3) {
-      this.#reported = true;
-      const ranges = batches.slice(-3).map(g => `${g.count} 次 ${g.low.toFixed(3)}–${g.high.toFixed(3)}s`);
-      return '最近三组本机计时（real）分别为 ' + ranges.join('、')
-        + '。输入、启动和输出重定向会影响耗时。可复用测量，结合最大规模下的算法和 I/O 成本判断性能余量。';
-    }
-    const probes = this.#recent.filter(step => step.profile || step.group).length;
-    if (probes < 4 || this.#recent.reduce((n, step) => n + step.reasoning, 0) < 16_384) return null;
-    this.#reported = true;
-    const scope = this.#afterChange ? ' after a file change' : '';
-    return "Performance was measured " + probes + ' times in recent steps' + scope
-      + '. Local timing includes startup, I/O and system load. Compare the observed bottleneck with the actual requirements before trying another variant.';
-  }
-}
                         
+                
+                             
                              
                    
                     
@@ -168,21 +105,21 @@ export class TimingWindow {
 
 /** One contextual hint per step. No extra request and no effect on termination. */
 export class ProgressAdvice {
-           #measurements               ;
+           #measurements                 ;
            #rewrites                ;
   #repetitionNoted = false;
 
-  constructor(trackActions         ) {
+  constructor(trackActions         , book                 ) {
     if (trackActions) {
-      this.#measurements = new TimingWindow();
+      this.#measurements = book ?? new ExperimentBook();
       this.#rewrites = new RewriteWindow();
     }
   }
 
   observe(step              ) {
-    const timing = this.#measurements?.observe(step.timing, step.profile, step.reasoning, step.changed);
+    const observation = this.#measurements?.observe(step);
     const revisions = this.#rewrites?.observe(step.reasoning, step.writes);
-    if (timing) return { note:'repeated-timing-context', text:timing };
+    if (observation) return observation;
     if (revisions) {
       const ids = JSON.stringify(revisions.map(id => id.slice(0, 64)));
       return { note:'repeated-write-context', text:'最近多步写入同一路径，调用 ' + ids

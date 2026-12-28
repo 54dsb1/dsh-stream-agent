@@ -1,11 +1,11 @@
 // Read-only signal audit. Never execute archived commands or print their contents.
 import { basename } from 'node:path';
 import { sessions } from './archived-sessions.mjs';
-import { isTimingProbe, shellTimings, TimingWindow } from '../dist/kernel/progress.js';
+import { StepEvidence, TimingWindow } from '../dist/kernel/experiments.js';
 
 function inspect(events, totals) {
   const commands = new Map();
-  let window, reasoning, group, profile, changed, notices;
+  let window, reasoning, evidence, changed, notices;
   for (const {type,data} of events) {
     switch (type) {
       case 'turn/start':
@@ -16,8 +16,8 @@ function inspect(events, totals) {
         break;
       case 'step/start':
         reasoning = 0;
-        group = null;
-        profile = changed = false;
+        evidence = new StepEvidence();
+        changed = false;
         break;
       case 'plugin:tf-agent/step':
         reasoning = data.reasoningChars ?? 0;
@@ -35,14 +35,13 @@ function inspect(events, totals) {
         const {command} = JSON.parse(call.arguments);
         const result = message.content.map(b=>b.text).join('');
         if (typeof command !== 'string') break;
-        group ??= shellTimings(command,result);
-        profile ||= isTimingProbe(command,result);
+        evidence?.add(command,result);
         break;
       }
       case 'step/end':
         totals.steps++;
-        if (group || profile) totals.timedSteps++;
-        if (window?.observe(group,profile,reasoning,changed)) {
+        if (evidence?.timing || evidence?.profile) totals.timedSteps++;
+        if (evidence && window?.observe(evidence.timing,evidence.profile,reasoning,changed)) {
           totals.notices++;
           if (notices++ === 0) totals.turnsWithNotices++;
           else totals.afterChange++;

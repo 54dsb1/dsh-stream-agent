@@ -207,9 +207,7 @@ export class SingleStreamDriver {
   /** Agent 层接线：会话 id（请求路由 stamp）与任务 id（gate 凭据绑定）。 */
   setIdentity(sessionId                    , taskId        )       {
     if (this.#env.sessionId !== sessionId) {
-      this.#archiveIndex.historyDocs = [];
-      this.#archiveIndex.historyIndex = null;
-      this.#archiveIndex.historyRecovered = false;
+      this.#archiveIndex.reset();
     }
     this.#env.sessionId = sessionId;
     this.#env.taskId = taskId;
@@ -395,7 +393,13 @@ export class SingleStreamDriver {
   /** 记录原始正文和媒体，读取结构化任务参数，等待 runTurn 发出请求。 */
   pushUserTask(text        , message          ) {
     this.#env.assertOpen();
+    const started = performance.now();
     this.#intake.pushUserTask(text, message);
+    this.#env.diagnostics.intake(performance.now() - started);
+  }
+
+  noteStartup(profile                                                 )       {
+    this.#env.diagnostics.startup = profile;
   }
 
   bindInbox(inbox                                               )       {

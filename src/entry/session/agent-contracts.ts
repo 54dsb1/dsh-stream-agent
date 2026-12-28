@@ -66,6 +66,7 @@ export interface SessionPersistenceLike {
 }
 
 export interface StreamAgentFactoryDeps {
+  pluginSetupMs?: number;
   /** 宿主 ctx（duck-type：sessions / agents / get() 服务读取） */
   ctx: {
     sessions?: SessionsServiceLike;

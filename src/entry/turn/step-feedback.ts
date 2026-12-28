@@ -155,7 +155,7 @@ export class StepFeedback {
         const peekContent = `[tf-stream:peek handle=${rec.cmd.attrs['handle'] ?? ''} lines=${rec.cmd.attrs['from_line'] ?? 1}-${rec.cmd.attrs['to_line'] ?? 'end'}]\n${rec.output ?? ''}`;
         add(output.startsWith('[unchanged]') ? 'dedup' : 'full', peekContent, true);
       } else if (name === 'tf-history') {
-        add('full', `[tf-stream:history id=${id}]\n${output}`);
+        add('full', frame.functionStep?.owns(id) ? output : `[tf-stream:history id=${id}]\n${output}`, true);
       } else if (name === 'tf-changes' || name === 'tf-diff' || name === 'tf-revert') {
         add('full', `[tf-stream:${name.slice(3)} id=${id}]\n${output}`);
       } else if (name === 'tf-batch') {

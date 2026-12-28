@@ -178,6 +178,13 @@ test('startup maintenance queues prompts until announcement succeeds and parks t
       const current = await handle;
       await current.agent.whenIdle();
       assert.equal(requests.length, 1);
+      const profile = driver.runtimeStatus().diagnostics;
+      assert.equal(profile.startup?.kind, 'create');
+      assert.deepEqual(Object.keys(profile.startup!.phasesMs), [
+        'storage','scope','driver','restore','ledger','agent','flush','announce',
+      ]);
+      assert.ok(profile.startup!.agentMs >= 0);
+      assert.ok(profile.firstRequestMs !== null);
       await current.dispose();
     }
   }

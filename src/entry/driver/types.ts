@@ -77,6 +77,7 @@ export interface NativeCallAccumulator {
 }
 
 export interface DriverSnapshot {
+  diagnostics: import('./diagnostics.ts').RunProfile;
   records: readonly DriverRecord[];
   counters: () => { injected: number; produced: number; peeked: number; injectedRatio: number };
   usage: { inputTokens: number; outputTokens: number };

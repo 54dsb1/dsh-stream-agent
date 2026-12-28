@@ -54,3 +54,9 @@ printf test | base64 -w0
 printf '' | base64
 === filter-base64-incomplete
 printf 'A' | base64 -d
+=== grep-exclude-dir-recursive stderr=empty files=.tf-tmp/t.txt=match\n;src/a.txt=match\n;src/cache-v1/c.txt=match\n;src/b.md=match\n
+grep -rn match . --exclude-dir=.tf-tmp --exclude-dir 'cache-*/' --include='*.txt'
+=== grep-exclude-dir-operand stderr=empty files=src/tmp/a.txt=match\n
+grep -rn match ./src/tmp --exclude-dir=src/tmp
+=== grep-exclude-dir-file stderr=empty files=lib/cache/x=match\n;lib/f/cache=match\n
+grep -rn --exclude-dir cache match lib

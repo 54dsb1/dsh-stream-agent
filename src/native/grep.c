@@ -20,8 +20,8 @@ typedef struct {
   int status;
   int error;
   int files_seen;
-   const char *filters[256];
-   int include[256], count, default_accept;
+  const char *filters[256], *excluded_dirs[256];
+  int include[256], count, default_accept, dir_count;
 } GrepCtx;
 
 /* Last matching rule wins. An initial include makes unmatched files opt-in. */
@@ -32,7 +32,24 @@ static int grep_accept(GrepCtx *g, const char *path) {
    return g->default_accept;
 }
 
-
+/* GNU grep matches a recursive child by basename, but an explicitly supplied
+ * directory can also match a slash-delimited suffix of the operand. */
+static int grep_skip_dir(const GrepCtx *g, const char *path, int depth) {
+  if (!g->dir_count) return 0;
+  if (depth) path = sb_base_name(path);
+  else {
+    size_t n = strlen(path);
+    while (n > 1 && path[n-1] == '/') --n;
+    if (path[n]) path = sb_strndup(path, n);
+  }
+  for (;;) {
+    for (int i = 0; i < g->dir_count; ++i)
+      if (sb_glob_match(g->excluded_dirs[i], path, 0)) return 1;
+    const char *sep = strpbrk(path, "/\\");
+    if (!sep || !sep[1]) return 0;
+    path = sep + 1;
+  }
+}
 
 /* All matching modes share the same selection logic, including -w and -o.
  * Keep literal searches out of the regex compiler. */
@@ -195,6 +212,7 @@ static void grep_walk(GrepCtx *g, const char *path, int depth) {
     grep_file(g, path, path);
     return;
   }
+  if (grep_skip_dir(g, path, depth)) return;
   wchar_t wpath[MAX_PATH * 4];
   if (!sb_expand_path(path, wpath, MAX_PATH * 4)) return;
   wchar_t *mask=sb_wappend(wpath,L"\\*");
@@ -256,6 +274,17 @@ int u_grep(Shell *sh, char **argv, int argc, IO *io) {
              else if (!context_count(&g,"ABC"[j],v)) return 2;
              goto next_arg;
            }
+         }
+         if (!strncmp(a, "--exclude-dir", 13) && (!a[13] || a[13] == '=')) {
+           const char *dir = a[13] ? a + 14 : (++i < argc ? argv[i] : NULL);
+           if (!dir || g.dir_count == 256) {
+             io_ewrites(io, "grep: missing directory glob or too many filters\n");
+             return 2;
+           }
+           size_t len = strlen(dir);
+           while (len && dir[len-1] == '/') --len;
+           if (len) g.excluded_dirs[g.dir_count++] = dir[len] ? sb_strndup(dir, len) : dir;
+           continue;
          }
          int include = !strncmp(a, "--include", 9);
          if ((!include && strncmp(a, "--exclude", 9)) || (a[9] && a[9] != '=')) {

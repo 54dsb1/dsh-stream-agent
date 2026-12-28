@@ -6,7 +6,7 @@ Run tools as the model streams its response in DeepSeek Harness. The agent sends
 
 | Component | Requirement |
 | --- | --- |
-| Version | `0.8.4` |
+| Version | `0.8.5` |
 | DeepSeek Harness | `>=0.2.2-rc.1` |
 | Node.js | `>=22.18` |
 
@@ -45,7 +45,7 @@ Open **Stream Agent** in the DSH sidebar. Compare current usage with the orange 
 | B · Review | Multi-file edits and revision checks | Full protocol, file version checks and more context after compression |
 | C · PTC | Combining tool calls in code | Calls host tools through `run_code` and requires the PTC runtime |
 
-Start a new session after switching modes. Mode A exposes `read_file`, `write_file`, `edit_file`, `shell`, `grep` and `peek`. A fresh DeepSeek V4 session uses A automatically when no mode, channel, tier or custom protocol has been selected. Saved settings are respected.
+Start a new session after switching modes. Mode A exposes `read_file`, `write_file`, `edit_file`, `shell`, `grep` and `peek`. A fresh DeepSeek V4 session uses A automatically when no mode, channel, tier or custom protocol has been selected. Saved settings are respected. When an archive is available and history is enabled, the model also gets `history`. Search with `query`, or read a `handle` with optional `from_line`, `to_line` and `from_col`.
 
 In the runtime panel, check **Tool protocol** and **Protocol selection**. The values `functions` and `auto-v4` indicate automatic native routing for V4. In a legacy configuration, `mode: a` takes precedence over `tier: standard` in the same layer and selects `standard / light`. Remove `mode` to configure the axes independently. Set `functionTools: false` to use the text protocol.
 
@@ -69,17 +69,25 @@ Run individual commands as needed. The last one clears all limit overrides. If t
 
 ## Long conversations
 
-The native window stays at **1,000,000 tokens**. Compression normally starts around 500,000 and targets 200,000 tokens, or 240,000 in mode B. Feedback mode can start earlier after eight consecutive inputs of at least 400,000 tokens. Recent messages and complete tool call groups can push the result above the target.
+The native window stays at **1,000,000 tokens**. Compression normally starts around 450,000 tokens. The initial target is 200,000 in modes A and C and 225,000 in mode B. After eight consecutive inputs of at least 360,000 tokens, feedback mode can compact to 180,000 or less if the next request is also expected to reach 360,000. Recent messages and complete tool call groups can push the result above the target.
 
 To compress earlier and retain feedback mode, set it explicitly in the plugin configuration. Entering percentages through the panel or CLI selects fixed thresholds when no mode is specified.
 
 ```yaml
 compactionMode: feedback
-compactionHighWater: 0.45
+compactionHighWater: 0.42
 compactionLowWater: 0.18
 ```
 
 Ask the model to search archived history by keyword or retrieve a specific range by handle. Raw context disables folding and deduplication and can increase the cost of long sessions. See [settings and precedence](./docs/limits.md).
+
+## Startup and execution
+
+Open **Details** to see agent startup, time to the first request and first model content, model streaming, and tool activity. Concurrent tool intervals count once. Tool activity may overlap the model stream.
+
+Mode A records timing experiments and repeated observations. Local wall time can include process startup, imports and system load. Feedback uses observed results without launching benchmarks, skipping commands or limiting generation.
+
+Run `node scripts/profile-run.mjs <path>` from the extracted package to inspect a `session.v4.jsonl.zstd` file, a single-turn `STREAM_LOOP_EVAL_DUMP` JSON file or a benchmark directory containing `attempts_*.jsonl`. This local reader emits metrics and experiment types without sending data to a model.
 
 ## Tool reference
 
@@ -139,7 +147,7 @@ npm run check
 node scripts/replay.mjs . --functions --long
 ```
 
-Build output in `dist/` 147 files. Regression suite · 1524 cases / 1524 passed. The long replay uses synthetic streams. Accuracy and cost require live runs.
+Build output in `dist/` 149 files. Regression suite · 1536 cases / 1536 passed. The long replay uses synthetic streams. Accuracy and cost require live runs.
 
 The [maintenance guide](./docs/architecture.md) describes the driver modules, configuration precedence, local transaction boundaries, crash recovery and offline comparisons.
 

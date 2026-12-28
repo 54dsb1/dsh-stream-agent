@@ -52,7 +52,7 @@ export class StepRunner {
     }
     let step = 0;
     const recovery = new StreamRecovery();
-    const progress = new ProgressAdvice(settings.values.mode === 'a');
+    const progress = new ProgressAdvice(settings.values.mode === 'a', env.diagnostics.experiments);
     let reason               ;
 
     for (;;) {
@@ -72,7 +72,9 @@ export class StepRunner {
           journal.warn('step/start 事件写入失败', error);
         }
 
+        const preparing = performance.now();
         const plan = await requests.prepare(turn, step);
+        env.diagnostics.prepare(performance.now() - preparing);
         if (plan.kind === 'retry') continue;
         if (plan.kind === 'stop') {
           reason = plan.reason;
@@ -80,7 +82,9 @@ export class StepRunner {
         }
         const response = await upstream.consumeStream(turn, step, plan.messages);
         requests.account(turn, response, plan.record);
+        const settling = performance.now();
         await this.#settleCommands(turn, step);
+        env.diagnostics.settle(performance.now() - settling);
         draft = continuation.preview(turn, step, response, progress);
         const end = await decision.decide(turn, step, response, draft, recovery);
         if (end) {
@@ -130,7 +134,8 @@ export class StepRunner {
   }
 
   #finish(turn        , step        , reason               )                {
-    const { journal, memory, counters, progressMeter, prefetcher } = this.#deps;
+    const { env, journal, memory, counters, progressMeter, prefetcher } = this.#deps;
+    env.diagnostics.end();
     prefetcher.dropPrefetchAtTurnEnd();
     journal.record({ seq: nextDriverSeq(), kind: 'turn-end', reason });
     // v0.4.2：回合台账带缓存口径（hit 比 = cacheRead / 计费输入；适配器未上报时省略——
@@ -151,6 +156,7 @@ export class StepRunner {
       ...(cacheHitRatio === undefined ? {} : { cacheHitRatio }),
       reason: reason.kind,
       progress: progressMeter.turnProgress(),
+      diagnostics: env.diagnostics.snapshot(),
     });
     return reason;
   }

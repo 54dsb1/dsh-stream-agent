@@ -1,4 +1,4 @@
-import { FUNCTION_TOOLS, functionStep, parseFunctions } from '../../kernel/function-tools.js';
+import { FUNCTION_TOOLS, HISTORY_TOOLS, functionStep, parseFunctions } from '../../kernel/function-tools.js';
 import { limitOf } from '../../kernel/limits.js';
 import { TfStreamParser } from '../../kernel/parser.js';
 import { repetitiveReasoning } from '../../kernel/progress.js';
@@ -139,12 +139,17 @@ export class ModelStream {
       idleMs: settings.values.streamIdleTimeoutMs,
       warn: this.#deps.journal.warn,
     });
+    let markedContent = false;
     let requestedMaxTokens = 0;
     try {
       const options = this.#wireOptions(messages, functions, reader.signal);
       requestedMaxTokens = options.maxTokens ?? 0;
       const stream = this.#start(turn, step, messages.length, options);
       await reader.read(stream, chunk => {
+        if (!markedContent && reader.firstContentMs !== undefined) {
+          env.diagnostics.content();
+          markedContent = true;
+        }
         this.#accept(turn, step, chunk, response, parser, functions);
         if (response.dsmlRunaway) reader.abort('dsml-runaway-abort');
       });
@@ -157,6 +162,7 @@ export class ModelStream {
     }
     const finish = this.#finishReason(reader, response);
     const streamMs = reader.elapsedMs;
+    env.diagnostics.stream(streamMs);
     this.#recordSpeed(response.usage, streamMs, reader.firstContentMs);
     debugTrace('stream.finish', finish);
     const natives = this.#completeCalls(turn, step, parser, functions, response, finish);
@@ -202,7 +208,7 @@ export class ModelStream {
     const wireMaxRetries = limitOf(effLimits, 'maxRetries');
     const wireRetryBackoffMs = limitOf(effLimits, 'retryBackoffMs');
     const rawWireTools = functions
-      ? FUNCTION_TOOLS
+      ? (settings.withHistory ? HISTORY_TOOLS : FUNCTION_TOOLS)
       : settings.values.assemblyPolicy === 'plan'
         ? timeline.lastPlan === null || timeline.lastPlan.tools === null
           ? undefined
@@ -257,6 +263,7 @@ export class ModelStream {
     if (env.aborted) throw new DOMException('turn cancelled before request', 'AbortError');
     counters.requestCount += 1;
     memory.taskRequestCount += 1;
+    env.diagnostics.request();
     const stream = env.ports.stream(wireOptions);
     if (process.env.STREAM_LOOP_DEBUG === '1')
       debugTrace('stream.call', {
@@ -436,7 +443,7 @@ export class ModelStream {
     if (blocks.invalid || (settings.functionFallback && incoming.length)) frame.invalidInvoke = true;
     // Incomplete or ambiguous native batches never reach the host executor.
     if (functions && (finish.kind === 'tool-calls' || (finish.kind === 'stop' && incoming.length))) {
-      const calls = parseFunctions(incoming);
+      const calls = parseFunctions(incoming, settings.withHistory);
       if (
         !calls?.length ||
         frame.stepCommandIds.length ||

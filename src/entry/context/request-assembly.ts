@@ -46,13 +46,13 @@ export class RequestAssembly {
   }
 
   commitFunctionStep(current: NativeFeedback, turn: number, step: number, advice?: string): void {
-    const { journal, settings, memory, round, frame, timeline, dispatch } = this.#deps;
+    const { journal, settings, memory, frame, timeline, dispatch } = this.#deps;
     const { results, cursor, failed } = current.finish(
       dispatch.commands,
       frame.stepRejected,
       memory.writeDiskById,
       settings.obs.directoryDelta(timeline.deltaCursor),
-      [round.functionClock.note(performance.now()), advice],
+      [advice],
     );
     timeline.deltaCursor = Math.max(timeline.deltaCursor, cursor);
     const block = settings.functionHistory.remember(

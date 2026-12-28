@@ -6,7 +6,7 @@ import { nextDriverSeq, type DriverJournal } from '../driver/journal.ts';
 import { parsePlanItems, planActiveDuplicates } from '../driver/policy.ts';
 import type { DriverSession } from '../driver/session.ts';
 import type { DriverSettings } from '../driver/settings.ts';
-import type { TaskState, CommandState } from '../driver/state.ts';
+import type { TaskState, CommandState, StepState } from '../driver/state.ts';
 import type { CommandRecord } from '../driver/types.ts';
 import type { FileBindings } from '../context/file-bindings.ts';
 import type { HistoryArchive } from '../context/history-archive.ts';
@@ -20,6 +20,7 @@ interface Dependencies {
   readonly journal: DriverJournal;
   readonly settings: DriverSettings;
   readonly memory: TaskState;
+  readonly frame: StepState;
   readonly dispatch: CommandState;
   readonly archiveIndex: HistoryArchive;
   readonly bindings: FileBindings;
@@ -172,9 +173,14 @@ export class InternalCommands {
       fromColumn: Number(columnRaw ?? '1'),
     });
     rec.status = 'ok';
+    const native = this.#deps.frame.functionStep?.owns(cmd.id);
     const next =
       read.nextLine === undefined
         ? ''
+        : native ? '\nNext history ' + JSON.stringify({
+          handle: doc.handle, from_line: read.nextLine, ...(toRaw && { to_line: to }),
+          ...(read.nextColumn && { from_col: read.nextColumn }),
+        })
         : `\n续读: <tf-history handle="${doc.handle}" from_line="${read.nextLine}"${toRaw === undefined ? '' : ` to_line="${Math.max(from, to)}"`}${read.nextColumn === undefined ? '' : ` from_col="${read.nextColumn}"`}/>`;
     rec.output = `[tf-history ${historyLineRef(doc.handle, read.from, read.to)} / ${read.totalLines} lines]\n${read.text}${next}`;
     rec.detail = `${read.text.length} chars（L${read.from}-${read.to}/${read.totalLines}）`;
@@ -192,6 +198,7 @@ export class InternalCommands {
   #searchHistory(rec: CommandRecord): void {
     const { journal, archiveIndex } = this.#deps;
     const { cmd } = rec;
+    const native = this.#deps.frame.functionStep?.owns(cmd.id);
     const raw = cmd.attrs['queries'] ?? cmd.attrs['query'] ?? '';
     const queries = raw
       .slice(0, 2_000)
@@ -231,7 +238,7 @@ export class InternalCommands {
           attrs.push(`score=${hit.score}`);
           return `${attrs.join(' ')}\n  ${hit.snippet}`;
         })
-        .join('\n')}\n（用 tf-history handle=<h> from_line=<L#> to_line=<L#> 读原文）`;
+        .join('\n')}` + (native ? '\nRead a hit with history(handle, from_line, to_line).' : '\n（用 tf-history handle=<h> from_line=<L#> to_line=<L#> 读原文）');
       rec.detail = `${hits.length} hits`;
     }
     journal.command(rec);

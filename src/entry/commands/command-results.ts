@@ -1,6 +1,6 @@
 import { failureDetail } from '../../kernel/obs.ts';
 import type { TfCommand } from '../../kernel/parser.ts';
-import { isTimingProbe, shellTimings } from '../../kernel/progress.ts';
+import { sha256Text } from '../compaction-runtime.ts';
 import { nextDriverSeq, type DriverJournal } from '../driver/journal.ts';
 import type { DriverSession } from '../driver/session.ts';
 import type { DriverSettings } from '../driver/settings.ts';
@@ -166,10 +166,14 @@ export class CommandResults {
     if (cmd.name === 'tf-bash') {
       if (isError)
         journal.write('plugin:tf-agent/fault', { fault: 'shell-execution-failed', cmdId: cmd.id, turn, step });
-      else if (settings.values.mode === 'a' && !frame.stepTiming) {
+      else if (settings.values.mode === 'a') {
         const command = cmd.attrs['cmd'] ?? cmd.attrs['command'] ?? cmd.body ?? '';
-        frame.stepTiming = shellTimings(command, contentText);
-        frame.stepProfile ||= isTimingProbe(command, contentText);
+        // Hash small successful pairs only. No raw command or output survives in
+        // the experiment book. Repeated work is observable, never skipped.
+        const fingerprint = command && command.length <= 32768 && contentText.length <= 65536 &&
+          contentText.trim() && contentText.trim() !== '(no output)' && !contentText.includes('[truncated')
+          ? sha256Text(JSON.stringify([mapped.name, mapped.arguments, contentText])) : undefined;
+        frame.evidence.add(command, contentText, fingerprint);
       }
       contentText = env.shell.feedback(cmd, mapped.name, contentText, isError);
     }

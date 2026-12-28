@@ -180,7 +180,7 @@ Windows 原生 time 使用高分辨率计时器，按毫秒显示 real 经过时
 dirname tee env which sleep date seq du xargs ln chmod stat od base64`
 
 - `ls`：`-a -A -l -h -1 -d -R -t -S -r`；输出到管道/重定向时自动一行一个。
-- `grep`：`-r -R -n -i -v -l -c -q -w -H -h -E -F -e -x -m -o`，另支持 `-A -B -C`、数字简写和上下文组分隔符。重叠的上下文只输出一次。
+- `grep`：`-r -R -n -i -v -l -c -q -w -H -h -E -F -e -x -m -o`，另支持 `-A -B -C`、数字简写和上下文组分隔符。重叠的上下文只输出一次。用 `--include` 和 `--exclude` 筛选文件。递归搜索支持重复指定 `--exclude-dir=模式`，例如 `grep -rn TODO . --exclude-dir=.git --exclude-dir=node_modules`。
 - `sed` 支持 `-n -e -i -s -E`、行号/`$`/`/re/` 地址与 `N,M` 区间、`s///g`、`p d q i a c =` 和地址反选 `!`。默认跨文件计数，`-s` 与 `-i` 按文件重新计数。
 - `find` 支持 `-name -iname -path -ipath -type -maxdepth -mindepth -depth -size -empty -prune -print -print0 -delete`。`-printf` 支持 `%p %P %h %H %s %d %f %y %%`。`-exec … {} \;` 逐项调用并以退出状态作为条件，`-exec … {} +` 分批传参并汇总失败。`-execdir` 暂不支持。
 - `xargs` 支持 `-0 -r -d -I -n`，按 Windows 参数长度分批，保留空参数。某一批普通失败后，即使末批成功也会返回 123。`find` 和 `xargs` 可直接运行 `echo printf true false cat wc grep basename dirname`，其他程序需能在本机找到。

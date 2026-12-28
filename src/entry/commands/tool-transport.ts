@@ -51,8 +51,10 @@ export async function executeHostCalls(
   const parallel = options.kind === 'batch' ? settings.values.maxParallelToolCalls : 1;
   // Native provider calls already appeared in an assistant event.
   if (options.kind !== 'native') advertise(transport, turn, step, calls);
+  let closeBatch: (() => void) | undefined;
   try {
     signal.throwIfAborted();
+    closeBatch = env.diagnostics.openBatch();
     const output = await env.executeTools({
       calls: calls.map(({ id, name, arguments: args }) => ({ type: 'tool-call', id, name, arguments: args })),
       signal,
@@ -79,6 +81,7 @@ export async function executeHostCalls(
     }
     return replies;
   } finally {
+    closeBatch?.();
     // The single path owns retries and closes each attempt under its own ID.
     if (options.kind !== 'single') {
       for (const id of ids) if (!replies.has(id)) repairCall(transport, turn, step, id);

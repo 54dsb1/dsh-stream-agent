@@ -157,9 +157,14 @@ export function redactRecord(record              )               {
 export function redactLedgerData(data         , depth = 0)          {
   if (typeof data === 'string') return redactSecrets(data);
   if (data === null || typeof data !== 'object' || depth >= 4) return data;
-  if (Array.isArray(data)) return data.map((item) => redactLedgerData(item, depth + 1));
+  // DSH snapshots plugin records before JSON encoding. Optional fields such as
+  // firstContentMs and retryAfter must be absent when unknown, or the host
+  // rejects the entire event. Keep array positions as JSON serialization does.
+  if (Array.isArray(data)) return Array.from(data, item => item === undefined ? null : redactLedgerData(item, depth + 1));
   const out                          = {};
-  for (const [key, value] of Object.entries(data                           )) out[key] = redactLedgerData(value, depth + 1);
+  for (const [key, value] of Object.entries(data                           )) {
+    if (value !== undefined) out[key] = redactLedgerData(value, depth + 1);
+  }
   return out;
 }
 

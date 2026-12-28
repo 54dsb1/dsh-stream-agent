@@ -129,3 +129,17 @@ node scripts/compare-native-feedback.mjs /path/to/run /path/to/reference/package
 ```
 
 最后三项读取归档中的压缩会话台账。它们分别检查参数往返、计时提示和相同 Shell 输出的回灌开销。回灌对照按任务重建仅含 Shell 的会话，保留原始退出码与超时信息，以模拟执行器返回历史结果。累计输入为每步工具定义与消息序列化后的字符量，估算值由插件计算。回放不执行原命令，不调用上游模型。通过率、实际费用和缓存命中率需要在线对照。
+
+## 启动与执行诊断
+
+`entry/driver/diagnostics.ts` 分别记录宿主创建 Agent 和驱动执行回合的用时。`processAgeAtLaunchMs` 表示调用工厂时 Node 进程的年龄，桌面常驻进程会包含空闲时间。`pluginSetupMs` 覆盖 loop 入口绑定宿主、读取设置和初始化控制服务。`agentMs` 从工厂开始准备会话计至公告完成。分项包含存储、作用域、驱动构造、恢复、账本、Agent 初始化、持久化和公告。
+
+`intakeMs` 单列任务接收用时。`firstRequestMs` 和 `firstContentMs` 从进入回合计起，前者包含请求准备，后者包含等待、重试及首段有效内容。缺少相应事件时返回 null。`surfaceMs` 属于 `prepareMs`，仅累计首次请求前的装配。`streamMs` 累计模型响应流，`settleMs` 只累加读流结束后等待工具的时间，`toolActiveMs` 计算宿主工具调用区间的并集。`wallMs` 到回合得出结束原因时停止，排除事后归档和释放资源。
+
+`kernel/experiments.ts` 按回合保存上限明确的计时、改写阶段和重复观测统计。`runtimeStatus().diagnostics`、`snapshot().diagnostics`、回合汇总事件 `plugin:tf-agent/step` 及离线导出使用相同快照。单个请求的流耗时和首字指标仍使用原口径。
+
+`node scripts/profile-run.mjs <路径>` 对评测目录按启动记录统计各会话、各回合的中位数、P95 和最大值。启动到会话创建可能包含评测器等待、进程启动和宿主加载。旧会话没有分段指标时只报告已有证据，找不到唯一会话的记录计入 `missing`。
+
+`driverSteps` 统计驱动步骤，`requests` 统计含步号的流报告，`streamBackoffs` 和 `timingHints` 分别统计等待重试和计时提示。旧日志可能缺少首个内容到达前已失败的流报告。驱动步骤可能在发请求前结束，宿主也可能重试。统计 HTTP 状态和计费请求应使用代理记录。
+
+`scripts/replay-timing.mjs` 使用同一个计时检测器复算已归档的工具步骤，不能据此推断新模型会执行相同的操作。

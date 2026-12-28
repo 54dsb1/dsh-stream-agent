@@ -81,8 +81,10 @@ export class StepContinuation {
     const injections = feedbackBuilder.buildInjections(issues);
     const changed = frame.stepWrites.some(rec => rec.status === 'ok');
     const advice = progress.observe({
-      timing: frame.stepTiming,
-      profile: frame.stepProfile,
+      step,
+      timing: frame.evidence.timing,
+      profile: frame.evidence.profile,
+      keys: frame.evidence.keys,
       reasoning: streamOutcome.reasoningChars,
       repetitive: streamOutcome.repetitive,
       changed,

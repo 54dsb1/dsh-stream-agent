@@ -2,6 +2,7 @@
 import { RevisionGuard } from '../../kernel/changes.js';
 import { AssistantStream } from '../assistant-stream.js';
 import { nextDriverSeq,                    } from './journal.js';
+import { RunDiagnostics } from './diagnostics.js';
 import { ShellRuntime } from '../shell-runtime.js';
              
               
@@ -39,6 +40,7 @@ export class DriverSession {
   /** Steers arriving during a turn are appended to the next model request. */
   inbox             ;
   pendingSteers                                            = [];
+           diagnostics = new RunDiagnostics();
   turnNumber = 0;
   #turn                                                                           ;
   get running()          {
@@ -144,7 +146,8 @@ export class DriverSession {
     const { promise, resolve } = Promise.withResolvers      ();
     this.#turn = { controller: new AbortController(), done: promise, finish: resolve };
     this.aborted = false;
-    return ++this.turnNumber;
+    this.diagnostics.begin(++this.turnNumber);
+    return this.turnNumber;
   }
 
   endTurn()       {

@@ -2,6 +2,7 @@ import type { ChangeEntry } from '../../kernel/change-store.ts';
 import { RevisionGuard } from '../../kernel/changes.ts';
 import { AssistantStream } from '../assistant-stream.ts';
 import { nextDriverSeq, type DriverJournal } from './journal.ts';
+import { RunDiagnostics } from './diagnostics.ts';
 import { ShellRuntime } from '../shell-runtime.ts';
 import type {
   DriverPorts,
@@ -39,6 +40,7 @@ export class DriverSession {
   /** Steers arriving during a turn are appended to the next model request. */
   inbox?: AgentInbox;
   pendingSteers: Array<{ text: string; message: unknown }> = [];
+  readonly diagnostics = new RunDiagnostics();
   turnNumber = 0;
   #turn?: { controller: AbortController; done: Promise<void>; finish: () => void };
   get running(): boolean {
@@ -144,7 +146,8 @@ export class DriverSession {
     const { promise, resolve } = Promise.withResolvers<void>();
     this.#turn = { controller: new AbortController(), done: promise, finish: resolve };
     this.aborted = false;
-    return ++this.turnNumber;
+    this.diagnostics.begin(++this.turnNumber);
+    return this.turnNumber;
   }
 
   endTurn(): void {

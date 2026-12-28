@@ -62,9 +62,11 @@ export class TurnRunner {
         journal.warn('turn/start 事件写入失败', error);
       }
       reason = blocked ?? (await steps.turnLoop(turn));
+      env.diagnostics.end();
       if (!blocked) reporter.dumpEval(turn, reason);
       return reason;
     } catch (error) {
+      env.diagnostics.end();
       reason = {
         kind: 'error',
         error: { message: error instanceof Error ? error.message : String(error), code: 'DRIVER_ERROR' },

@@ -1,5 +1,5 @@
 import type { CompactAggressiveness } from '../../kernel/compaction.ts';
-import { FUNCTION_SCHEMA_CHARS, FunctionHistory, functionPolicy, useFunctions } from '../../kernel/function-tools.ts';
+import { FUNCTION_SCHEMA_CHARS, HISTORY_SCHEMA_CHARS, FunctionHistory, functionPolicy, useFunctions } from '../../kernel/function-tools.ts';
 import { createCompactionFeedback, feedbackEffectiveWatermarks } from '../../kernel/governor.ts';
 import { THINKFLOW_ALIGNED_LIMITS, mergeLimits, sanitizeLimitPatch, type LimitValues } from '../../kernel/limits.ts';
 import {
@@ -53,6 +53,12 @@ export class DriverSettings {
   source: StreamDriverConfig;
   functionHistory = new FunctionHistory();
   functionFallback = false;
+  historyAvailable = false;
+
+  get withHistory(): boolean {
+    const { governance } = this.values;
+    return this.historyAvailable && governance.enabled && governance.history;
+  }
   pendingSelection?: { provider?: string; model?: string; reasoningEffort?: string };
   readonly values: DriverValues;
   readonly renderer: ContextRenderer;
@@ -227,7 +233,7 @@ export class DriverSettings {
 
   toolChars(): number {
     return this.usingFunctions()
-      ? FUNCTION_SCHEMA_CHARS
+      ? (this.withHistory ? HISTORY_SCHEMA_CHARS : FUNCTION_SCHEMA_CHARS)
       : this.values.nativeTools
         ? JSON.stringify(this.currentSurface?.schemas ?? []).length
         : 0;

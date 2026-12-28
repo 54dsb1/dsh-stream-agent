@@ -1,5 +1,5 @@
                                                                         
-import { FUNCTION_SCHEMA_CHARS, FunctionHistory, functionPolicy, useFunctions } from '../../kernel/function-tools.js';
+import { FUNCTION_SCHEMA_CHARS, HISTORY_SCHEMA_CHARS, FunctionHistory, functionPolicy, useFunctions } from '../../kernel/function-tools.js';
 import { createCompactionFeedback, feedbackEffectiveWatermarks } from '../../kernel/governor.js';
 import { THINKFLOW_ALIGNED_LIMITS, mergeLimits, sanitizeLimitPatch,                  } from '../../kernel/limits.js';
 import {
@@ -53,6 +53,12 @@ export class DriverSettings {
   source                    ;
   functionHistory = new FunctionHistory();
   functionFallback = false;
+  historyAvailable = false;
+
+  get withHistory()          {
+    const { governance } = this.values;
+    return this.historyAvailable && governance.enabled && governance.history;
+  }
   pendingSelection                                                                  ;
            values              ;
            renderer                 ;
@@ -227,7 +233,7 @@ export class DriverSettings {
 
   toolChars()         {
     return this.usingFunctions()
-      ? FUNCTION_SCHEMA_CHARS
+      ? (this.withHistory ? HISTORY_SCHEMA_CHARS : FUNCTION_SCHEMA_CHARS)
       : this.values.nativeTools
         ? JSON.stringify(this.currentSurface?.schemas ?? []).length
         : 0;

@@ -566,6 +566,20 @@ test('review: wc streams UTF-8 and word boundaries, reports totals and propagate
   assert.equal(cmd("printf 'a\\n\\nb\\n' | cat -bE").stdout,'     1\ta$\n$\n     2\tb$\n');
 }));
 
+test('recursive grep prunes excluded directories independently of file filters', {skip}, () => isolatedShell((cmd,dir)=>{
+  for (const sub of ['src','src/cache-old','.tf-tmp']) {
+    mkdirSync(join(dir,sub),{recursive:true});
+    writeFileSync(join(dir,sub,'one.txt'),'target\n');
+  }
+  writeFileSync(join(dir,'src','cache-old.txt'),'target\n');
+  const res=cmd("grep -rn target . --exclude-dir=.tf-tmp --exclude-dir 'cache-*/' --include=one.txt");
+  assert.equal(res.status,0,res.stderr);
+  assert.equal(res.stdout,'./src/one.txt:1:target\n');
+  assert.equal(cmd("grep -rh target src --exclude-dir='cache-*'").stdout,'target\ntarget\n');
+  assert.equal(cmd('grep -r target ./src/cache-old --exclude-dir=src/cache-old').status,1);
+  assert.equal(cmd('grep -r target src --exclude-dir').status,2);
+}));
+
 test('review: grep counts, boundaries, anchor offsets and multiple patterns', {skip}, () => isolatedShell((cmd,dir)=>{
   writeFileSync(join(dir,'a'),'abcde abc\nabcde\n');
   writeFileSync(join(dir,'b'),'abc\n123');

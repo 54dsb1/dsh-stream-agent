@@ -169,9 +169,9 @@ const bigFile = (name: string): string =>
 // ---------------------------------------------------------------------------
 
 describe('调整① 压缩区间归一 normalizeCompactionWatermarks', () => {
-  it('a. 缺省 → feedback 0.50/0.20，无告警', () => {
+  it('a. 缺省 → feedback 0.45/0.20，无告警', () => {
     const n = normalizeCompactionWatermarks(undefined);
-    assert.deepEqual(n.options, { mode: 'feedback', highWater: 0.5, lowWater: 0.2 });
+    assert.deepEqual(n.options, { mode: 'feedback', highWater: 0.45, lowWater: 0.2 });
     assert.deepEqual(n.options, DEFAULT_COMPACTION_WATERMARKS);
     assert.equal(n.warnings.length, 0);
   });
@@ -662,16 +662,16 @@ describe('百万窗口的压缩触发', () => {
       promptTokens: measured ? size : null, estimatedTokens: size, maxInputTokens: 1_000_000, overflow: false,
     });
 
-  it('固定与动态默认在 500k 触发，目标 200k，显式关闭仍有效', () => {
+  it('固定与动态默认在 450k 触发，目标 200k，显式关闭仍有效', () => {
     const fixed = { ...limits, compaction: normalizeCompactionWatermarks({ mode: 'fixed' }).options };
     const state = createCompactionFeedback();
     for (const decision of [
       (n: number) => shouldCompactByFeedback(state, n, limits),
       (n: number) => shouldCompact(n, fixed),
     ]) {
-      assert.equal(decision(499_999).compact, false);
-      assert.equal(decision(500_000).compact, true);
-      assert.equal(decision(500_000).targetTokens, 200_000);
+      assert.equal(decision(449_999).compact, false);
+      assert.equal(decision(450_000).compact, true);
+      assert.equal(decision(450_000).targetTokens, 200_000);
     }
     assert.equal(shouldCompactByFeedback(state, 999_999, { ...limits, maxInputTokens: 0 }).compact, false);
   });
@@ -679,24 +679,24 @@ describe('百万窗口的压缩触发', () => {
   it('连续 8 次大请求才提前触发，有无 usage 均有效，压缩后重新计数', () => {
     for (const measured of [true, false]) {
       let state = createCompactionFeedback();
-      for (let i = 0; i < 7; i++) state = sample(state, 400_000, measured);
-      assert.equal(shouldCompactByFeedback(state, 450_000, limits).compact, false);
-      state = sample(state, 400_000, measured);
+      for (let i = 0; i < 7; i++) state = sample(state, 360_000, measured);
+      assert.equal(shouldCompactByFeedback(state, 449_999, limits).compact, false);
+      state = sample(state, 360_000, measured);
       assert.equal(state.samples, measured ? 8 : 0);
-      assert.equal(shouldCompactByFeedback(state, 399_999, limits).compact, false);
-      const d = shouldCompactByFeedback(state, 400_000, limits);
+      assert.equal(shouldCompactByFeedback(state, 359_999, limits).compact, false);
+      const d = shouldCompactByFeedback(state, 360_000, limits);
       assert.equal(d.compact, true);
-      assert.equal(d.targetTokens, 200_000);
+      assert.equal(d.targetTokens, 180_000);
       const reset = markCompactionPerformed(state);
       assert.equal(reset.sustainedRequests, 0);
-      assert.equal(shouldCompactByFeedback(reset, 450_000, limits).compact, false);
+      assert.equal(shouldCompactByFeedback(reset, 449_999, limits).compact, false);
     }
   });
 
   it('中途回落、窗口变更与溢出分别重置连续计数，实测校准仍参与下一请求判定', () => {
     let state = createCompactionFeedback();
     for (let i = 0; i < 7; i++) state = sample(state, 405_000);
-    assert.equal(sample(state, 399_999).sustainedRequests, 0);
+    assert.equal(sample(state, 359_999).sustainedRequests, 0);
     const changed = observeCompactionUsage(state, {
       promptTokens: 210_000, estimatedTokens: 175_000, maxInputTokens: 500_000, overflow: false,
     });

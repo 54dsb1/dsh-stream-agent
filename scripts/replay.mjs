@@ -105,6 +105,8 @@ async function run(kind, n) {
     },
   );
   if (driver.effectiveLimits().maxInputTokens !== limit) throw Error('Expected native 1M context');
+  const ceiling = driver.runtimeStatus().compaction.highWater;
+  const sustained = Math.round(ceiling * 0.8 * 1000) / 1000;
   driver.setIdentity('bench-' + kind, 'bench');
   driver.attachLedger({
     record: (k, v) => {
@@ -152,8 +154,8 @@ async function run(kind, n) {
   if (sorted.at(-1) > limit) failures.push('native context exceeded');
   if (heavy && !events.length) failures.push('expected at least one compaction');
   if (events.some(e => !Number.isFinite(e[3]))) failures.push('compaction omitted highWater');
-  if (long && !events.some(e => e[3] === 0.4)) failures.push('dynamic highWater never reached 0.4');
-  if (long && sorted.at(-1) >= 500_000) failures.push('long replay reached 500k input');
+  if (long && !events.some(e => e[3] === sustained)) failures.push('dynamic highWater never reached ' + sustained);
+  if (long && sorted.at(-1) >= limit * ceiling) failures.push('long replay reached ' + (limit * ceiling) + ' input');
   if (failures.length) {
     process.exitCode = 1;
     console.error('[replay] ' + kind + ' ' + failures.join(', '));

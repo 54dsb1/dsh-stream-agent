@@ -1,4 +1,5 @@
 // Public factory and lifecycle of a single host registration.
+import { LaunchTimer } from './driver/diagnostics.js';
              
                   
                      
@@ -131,21 +132,27 @@ async function launch(
       console.error('[stream-loop] 宿主告警出口不可用', message);
     }
   };
+  const timer = new LaunchTimer();
   const storage = new AgentStorage(deps, warn);
   const registration = new AgentRegistration(storage, warn);
   try {
     const prepared = await storage.prepare(request);
+    timer.mark('storage');
     const { id, session, seed } = prepared;
     request.signal?.throwIfAborted();
     const scopeModule = await acquireDshScope(deps.ctx);
+    timer.mark('scope');
     const options = request.agentOptions ?? {};
     const { driver } = deps.createDriver({ sessionId: id, agentOptions: options, session });
     registration.driver = driver;
     driver.setIdentity(id, id);
+    timer.mark('driver');
     const fallback = deps.fallbackLedger?.(id);
     const records = collectTfAgentRecords(seed, fallback?.file, warn);
     if (records.length) debugTrace('ledger.rehydrated', driver.rehydrateRecords(records));
+    timer.mark('restore');
     await attachSessionLedger(driver, session, warn, deps.ctx, fallback);
+    timer.mark('ledger');
 
     const scopeCtx = (await deps.resolveScopeCtx?.()) ?? deps.ctx;
     request.signal?.throwIfAborted();
@@ -180,12 +187,16 @@ async function launch(
     });
     registration.agent = agent;
     driver.setAgent(agent);
+    timer.mark('agent');
     await storage.flushPrepared();
+    timer.mark('flush');
     request.signal?.throwIfAborted();
     await agent.runMaintenance(async signal => {
       try {
         const live = request.signal ? AbortSignal.any([signal, request.signal]) : signal;
         await registration.announce(deps.ctx, agent, prepared, request, live);
+        timer.mark('announce');
+        driver.noteStartup?.(timer.finish(request.kind, deps.pluginSetupMs));
       } catch (error) {
         agent.cancel({ kind: 'disposed' }, { keepInbox: true });
         throw error;

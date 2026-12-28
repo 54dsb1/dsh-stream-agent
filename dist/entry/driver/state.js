@@ -1,8 +1,7 @@
                                                              
                                                                                 
-import { TurnClock } from '../../kernel/function-tools.js';
 import { createCompactionFeedback,                              } from '../../kernel/governor.js';
-                                                            
+import { StepEvidence } from '../../kernel/experiments.js';
                                                                              
 import { CommandQueue } from '../command-queue.js';
 import { GovernanceState } from '../compaction-runtime.js';
@@ -139,7 +138,6 @@ export class TaskState {
 }
 
 export class TurnState {
-  functionClock = new TurnClock(performance.now());
   /** 本回合换基次数（maxRebasesPerTurn 限流）。 */
   rebasesTurn = 0;
   /** 最近一次失败的 shell 命令签名与连续相同失败催改次数（每回合上限 2）。 */
@@ -181,7 +179,6 @@ export class TurnState {
 
   // ------------------------------------------------------------------ 回合主循环
   begin()       {
-    this.functionClock = new TurnClock(performance.now());
     this.rebasesTurn = 0;
     this.shellSandboxEscalated = false;
     this.reasoningOnlyNudges = 0;
@@ -214,8 +211,7 @@ export class StepState {
     this.streamParsedNames.clear();
     this.stepCommandIds = [];
     this.stepWrites = [];
-    this.stepTiming = null;
-    this.stepProfile = false;
+    this.evidence = new StepEvidence();
     this.stepNatives = [];
     this.functionStep = undefined;
     this.stepRejected.clear();
@@ -235,8 +231,7 @@ export class StepState {
   /** 本步命令 id 与原生调用（摘要用；流开始时重置） */
   stepCommandIds           = [];
   stepWrites                  = [];
-  stepTiming                     = null;
-  stepProfile = false;
+  evidence = new StepEvidence();
   stepNatives                                                          = [];
   /** 本步因同 id 不同内容/执行中而被拒绝的命令；不覆盖 #commands 里的原记录，
    *  仅用于错误可见面与 digest 如实渲染。 */

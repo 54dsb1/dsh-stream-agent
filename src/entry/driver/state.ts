@@ -1,8 +1,7 @@
 import type { AssemblyPlan } from '../../kernel/assembly.ts';
 import type { SemanticCheckpoint } from '../../kernel/compaction-governance.ts';
-import { TurnClock } from '../../kernel/function-tools.ts';
 import { createCompactionFeedback, type CompactionFeedbackState } from '../../kernel/governor.ts';
-import type { TimingRange } from '../../kernel/progress.ts';
+import { StepEvidence } from '../../kernel/experiments.ts';
 import type { RenderMessage, RequestBaseline } from '../../kernel/render.ts';
 import { CommandQueue } from '../command-queue.ts';
 import { GovernanceState } from '../compaction-runtime.ts';
@@ -139,7 +138,6 @@ export class TaskState {
 }
 
 export class TurnState {
-  functionClock = new TurnClock(performance.now());
   /** 本回合换基次数（maxRebasesPerTurn 限流）。 */
   rebasesTurn = 0;
   /** 最近一次失败的 shell 命令签名与连续相同失败催改次数（每回合上限 2）。 */
@@ -181,7 +179,6 @@ export class TurnState {
 
   // ------------------------------------------------------------------ 回合主循环
   begin(): void {
-    this.functionClock = new TurnClock(performance.now());
     this.rebasesTurn = 0;
     this.shellSandboxEscalated = false;
     this.reasoningOnlyNudges = 0;
@@ -214,8 +211,7 @@ export class StepState {
     this.streamParsedNames.clear();
     this.stepCommandIds = [];
     this.stepWrites = [];
-    this.stepTiming = null;
-    this.stepProfile = false;
+    this.evidence = new StepEvidence();
     this.stepNatives = [];
     this.functionStep = undefined;
     this.stepRejected.clear();
@@ -235,8 +231,7 @@ export class StepState {
   /** 本步命令 id 与原生调用（摘要用；流开始时重置） */
   stepCommandIds: string[] = [];
   stepWrites: CommandRecord[] = [];
-  stepTiming: TimingRange | null = null;
-  stepProfile = false;
+  evidence = new StepEvidence();
   stepNatives: Array<{ id: string; name: string; arguments?: string }> = [];
   /** 本步因同 id 不同内容/执行中而被拒绝的命令；不覆盖 #commands 里的原记录，
    *  仅用于错误可见面与 digest 如实渲染。 */

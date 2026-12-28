@@ -79,8 +79,9 @@ test('repeated measurements require new samples and can re-arm once on a mutatio
   const window = new TimingWindow();
   const sample = () => window.observe(null,true,4096);
   for (let round=0; round<2; round++) {
-    for(let i=0;i<3;i++) assert.equal(sample(),null);
-    assert.match(sample()!,/4 times/);
+    const samples = round === 0 ? 2 : 3;
+    for(let i=1;i<samples;i++) assert.equal(sample(),null);
+    assert.ok(sample()?.includes(samples+' 步局部计时'));
     for(let i=0;i<9;i++) assert.equal(sample(),null);
     window.observe(null,false,0,true);
   }

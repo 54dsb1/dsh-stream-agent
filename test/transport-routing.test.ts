@@ -11,9 +11,9 @@ import { TimingWindow, isTimingProbe } from '../src/kernel/progress.ts';
 
 const model = 'deepseek-v4.1-flash';
 const overlay = {mode: 'a', channel: 'standard', tier: 'standard', maxParallelToolCalls: 3,
-  observationMaxChars: 8000, maxInputTokens: 1_000_000, compactionMode: 'fixed' as const,
+  observationMaxChars: 8000, maxInputTokens: 1_000_000, compactionMode: 'fixed',
   compactionHighWater: 0.35, compactionLowWater: 0.20,
-  compactionGovernance: {enabled: true, modelWindows: {[model]: 1_000_000}}};
+  compactionGovernance: {enabled: true, modelWindows: {[model]: 1_000_000}}} as const;
 function temp(t: test.TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-routing-'));
   t.after(() => rmSync(root, {recursive:true, force:true}));
@@ -150,7 +150,7 @@ test('profiling advice requires repeated, successful numeric measurements and su
   assert.equal(isTimingProbe('python -m timeit 1+1','0.02 usec per loop'),true);
   const a=new TimingWindow(), b=new TimingWindow();
   for(let i=0;i<20;i++) {
-    assert.equal(!!a.observe(null,true,4096),i===3);
+    assert.equal(!!a.observe(null,true,4096),i===1);
     assert.equal(b.observe(null,true,50),null);
   }
 });

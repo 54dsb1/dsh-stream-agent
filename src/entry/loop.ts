@@ -130,6 +130,7 @@ export const name = 'stream-agent';
 export const inject = ['llm', 'tools', 'agents', 'sessions', 'systemPrompt', 'sessionProjections'];
 
 export default function apply(ctx: LoopContext, config: LoopEntryConfig = {}) {
+  const setupStart = performance.now();
   const host = bindLoopHost(ctx, config);
   const settings = loopSettings(host);
   const drivers = new SessionDrivers();
@@ -138,6 +139,7 @@ export default function apply(ctx: LoopContext, config: LoopEntryConfig = {}) {
   const factory = createStreamAgentFactory({
     ctx,
     resolveScopeCtx: host.resolveScopeCtx,
+    pluginSetupMs: performance.now() - setupStart,
     ...fallbackStorage(host),
     createDriver: input => drivers.create(host, settings, runtime.current(), input),
     onWarning: host.warning,
