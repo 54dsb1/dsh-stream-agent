@@ -8,6 +8,7 @@ import {
   type StreamAgentFactoryDeps,
 } from '../src/entry/agent-factory.ts';
 import { SingleStreamDriver } from '../src/entry/single-stream-driver.ts';
+import { retireLegacySessions } from '../src/entry/session/legacy-sessions.ts';
 
 function driver(onDispose?: () => void) {
   return new SingleStreamDriver(
@@ -29,6 +30,44 @@ function harness(parts: Partial<StreamAgentFactoryDeps>) {
     ...parts,
   });
 }
+
+test('legacy cleanup waits for maintenance acquired during the persistence flush', async () => {
+  const session = { id: 'legacy', seq: 1, data: { handle: {} } };
+  const events: string[] = [];
+  const held = Promise.withResolvers<void>();
+  const flushed = Promise.withResolvers<void>();
+  let maintenance = false;
+  class StreamLoopAgent {
+    ctx = { fiber: { uid: null, assertActive() { throw Object.assign(new Error(), { code: 'INACTIVE_EFFECT' }); } } };
+    inbox = new (class AgentInbox { hasPending = false; })();
+    model = new (class AgentModel {})();
+    id = session.id;
+    session = session;
+    status = 'idle';
+    whenIdle() { return maintenance ? held.promise : Promise.resolve(); }
+    async dispose() { events.push('closed'); }
+  }
+  const agent = new StreamLoopAgent();
+  const sessionEntry = { session, announcement: 'complete', detach: () => events.push('session') };
+  const ctx = {
+    agents: {
+      list: () => [agent], get: () => agent,
+      store: new Map([[agent.id, { agent, announced: true }]]),
+      detachEntered: () => events.push('agent'),
+    },
+    sessions: {
+      get: () => session, liveEntryFor: () => sessionEntry,
+      async flush() { maintenance = true; flushed.resolve(); return true; },
+    },
+  };
+  retireLegacySessions(ctx, () => true, message => events.push(message));
+  await flushed.promise;
+  await setImmediate();
+  assert.deepEqual(events, []);
+  held.resolve();
+  await setImmediate();
+  assert.deepEqual(events, ['closed', 'agent', 'session']);
+});
 
 test('provided SessionData is closed on an invalid host, malformed ID, or cancelled launch', async () => {
   let closed = 0;

@@ -110,6 +110,13 @@ export class ToolInvoker {
       return null;
     }
     const mapped = { name: toolName, arguments: args as Record<string, unknown> };
+    // Text models sometimes copy tf-bash's cmd attribute into tf-call.
+    // Canonicalize before policy checks, approval, logging and dispatch.
+    if (toolName === 'streambash' && !Object.hasOwn(mapped.arguments, 'command') &&
+        typeof mapped.arguments.cmd === 'string') {
+      mapped.arguments.command = mapped.arguments.cmd;
+      delete mapped.arguments.cmd;
+    }
     if (settings.source.allowSensitivePaths !== true) {
       const hitPath = secretPathInObject(mapped.arguments);
       if (hitPath !== null) {

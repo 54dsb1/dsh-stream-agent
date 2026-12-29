@@ -43,6 +43,14 @@ export class StepDecision {
     this.#deps = deps;
   }
 
+  stopForInactiveHost(turn        , step        )                {
+    const message = 'DSH 工具上下文已失效，已停止重试。请重新打开会话；若仍报错，请重启 DSH。';
+    const { journal, progressMeter } = this.#deps;
+    journal.write('plugin:tf-agent/fault', { fault: 'host-context-lost', turn, step });
+    progressMeter.deliverFallbackFinal(turn, step, 'host-context-lost', message);
+    return { kind: 'error', error: { code: 'DSH_CONTEXT_INACTIVE', message } };
+  }
+
   async decide(
     turn        ,
     step        ,
@@ -51,6 +59,7 @@ export class StepDecision {
     recovery                ,
   )                                     {
     const { env, journal, settings, round, progressMeter } = this.#deps;
+    if (!env.aborted && env.hostContextLost) return this.stopForInactiveHost(turn, step);
     const { injections, truncated, retryTruncation, protocolRepair, stepProgressed } = draft;
     const {
       interrupted,

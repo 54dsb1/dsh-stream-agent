@@ -16,7 +16,7 @@ const state=(names:string[])=>({response:{kind:'pi-ai',version:2,api:'openai-com
 const call=(id:string,name:string,args:unknown,index=1)=>({id,name,arguments:JSON.stringify(args),index});
 const read=(id:string)=>call(id,'read_file',{path:'sample.txt'});
 const shell=(id:string,index=1)=>call(id,'shell',{command:'echo safe'},index);
-async function play(steps:any[],config:any={},tool=(c:any)=>({content:'result-'+c.id})){
+async function play(steps:any[],config:any={},tool:(c:any)=>{content:unknown;isError?:boolean}=(c:any)=>({content:'result-'+c.id})){
  const calls:any[]=[],actions:any[]=[],notes:any[]=[],answers:string[]=[];
  const cwd=mkdtempSync(join(tmpdir(),'r4-'));
  const d=new SingleStreamDriver({
@@ -273,4 +273,24 @@ test('inactive host read records the lifetime state once and does not replay the
  assert.equal(faults.length,1);
  assert.equal(faults[0].agentScope,'unknown');
  assert.equal(JSON.stringify(faults).includes('sample.txt'),false);
+});
+
+test('host context failures across requests stop before a third attempt, even under different tool names',async()=>{
+ const x=await play([[read('r')],[shell('s')],'unreachable'],{},()=>({
+   isError:true,content:[{type:'text',text:'Error: cannot create effect on inactive context'}],
+ }));
+ assert.deepEqual(x.actions.map(c=>c.id),['r','s']);
+ assert.equal(x.calls.length,2);
+ assert.equal(x.end.kind,'error');
+ if(x.end.kind==='error')assert.equal(x.end.error.code,'DSH_CONTEXT_INACTIVE');
+ assert.equal(x.answers.length,1);
+ assert.match(x.answers[0],/DSH/);
+});
+
+test('inactive siblings count once and a successful observation resets context failure tracking',async()=>{
+ const x=await play([[read('one'),shell('two',2)],[read('ok')],[shell('three')],'done'],{},c=>
+   c.id==='ok'?{isError:false,content:'ok'}:{isError:true,content:'Error: cannot create effect on inactive context'});
+ assert.equal(x.end.kind,'completed');
+ assert.equal(x.calls.length,4);
+ assert.equal(x.notes.filter(n=>n.fault==='host-inactive-context').length,2);
 });

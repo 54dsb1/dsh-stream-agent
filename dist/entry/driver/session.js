@@ -58,6 +58,27 @@ export class DriverSession {
   sessionId                    ;
   /** 当前 agent 引用（executeTools 带上 agent；fs 工具 session 解析依赖，见 ToolBatchInputLike） */
   agentRef          = undefined;
+  #lastInactiveStep = 0;
+  #lastLiveStep = 0;
+  #deadScope = false;
+  #repeatedInactive = false;
+
+  // Count distinct requests, never siblings in one parallel batch. A real
+  // success anywhere in that step cancels the transient-failure streak.
+  observeInactiveScope(step        , dead         )          {
+    this.#deadScope ||= dead;
+    if (step <= this.#lastInactiveStep) return false;
+    this.#repeatedInactive = this.#lastInactiveStep > this.#lastLiveStep && step > this.#lastLiveStep;
+    this.#lastInactiveStep = step;
+    return true;
+  }
+
+  observeLiveTool(step        )       {
+    this.#lastLiveStep = Math.max(step, this.#lastLiveStep);
+    if (this.#lastLiveStep >= this.#lastInactiveStep) this.#repeatedInactive = false;
+  }
+
+  get hostContextLost()          { return this.#deadScope || this.#repeatedInactive; }
   /** K2：会话工作区（factory 从 session header / workingDirectory 服务解析后回填；
    *  tf-code resolve 透传，与 tf-write/tf-read 的路径解析语义一致）。 */
   sessionCwd                     = undefined;
@@ -146,6 +167,8 @@ export class DriverSession {
     const { promise, resolve } = Promise.withResolvers      ();
     this.#turn = { controller: new AbortController(), done: promise, finish: resolve };
     this.aborted = false;
+    this.#lastInactiveStep = this.#lastLiveStep = 0;
+    this.#deadScope = this.#repeatedInactive = false;
     this.diagnostics.begin(++this.turnNumber);
     return this.turnNumber;
   }

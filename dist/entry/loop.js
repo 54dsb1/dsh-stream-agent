@@ -6,6 +6,7 @@ import { clearTakeover, markDegrade, markTakeover } from './takeover-registry.js
 import { bindLoopHost, registerModelProjection,                  } from './session/loop-host.js';
 import { loopSettings } from './session/loop-settings.js';
 import { SessionDrivers } from './session/session-driver.js';
+import { retireLegacySessions } from './session/legacy-sessions.js';
 import { fallbackStorage } from './session/session-journal.js';
 import { runtimeControl } from './control/runtime-control.js';
 
@@ -195,6 +196,7 @@ export default function apply(ctx             , config                  = {}) {
     dispose();
     throw error;
   }
+  if (!degraded) retireLegacySessions(ctx, () => !disposed, host.warning);
   return asPluginEffect({ factory, dispose });
 }
 

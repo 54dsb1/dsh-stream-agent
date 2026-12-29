@@ -9,6 +9,7 @@ import { nextDriverSeq,                    } from '../driver/journal.js';
                                                                  
                                                                 
 import { extractUserMessageContent } from '../session-events.js';
+import { agentScopeState } from '../session/legacy-sessions.js';
                                                             
 import { StreamRecovery } from '../stream-recovery.js';
                                                        
@@ -72,6 +73,10 @@ export class StepRunner {
           journal.warn('step/start 事件写入失败', error);
         }
 
+        if (agentScopeState(env.agentRef) === 'inactive') {
+          reason = decision.stopForInactiveHost(turn, step);
+          break;
+        }
         const preparing = performance.now();
         const plan = await requests.prepare(turn, step);
         env.diagnostics.prepare(performance.now() - preparing);

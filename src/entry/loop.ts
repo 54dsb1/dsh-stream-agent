@@ -6,6 +6,7 @@ import { clearTakeover, markDegrade, markTakeover } from './takeover-registry.ts
 import { bindLoopHost, registerModelProjection, type LoopContext } from './session/loop-host.ts';
 import { loopSettings } from './session/loop-settings.ts';
 import { SessionDrivers } from './session/session-driver.ts';
+import { retireLegacySessions } from './session/legacy-sessions.ts';
 import { fallbackStorage } from './session/session-journal.ts';
 import { runtimeControl } from './control/runtime-control.ts';
 
@@ -195,6 +196,7 @@ export default function apply(ctx: LoopContext, config: LoopEntryConfig = {}) {
     dispose();
     throw error;
   }
+  if (!degraded) retireLegacySessions(ctx, () => !disposed, host.warning);
   return asPluginEffect({ factory, dispose });
 }
 

@@ -5,6 +5,7 @@ import type { DriverSession } from '../driver/session.ts';
 import type { DriverSettings } from '../driver/settings.ts';
 import type { ToolBatchResultLike, ToolCallAdvertisement } from '../stream-contracts.ts';
 import { safeToolLog } from '../tool-results.ts';
+import { agentScopeState } from '../session/legacy-sessions.ts';
 
 interface Transport {
   readonly env: DriverSession;
@@ -23,15 +24,11 @@ function inactiveContext(result: ToolReply['result']): boolean {
   return typeof text === 'string' && /^(?:Error: )?cannot create effect on inactive context\s*$/.test(text);
 }
 
-function agentScopeState(agent: unknown): 'active' | 'inactive' | 'unknown' {
-  try {
-    const fiber = (agent as { ctx?: { fiber?: { assertActive?(): void } } } | undefined)?.ctx?.fiber;
-    if (!fiber?.assertActive) return 'unknown';
-    try {
-      fiber.assertActive();
-      return 'active';
-    } catch { return 'inactive'; }
-  } catch { return 'unknown'; }
+function reportInactive({ env, journal }: Transport, turn: number, step: number): void {
+  const agentScope = agentScopeState(env.agentRef);
+  if (env.observeInactiveScope(step, agentScope === 'inactive')) {
+    journal.write('plugin:tf-agent/fault', { fault: 'host-inactive-context', turn, step, agentScope });
+  }
 }
 
 export function repairCall({ env, journal }: Transport, turn: number, step: number, id: string): void {
@@ -86,11 +83,6 @@ export async function executeHostCalls(
       log: safeToolLog(env.ports, turn, step),
     });
     const results = output?.results ?? [];
-    if (results.some(reply => reply?.result && inactiveContext(reply.result))) {
-      transport.journal.write('plugin:tf-agent/fault', {
-        fault: 'host-inactive-context', turn, step, agentScope: agentScopeState(env.agentRef),
-      });
-    }
     // Pre-batch adapters sometimes omit the ID on a singleton response.
     // Infer it only for an unambiguous single text call, never for a foreign
     // ID, an assortment of results, or the native/batch wire protocols.
@@ -98,13 +90,25 @@ export async function executeHostCalls(
     if (options.kind === 'single' && calls.length === 1 && only?.result && only.callId === undefined) {
       const callId = calls[0]!.id;
       replies.set(callId, { ...only, callId });
-      return replies;
+    } else {
+      for (const reply of results) {
+        if (!reply?.result || !ids.has(reply.callId) || replies.has(reply.callId)) continue;
+        replies.set(reply.callId, reply);
+      }
     }
-    for (const reply of results) {
-      if (!reply?.result || !ids.has(reply.callId) || replies.has(reply.callId)) continue;
-      replies.set(reply.callId, reply);
+    // Apply the same ID and first-reply rules to the retry decision as to
+    // the observations delivered to the model.
+    for (const { result } of replies.values()) {
+      if (!result.isError) env.observeLiveTool(step);
+      else if (inactiveContext(result)) reportInactive(transport, turn, step);
     }
     return replies;
+  } catch (error) {
+    if ((error as { code?: string })?.code === 'INACTIVE_EFFECT' ||
+        (error instanceof Error && error.message === 'cannot create effect on inactive context')) {
+      reportInactive(transport, turn, step);
+    }
+    throw error;
   } finally {
     closeBatch?.();
     // The single path owns retries and closes each attempt under its own ID.

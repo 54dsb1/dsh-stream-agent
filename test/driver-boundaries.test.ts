@@ -263,6 +263,67 @@ test('batch respects numeric ranges and configured head, closes missing calls an
   assert.doesNotMatch(prompts[1]!, /A-two|C-three|foreign result/);
 });
 
+test('an already retired host scope stops before charging a request and reports inside the open step', async t => {
+  let calls = 0;
+  const notices: string[] = [];
+  const { driver, events } = fixture({ stream() { ++calls; return answer('unexpected'); } }, {}, {
+    finalAnswer(_turn, _step, text) { notices.push(text); events.push('notice'); },
+  });
+  t.after(async () => { await driver.dispose(); });
+  driver.setAgent({ ctx: { fiber: { assertActive() {
+    throw Object.assign(new Error('inactive'), { code: 'INACTIVE_EFFECT' });
+  } } } });
+  driver.pushUserTask('read a file');
+  const end = await driver.runTurn();
+  assert.equal(end.kind, 'error');
+  assert.equal(calls, 0);
+  assert.match(notices[0]!, /DSH/);
+  assert.deepEqual(events, ['turn 1', 'begin 1', 'notice', 'end 1', 'error']);
+});
+
+test('tf-call canonicalizes the StreamBash cmd alias before the host receives the call', async t => {
+  const observed: unknown[] = [];
+  const { driver } = fixture({
+    toolsService: { getAll: () => [{ name: 'streambash', description: 'command', parameters: {} }] },
+    stream: () => answer(observed.length ? 'done' :
+      '<tf-call id="x" name="streambash">{"cmd":"pwd","workdir":"."}</tf-call>'),
+    async executeTools({ calls }) {
+      observed.push(JSON.parse(calls[0]!.arguments));
+      return { results: [{ callId: calls[0]!.id, result: { content: 'ok', isError: false } }] };
+    },
+  }, { maxSteps: 3 });
+  t.after(async () => { await driver.dispose(); });
+  driver.pushUserTask('show directory');
+  assert.equal((await driver.runTurn()).kind, 'completed');
+  assert.deepEqual(observed, [{ command: 'pwd', workdir: '.' }]);
+});
+
+test('foreign or duplicate tool replies cannot trigger or reset host context failure tracking', async t => {
+  const inactive = { content: 'Error: cannot create effect on inactive context', isError: true };
+  const missing = { content: 'File not found', isError: true };
+  const ok = { content: 'unrelated', isError: false };
+  for (const [accepted, stray, expected] of [[missing, inactive, 'completed'], [inactive, ok, 'error']] as const) {
+    let requests = 0;
+    const { driver } = fixture({
+      stream: () => answer(++requests <= 2 ? `<tf-read id="r${requests}" path="file${requests}"/>\n` : 'done'),
+      async executeTools({ calls }) {
+        const callId = calls[0]!.id;
+        return { results: [
+          { callId: 'unrelated', result: stray },
+          { callId, result: accepted },
+          { callId, result: stray },
+        ] };
+      },
+    });
+    t.after(async () => { await driver.dispose(); });
+    driver.pushUserTask('read two files');
+    const end = await driver.runTurn();
+    assert.equal(end.kind, expected);
+    if (end.kind === 'error') assert.equal(end.error.code, 'DSH_CONTEXT_INACTIVE');
+    assert.equal(requests, expected === 'completed' ? 3 : 2);
+  }
+});
+
 test('wrong-ID reply is never turned into success and a failed notification does not stall the queue', async () => {
   const warnings: string[] = [];
   const repairs: string[] = [];

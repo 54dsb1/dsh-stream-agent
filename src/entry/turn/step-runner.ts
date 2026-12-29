@@ -9,6 +9,7 @@ import type { ModelStream } from './model-stream.ts';
 import type { PeekExecutor } from '../commands/peek-executor.ts';
 import type { ReadPrefetch } from '../context/read-prefetch.ts';
 import { extractUserMessageContent } from '../session-events.ts';
+import { agentScopeState } from '../session/legacy-sessions.ts';
 import type { TurnEndReason } from '../stream-contracts.ts';
 import { StreamRecovery } from '../stream-recovery.ts';
 import type { TurnProgress } from './turn-progress.ts';
@@ -72,6 +73,10 @@ export class StepRunner {
           journal.warn('step/start 事件写入失败', error);
         }
 
+        if (agentScopeState(env.agentRef) === 'inactive') {
+          reason = decision.stopForInactiveHost(turn, step);
+          break;
+        }
         const preparing = performance.now();
         const plan = await requests.prepare(turn, step);
         env.diagnostics.prepare(performance.now() - preparing);

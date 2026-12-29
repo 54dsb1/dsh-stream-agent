@@ -6,7 +6,7 @@ Run tools as the model streams its response in DeepSeek Harness. The agent sends
 
 | Component | Requirement |
 | --- | --- |
-| Version | `0.8.6` |
+| Version | `0.8.7` |
 | DeepSeek Harness | `>=0.2.2-rc.1` |
 | Node.js | `>=22.18` |
 
@@ -16,7 +16,7 @@ Run tools as the model streams its response in DeepSeek Harness. The agent sends
 
 ## Quick start
 
-If file reads kept failing after an earlier plugin reload, restart DSH once after upgrading to 0.8.6 and reopen the same session. Future reloads release the old session registrations automatically. Your history can stay in place.
+Reopen the original session after upgrading to 0.8.7. The plugin checks for stale registrations left by earlier upgrades so DSH can restore the saved history. If the tool context is still inactive, restart DSH once. Keep the existing session history.
 
 Configure a model and credentials in DSH. Use a dedicated `stream` profile. If it already exists, run the commands below. For a new profile, see the [web template](./profiles/stream/README.md) or [headless template](./profiles/stream-headless/).
 
@@ -153,7 +153,7 @@ npm run check
 node scripts/replay.mjs . --functions --long
 ```
 
-Build output in `dist/` 151 files. Regression suite · 1563 cases / 1563 passed. All 432 StreamBash differential cases matched Git Bash. The long replay uses synthetic streams. Accuracy and cost require live runs.
+Build output in `dist/` 152 files. Windows regression suite (0.8.7) · 1569 cases / 1569 passed. All 9 rollback switch checks passed. The unchanged StreamBash binaries previously matched Git Bash on all 432 differential cases. The long replay uses synthetic streams. Accuracy and cost require live runs.
 
 The [maintenance guide](./docs/architecture.md) describes the driver modules, configuration precedence, local transaction boundaries, crash recovery and offline comparisons.
 

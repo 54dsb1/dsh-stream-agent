@@ -81,10 +81,9 @@ export class TurnProgress {
     return !PLAN_ONLY_CALL_TOOLS.has(tool.toLowerCase()) && MUTATING_CALL_FAMILIES.has(classifyTool(tool));
   }
 
-  deliverFallbackFinal(turn: number, step: number, detail: string): void {
+  deliverFallbackFinal(turn: number, step: number, detail: string, text = '本回合已中止。'): void {
     const { env, journal, round } = this.#deps;
     if (round.fallbackFinalDelivered) return;
-    const text = '本回合已中止。';
     round.fallbackFinalDelivered = true;
     try {
       env.ports.events?.finalAnswer?.(turn, step, text);

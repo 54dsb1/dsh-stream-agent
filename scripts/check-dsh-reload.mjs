@@ -68,10 +68,13 @@ await mount('fs-observation-policy');
 const key = {};
 const preset = scope.createScope(ctx, key);
 await mount('tool-fs', {}, preset.ctx);
-const loadLoop = () => mount({ name: entry.name, apply: entry.default, inject: entry.inject }, {
+const loadLoop = (plugin = entry) => mount({ name: plugin.name, apply: plugin.default, inject: plugin.inject }, {
   stateDir: join(base, 'state'), mode: 'a', maxInputTokens: 1_000_000,
 });
-let loop = await loadLoop();
+// Optionally create the first session using the previous release. A
+// same-version restart cannot catch registrations abandoned by old code.
+const previous = process.argv[4] && await import(pathToFileURL(resolve(process.argv[4], 'dist/entry/loop.js')).href);
+let loop = await loadLoop(previous);
 const owner = await mount(function controller() {});
 const agents = owner.ctx.get('agents');
 const sessions = ctx.get('sessions');
@@ -90,13 +93,20 @@ const detached = () => {
   assert.ok(!sessions.get(id), 'stale session in DSH store');
 };
 const original = await agents.create({ ...options, sessionId: id, meta: { cwd: base, agentPreset: 'standard' } });
+original.agent.session.append('sandbox/mode', { mode: 'read-only' });
 await sessions.flush(original.agent.session);
 await loop.dispose();
-detached();
+if (!previous) detached();
 
 loop = await loadLoop();
+if (previous) {
+  const deadline = Date.now() + 15_000;
+  while (agents.get(id) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+}
+detached();
 const reopened = await resume();
 assert.notEqual(reopened.agent, original.agent);
+assert.deepEqual(reopened.agent.session.snapshotEvents().filter(e => e.type === 'sandbox/mode').map(e => e.data.mode), ['read-only']);
 await original.dispose();
 for (const query of ['first', 'second']) {
   send(reopened.agent, query);
