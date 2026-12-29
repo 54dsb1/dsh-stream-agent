@@ -35,6 +35,9 @@ class ResponseState {
   replayState: unknown;
   finish: FinishReasonLike | null = null;
   dsmlRunaway = false;
+  // Only an entire, standalone legacy command reply can substitute for a
+  // function call. Once ordinary text starts, never parse tags in this reply.
+  legacyCandidate: string | null = '';
 }
 
 // Stream one model response. Account for usage, route text and native tool calls, release the stream.
@@ -291,9 +294,10 @@ export class ModelStream {
     switch (chunk.type) {
       case 'text-delta':
         blocks.appendText(chunk.index, chunk.text);
-        this.#text(turn, step, chunk.index, chunk.text, parser, response);
+        this.#text(turn, step, chunk.index, chunk.text, parser, response, functions);
         break;
       case 'reasoning-delta':
+        blocks.appendReasoning(chunk.index, chunk.text);
         response.reasoningChars += chunk.text.length;
         this.#reasoning(turn, step, chunk, functions);
         break;
@@ -303,8 +307,17 @@ export class ModelStream {
       case 'block-end':
         if (chunk.block.type === 'text' && typeof chunk.block.text === 'string') {
           const tail = blocks.endText(chunk.index, chunk.block.text, journal.warn);
-          if (tail) this.#text(turn, step, chunk.index, tail, parser, response);
-        } else blocks.add(chunk, functions);
+          if (tail) this.#text(turn, step, chunk.index, tail, parser, response, functions);
+        } else {
+          blocks.add(chunk, functions);
+          if (chunk.block.type === 'reasoning' && typeof chunk.block.text === 'string') {
+            const tail = blocks.endReasoning(chunk.index, chunk.block.text);
+            if (tail) {
+              response.reasoningChars += tail.length;
+              this.#reasoning(turn, step, { type: 'reasoning-delta', index: chunk.index, text: tail }, functions);
+            }
+          }
+        }
         break;
       case 'usage':
         usage.add(chunk.usage, counters.usage);
@@ -332,9 +345,25 @@ export class ModelStream {
     text: string,
     parser: TfStreamParser,
     response: ResponseState,
+    functions: boolean,
   ): void {
     const { env, journal, dispatcher } = this.#deps;
     env.live.textIndex = index;
+    if (functions) {
+      if (response.legacyCandidate === null) {
+        env.live.pushText(text);
+        return;
+      }
+      const pending = response.legacyCandidate + text;
+      const start = pending.trimStart();
+      if ('<tf-'.startsWith(start) || start.startsWith('<tf-')) {
+        response.legacyCandidate = pending;
+      } else {
+        response.legacyCandidate = null;
+        env.live.pushText(pending);
+      }
+      return;
+    }
     for (const event of parser.feed(text)) dispatcher.handleParserEvent(event, turn, step);
     const pendingDsml = parser.pendingDsmlChars();
     if (pendingDsml <= DSML_RUNAWAY_ABORT_CHARS || parser.pendingDsmlKnownCommand()) return;
@@ -437,8 +466,22 @@ export class ModelStream {
     // 流终止：冲刷 parser（truncated / done）。
     // v0.6.6：runaway 时 parser.end() 会再吐一条 `unclosed-dsml-invoke`——那次事实已经由
     // `dsml-runaway-abort` 记过账，这里抑制重复的 truncated-command。
-    for (const event of parser.end()) dispatcher.handleParserEvent(event, turn, step);
     const incoming = blocks.calls();
+    if (!functions) {
+      for (const event of parser.end()) dispatcher.handleParserEvent(event, turn, step);
+    } else if (response.legacyCandidate) {
+      const text = response.legacyCandidate;
+      // Do not dispatch speculatively. Explanations can start with a literal
+      // tag, and a real function call can arrive after the last text chunk.
+      const events = finish.kind === 'stop' && !incoming.length && !blocks.invalid
+        ? [...parser.feed(text), ...parser.end()] : [];
+      if (events.some(e => e.type === 'command') &&
+          events.every(e => e.type === 'command' || e.type === 'done' || (e.type === 'text' && !e.text.trim()))) {
+        for (const event of events) dispatcher.handleParserEvent(event, turn, step);
+      } else {
+        env.live.pushText(text);
+      }
+    }
     const natives = functions || settings.functionFallback ? [] : blocks.hostCalls(turn, step);
     if (blocks.invalid || (settings.functionFallback && incoming.length)) frame.invalidInvoke = true;
     // Incomplete or ambiguous native batches never reach the host executor.
@@ -527,6 +570,7 @@ export class ModelStream {
       ...(repetitive ? { reasoningRepetitive: true } : {}),
       finish: finish.kind,
       usageReported: requestUsage !== null,
+      estimatedInputTokens: counters.lastWireEstimate,
       streamMs,
       firstContentMs,
       usageChunks: usage.chunks,

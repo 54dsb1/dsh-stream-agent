@@ -14,11 +14,27 @@ export class StreamBlocks {
            #calls = new Map              ();
            #indices = new Map                ();
            #text = new Map                ();
+  // Display deltas and provider replay are independent. Never turn partial
+  // reasoning into new wire blocks when the adapter omits block-end.
+           #reasoning = new Map                ();
            #ordered = new Map                                         ();
   invalid = false;
 
   appendText(index        , text        )       {
     this.#text.set(index, (this.#text.get(index) ?? '') + text);
+  }
+
+  appendReasoning(index        , text        )       {
+    this.#reasoning.set(index, (this.#reasoning.get(index) ?? '') + text);
+  }
+
+  endReasoning(index        , full        )         {
+    const seen = this.#reasoning.get(index) ?? '';
+    // A provider may redact or rewrite its final block. Never splice two
+    // incompatible versions together or display a second copy.
+    if (!full.startsWith(seen)) return '';
+    this.#reasoning.set(index, full);
+    return full.slice(seen.length);
   }
 
   /** Return only bytes that haven't reached the text parser yet. */

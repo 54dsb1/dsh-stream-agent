@@ -6,7 +6,7 @@ Run tools as the model streams its response in DeepSeek Harness. The agent sends
 
 | Component | Requirement |
 | --- | --- |
-| Version | `0.8.5` |
+| Version | `0.8.6` |
 | DeepSeek Harness | `>=0.2.2-rc.1` |
 | Node.js | `>=22.18` |
 
@@ -15,6 +15,8 @@ Run tools as the model streams its response in DeepSeek Harness. The agent sends
 *Preview with simulated session data.*
 
 ## Quick start
+
+If file reads kept failing after an earlier plugin reload, restart DSH once after upgrading to 0.8.6 and reopen the same session. Future reloads release the old session registrations automatically. Your history can stay in place.
 
 Configure a model and credentials in DSH. Use a dedicated `stream` profile. If it already exists, run the commands below. For a new profile, see the [web template](./profiles/stream/README.md) or [headless template](./profiles/stream-headless/).
 
@@ -37,7 +39,9 @@ dsh --profile headless --patch ./patches/takeover.yml headless "List the immedia
 
 ## Control panel
 
-Open **Stream Agent** in the DSH sidebar. Compare current usage with the orange trigger line and the compression target. The overview also shows time to first token, generation speed, request count and cache hit rate. If metrics are missing, check the runtime status.
+Open **Stream Agent** in the DSH sidebar. Compare current usage with the orange trigger line and the compression target. The overview also shows time to first token, generation speed, request count and cache hit rate. The meter shows a local estimate until the current request reports input usage, including cache reads and writes. After the last session closes, it labels the last recorded reading.
+
+On desktop clients with a session event feed, the **Reasoning** preview above the input stays visible while tools run. Expand it to review prior blocks in loaded turns. The panel stays open across tool calls and reads only blocks already saved in that session.
 
 | Mode | When to use it | Behavior |
 | --- | --- | --- |
@@ -48,6 +52,8 @@ Open **Stream Agent** in the DSH sidebar. Compare current usage with the orange 
 Start a new session after switching modes. Mode A exposes `read_file`, `write_file`, `edit_file`, `shell`, `grep` and `peek`. A fresh DeepSeek V4 session uses A automatically when no mode, channel, tier or custom protocol has been selected. Saved settings are respected. When an archive is available and history is enabled, the model also gets `history`. Search with `query`, or read a `handle` with optional `from_line`, `to_line` and `from_col`.
 
 In the runtime panel, check **Tool protocol** and **Protocol selection**. The values `functions` and `auto-v4` indicate automatic native routing for V4. In a legacy configuration, `mode: a` takes precedence over `tier: standard` in the same layer and selects `standard / light`. Remove `mode` to configure the axes independently. Set `functionTools: false` to use the text protocol.
+
+In native mode, `<tf-*>` examples in explanations stay visible as text. For compatibility, the plugin accepts a reply consisting entirely of complete legacy commands when the model stops normally without a native call. In text mode, put examples in inline code or fenced blocks.
 
 Native results are paired by call ID. The command appears once in the call. Use `peek` with a handle to retrieve omitted output. Windows StreamBash uses POSIX syntax. Prefer `python` for Python 3 there.
 
@@ -91,7 +97,7 @@ Run `node scripts/profile-run.mjs <path>` from the extracted package to inspect 
 
 ## Tool reference
 
-Windows builds include StreamBash 2.3.0. It runs common `.sh` scripts and supports `set -euo pipefail`, `grep -C`, `find -printf`, `sed -i` and `xargs -0`. The background host and CLI share one shell implementation. Native features include arrays, integer declarations, directory stacks, common ERR and EXIT traps, extended globs, namerefs and process substitution in both directions. `tee >(command)` can stream binary data to multiple consumers. Keep Git Bash for interactive job control and unsupported GNU options. Native commands can start local processes. Check [shell behavior and permissions](./docs/streambash.md) before running scripts.
+Windows builds include StreamBash 2.3.0. It runs common `.sh` scripts and supports `set -euo pipefail`, `grep -C`, `find -printf`, `sed -i` and `xargs -0`. The background host and CLI share one shell implementation. Native features include arrays, integer declarations, directory stacks, common ERR and EXIT traps, extended globs, namerefs and process substitution in both directions. `tee >(command)` can stream binary data to multiple consumers. Keep Git Bash for interactive job control and unsupported GNU options. StreamBash follows the DSH session policy. Read-only sessions can run read commands. A working directory change grants no extra write access. Confined calls fail if the sandbox is unavailable. The standalone CLI runs with the caller’s permissions. See [shell behavior and permissions](./docs/streambash.md).
 
 <details>
 <summary>Show all 25 commands in the text protocol</summary>
@@ -147,7 +153,7 @@ npm run check
 node scripts/replay.mjs . --functions --long
 ```
 
-Build output in `dist/` 149 files. Regression suite · 1536 cases / 1536 passed. The long replay uses synthetic streams. Accuracy and cost require live runs.
+Build output in `dist/` 151 files. Regression suite · 1563 cases / 1563 passed. All 432 StreamBash differential cases matched Git Bash. The long replay uses synthetic streams. Accuracy and cost require live runs.
 
 The [maintenance guide](./docs/architecture.md) describes the driver modules, configuration precedence, local transaction boundaries, crash recovery and offline comparisons.
 

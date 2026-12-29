@@ -162,6 +162,7 @@ test('端到端：注册 streambash 后 tf-bash 的入参被接受并真的执�
   const host = {
     get(service: string) {
       if (service === 'tools') return tools;
+      if (service === 'sandboxPolicy') return { resolve: () => ({ mode: 'danger-full-access', workspaceRoot: process.cwd() }) };
       if (service === 'logger') return { warn: (m: string) => warnings.push(m), info: () => {} };
       return undefined;
     },

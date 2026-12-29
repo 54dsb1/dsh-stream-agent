@@ -14,6 +14,26 @@ import { safeToolLog } from '../tool-results.js';
 
                                                                
 
+// The host can report INACTIVE_EFFECT from either the agent or an internal
+// service. Record just the lifetime state, never paths, arguments or output.
+function inactiveContext(result                     )          {
+  if (!result.isError) return false;
+  const body = result.content;
+  const text = Array.isArray(body) && body.length === 1 ? body[0]?.text : body;
+  return typeof text === 'string' && /^(?:Error: )?cannot create effect on inactive context\s*$/.test(text);
+}
+
+function agentScopeState(agent         )                                    {
+  try {
+    const fiber = (agent                                                               )?.ctx?.fiber;
+    if (!fiber?.assertActive) return 'unknown';
+    try {
+      fiber.assertActive();
+      return 'active';
+    } catch { return 'inactive'; }
+  } catch { return 'unknown'; }
+}
+
 export function repairCall({ env, journal }           , turn        , step        , id        )       {
   try {
     env.ports.events?.repairToolCall?.(turn, step, id);
@@ -66,6 +86,11 @@ export async function executeHostCalls(
       log: safeToolLog(env.ports, turn, step),
     });
     const results = output?.results ?? [];
+    if (results.some(reply => reply?.result && inactiveContext(reply.result))) {
+      transport.journal.write('plugin:tf-agent/fault', {
+        fault: 'host-inactive-context', turn, step, agentScope: agentScopeState(env.agentRef),
+      });
+    }
     // Pre-batch adapters sometimes omit the ID on a singleton response.
     // Infer it only for an unambiguous single text call, never for a foreign
     // ID, an assortment of results, or the native/batch wire protocols.

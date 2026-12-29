@@ -5,6 +5,11 @@
 #include <stdlib.h>
 #include <wchar.h>
 
+/* DSH classifies access denials separately from ordinary command failures. */
+static const char *file_error(const char *fallback) {
+  return GetLastError() == ERROR_ACCESS_DENIED ? "Permission denied" : fallback;
+}
+
 int attrs_of(const char *path, DWORD *out) {
   wchar_t wpath[MAX_PATH * 4];
   if (!sb_expand_path(path, wpath, MAX_PATH * 4)) return 0;
@@ -30,7 +35,12 @@ static int copy_file(const char *src, const char *dst, int noclobber) {
                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
   if (in == INVALID_HANDLE_VALUE) return 0;
   HANDLE out = CreateFileW(wdst, GENERIC_WRITE, 0, NULL, noclobber ? CREATE_NEW : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-  if (out == INVALID_HANDLE_VALUE) { int skip = noclobber && GetLastError() == ERROR_FILE_EXISTS; CloseHandle(in); return skip; }
+  if (out == INVALID_HANDLE_VALUE) {
+    DWORD cause = GetLastError();
+    CloseHandle(in);
+    SetLastError(cause);
+    return noclobber && cause == ERROR_FILE_EXISTS;
+  }
   char buf[65536];
   int ok = 1;
   for (;;) {
@@ -661,7 +671,7 @@ static int u_mkdir(Shell *sh, char **argv, int argc, IO *io) {
   int rc = 0;
   for (; i < argc; i++) {
     int ok = parents ? mkdir_p(argv[i]) : mkdir_one(argv[i]);
-    if (!ok) { io_eprintf(io, "mkdir: %s: cannot create directory\n", argv[i]); rc = 1; }
+    if (!ok) { io_eprintf(io, "mkdir: %s: %s\n", argv[i], file_error("cannot create directory")); rc = 1; }
     else if (verbose) io_printf(io, "mkdir: created directory '%s'\n", argv[i]);
   }
   return rc;
@@ -674,7 +684,7 @@ static int u_rmdir(Shell *sh, char **argv, int argc, IO *io) {
     if (argv[i][0] == '-') continue;
     wchar_t wpath[MAX_PATH * 4];
     if (!sb_expand_path(argv[i], wpath, MAX_PATH * 4) || !RemoveDirectoryW(wpath)) {
-      io_eprintf(io, "rmdir: %s: cannot remove directory\n", argv[i]);
+      io_eprintf(io, "rmdir: %s: %s\n", argv[i], file_error("cannot remove directory"));
       rc = 1;
     }
   }
@@ -757,7 +767,7 @@ static int u_cp(Shell *sh, char **argv, int argc, IO *io) {
     } else {
       ok = copy_file(argv[k], target, noclobber);
     }
-    if (!ok) { io_eprintf(io, "cp: cannot copy '%s' to '%s'\n", argv[k], target); rc = 1; }
+    if (!ok) { io_eprintf(io, "cp: %s '%s' to '%s'\n", file_error("cannot copy"), argv[k], target); rc = 1; }
     else if (verbose) io_printf(io, "'%s' -> '%s'\n", argv[k], target);
   }
   return rc;
@@ -815,7 +825,7 @@ static int u_touch(Shell *sh, char **argv, int argc, IO *io) {
     HANDLE h = CreateFileW(wpath, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
-      io_eprintf(io, "touch: %s: cannot create\n", argv[i]);
+      io_eprintf(io, "touch: %s: %s\n", argv[i], file_error("cannot create"));
       rc = 1;
       continue;
     }
@@ -823,7 +833,10 @@ static int u_touch(Shell *sh, char **argv, int argc, IO *io) {
     SYSTEMTIME st;
     GetSystemTime(&st);
     SystemTimeToFileTime(&st, &ft);
-    SetFileTime(h, NULL, NULL, &ft);
+    if (!SetFileTime(h, NULL, NULL, &ft)) {
+      io_eprintf(io, "touch: %s: %s\n", argv[i], file_error("cannot update timestamp"));
+      rc = 1;
+    }
     CloseHandle(h);
   }
   return rc;
@@ -881,7 +894,7 @@ static int u_tee(Shell *sh, char **argv, int argc, IO *io) {
     HANDLE p = sb_output_pipe(sh, argv[i]);
     HANDLE h = p ? p : sb_open_write(argv[i], append, 0);
     if (h == INVALID_HANDLE_VALUE) {
-      io_eprintf(io, "tee: %s: cannot open\n", argv[i]);
+      io_eprintf(io, "tee: %s: %s\n", argv[i], file_error("cannot open"));
       rc = 1;
     } else dest[n++] = (Dest){h, !p, argv[i]};
   }

@@ -838,7 +838,11 @@ int sb_run_git_bash(Shell *sh,const char *script,char **args,int count,IO *io,in
   int st = 127;
   if (sb_wait(sh, pid, &st) != 0) st = 124;
   /* Windows loader failures are not a Bash exit status. */
-  if (st >= 0x40000000) return 0;
+  if (st >= 0x40000000) {
+    io_eprintf(io, "streambash: Git Bash failed to initialize (Windows status 0x%08lx)\n",
+               (unsigned long)((DWORD)st | 0x80000000u));
+    return 0;
+  }
   if (status != NULL) *status = st;
   return 1;
 }

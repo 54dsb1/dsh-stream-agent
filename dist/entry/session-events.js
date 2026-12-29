@@ -111,12 +111,12 @@ export function createSessionEventWriter(session         , modelInfo            
     requestContext(context) {
       const key = `${context.provider}\u0000${context.model}\u0000${context.contextWindow ?? ''}`;
       if (key === lastRequestContextKey) return;
-      lastRequestContextKey = key;
       append('request/context', {
         provider: context.provider,
         model: context.model,
         ...(context.contextWindow === undefined ? {} : { contextWindow: context.contextWindow }),
       });
+      lastRequestContextKey = key;
     },
     assistantMessage(turn, step, text, info) {
       const visibleText = visibleAssistantProse(text);

@@ -823,9 +823,7 @@ static void expand_raw(Shell *sh, const char *s, size_t n, const unsigned char *
         }
         k++;
       }
-      Sbuf tmp, tm;
-      sbuf_init(&tmp);
-      sbuf_init(&tm);
+      /* Keep hard boundaries and empty arguments from nested "$@". */
       /* Re-mark the inner range as double quoted (the raw slice has no mask). */
       Word view = {0};
       view.s = (char *)s + j;
@@ -833,10 +831,7 @@ static void expand_raw(Shell *sh, const char *s, size_t n, const unsigned char *
       view.quoted = 1;
       view.q = (unsigned char *)sb_alloc(view.len + 1);
       memset(view.q, Q_DQ, view.len);
-      expand_core(sh, &view, &tmp, &tm);
-      put(out, mask, tmp.p == NULL ? "" : tmp.p, tmp.len, Q_SQ);
-      free(tmp.p);
-      free(tm.p);
+      expand_core(sh, &view, out, mask);
       i = k < n ? k + 1 : n;
       continue;
     }
@@ -868,13 +863,25 @@ static void emit_value(Sbuf *out, Sbuf *mask, const char *v, int quoted) {
   put(out, mask, v, strlen(v), quoted ? Q_SQ : Q_EXP);
 }
 
+/* Collapse list markers only for scalar operands, never in a word list. */
+static char *take_scalar(Sbuf *o, const Sbuf *m) {
+  size_t used = 0;
+  for (size_t i = 0; i < o->len; i++) {
+    if (m->p[i] == Q_EMPTY) continue;
+    o->p[used++] = m->p[i] == Q_BREAK ? ' ' : o->p[i];
+  }
+  o->len = used;
+  if (o->p) o->p[used] = 0;
+  return sbuf_take(o);
+}
+
 static char *operand_text(Shell *sh, const char *s, size_t n, const unsigned char *q, int *had) {
   Sbuf o, m;
   sbuf_init(&o);
   sbuf_init(&m);
   expand_raw(sh, s, n, q, &o, &m, 0);
   if (had != NULL) *had = o.len > 0;
-  char *r = sbuf_take(&o);
+  char *r = take_scalar(&o, &m);
   free(m.p);
   return r;
 }
@@ -1575,22 +1582,15 @@ static void positional_slice(Shell *sh, const char *rest, size_t rlen, int quote
   if (a == NULL || (colon != NULL && b == NULL)) { bad_subst(sh, "${@:}"); return; }
   off = strtol(a, NULL, 10);
   if (colon != NULL) len = strtol(b, NULL, 10);
-  int total = sh->npos, include_arg0 = 0;
-  long start;
-  if (off < 0) start = total + off;            /* from the end: -1 is the last */
-  else if (off == 0) { include_arg0 = 1; start = 0; }
-  else start = off - 1;                        /* ${@:2} starts at $2 */
-  if (start < 0) start = 0;
-  if (start > total) start = total;
-  long avail = (include_arg0 ? total + 1 : total) - start;
-  if (avail < 0) avail = 0;
-  if (len < 0 || len > avail) len = avail;
+  /* Slice the logical vector [$0, $1, ...]. Only $1 onwards live in pos. */
+  long long total = (long long)sh->npos + 1;
+  long long start = off < 0 ? total + off : off;
+  if (colon && len < 0) { bad_subst(sh, "negative positional length"); return; }
+  if (start < 0 || start >= total) return;
+  long long end = len < 0 || len > total - start ? total : start + len;
   ListOut l = {sh, out, mask, quoted, star, 1};
-  for (long k = 0; k < len; k++) {
-    long vi = start + k;
-    const char *pv = include_arg0 && vi == 0 ? (sh->arg0 != NULL ? sh->arg0 : "streambash") : sh->pos[vi];
-    list_elem(&l, pv);
-  }
+  for (long long i = start; i < end; i++)
+    list_elem(&l, i == 0 ? (sh->arg0 ? sh->arg0 : "streambash") : sh->pos[i - 1]);
 }
 
 /* ${@...} / ${*...}. */
@@ -1887,11 +1887,15 @@ static void param_inner(Shell *sh, const char *s, size_t n, const unsigned char 
         param_fail(sh, name, msg[0] != 0 ? msg : colon ? "parameter null or not set" : "parameter not set");
         return;
       }
+      if (op == '-') {
+        emit_word(sh, rest + off, rlen - off, rq + off, quoted, out, mask);
+        return;
+      }
       Sbuf o, m;
       sbuf_init(&o);
       sbuf_init(&m);
       expand_raw(sh, rest + off, rlen - off, rq + off, &o, &m, quoted);
-      char *text = sbuf_take(&o);
+      char *text = take_scalar(&o, &m);
       if (op == '=') {
         if (positional) { param_fail(sh, name, "cannot assign to positional parameter"); free(m.p); return; }
         if (has_sub) sb_assign_elem(sh, name, operand_text(sh, sub, sub_len, subq, NULL), text, 0);
@@ -2028,11 +2032,7 @@ static void expand_dollar(Shell *sh, const Word *w, size_t *ip, Sbuf *out, Sbuf 
     inner.quoted = 1;
     inner.q = (unsigned char *)sb_alloc(inner.len + 1);
     memset(inner.q, Q_DQ, inner.len);
-    Sbuf t, tm;
-    sbuf_init(&t); sbuf_init(&tm);
-    expand_core(sh, &inner, &t, &tm);
-    put(out, mask, t.p == NULL ? "" : t.p, t.len, Q_SQ);
-    free(t.p); free(tm.p);
+    expand_core(sh, &inner, out, mask);
     *ip = e;
     return;
   }
@@ -2478,19 +2478,32 @@ static int word_has_glob_chars(const char *s, size_t n, const unsigned char *m) 
   return 0;
 }
 
-static int word_is_array_at_all(const Word *w) {
-  if (w->len < 8 || w->q[0] != Q_DQ) return 0;
-  size_t i = 0, j = w->len;
-  if (w->s[i] != '"') return 0;
-  i++;
-  if (j < 2 || w->s[j - 1] != '"') return 0;
-  j--;
-  if (j - i < 6 || w->s[i] != '$' || w->s[i + 1] != '{') return 0;
-  const char *in = w->s + i + 2;
-  size_t il = j - (i + 2);
-  if (il < 4) return 0;
-  return in[il - 1] == '}' && in[il - 2] == ']'
-      && (in[il - 3] == '@' || in[il - 3] == '*') && in[il - 4] == '[';
+/* A quoted empty list has no fields. The lexer already stripped the quotes.
+ * Only check words that expanded to zero bytes, never re-evaluate a subscript. */
+static int only_quoted_lists(const Word *w) {
+  size_t i = 0;
+  while (i < w->len) {
+    if (w->q[i] != Q_DQ || w->s[i] != '$' || i + 1 >= w->len) return 0;
+    if (w->s[i + 1] == '@') { i += 2; continue; }
+    if (w->s[i + 1] != '{') return 0;
+    size_t end = sb_skip_dollar(w->s, w->len, i);
+    if (!end || end <= i + 3) return 0;
+    size_t j = i + 2;
+    if (w->s[j] == '!') j++;
+    if (w->s[j] == '@') j++;
+    else {
+      size_t name_len;
+      if (!param_named(w->s + j, end - 1 - j, &name_len)) return 0;
+      j += name_len;
+      if (j + 3 >= end || memcmp(w->s + j, "[@]", 3) != 0) return 0;
+      j += 3;
+    }
+    size_t skip;
+    int colon;
+    if (default_op(w->s + j, end - 1 - j, &skip, &colon)) return 0;
+    i = end;
+  }
+  return i != 0;
 }
 
 void sb_expand_word(Shell *sh, const Word *w, FieldList *out) {
@@ -2506,15 +2519,12 @@ void sb_expand_word(Shell *sh, const Word *w, FieldList *out) {
     field_push(out, sb_strdup(w->s), NULL, w->len, 1);
     return;
   }
-  /* `"$@"` with no positional parameters yields zero fields, not one. */
-  if (w->len == 2 && w->s[0] == '$' && w->s[1] == '@' && w->q[0] == Q_DQ && sh->npos == 0) return;
-
   Sbuf v, m;
   sbuf_init(&v);
   sbuf_init(&m);
   expand_core(sh, w, &v, &m);
   if (v.len == 0) {
-    if (w->quoted && !word_is_array_at_all(w)) field_push(out, sb_strdup(""), NULL, 0, 1);
+    if (w->quoted && !only_quoted_lists(w)) field_push(out, sb_strdup(""), NULL, 0, 1);
     free(v.p); free(m.p);
     return;
   }

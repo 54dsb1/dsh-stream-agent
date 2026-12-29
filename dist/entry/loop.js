@@ -165,7 +165,7 @@ export default function apply(ctx             , config                  = {}) {
 
   let disposed = false;
   const dispose = () => {
-    if (disposed) return;
+    if (disposed) return factory.dispose();
     disposed = true;
     try {
       detachFactory?.();
@@ -174,6 +174,7 @@ export default function apply(ctx             , config                  = {}) {
     } finally {
       clearTakeover();
     }
+    return factory.dispose();
   };
 
   try {

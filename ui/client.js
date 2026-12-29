@@ -17,6 +17,7 @@ window.__ModuleLoader__.load({
       turnTime:["回合用时","Turn duration"],measurements:["计时步数","Measured steps"],sameResult:["重复观测步数","Repeated observations"],
       ttft:["首字延迟","First token"], requests:["本轮请求","Requests"], hit:["缓存命中","Cache hit"],
       target:["压缩目标","Target"], trigger:["触发水位","Trigger"], live:["动态压缩","Adaptive"], fixed:["固定水位","Fixed"],
+      previous:["上次会话","Last session"], actual:["实测","Reported"],
       pending:["等待首个请求","Awaiting first request"], off:["压缩已关闭","Compaction off"], unavailable:["暂无数据","Unavailable"],
       modes:["工作模式","Work mode"], next:["新会话使用所选模式","Applies to new sessions"],
       a:["精简","Minimal"], b:["复核","Review"], c:["PTC 兼容","PTC"],
@@ -145,8 +146,10 @@ window.__ModuleLoader__.load({
     }
 
     function Overview({model,openLimits}) {
-      const {t,status:s,busy,mutate}=model, r=s.runtime, ctx=r?.context, perf=r?.performance;
-      const used=ctx?.tokens, capacity=ctx?.window||r?.governance?.window?.maxInput||s.effective?.maxInputTokens;
+      const {t,status:s,busy,mutate}=model, r=s.runtime, ctx=r?.context??s.lastContext, perf=r?.performance;
+      const used=ctx?.tokens??ctx?.providerTokens??ctx?.estimatedTokens??r?.assembly?.estimatedInputTokens;
+      const capacity=ctx?.window||r?.governance?.window?.window||r?.governance?.window?.maxInput||s.effective?.maxInputTokens||null;
+      const source=!r&&ctx?t.previous:ctx?.source==="provider"?t.actual:t.estimate;
       const ratio=capacity && Number.isFinite(used)?used/capacity:null;
       const wm=r?.compaction, high=r?.governance?.window?.highWaterTokens;
       const base=r?.governance?.window?.maxInput || s.effective?.maxInputTokens;
@@ -160,11 +163,12 @@ window.__ModuleLoader__.load({
         div("sa-top",
           div("sa-panel sa-context",
             div("sa-line",h("h2",null,t.perfContext),button({className:"sa-link",onClick:openLimits},!enabled?t.off:wm?(wm.mode==="feedback"?t.live:t.fixed):t.watermark,icon("arrow",14))),
-            div("sa-count",h("b",{title:number(used)},number(used)),h("span",null,"/ ",number(capacity)),h("em",null,pct(ratio))),
-            h("div",{className:"sa-track","aria-label":t.perfContext,role:"meter","aria-valuetext":pct(ratio),"aria-valuenow":Math.min(100,Math.max(0,Math.round((ratio??0)*100)))},
-              h("div",{className:"sa-fill",style:{width:Math.min(100,Math.max(0,(ratio??0)*100))+"%"}}),
+            div("sa-count",h("b",{title:number(used)},number(used)),h("span",null,"/ ",number(capacity)),
+              Number.isFinite(used)?h("small",null,source):null,h("em",null,pct(ratio))),
+            h("div",{className:"sa-track","aria-label":t.perfContext,role:"meter","aria-valuetext":pct(ratio),"aria-valuemin":0,"aria-valuemax":100,"aria-valuenow":ratio===null?undefined:Math.min(100,Math.max(0,Math.round(ratio*1000)/10))},
+              h("div",{className:"sa-fill",style:{width:Math.min(100,Math.max(0,(ratio??0)*100))+"%",minWidth:ratio>0?"2px":0}}),
               enabled&&trigger>0&&capacity>0?h("i",{style:{left:Math.min(100,100*trigger/capacity)+"%"},title:t.trigger+" "+number(trigger)}):null),
-            div("sa-legend",!r?h("span",null,t.pending):!enabled?h("span",null,t.off):[
+            div("sa-legend",!Number.isFinite(used)?h("span",null,t.pending):!r?null:!enabled?h("span",null,t.off):[
               h("span",{key:"hi"},h("i",{className:"sa-pin"}),t.trigger," ",h("b",null,number(trigger))),
               h("span",{key:"lo"},h("i",{className:"sa-pin sa-low"}),t.target," ",h("b",null,number(target)))])),
           h("section",{className:"sa-panel sa-metrics","aria-label":t.perfTitle},
@@ -202,7 +206,7 @@ window.__ModuleLoader__.load({
           [t.firstContent,duration(d.firstContentMs)],[t.streaming,duration(d.streamMs)],
           [t.toolTime,duration(d.toolActiveMs)],[t.turnTime,duration(d.wallMs)],
           [t.measurements,fmt(d.experiments?.measuredSteps)],[t.sameResult,fmt(d.experiments?.repeatedSteps)]]),
-        group(t.summary,[[t.source,({provider:t.measured,estimate:t.estimate})[r?.context?.source]],
+        group(t.summary,[[t.source,({provider:t.measured,estimate:t.estimate})[(r?.context??s.lastContext)?.source]],
           [t.watermark,c?pct(c.highWater)+" → "+pct(c.lowWater):null],[t.streak,fmt(c?.sustainedRequests)],
           [t.samples,fmt(c?.samples)],[t.overflow,fmt(c?.overflows)],[t.compressions,fmt(r?.summaries)],
           [t.rebases,fmt(r?.rebases)],[t.repeated,r?.redundantPeeks?r.redundantPeeks.hits+" / "+r.redundantPeeks.total:null]]),
@@ -295,7 +299,99 @@ window.__ModuleLoader__.load({
         tab==="overview"?h(Overview,{model,openLimits}):tab==="details"?h(Details,{model}):h(Limits,{model,group,setGroup,changes,setChanges})));
     }
 
+    // DSH groups the chat by (turn, step) and its collapsed group title follows
+    // the latest running tool. Read the session's actual committed blocks instead.
+    // No HTTP endpoint, local storage, transient deltas or provider replay data.
+    function visibleReasoning(block) {
+      if(block?.type!=="reasoning" || typeof block.text!=="string" || block.redacted || block.hidden) return "";
+      let text=block.text.trim();
+      // Match the host's signature suppression, including incomplete signatures.
+      if("<signature>".startsWith(text)) return "";
+      text=text.replace(/<signature>[\s\S]*?(?:<\/signature>|$)/g,"");
+      return text.trim();
+    }
+
+    function reasoningStore(source) {
+      let revision, turns=new Map(), snapshot=[];
+      function add(entry) {
+        if(entry?.type!=="event") return false;
+        const event=entry.event, data=event?.data, turn=data?.turn, step=data?.step;
+        if(!Number.isSafeInteger(turn)||!Number.isSafeInteger(step)) return false;
+        const mark=event.type==="plugin:tf-agent/step";
+        const message=event.type==="assistant/message" && event.surfaceOp==="append";
+        if(!mark && !message) return false;
+        let group=turns.get(turn);
+        if(!group) turns.set(turn,group={turn,plugin:false,rows:new Map()});
+        if(mark) {
+          if(group.plugin) return false;
+          group.plugin=true;
+          return group.rows.size>0;
+        }
+        const content=data.message?.content;
+        if(!Array.isArray(content) || group.rows.has(event.seq)) return false;
+        const text=content.map(visibleReasoning).filter(Boolean).join("\n");
+        if(!text) return false;
+        group.rows.set(event.seq,{step,seq:event.seq,text});
+        return group.plugin;
+      }
+      function read() {
+        const win=source.getSnapshot();
+        if(revision!==undefined && win.revision===revision) return snapshot;
+        const delta=win.change;
+        let entries,dirty=false;
+        if(revision!==undefined && win.revision===revision+1 && delta?.kind==="append") entries=delta.entries;
+        else if(revision!==undefined && win.revision===revision+1 && delta?.kind==="settle-assistant") entries=[delta.entry];
+        else { turns=new Map(); entries=win.entries; dirty=true; }
+        revision=win.revision;
+        for(const entry of entries) if(add(entry)) dirty=true;
+        if(dirty) snapshot=[...turns.values()].filter(g=>g.plugin&&g.rows.size).sort((a,b)=>a.turn-b.turn)
+          .map(g=>({turn:g.turn,rows:[...g.rows.values()].sort((a,b)=>a.seq-b.seq)}));
+        return snapshot;
+      }
+      return { read, subscribe:notify=>source.subscribe(()=>{const before=snapshot;if(read()!==before)notify();}) };
+    }
+
+    function ReasoningHistory({source,zh}) {
+      const store=React.useMemo(()=>reasoningStore(source),[source]);
+      const turns=React.useSyncExternalStore(store.subscribe,store.read);
+      const [open,setOpen]=useState(false),[selected,select]=useState(null);
+      const group=turns.find(g=>g.turn===selected)??turns.at(-1);
+      if(!group) return null;
+      const label=zh?"思考":"Reasoning";
+      const preview=group.rows.at(-1).text.slice(0,160).split(/\r?\n/,1)[0].replaceAll("**","");
+      const turnName=n=>zh?"第 "+n+" 回合":"Turn "+n;
+      return h("section",{className:"sa-thoughts","aria-label":label},
+        div("sa-thought-head",
+          button({"aria-expanded":open,onClick:()=>setOpen(!open)},icon("details",15),label,
+            h("span",{className:"sa-thought-caption"},open?turnName(group.turn):preview),
+            h("span",null,group.rows.length,zh?" 段":" blocks"),icon("arrow",14)),
+          open&&turns.length>1?h("select",{"aria-label":zh?"选择回合":"Select turn",value:selected===group.turn?selected:"",
+            onChange:e=>select(e.target.value===""?null:Number(e.target.value))},
+            h("option",{value:""},zh?"跟随最新":"Latest"),
+            ...turns.map(g=>h("option",{key:g.turn,value:g.turn},turnName(g.turn)))):null),
+        open?h("div",{key:group.turn,className:"sa-thought-list",tabIndex:0},
+          ...group.rows.map(row=>h("div",{key:row.seq},h("strong",null,zh?"步骤 ":"Step ",row.step),
+            h("p",null,row.text)))):null);
+    }
+
+    function ReasoningDock({historySource,historyId,zh}) {
+      return historySource?.subscribe && historySource?.getSnapshot && React.useSyncExternalStore
+        ? h(ReasoningHistory,{key:historyId,source:historySource,zh}) : null;
+    }
+
     const CSS = `
+.sa-thoughts{color:var(--dsw-alias-label-primary,inherit);margin:2px 0 6px;font-size:13px;min-width:0}
+.sa-thought-head,.sa-thought-head button{display:flex;align-items:center;gap:8px}
+.sa-thought-head{justify-content:space-between;flex-wrap:wrap}
+.sa-thought-head button,.sa-thought-head select{font:inherit;color:inherit;background:var(--dsw-alias-bg-layer-1,transparent);border:1px solid color-mix(in srgb,currentColor 14%,transparent);border-radius:8px;padding:4px 9px;cursor:pointer}
+.sa-thought-head button{max-width:100%;min-width:0;white-space:nowrap}
+.sa-thought-head button[aria-expanded=false]{width:100%;text-align:left}
+.sa-thought-head button span,.sa-thought-list strong{opacity:.72;font-size:12px}
+.sa-thought-head .sa-thought-caption{flex:1;overflow:hidden;text-overflow:ellipsis}
+.sa-thought-head button[aria-expanded=true] svg:last-child{transform:rotate(90deg)}
+.sa-thought-list{margin-top:6px;max-height:min(28vh,290px);overflow:auto;overscroll-behavior:contain;padding:0 12px;border-left:2px solid #119d89;user-select:text}
+.sa-thought-list p{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;margin:4px 0 12px}
+
 .sa-root{
   --paper:var(--dsw-alias-bg-layer-1,#fff);--ink:var(--dsw-alias-label-primary,#18272c);
   --dim:color-mix(in srgb,var(--ink) 69%,var(--paper));--edge:color-mix(in srgb,var(--ink) 13%,var(--paper));
@@ -331,7 +427,7 @@ window.__ModuleLoader__.load({
 .sa-shell nav button:hover,.sa-shell nav button[aria-current]{color:var(--sea)}
 .sa-shell nav button[aria-current]:after{content:"";height:2px;position:absolute;inset:auto 0 -1px;background:var(--sea)}
 .sa-shell nav b{font-size:11px}
-.sa-top,.sa-details{display:grid;grid-template-columns:1.23fr 1fr;gap:16px}
+.sa-top,.sa-details{display:grid;grid-template-columns:minmax(0,1.23fr) minmax(0,1fr);gap:16px}
 .sa-shell .sa-panel,.sa-shell .sa-mode{background:var(--paper);border:1px solid var(--edge);border-radius:15px;box-shadow:0 2px 3px #16282603;min-width:0}
 .sa-context{padding:22px 24px;display:flex;flex-direction:column;justify-content:space-between;gap:15px}
 .sa-shell .sa-link{color:var(--sea);gap:4px;font-size:13px;font-weight:550}
@@ -424,7 +520,7 @@ window.__ModuleLoader__.load({
   .sa-symbol,.sa-radio{grid-row:1/3;margin:0}
   .sa-mode strong,.sa-mode>span{grid-column:2}
   .sa-radio{grid-column:3}
-  .sa-context{padding:16px;gap:12px}
+  .sa-context{padding:16px;gap:12px;min-width:0}
   .sa-shell .sa-heading{margin-top:20px}
   .sa-field{padding:11px 14px;grid-template-columns:minmax(0,1fr) 90px;gap:3px 10px}
   .sa-field small{grid-column:1}
@@ -481,6 +577,18 @@ window.__ModuleLoader__.load({
         order: 55,
         label: () => railLabel(ctx),
       }, RailIcon)), "stream-agent-ui: rail icon");
+
+      // Optional on older desktop clients without a session event window.
+      ctx.effect(() => ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({
+        name: "conversation.input.dock", id: "stream-agent-history", order: 10,
+        inject: sessionId => {
+          try {
+            const binding=ctx.get?.("sessions")?.binding?.(sessionId);
+            const locale=ctx.get?.("locale")?.getSnapshot?.().locale;
+            return {historySource:binding?.eventSource,historyId:sessionId,zh:!locale||String(locale).startsWith("zh")};
+          } catch { return {}; }
+        },
+      }, ReasoningDock)), "stream-agent-ui: session reasoning");
 
       ctx.effect(() => ctx.slots.inject("main", () => ctx.slots.register({
         name: "main",

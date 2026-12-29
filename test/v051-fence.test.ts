@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { TfStreamParser } from '../src/kernel/parser.ts';
+import { TfStreamParser, hasUnparsedInvoke } from '../src/kernel/parser.ts';
 import type { ParserEvent, TfCommand } from '../src/kernel/parser.ts';
 import { SingleStreamDriver } from '../src/entry/loop.ts';
 import type { DriverPorts, StreamChunkLike, ToolBatchResultLike } from '../src/entry/loop.ts';
@@ -118,7 +118,7 @@ test('F8. 思考通道里的命令 0 执行，且注入一次纠正（protocol-e
   let call = 0;
   const ports: DriverPorts = {
     stream: (options) => {
-      requests.push(options.messages.map((m) => m.content.map((b) => b.text).join('')));
+      requests.push(options.messages.map((m) => m.content.map((b) => 'text' in b ? b.text : '').join('')));
       const chunks = responses[Math.min(call, responses.length - 1)]!;
       call += 1;
       return { [Symbol.asyncIterator]: () => (async function* () { for (const c of chunks) yield c; })() } as AsyncIterable<StreamChunkLike>;
@@ -159,7 +159,7 @@ test('F9. 思考里只出现 `<tf-` 前缀 / 讨论协议写法 → 不算违规
   let call = 0;
   const ports: DriverPorts = {
     stream: (options) => {
-      requests.push(options.messages.map((m) => m.content.map((b) => b.text).join('')));
+      requests.push(options.messages.map((m) => m.content.map((b) => 'text' in b ? b.text : '').join('')));
       const chunks = responses[Math.min(call, responses.length - 1)]!;
       call += 1;
       return { [Symbol.asyncIterator]: () => (async function* () { for (const c of chunks) yield c; })() } as AsyncIterable<StreamChunkLike>;
@@ -179,4 +179,49 @@ test('F9. 思考里只出现 `<tf-` 前缀 / 讨论协议写法 → 不算违规
   } finally {
     rmSync(sandboxDir, { recursive: true, force: true });
   }
+});
+
+test('围栏任意位置切块或逐字符输入，示例既不执行也不触发截断恢复', () => {
+  const before = '<tf-peek id="p1" handle="obs:read:1"/>';
+  const after = '<tf-read id="r2" path="after"/>';
+  for (const [marker, indent, nl] of [['```','', '\n'], ['~~~~', '  ', '\r\n'], ['````','   ','\n']] as const) {
+    const sample = [
+      '', indent+marker+'sh', '<tf-batch id="ba1"/>', 'text'+marker,
+      '<tf-write id="w1" path="demo">sample</tf-write>', '<tf-incomplete',
+      indent + marker.repeat(3)+'  ', '',
+    ].join(nl);
+    const raw = before + sample + after;
+    function check(parts: string[]) {
+      const events = run(parts);
+      assert.deepEqual(commandsOf(events).map(c=>c.id),['p1','r2']);
+      assert.equal(textOf(events),sample);
+      assert.ok(events.every(e=>['text','command','done'].includes(e.type)));
+    }
+    check([...raw]);
+    for (let i=0; i<=raw.length; i++) check([raw.slice(0,i),raw.slice(i)]);
+  }
+});
+
+test('汇总中的混合反引号不会把行内示例变成命令或格式纠正',()=>{
+  const text = '示例 `<tf-peek .../>\\n```\\n<tf-batch id="ba1"/>\\n```\\n` 及 ``文字 ` <invoke name="demo"> <tf-read id="x" path="a"/>``。';
+  const after = '<tf-read id="r" path="real"/>';
+  for (const parts of [[text+after],[...text,...after]]) {
+    const events=run(parts);
+    assert.deepEqual(commandsOf(events).map(c=>c.id),['r']);
+    assert.equal(textOf(events),text);
+  }
+  assert.equal(hasUnparsedInvoke(text),false);
+  assert.equal(hasUnparsedInvoke(text+' <invoke name="real">'),true);
+});
+
+test('非正文配对命令的闭合标签在任意位置切开，不多报孤立闭合或误执行围栏示例',()=>{
+  const text = '<tf-peek id="p1" handle="obs:read:1">text</tf-peek>\n```\n<tf-batch id="ba1"/>\n```';
+  function check(parts: string[]) {
+    const events = run(parts);
+    assert.deepEqual(commandsOf(events).map(c=>c.id),['p1']);
+    assert.deepEqual(events.filter(e=>e.type==='malformed'||e.type==='truncated').map(e=>e.reason),['unexpected-body']);
+    assert.equal(textOf(events),'text\n```\n<tf-batch id="ba1"/>\n```');
+  }
+  check([...text]);
+  for(let i=0;i<=text.length;i++)check([text.slice(0,i),text.slice(i)]);
 });

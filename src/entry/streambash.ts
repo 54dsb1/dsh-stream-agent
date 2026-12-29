@@ -11,7 +11,7 @@
 // tool-bash 同形（`[stderr]` / `[exit code: N]`），模型不需要学新格式。
 //
 // 安全边界：
-//   · 直接 spawn 子进程，不经过 DSH sandbox；会话策略明确 read-only 时拒绝执行。
+//   · DSH 工具按会话解析策略，受限模式只启动宿主包装后的命令。独立 runBash 不挂载 DSH。
 //   · 环境默认脱敏：DSH_* 与名字含 KEY/PASSWORD/…/TOKEN 的变量不传给命令。
 //
 // 本地命令行：bin/streambash.exe -c '...'（共用源码，命令行版保留控制台）。
@@ -25,6 +25,7 @@ import { fileURLToPath } from 'node:url';
 import { asPluginEffect, getService } from './cordis-compat.ts';
 import { makeWarn, type HostCtxLike } from './adapter-kit.ts';
 
+import { resolveShellBoundary, type SandboxFacts, type ShellBoundary, type ShellExecution } from './streambash-sandbox.ts';
 import { isDiagnosticLine } from '../kernel/projection.ts';
 import { stripVTControlCharacters } from 'node:util';
 export function terminalPresentation(defaultCwd: string) {
@@ -67,7 +68,7 @@ export interface StreambashConfig {
   maxOutputBytes?: number;
   /** 子进程环境脱敏（默认 true）。 */
   scrubEnv?: boolean;
-  /** 会话策略为 read-only 时拒绝执行（默认 true）。 */
+  /** @deprecated 旧配置只为兼容保留。宿主策略始终生效。 */
   enforceReadOnly?: boolean;
   /** 允许把未实现的语法交给 Git Bash（默认 true）。 */
   fallback?: boolean;
@@ -104,6 +105,7 @@ export interface BashResult {
   timedOut: boolean;
   truncated: boolean;
   error?: string;
+  sandbox?: SandboxFacts;
 }
 
 // ---------------------------------------------------------------------------
@@ -320,36 +322,6 @@ export function normalizeWorkdir(workdir: string | undefined, base: string): str
     }
   }
   return normalized;
-}
-
-function cwdOf(agent: unknown): string | undefined {
-  const a = agent as { cwd?: unknown; session?: { cwd?: unknown; workspace?: unknown; header?: { cwd?: unknown } } } | undefined;
-  if (a === undefined || a === null) return undefined;
-  const candidates = [a.session?.cwd, a.session?.workspace, a.session?.header?.cwd, a.cwd];
-  for (const value of candidates) {
-    if (typeof value === 'string' && value !== '') return value;
-  }
-  return undefined;
-}
-
-function assertNotReadOnly(ctx: unknown, exec: unknown): void {
-  const policy = getService<{ resolve?(input: unknown): { mode?: string } | undefined }>(ctx, 'sandboxPolicy');
-  // 无策略服务 = 宿主没有声明沙箱语义（既有行为：不介入）。
-  if (policy === undefined || typeof policy.resolve !== 'function') return;
-  const agent = (exec as { agent?: { session?: unknown } } | undefined)?.agent;
-  let mode: string | undefined;
-  try {
-    // 缺 agent/session 也要问一次策略（按会话默认解析）；解析失败 = 无法判定 → fail-closed。
-    mode = policy.resolve({ session: agent?.session })?.mode;
-  } catch (error) {
-    throw new Error(`streambash: sandbox policy unavailable (${error instanceof Error ? error.message : String(error)}); refusing to run (fail-closed)`);
-  }
-  if (typeof mode !== 'string' || !mode.trim()) {
-    throw new Error('streambash: sandbox policy returned no mode; refusing to run (fail-closed)');
-  }
-  if (mode.trim() === 'read-only') {
-    throw new Error('streambash: the session is read-only; the command was not run (use pwsh for host-sandboxed reads)');
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -571,6 +543,10 @@ export interface RunOptions {
 
 /** 执行一条命令；超时/中止都杀整棵进程树。永不拒绝（spawn 失败也返回结构化结果）。 */
 export function runBash(options: RunOptions): Promise<BashResult> {
+  return executeBash(options);
+}
+
+function executeBash(options: RunOptions, boundary?: ShellBoundary): Promise<BashResult> {
   const isNative = options.binaryPath !== undefined;
   const exe = isNative ? options.binaryPath! : options.fallback === false ? undefined : options.bashPath;
   if (exe === undefined || exe === '') {
@@ -594,12 +570,12 @@ export function runBash(options: RunOptions): Promise<BashResult> {
     (options.command.length > 10_000 &&
       exe.length + options.command.length + (options.command.match(/["\\]/g)?.length ?? 0) + 128 > 30_000)
   );
-  const argv = isNative
+  const inner = isNative
     ? [exe, '--timeout-ms', String(timeoutMs), ...(allowFallback ? [] : ['--no-fallback']),
        ...(viaStdin ? [] : ['-c', options.command])]
     : [exe, '--noprofile', '--norc', '-c', options.command];
 
-  return new Promise<BashResult>((done) => {
+  const execute = (argv: string[]) => new Promise<BashResult>((done) => {
     if (options.signal?.aborted === true) {
       done({ exitCode: 130, stdout: '', stderr: '', timedOut: false, truncated: false, error: 'cancelled' });
       return;
@@ -688,6 +664,7 @@ export function runBash(options: RunOptions): Promise<BashResult> {
       else finish(127);
     });
   });
+  return boundary ? boundary.run(inner, execute) : execute(inner);
 }
 
 // ---------------------------------------------------------------------------
@@ -705,6 +682,14 @@ const OUTPUT_SCHEMA = Object.freeze({
     timedOut: { type: 'boolean' },
     truncated: { type: 'boolean' },
     error: { type: 'string' },
+    sandbox: {
+      type: 'object', additionalProperties: false, required: ['mode', 'denied'],
+      properties: {
+        mode: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
+        enforcement: { type: 'string', enum: ['full', 'partial'] },
+        denied: { type: 'boolean' },
+      },
+    },
   },
 });
 
@@ -717,6 +702,7 @@ export function formatResult(v: BashResult): string {
   }
   if (body.length === 0) body = '(no output)';
   const marks: string[] = [];
+  if (v.sandbox?.denied) marks.push('[sandbox: file access denied under ' + v.sandbox.mode + ' mode]');
   if (v.truncated) marks.push('[output truncated (head and tail kept)]');
   if (v.error !== undefined) marks.push(`[error: ${v.error}]`);
   if (v.timedOut) marks.push('[timed out; process tree killed]');
@@ -727,7 +713,7 @@ export function formatResult(v: BashResult): string {
 const DESCRIPTION = [
   'Run a POSIX shell command or multi-line script.',
   'Backed by streambash: a self-contained shell with built-in ls/cat/grep/find/sed/sort/mkdir/rm/cp/mv/…;',
-  'external programs on PATH (git, node, python, …) still run normally. No Git Bash or login shell is involved.',
+  'Runs under the session sandbox policy, including external programs and Git Bash fallback.',
   'Use POSIX syntax: forward slashes, $VAR, && / ||, pipes; do NOT use PowerShell syntax.',
   'workdir defaults to the session workspace. The whole process tree is killed on timeout.',
 ].join(' ');
@@ -816,7 +802,6 @@ export default function apply(ctx: HostCtxLike, config: StreambashConfig = {}): 
   const maxOutputBytes = positive(config.maxOutputBytes, DEFAULTS.maxOutputBytes);
   const defaultCwd = getService<{ defaultDirectory?: string }>(ctx, 'workingDirectory')?.defaultDirectory ?? process.cwd();
   const scrubEnv = config.scrubEnv !== false;
-  const enforceReadOnly = config.enforceReadOnly !== false;
   const fallback = config.fallback !== false && config.bashPath !== '';
   const explicitBash = config.bashPath ? preferRealBash(resolve(config.bashPath)) : undefined;
 
@@ -831,8 +816,8 @@ export default function apply(ctx: HostCtxLike, config: StreambashConfig = {}): 
         cwd: { type: 'string', description: 'Alias of workdir (host verification/run-predicate paths pass cwd).' },
         timeoutMs: { type: 'number', description: `Timeout in ms (default ${defaultTimeout}, max ${maxTimeout}); the whole process tree is killed on expiry.` },
         description: { type: 'string', description: 'Optional short human-readable description.' },
-        sandbox_permissions: { type: 'string', description: 'Accepted for host-tool compatibility; streambash runs locally.' },
-        justification: { type: 'string', description: 'Accepted for host-tool compatibility.' },
+        sandbox_permissions: { type: 'string', enum: ['workspace-write', 'danger-full-access'], description: 'Optional one-call permission request, subject to DSH approval. Pair with justification.' },
+        justification: { type: 'string', description: 'Why this command needs the requested sandbox permissions.' },
       },
       required: ['command'],
       additionalProperties: false,
@@ -842,7 +827,7 @@ export default function apply(ctx: HostCtxLike, config: StreambashConfig = {}): 
     output: {
       schema: OUTPUT_SCHEMA,
       render: (_args: unknown, value: BashResult) => [{ type: 'text', text: formatResult(value) }],
-      presentationMeta: (_args: unknown, value: BashResult) => ({exitCode: value.exitCode, timedOut: value.timedOut, truncated: value.truncated}),
+      presentationMeta: (_args: unknown, value: BashResult) => ({exitCode: value.exitCode, timedOut: value.timedOut, truncated: value.truncated, sandbox: value.sandbox}),
     },
     async execute(args: unknown, exec: unknown = {}): Promise<BashResult> {
       const a = (args !== null && typeof args === 'object' ? args : {}) as Record<string, unknown>;
@@ -864,9 +849,9 @@ export default function apply(ctx: HostCtxLike, config: StreambashConfig = {}): 
         throw new Error('streambash: timeoutMs must be a positive number');
       }
       const timeoutMs = Math.min(timeoutValue(requestedTimeout, defaultTimeout), maxTimeout);
-      const e = exec as { signal?: AbortSignal; agent?: unknown; cwd?: unknown };
-      if (enforceReadOnly) assertNotReadOnly(ctx, exec);
-      const base = typeof e.cwd === 'string' && e.cwd !== '' ? e.cwd : (cwdOf(e.agent) ?? defaultCwd);
+      const e = exec as ShellExecution;
+      const boundary = await resolveShellBoundary(ctx, e, a);
+      const base = boundary.directory;
       const requestedWorkdir = typeof a['workdir'] === 'string' ? a['workdir'] : (typeof a['cwd'] === 'string' ? a['cwd'] : undefined);
       const cwd = normalizeWorkdir(requestedWorkdir, base);
       let dirOk = false;
@@ -881,14 +866,14 @@ export default function apply(ctx: HostCtxLike, config: StreambashConfig = {}): 
         scrubEnv,
       };
       if (native !== undefined) {
-        return runBash({ ...common, binaryPath: native.path, fallback,
-          ...(explicitBash ? { bashPath: explicitBash } : {}) });
+        return executeBash({ ...common, binaryPath: native.path, fallback,
+          ...(explicitBash ? { bashPath: explicitBash } : {}) }, boundary);
       }
-      return runBash({
+      return executeBash({
         ...common,
         bashPath: fallbackBash!.bashPath,
         ...(fallbackBash!.gitRoot === undefined ? {} : { gitRoot: fallbackBash!.gitRoot }),
-      });
+      }, boundary);
     },
   };
 

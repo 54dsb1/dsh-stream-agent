@@ -288,6 +288,7 @@ int bi_unset(Shell *sh,char **argv,int argc,IO *io) {
 int sb_declare_array(Shell *sh,Node *n,IO *io) {
   char *name=n->u.arr.name;
   Decl d={0};
+  sh->cmdsub_status=0;
   int count=n->u.arr.nprefix;
   if (count) {
     char **args=sb_alloc(sizeof(char *)*count);
@@ -345,5 +346,7 @@ int sb_declare_array(Shell *sh,Node *n,IO *io) {
     }
   }
   if (d.set&VA_RDONLY) sb_attr_set(sh,name,VA_RDONLY,1);
-  return rc;
+  /* A declaration builtin supplies its own status. A bare assignment uses
+   * the last command substitution, like exec_simple. */
+  return rc || count ? rc : sh->cmdsub_status;
 }

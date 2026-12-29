@@ -20,7 +20,7 @@ import { AgentInbox,                                     } from './session/agent
                                                          
                                                                       
                                                                                  
-                                                                        
+                                                                   
                                                                        
                                                                  
                 
@@ -29,6 +29,7 @@ import { AgentInbox,                                     } from './session/agent
                                                                            
                                                                      
                              
+                                                                 
                                                          
                                                                             
                                                                          
@@ -82,6 +83,7 @@ export class StreamLoopAgent {
       selection => this.#driver.applySelection({ ...selection, reasoningEffort: selection.reasoningEffort }),
       selection => this.#appendSessionEvent('model/selection', selection),
     );
+    if (seed.length) this.#driver.restoreContext?.(seed);
     this.inbox = new AgentInbox(
       splice => this.#appendSessionEvent('agent/inbox/spliced', splice),
       message => this.#appendSessionEvent('user/message', message, { surfaceOp: 'append' }),
@@ -99,18 +101,19 @@ export class StreamLoopAgent {
     // selectExecutor(input.agent) 与守卫 chainLayers(exec.agent) 都按 scopeChainOf(agent)
     // 选层（dsh-tools / dsh-tools-guards rc.3）：key 用别的对象时永远解析到根层——
     // desktop/web 组合的根层没有 fs/shell 工具（standard.patch.yml 挪进了 preset 层）。
-    if (deps.scopeModule !== undefined && deps.ctx !== undefined && deps.ctx !== null) {
-      try {
-        const scope = deps.scopeModule.createScope(deps.scopeCtx ?? deps.ctx, this);
-        this.ctx = scope.ctx;
-        this.#disposeScope = () => scope.dispose();
-        debugTrace('agent.scope.minted', { id: this.id });
-      } catch (error) {
-        this.ctx = deps.ctx;
-        this.#warning(`agent "${this.id}": dsh-scope.createScope 失败：回退 ownerCtx（桌面端 preset 绑定/工具解析可能失败）`, error);
-      }
+    // ownerCtx may belong to a short-lived UI request. The working directory
+    // service checks agent.ctx.fiber on every read, long after that request.
+    const parent = deps.scopeCtx ?? deps.ctx;
+    if (deps.scopeModule && parent != null) {
+      // A host with scoped tools must complete setup in its own scope. If it
+      // fails, let the factory roll back before registering a broken agent.
+      const scope = deps.scopeModule.createScope(parent, this);
+      this.ctx = scope.ctx;
+      this.#disposeScope = () => scope.dispose();
+      deps.onScope?.(scope);
+      debugTrace('agent.scope.minted', { id: this.id });
     } else {
-      this.ctx = deps.ctx;
+      this.ctx = parent;
     }
   }
 

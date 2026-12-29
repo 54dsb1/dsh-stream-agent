@@ -336,6 +336,10 @@ export class SingleStreamDriver {
     return this.#env.dispose();
   }
 
+  restoreContext(seed                    )       {
+    this.#reporter.restoreContext(seed);
+  }
+
   runtimeStatus() {
     return this.#reporter.runtimeStatus();
   }

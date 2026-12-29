@@ -20,7 +20,7 @@ export interface StreamLoopAgentDeps {
   storedHandle?: { close?(): Promise<void> } | undefined;
   /** AgentOptions 的模型路由（headless 传入 agentOptions = {...selection}） */
   modelSelection?: { provider: string; model: string; reasoningEffort?: string };
-  /** 宿主 ctx（ownerCtx，cordis 上下文）：宿主工具管线读 agent.ctx.fiber.assertActive()
+  /** 启动请求上下文（仅在没有会话父上下文时使用）：宿主工具管线读 agent.ctx.fiber.assertActive()
    * 与 agent.ctx 服务面（dsh-working-directory/lib/index.js:97 实证）。缺省 = 工具批
    * 不带 agent（独立执行），fs 工具的 session 解析会失败——2026-11-15 真连 W1 教训。 */
   ctx?: unknown;
@@ -29,6 +29,7 @@ export interface StreamLoopAgentDeps {
    *  守卫 chainLayers(exec.agent) 都按 scopeChainOf(agent) 选层，key 不是 agent 实例时
    *  preset 层工具（write/edit/pwsh）永远解析不到。缺省（headless/fake host）不铸造。 */
   scopeModule?: DshScopeLike;
+  onScope?(scope: ReturnType<DshScopeLike['createScope']>): void;
   /** 0.3.0-rc.2：铸造 agent 作用域的父上下文（loopCtx = 插件自身 ctx）。宿主
    *  dsh-session-store 的 session/event 投递按 scope 过滤（dsh-scope.scopeTarget）：
    *  只有以 agent.ctx 调用 sessions.enter/announce 才会把 carrier key 绑到本 agent，
@@ -82,6 +83,7 @@ export class StreamLoopAgent {
       selection => this.#driver.applySelection({ ...selection, reasoningEffort: selection.reasoningEffort }),
       selection => this.#appendSessionEvent('model/selection', selection),
     );
+    if (seed.length) this.#driver.restoreContext?.(seed);
     this.inbox = new AgentInbox(
       splice => this.#appendSessionEvent('agent/inbox/spliced', splice),
       message => this.#appendSessionEvent('user/message', message, { surfaceOp: 'append' }),
@@ -99,18 +101,19 @@ export class StreamLoopAgent {
     // selectExecutor(input.agent) 与守卫 chainLayers(exec.agent) 都按 scopeChainOf(agent)
     // 选层（dsh-tools / dsh-tools-guards rc.3）：key 用别的对象时永远解析到根层——
     // desktop/web 组合的根层没有 fs/shell 工具（standard.patch.yml 挪进了 preset 层）。
-    if (deps.scopeModule !== undefined && deps.ctx !== undefined && deps.ctx !== null) {
-      try {
-        const scope = deps.scopeModule.createScope(deps.scopeCtx ?? deps.ctx, this);
-        this.ctx = scope.ctx;
-        this.#disposeScope = () => scope.dispose();
-        debugTrace('agent.scope.minted', { id: this.id });
-      } catch (error) {
-        this.ctx = deps.ctx;
-        this.#warning(`agent "${this.id}": dsh-scope.createScope 失败：回退 ownerCtx（桌面端 preset 绑定/工具解析可能失败）`, error);
-      }
+    // ownerCtx may belong to a short-lived UI request. The working directory
+    // service checks agent.ctx.fiber on every read, long after that request.
+    const parent = deps.scopeCtx ?? deps.ctx;
+    if (deps.scopeModule && parent != null) {
+      // A host with scoped tools must complete setup in its own scope. If it
+      // fails, let the factory roll back before registering a broken agent.
+      const scope = deps.scopeModule.createScope(parent, this);
+      this.ctx = scope.ctx;
+      this.#disposeScope = () => scope.dispose();
+      deps.onScope?.(scope);
+      debugTrace('agent.scope.minted', { id: this.id });
     } else {
-      this.ctx = deps.ctx;
+      this.ctx = parent;
     }
   }
 

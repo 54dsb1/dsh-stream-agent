@@ -9,7 +9,7 @@ import {parseFunctions,FunctionHistory,functionStep,TurnClock} from '../src/kern
 import {ContextRenderer} from '../src/kernel/render.ts';
 
 const model='deepseek-v4.1-flash',provider='offline';
-const source={kind:'model',model,provider};
+const source={kind:'model',model,provider} as const;
 const marker='simulated-provider-block-12345';
 const state=(names:string[])=>({response:{kind:'pi-ai',version:2,api:'openai-completions',provider,model,stopReason:'toolUse'},
   blocks:[{type:'reasoning',thinkingSignature:'reasoning_content'},...names.map(()=>({type:'tool-call'}))]});
@@ -17,13 +17,16 @@ const call=(id:string,name:string,args:unknown,index=1)=>({id,name,arguments:JSO
 const read=(id:string)=>call(id,'read_file',{path:'sample.txt'});
 const shell=(id:string,index=1)=>call(id,'shell',{command:'echo safe'},index);
 async function play(steps:any[],config:any={},tool=(c:any)=>({content:'result-'+c.id})){
- const calls:any[]=[],actions:any[]=[],notes:any[]=[];
+ const calls:any[]=[],actions:any[]=[],notes:any[]=[],answers:string[]=[];
  const cwd=mkdtempSync(join(tmpdir(),'r4-'));
  const d=new SingleStreamDriver({
+   events:{finalAnswer(_turn:number,_step:number,text:string){answers.push(text)},stepStart(){},stepEnd(){},turnStart(){},turnEnd(){}},
    async *stream(o:any){
      const s=steps[calls.length]??'done';
      calls.push(o);
      if(typeof s==='string'){yield {type:'text-delta',text:s,index:0};yield {type:'finish',reason:{kind:'stop'}};return;}
+     if(s.chunks){for(const text of s.chunks)yield {type:"text-delta",index:0,text};yield {type:"finish",reason:{kind:"stop"}};return;}
+     if(s.text) yield {type:"text-delta",text:s.text,index:3};
      if(s.error){yield {type:'finish',reason:{kind:'error',code:s.code,message:s.message??'interrupted'}};return;}
      const items=s.calls??s;
      yield {type:'reasoning-delta',index:0,text:marker};
@@ -40,7 +43,7 @@ async function play(steps:any[],config:any={},tool=(c:any)=>({content:'result-'+
  try {
    d.pushUserTask('offline check');
    const end=await d.runTurn();
-   return {end,calls,actions,notes};
+   return {end,calls,actions,notes,answers};
  } finally {await d.dispose();rmSync(cwd,{recursive:true,force:true})}
 }
 
@@ -235,4 +238,39 @@ test('native gateway recovery retains tools, uses one retry, and reports exhaust
  assert.deepEqual(x.actions.map(c=>c.id),['once']);
  assert.equal(x.notes.filter(v=>v.fault==='stream-error-exhausted').length,1);
  assert.equal(x.notes.filter(v=>v.note==='stream-backoff').length,1);
+});
+
+test('native answers quoting commands stay visible and do not start a second request',async()=>{
+ const example = '<tf-batch id="ba1"/>';
+ const answers = [
+   '示例 `<tf-peek id="p1"/>\n```\n'+example+'\n````：在 <tf- 标签中，示例不应执行。',
+   '<tf-bash id="sample" cmd="echo hello"/> 是一个例子。',
+   '命令写法 '+example+' 与未闭合 <tf-read id="sample" 的区别。',
+   '```xml\n<tf-write path="demo">x</tf-write>\n```',
+ ];
+ for(const answer of answers){
+   for(const step of [answer,{chunks:[...answer]}]){
+     const x=await play([step]);
+     assert.equal(x.end.kind,'completed');
+     assert.equal(x.calls.length,1);
+     assert.deepEqual(x.actions,[]);
+     assert.deepEqual(x.answers,[answer]);
+     assert.ok(!x.notes.some(n=>n.fault==='output-truncated'||n.fault==='truncated-command'));
+   }
+ }
+});
+
+test('native calls take precedence over a legacy tag in the same response',async()=>{
+ const x=await play([{text:'<tf-bash id="sample" cmd="echo example"/>',calls:[read('actual')]},'done']);
+ assert.equal(x.calls.length,2);
+ assert.deepEqual(x.actions.map(c=>c.id),['actual']);
+});
+
+test('inactive host read records the lifetime state once and does not replay the tool', async()=>{
+ const x=await play([[read('r')],'done'],{},()=>({isError:true,content:'Error: cannot create effect on inactive context'}));
+ assert.deepEqual(x.actions.map(c=>c.id),['r']);
+ const faults=x.notes.filter(n=>n.fault==='host-inactive-context');
+ assert.equal(faults.length,1);
+ assert.equal(faults[0].agentScope,'unknown');
+ assert.equal(JSON.stringify(faults).includes('sample.txt'),false);
 });

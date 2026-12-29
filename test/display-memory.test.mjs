@@ -67,7 +67,10 @@ test('terminal progress and exit statuses are separated from model content',()=>
 test('native streambash passes status, stderr and UTF-8 output to the terminal renderer',{skip:process.platform!=='win32'},async()=>{
   let definition;
   const {default:apply}=await import('../dist/entry/streambash.js');
-  const services={tools:{register(def){definition=def;return ()=>{};}}};
+  const services={
+    tools:{register(def){definition=def;return ()=>{};}},
+    sandboxPolicy:{resolve:()=>({mode:'danger-full-access',workspaceRoot:process.cwd()})},
+  };
   const dispose=apply({...services,get:key=>services[key]},{fallback:false});
   try {
     assert.equal(dispose.native,true);

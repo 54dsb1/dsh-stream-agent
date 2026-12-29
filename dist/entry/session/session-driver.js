@@ -60,6 +60,7 @@ function contextPort(ctx                 , driver                    )       {
 export class SessionDrivers {
            #active = new Set                    ();
   #current                                ;
+  lastContext                                                             ;
 
   get current()                                 {
     return this.#current;
@@ -67,7 +68,13 @@ export class SessionDrivers {
 
   #detach(driver                                )       {
     if (!driver || !this.#active.delete(driver)) return;
-    if (driver === this.#current) this.#current = Array.from(this.#active).at(-1);
+    if (driver !== this.#current) return;
+    this.#current = Array.from(this.#active).at(-1);
+    // Retain just the meter, never a disposed driver, its messages or handles.
+    if (!this.#current) {
+      const context = driver.runtimeStatus().context;
+      this.lastContext = context.tokens === null ? undefined : context;
+    }
   }
 
   create(host          , settings              , control                        , input              ) {
@@ -80,7 +87,14 @@ export class SessionDrivers {
     let owner                                ;
     const ptc = sessionPtc(host, () => owner);
     const ports              = {
-      stream: options => llm.stream(options),
+      stream: options => {
+        // The last created driver may be idle while an older tab is working.
+        if (owner && this.#current !== owner && this.#active.delete(owner)) {
+          this.#active.add(owner);
+          this.#current = owner;
+        }
+        return llm.stream(options);
+      },
       executeTools: batch => tools.execute(batch),
       toolsService: tools,
       ...ptc,

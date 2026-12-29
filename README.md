@@ -6,7 +6,7 @@
 
 | 环境 | 要求 |
 | --- | --- |
-| 当前版本 | `0.8.5` |
+| 当前版本 | `0.8.6` |
 | DeepSeek Harness | `>=0.2.2-rc.1` |
 | Node.js | `>=22.18` |
 
@@ -15,6 +15,8 @@
 *控制页预览使用模拟会话数据。*
 
 ## 快速开始
+
+如果旧版在热更新后反复报文件读取失败，升级至 0.8.6 后请重启一次 DSH，再打开原会话。新版会在重载时清理旧会话的注册，无需删除历史。
 
 先在 DSH 配好模型和凭据。建议给插件单独准备 `stream` 配置，已有配置的用户可以直接执行下面两条命令。第一次创建配置可参考 [Web 模板](./profiles/stream/README.md) 或 [无界面模板](./profiles/stream-headless/)。
 
@@ -37,7 +39,9 @@ dsh --profile headless --patch ./patches/takeover.yml headless "列出当前目�
 
 ## 控制页
 
-打开 DSH 侧栏的 **Stream Agent**。在「会话概览」对照当前占用、橙色触发线和压缩目标，查看首字延迟、生成速度、请求数和缓存命中。指标缺失时先看「运行详情」里的接管状态。
+打开 DSH 侧栏的 **Stream Agent**。在「会话概览」对照当前占用、橙色触发线和压缩目标，查看首字延迟、生成速度、请求数和缓存命中。生成期间显示当前请求的本地估算，收到用量后切换为实测输入，包含缓存读写。关闭最后一个会话后，面板标记上次会话的读数。
+
+在支持会话事件的 DSH 桌面版里，输入框上方的 **思考** 提示会保留最近一段的预览。展开可查看已加载的片段，工具调用更新时保持展开。这里只显示模型已返回且会话中已保存的可见内容。
 
 | 工作模式 | 适合的任务 | 工具与上下文 |
 | --- | --- | --- |
@@ -48,6 +52,8 @@ dsh --profile headless --patch ./patches/takeover.yml headless "列出当前目�
 切换模式后新建会话。A 模式提供 `read_file`、`write_file`、`edit_file`、`shell`、`grep`、`peek`。首次使用 DeepSeek V4 且未指定模式、通道、档位或自定义协议时，会话自动使用 A 模式。已有设置会保留。发现当前会话的可用归档且历史功能开启时，还会提供原生 `history`。用 `query` 搜索，或用 `handle` 配合 `from_line`、`to_line` 和 `from_col` 读取。
 
 在「运行详情」中查看「工具协议」和「协议来源」。`functions` 表示正在使用原生函数，`auto-v4` 表示自动识别到 V4。旧配置中 `mode: a` 会优先于同层的 `tier: standard`，有效组合为 `standard / light`。自定义两项时请移除 `mode`。需要文本协议时用 `functionTools: false`。
+
+原生函数模式下，回答中引用的 `<tf-*>` 示例会保留为正文。为兼容旧用法，模型只返回完整的文本命令、没有调用原生函数并正常结束时，插件仍会解析这些命令。使用文本协议讲解命令时，请把示例放在行内代码或代码块里。
 
 原生模式按调用 ID 返回结果，长命令和脚本只在调用中出现一次。可用 `peek` 和句柄取回省略的输出。Windows StreamBash 使用 POSIX 语法，优先使用 `python` 运行 Python 3。
 
@@ -91,7 +97,7 @@ A 模式记录已执行的计时实验和重复观测。单次本机耗时容易
 
 ## 工具速查
 
-Windows 随包提供 StreamBash 2.3.0。可以直接运行常见的 `.sh` 脚本，例如带 `set -euo pipefail`、`grep -C`、`find -printf`、`sed -i` 和 `xargs -0` 的流水线。插件后台和终端共用同一套 Shell 实现。原生支持数组、整数属性、目录栈、常用 ERR 与 EXIT 陷阱，`extglob` 扩展通配、`declare -n` 名称引用和双向进程替换。`tee >(命令)` 可以同时向多个下游写入二进制数据。需要交互式作业控制或尚未支持的 GNU 选项时，请保留 Git Bash。运行脚本前请确认环境与权限。原生命令可以启动本地进程，具体边界见 [StreamBash 说明](./docs/streambash.md)。
+Windows 随包提供 StreamBash 2.3.0。可以直接运行常见的 `.sh` 脚本，例如带 `set -euo pipefail`、`grep -C`、`find -printf`、`sed -i` 和 `xargs -0` 的流水线。插件后台和终端共用同一套 Shell 实现。原生支持数组、整数属性、目录栈、常用 ERR 与 EXIT 陷阱，`extglob` 扩展通配、`declare -n` 名称引用和双向进程替换。`tee >(命令)` 可以同时向多个下游写入二进制数据。需要交互式作业控制或尚未支持的 GNU 选项时，请保留 Git Bash。运行脚本前请确认环境与权限。DSH 中的 StreamBash 遵循会话沙箱策略。只读会话可以执行读取命令，工作目录不会扩大写入权限。沙箱不可用时受限调用会报错。独立运行的终端程序使用当前用户权限。详见 [StreamBash 说明](./docs/streambash.md)。
 
 <details>
 <summary>展开文本协议的 25 条命令</summary>
@@ -147,7 +153,7 @@ npm run check
 node scripts/replay.mjs . --functions --long
 ```
 
-本版构建包含 `dist/` 149 个文件。回归结果为 1536 用例 / 1536 通过。长对话回放使用合成流，模型正确率和费用需另行实测。
+本版构建包含 `dist/` 151 个文件。回归覆盖 1563 用例 / 1563 通过。StreamBash 与 Git Bash 的 432 项差分用例全部通过。长对话回放使用合成流，模型正确率和费用需另行实测。
 
 [架构与维护指南](./docs/architecture.md) 说明主驱动分工、配置优先级、本地事务边界、崩溃恢复及离线对照方法。
 

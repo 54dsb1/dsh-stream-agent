@@ -277,7 +277,7 @@ function makeHost(options: {
         return { warn: (message: string) => options.warnings?.push(message), info: () => {} };
       }
       if (service === 'sandboxPolicy') {
-        return { resolve: () => ({ mode: options.sandboxMode ?? 'workspace-write' }) };
+        return { resolve: () => ({ mode: options.sandboxMode ?? 'danger-full-access', workspaceRoot: process.cwd() }) };
       }
       return undefined;
     },
@@ -331,7 +331,7 @@ test('entry：原生与 Git Bash 都没有时只告警、不注册', () => {
   assert.ok(warnings.some((w) => w.includes('streambash')));
 });
 
-test('entry：read-only 会话拒绝执行；workspace-write 放行', async (t) => {
+test('entry：缺失宿主沙箱时 read-only 与 workspace-write 都拒绝执行', async (t) => {
   const bin = requireNative(t);
   const ro = makeHost({ sandboxMode: 'read-only' });
   applyStreambash(ro.ctx as never, { binaryPath: bin.path });
@@ -341,8 +341,7 @@ test('entry：read-only 会话拒绝执行；workspace-write 放行', async (t) 
   const rw = makeHost({ sandboxMode: 'workspace-write' });
   applyStreambash(rw.ctx as never, { binaryPath: bin.path });
   const rwExec = rw.registered.definition['execute'] as (args: unknown, exec: unknown) => Promise<unknown>;
-  const value = await rwExec({ command: 'echo ok' }, { agent: { session: {} } }) as { stdout: string };
-  assert.equal(value.stdout.trim(), 'ok');
+  await assert.rejects(() => rwExec({ command: 'echo ok' }, { agent: { session: {} } }), /workspace-write/);
 });
 
 test('entry：未知参数 / 空命令 / 非法 timeoutMs 快速失败', async (t) => {

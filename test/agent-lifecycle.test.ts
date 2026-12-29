@@ -240,3 +240,129 @@ test('module resolution is shared per loader and retried after a missing service
   assert.equal(tries, 2);
   assert.equal(await acquireHostModule(b, spec), moduleB);
 });
+
+test('unscoped hosts keep the session context after the startup caller goes away', async () => {
+  let closed = false;
+  const owner = { fiber: { assertActive() { if (closed) throw new Error('cannot create effect on inactive context'); } } };
+  const loop = { fiber: { assertActive() {} } };
+  const factory = harness({ resolveScopeCtx: async () => loop });
+  const handle = await factory.createAgent(owner, { sessionId: 'live' });
+  try {
+    closed = true;
+    const ctx = handle.agent.ctx as typeof loop;
+    ctx.fiber.assertActive();
+    assert.equal(ctx, loop);
+  } finally { await handle.dispose(); }
+});
+
+test('host scope creation failure rolls back instead of publishing an agent on a stale owner',async()=>{
+  let disposed=0, announced=false;
+  const loader = { async import() {
+    return { createScope() { throw new Error('cannot create effect on inactive context'); } };
+  }};
+  const factory = harness({
+    ctx: {sessions:{prepare:()=>({})}, get: name=>name==='loader' ? loader : undefined},
+    createDriver:()=>({driver:driver(()=>disposed++)}),
+  });
+  await assert.rejects(factory.createAgent({}, {sessionId:'failed',setup(){announced=true;}}),/inactive context/);
+  assert.equal(announced,false);
+  assert.equal(disposed,1);
+});
+
+test('unloading a factory releases every registered agent and session, even without handle.dispose', async () => {
+  const agentIds = new Set<unknown>();
+  const sessions = new Set<unknown>();
+  const closed: string[] = [];
+  const factory = harness({
+    ctx: {
+      sessions: {
+        prepare: () => ({}),
+        enter(session) { sessions.add(session); return () => { sessions.delete(session); }; },
+      },
+      agents: { enter(agent) { agentIds.add(agent); return () => { agentIds.delete(agent); }; } },
+    },
+    createDriver: ({sessionId}) => ({driver:driver(()=>closed.push(sessionId))}),
+  });
+  const a = await factory.createAgent({}, {sessionId:'a'});
+  const b = await factory.createAgent({}, {sessionId:'b'});
+  assert.equal(agentIds.size,2);
+  assert.equal(sessions.size,2);
+  const drain = factory.dispose();
+  assert.equal(factory.dispose(),drain);
+  await Promise.all([drain,b.dispose()]);
+  assert.equal(agentIds.size,0);
+  assert.equal(sessions.size,0);
+  await a.dispose();
+  assert.deepEqual(closed.sort(),['a','b']);
+  await assert.rejects(factory.createAgent({}, {sessionId:'late'}),/disposed/);
+  let transferred = 0;
+  await assert.rejects(factory.createFromData({}, {header:{id:'late'}, async close(){transferred++}}, {mode:'create'}),/disposed/);
+  assert.equal(transferred,1);
+});
+
+test('factory teardown cancels unpublished setup and waits for rollback before resolving', async()=>{
+  const ready=Promise.withResolvers<void>();
+  const gate=Promise.withResolvers<void>();
+  let released=0,registered=0,committed=0;
+  const factory=harness({ctx:{
+    sessions:{prepare:()=>({})},
+    agents:{enter(){registered++;return ()=>{};}},
+  }});
+  const pending=factory.createFromData({}, {header:{id:'late'},async close(){ released++; }},{
+    mode:'create',async setup(){ready.resolve();await gate.promise;return {commit(){committed++;}};},
+  });
+  await ready.promise;
+  let drained=false;
+  const stop=factory.dispose().then(()=>{drained=true;});
+  await setImmediate();
+  assert.equal(drained,false);
+  gate.resolve();
+  await assert.rejects(pending,/disposed/);
+  await stop;
+  assert.deepEqual([released,registered,committed],[1,0,0]);
+});
+
+test('caller unloading removes that agent only and waits for the writer to close',async()=>{
+  let end: (()=>Promise<void>)|undefined;
+  const owner={effect(setup:()=>()=>Promise<void>){end=setup();return ()=>{end=undefined;};}};
+  const gate=Promise.withResolvers<void>();
+  const records:string[]=[];
+  const factory=harness({
+    ctx:{sessions:{prepare:()=>({}),enter(){return ()=>{records.push('detached')};}}},
+  });
+  const a=await factory.createFromData(owner,{header:{id:'a'},async close(){records.push('closing');await gate.promise;}},{mode:'create'});
+  const b=await factory.createAgent({}, {sessionId:'b'});
+  const closing=end!();
+  await setImmediate();
+  assert.deepEqual(records,['closing']);
+  gate.resolve();
+  await closing;
+  assert.deepEqual(records,['closing','detached']);
+  assert.equal(end,undefined);
+  assert.equal(await b.agent.runMaintenance(async()=>42),42);
+  await Promise.all([a.dispose(),factory.dispose()]);
+  assert.deepEqual(records,['closing','detached','detached']);
+});
+
+test('broken host detachers cannot mask a launch failure or strand a concurrent unload', async () => {
+  const warnings: unknown[] = [];
+  let stop!: Promise<void>;
+  const owner = { effect: () => () => { throw new Error('owner detach'); } };
+  const ctx = {
+    sessions: { prepare: () => ({}) },
+    loader: { import: async (id: string) => id === '@deepseek-ai/dsh-session-store'
+      ? { appendPluginRecord: () => 1 } : undefined },
+    effect: () => async () => { throw new Error('scope detach'); },
+  };
+  const factory = harness({ ctx, onWarning: (_, error) => warnings.push(error) });
+  await assert.rejects(factory.createAgent(owner, {
+    sessionId: 'failed',
+    async setup() {
+      stop = factory.dispose();
+      throw new Error('setup failed');
+    },
+  }), /setup failed/);
+  await stop;
+  await setImmediate();
+  assert.deepEqual(warnings.map(String), ['Error: owner detach', 'Error: scope detach']);
+});

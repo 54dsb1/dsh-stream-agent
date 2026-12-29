@@ -165,7 +165,7 @@ export default function apply(ctx: LoopContext, config: LoopEntryConfig = {}) {
 
   let disposed = false;
   const dispose = () => {
-    if (disposed) return;
+    if (disposed) return factory.dispose();
     disposed = true;
     try {
       detachFactory?.();
@@ -174,6 +174,7 @@ export default function apply(ctx: LoopContext, config: LoopEntryConfig = {}) {
     } finally {
       clearTakeover();
     }
+    return factory.dispose();
   };
 
   try {

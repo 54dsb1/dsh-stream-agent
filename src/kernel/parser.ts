@@ -217,6 +217,40 @@ interface FenceState {
   len: number;
 }
 
+// Markdown code spans close with a run of the same length. A run can
+// straddle any number of deltas, including immediately before a '<'.
+class InlineCode {
+  #width = 0;
+  #run = 0;
+
+  feed(text: string): void {
+    const nl = text.lastIndexOf('\n');
+    if (nl >= 0) this.#run = this.#width = 0;
+    for (let i = nl + 1; i < text.length; i++) {
+      if (text[i] === '`') this.#run++;
+      else if (this.#run) this.atTag();
+    }
+  }
+
+  containsTag(prefix: string): boolean {
+    const width = this.#width, run = this.#run;
+    this.feed(prefix);
+    const inCode = this.atTag();
+    this.#width = width;
+    this.#run = run;
+    return inCode;
+  }
+
+  atTag(): boolean {
+    if (this.#run) {
+      if (!this.#width) this.#width = this.#run;
+      else if (this.#run === this.#width) this.#width = 0;
+      this.#run = 0;
+    }
+    return this.#width !== 0;
+  }
+}
+
 export class TfStreamParser {
   private buf = '';
   private invalidActionDepth = 0;
@@ -242,12 +276,13 @@ export class TfStreamParser {
 
   /** 0.5.1（2.1）：围栏状态；null = 不在围栏内。 */
   private fence: FenceState | null = null;
-  /** 开启行的剩余部分是否已消费（首个换行之后才开始判闭合行）。 */
-  private fenceBodyStarted = false;
+  // Number of matching markers so far. A negative count rules out this line.
+  private closeRun = -1;
+  private closeIndent = 0;
+  private closePadding = false;
   /** 下一字符是否处于行首（围栏只在此位置开启；行首判定需要跨 chunk 保持）。 */
   private atLineStart = true;
-  /** 0.5.2（审计 C-9）：是否处于行内代码（`…`）中——其中的 `<tf-*>` 是示例文本。 */
-  private inlineCode = false;
+  private readonly inlineCode = new InlineCode();
 
   /** DSML 参数式调用块缓冲（v0.3.2）：从无内联属性的 invoke 开标签起，缓冲到块闭合。 */
   private dsmlBuf = '';
@@ -346,7 +381,8 @@ export class TfStreamParser {
       } else {
         events.push({ type: 'truncated', raw: this.buf, reason: 'unclosed-command-tag' });
       }
-    } else if (this.mode === 'fence') {
+    } else if (this.mode === 'fence' || (this.mode === 'ground' && this.atLineStart &&
+      /^ {0,3}(?:`{3,}|~{3,})/.test(this.buf))) {
       // 0.5.1（2.1）：围栏未闭合即流终止——CommonMark 语义：围栏延续到流末，
       // 剩余内容全部是正文（逐字节保留），不发 truncated（它不是命令截断）。
       if (this.buf !== '') events.push({ type: 'text', text: this.buf });
@@ -454,65 +490,43 @@ export class TfStreamParser {
     return this.stepBody(events);
   }
 
-  /**
-   * 推一块正文，并顺带维护"是否在行内代码里"（0.5.2 / 审计 C-9）。
-   * 行内代码不跨行：遇到换行即重置；同一行里反引号奇偶翻转。
-   * 围栏代码块走 fence 模式（不经过这里），两者互不干扰。
-   */
   private pushText(events: ParserEvent[], text: string): void {
     if (text === '') return;
     events.push({ type: 'text', text });
-    let start = 0;
-    for (;;) {
-      const nl = text.indexOf('\n', start);
-      const seg = nl === -1 ? text.slice(start) : text.slice(start, nl);
-      if ((seg.match(/`/g)?.length ?? 0) % 2 === 1) this.inlineCode = !this.inlineCode;
-      if (nl === -1) break;
-      this.inlineCode = false; // 换行 = 行内代码边界（Markdown 行内代码不跨行）
-      start = nl + 1;
-    }
+    this.inlineCode.feed(text);
   }
 
-  private stepGround(events: ParserEvent[]): boolean {    // 0.5.1（2.1）：围栏只在这一处判定（ground + 行首）。开启行整行是正文；
-    // 进入围栏后 `<tf-*>` 不再进入 header 模式（示例命令 0 执行）。
-    if (this.atLineStart) {
-      const opened = matchFenceOpen(this.buf);
-      if (opened === 'need-more') return false;
-      if (opened !== null) {
-        this.pushText(events, this.buf.slice(0, opened.end));
-        this.buf = this.buf.slice(opened.end);
-        this.fence = { ch: opened.ch, len: opened.len };
-        this.fenceBodyStarted = false;
-        this.mode = 'fence';
-        this.atLineStart = false;
-        this.inlineCode = false;
-        return true;
-      }
-    }
+  private stepGround(events: ParserEvent[]): boolean {
     const lt = this.buf.indexOf('<');
-    // 0.6.0 复查修复（P1）：正文前缀里的围栏开启行。matchFenceOpen 只判 buf 开头——
-    // 同 chunk "正文 + 围栏 + 命令"（生产 SSE 大块/整段重放常见粒度）时，`<` 之前的
-    // 围栏开启行被 pushText 整体吞掉，围栏从未开启、其中的 `<tf-*>` 被真实派发
-    //（示例命令 0 执行的防线失效，且行为随 feed 分块粒度漂移）。在进入 tag 分派前
-    // 先对 `<` 之前（无 `<` 时对全 buf）的完整行扫围栏开启行。
-    const scanEnd = lt === -1 ? this.buf.length : lt;
-    const fenceAt = this.#scanFenceOpenPrefix(scanEnd);
-    if (fenceAt !== null) {
-      this.pushText(events, this.buf.slice(0, fenceAt));
-      this.buf = this.buf.slice(fenceAt);
-      // buf 开头此时必然是完整围栏开启行（行首）——复用既有进入逻辑。
-      const opened = matchFenceOpen(this.buf);
-      if (opened === 'need-more') return false;
-      if (opened !== null) {
-        this.pushText(events, this.buf.slice(0, opened.end));
-        this.buf = this.buf.slice(opened.end);
-        this.fence = { ch: opened.ch, len: opened.len };
-        this.fenceBodyStarted = false;
+    // Consider every line start up to the next tag, including the last
+    // incomplete line. Keep ambiguous indentation and partial runs for feed().
+    const limit = lt === -1 ? this.buf.length : lt;
+    let at = 0;
+    if (!this.atLineStart) {
+      const nl = this.buf.indexOf('\n');
+      at = nl === -1 ? limit : nl + 1;
+    }
+    while (at < limit) {
+      const nl = this.buf.indexOf('\n', at);
+      const line = this.buf.slice(at, nl === -1 ? undefined : nl);
+      const open = matchFenceOpen(line);
+      if (open !== null && nl === -1) {
+        this.pushText(events, this.buf.slice(0, at));
+        this.buf = line;
+        this.atLineStart = true;
+        return false;
+      }
+      if (open && open !== 'need-more') {
+        this.pushText(events, this.buf.slice(0, nl + 1));
+        this.buf = this.buf.slice(nl + 1);
+        this.fence = open;
+        this.closeRun = this.closeIndent = 0;
+        this.closePadding = false;
         this.mode = 'fence';
-        this.atLineStart = false;
-        this.inlineCode = false;
         return true;
       }
+      if (nl === -1) break;
+      at = nl + 1;
     }
     if (lt === -1) {
       if (this.buf !== '') {
@@ -522,38 +536,26 @@ export class TfStreamParser {
       this.buf = '';
       return false;
     }
-    // 0.5.2（审计 C-9）：行内代码隔离——`<tf-read .../>` 写在反引号里是**示例文本**，
-    // 不是命令。此前只隔离了围栏代码块，行内反引号里的文本照样被当成命令执行
-    //（模型解释协议时会无意触发一次真实工具调用）。判据：本行当前位置之前的反引号
-    // 个数为奇数 = 处于行内代码中（行内代码不跨行，遇换行即重置）。
-    // 0.6.0 复查修复（P3）：this.inlineCode 只反映**已 emit** 的文本——同 chunk 中
-    // 反引号与 `<` 相邻时前缀尚未经过 pushText，状态是旧值（行为随分块粒度漂移）。
-    // 现按"当前位置"计算：跨过换行（重置后）取当前行前缀的奇偶；同一行内则翻转基值。
+    const candidate = this.buf.slice(lt);
     const prefix = this.buf.slice(0, lt);
-    const lastNl = prefix.lastIndexOf('\n');
-    const linePrefix = lastNl === -1 ? prefix : prefix.slice(lastNl + 1);
-    const oddTicks = (linePrefix.match(/`/g)?.length ?? 0) % 2 === 1;
-    const inlineAtLt = lastNl >= 0 ? oddTicks : (oddTicks ? !this.inlineCode : this.inlineCode);
-    if (inlineAtLt) {
+    // Keep an ambiguous '<' with its prefix until it can be classified.
+    // In a code span it is immediately safe to emit, even at end of stream.
+    const inline = this.inlineCode.containsTag(prefix);
+    if (!inline && candidate.length <= 6 && '<tf-on'.startsWith(candidate)) return false;
+    const branch = !inline && /^<tf-on(?=[\s/>])/.test(candidate);
+    const probe = inline ? 'prose' : branch ? 'on' : probeTag(candidate);
+    if (probe === 'need-more') return false;
+    if (probe === 'prose') {
       this.pushText(events, this.buf.slice(0, lt + 1));
-      this.buf = this.buf.slice(lt + 1);
+      this.buf = candidate.slice(1);
       this.atLineStart = false;
       return true;
     }
-    // 0.5.4-P8（H2-⑩）：tf-on 兄弟段（自闭合 barrier 命令之后）。必须在 probeTag 之前
-    // 拦截——否则 '<tf-on' 会被判 tf-unknown 按 malformed 丢弃。缓冲到 </tf-on> 闭合后
-    // 发 'on' 事件（附 afterId = 打开时最近一条闭合命令，仅 tf-bash/tf-code）。
-    // P8-r1（S2-4）：branchPrewrite 关闭时**不产出分支**（stepOn 只记一条
-    // malformed/tf-on-disabled）——整段仍然吞掉，不把分支体漏成普通命令
-    //（关掉开关 ≠ 把"条件写"变成"无条件写"）。
-    // 0.6.1 审计 P1：`<tf-on` 不是 COMMAND_NAMES 成员，probeTag 对 `<tf-o`/`<tf-on`
-    // 会判 tf-unknown（块尾 lookahead 也失败）→ 分支体在 ground 被当普通命令执行，
-    // "条件写"变成"无条件写"。任何 `<tf-on` 的严格前缀一律等下一 chunk。
-    const atLt = this.buf.slice(lt);
-    if (atLt.length <= 6 && '<tf-on'.startsWith(atLt)) return false;
-    if (/^<tf-on(?=[\s/>])/.test(this.buf.slice(lt))) {
-      if (lt > 0) this.pushText(events, this.buf.slice(0, lt));
-      this.onBuf = this.buf.slice(lt);
+    this.pushText(events, prefix);
+    this.inlineCode.atTag();
+    this.buf = candidate;
+    if (branch) {
+      this.onBuf = this.buf;
       this.onAfterId = this.lastCommandName === 'tf-bash' || this.lastCommandName === 'tf-code'
         ? this.lastCommandId
         : null;
@@ -562,106 +564,53 @@ export class TfStreamParser {
       this.atLineStart = false;
       return true;
     }
-    const probe = probeTag(this.buf.slice(lt));
-    if (probe === 'need-more') return false;
     if (probe === 'close-tag') {
       // v0.3.1：孤立闭合标签——前面没有配对打开（自闭合命令被多关一次、或模型手写了
       // 残片）。按协议违规记账后丢弃，绝不作为 prose 落进正文。
       // v0.4.0（自 0.3.3 回流）：token 端界用引号感知扫描——畸形闭合可能带属性，属性值里
       // 可含 '>'（如 `</tf-write cmd="a>b">`），裸 indexOf 会把 token 截半，剩余半截再次
       // 漏进正文。probe 与消费用同一 scanHeaderClose（同 buf 同切片），端界构造性一致。
-      const close = scanHeaderClose(this.buf.slice(lt));
-      const gt = close === null ? -1 : lt + close.end;
-      const raw = gt === -1 ? this.buf.slice(lt) : this.buf.slice(lt, gt + 1);
-      if (lt > 0) this.pushText(events, this.buf.slice(0, lt));
+      const close = scanHeaderClose(this.buf);
+      const gt = close === null ? -1 : close.end;
+      const raw = gt === -1 ? this.buf : this.buf.slice(0, gt + 1);
       this.buf = gt === -1 ? '' : this.buf.slice(gt + 1);
       events.push({ type: 'malformed', raw, reason: `stray-close-tag:${closeTagName(raw)}` });
       this.atLineStart = false;
       return true;
     }
-    if (probe === 'prose') {
-      // '<' 是普通文本的一部分：原样透传，从 '<' 之后继续扫
-      this.pushText(events, this.buf.slice(0, lt + 1));
-      this.buf = this.buf.slice(lt + 1);
-      this.atLineStart = false;
-      return true;
-    }
     // tag / tf-unknown / dsml：都进入 header 模式（后两者闭合时判 malformed 或改写）
-    if (lt > 0) this.pushText(events, this.buf.slice(0, lt));
-    this.buf = this.buf.slice(lt);
     this.mode = 'header';
     this.atLineStart = false;
     return true;
   }
 
-  /**
-   * 0.6.0 复查修复（P1）：在正文前缀 [0, hardEnd) 内扫"行首围栏开启行"。
-   * 返回第一个开启行的行首偏移；无则 null。只扫完整行（行末有 `\n` 才可信——
-   * 未闭合的 ` ``` ` 片段可能还在跨 chunk 累积，留给 stepFence/need-more 处理）。
-   * 行首定义：位置 0（且本 parser 处于行首）或任意 `\n` 之后。
-   * 行级判定复用 matchFenceOpen（完整行必然可判定；need-more 只会来自
-   * "仅 ≤3 空格"的空行形态，按非围栏跳过）。
-   */
-  #scanFenceOpenPrefix(hardEnd: number): number | null {
-    let lineStart = 0;
-    if (!this.atLineStart) {
-      const nl = this.buf.indexOf('\n');
-      if (nl === -1 || nl >= hardEnd) return null;   // 首行是续行且无完整行 → 无候选
-      lineStart = nl + 1;
-    }
-    for (;;) {
-      const nl = this.buf.indexOf('\n', lineStart);
-      if (nl === -1 || nl > hardEnd) {
-        // 末尾不完整行（chunk 边界）：仍可能是围栏开启行（如 chunk 以 "```" 结束，
-        // 下一 chunk 才给换行与正文）。此前只扫完整行，开启行被当正文发出、围栏从未
-        // 开启，其后的示例命令被真实执行（0.6.1 审计 P1）。行首位置可信，直接判定。
-        const tail = this.buf.slice(lineStart, hardEnd);
-        if (tail === '') return null;
-        const verdict = matchFenceOpen(tail);
-        return verdict !== null && verdict !== 'need-more' ? lineStart : null;
-      }
-      const line = this.buf.slice(lineStart, nl);
-      const verdict = matchFenceOpen(line);
-      if (verdict !== null && verdict !== 'need-more') return lineStart;
-      lineStart = nl + 1;
-    }
-  }
-
-  /**
-   * 0.5.1（2.1）：围栏内推进。开启行的剩余部分先当正文消费（首个换行之后才可能闭合）；
-   * 之后逐行找闭合行（≤3 空格缩进、同标记字符、长度 ≥ 开启行、行内无其它字符）。
-   * 找不到闭合时把"看起来可能是闭合行前缀"的尾巴扣留下来（跨 chunk 的 ``` 不会被判成正文）。
-   */
+  /** Fence content is always prose. Track the closing line incrementally,
+   * even when a chunk ends mid-line or splits the marker run or CRLF. */
   private stepFence(events: ParserEvent[]): boolean {
     const fence = this.fence!;
-    if (!this.fenceBodyStarted) {
-      const nl = this.buf.indexOf('\n');
-      if (nl === -1) {
-        if (this.buf !== '') {
-          events.push({ type: 'text', text: this.buf });
-          this.buf = '';
+    for (let i = 0; i < this.buf.length; i++) {
+      const c = this.buf[i];
+      if (c === '\n') {
+        if (this.closeRun >= fence.len) {
+          events.push({ type: 'text', text: this.buf.slice(0, i + 1) });
+          this.buf = this.buf.slice(i + 1);
+          this.fence = null;
+          this.mode = 'ground';
+          this.atLineStart = true;
+          return true;
         }
-        return false;
+        this.closeRun = this.closeIndent = 0;
+        this.closePadding = false;
+      } else if (this.closeRun >= 0) {
+        if (c === fence.ch && !this.closePadding) this.closeRun++;
+        else if (this.closeRun === 0 && c === ' ' && this.closeIndent < 3) this.closeIndent++;
+        else if (this.closeRun >= fence.len && (c === ' ' || c === '\t' || c === '\r')) this.closePadding = true;
+        else this.closeRun = -1;
       }
-      events.push({ type: 'text', text: this.buf.slice(0, nl + 1) });
-      this.buf = this.buf.slice(nl + 1);
-      this.fenceBodyStarted = true;
-      return true;
     }
-    const close = findFenceClose(this.buf, fence);
-    if (close === null) {
-      const keep = fenceTailKeep(this.buf, fence);
-      const emit = this.buf.slice(0, this.buf.length - keep);
-      if (emit !== '') events.push({ type: 'text', text: emit });
-      this.buf = this.buf.slice(this.buf.length - keep);
-      return false;
-    }
-    events.push({ type: 'text', text: this.buf.slice(0, close.end) });
-    this.buf = this.buf.slice(close.end);
-    this.fence = null;
-    this.mode = 'ground';
-    this.atLineStart = true;
-    return true;
+    if (this.buf) events.push({ type: 'text', text: this.buf });
+    this.buf = '';
+    return false;
   }
   // Former history metadata sometimes reappears as an invented XML wrapper.
   // Discard the whole block, including nested commands. Keep only a partial
@@ -807,6 +756,16 @@ export class TfStreamParser {
         ? findNonBodyBoundarySkipOn(this.buf)
         : findNonBodyBoundaryWithDsml(this.buf);
       if (boundary !== -1 && (closeIdx === -1 || boundary < closeIdx)) {
+        // A partial matching closer is not a new command boundary. Otherwise
+        // a split </tf-peek> produces both a dispatch and a stray-close fault.
+        const tail = this.buf.slice(boundary);
+        if (closeTag.startsWith(tail) ||
+            (tail.startsWith(closeTag.slice(0, -1)) && /[\s/]/.test(tail[name.length + 2] ?? '') &&
+             scanHeaderClose(tail) === null)) {
+          this.bodyBuf += this.buf.slice(0, boundary);
+          this.buf = tail;
+          return false;
+        }
         const body = this.bodyBuf + this.buf.slice(0, boundary);
         const raw = this.bodyRawOpen + body;
         this.buf = this.buf.slice(boundary);
@@ -1111,22 +1070,17 @@ export function hasUnparsedInvoke(text: string): boolean {
       fence = opened;
       continue;
     }
-    if (/^\s*<\s*(?:(?:[｜|]+DSML[｜|]*|dsml[_-]?)\s*)?(?:invoke|function_calls|tool_calls?)\b/i.test(line)
-        || /\s<invoke\s+name\s*=/i.test(line)) return true;
+    if (/^\s*<\s*(?:(?:[｜|]+DSML[｜|]*|dsml[_-]?)\s*)?(?:invoke|function_calls|tool_calls?)\b/i.test(line)) return true;
+    if (!line.includes('<')) continue;
+    const inline = new InlineCode();
+    let from = 0;
+    for (const match of line.matchAll(/\s<invoke\s+name\s*=/ig)) {
+      inline.feed(line.slice(from, match.index + 1));
+      if (!inline.atTag()) return true;
+      from = match.index + 1;
+    }
   }
   return false;
-}
-
-/** 围栏内找闭合行：≤3 空格缩进 + 同标记字符 + 长度 ≥ 开启行 + 行内无其它字符。 */
-function findFenceClose(buf: string, fence: FenceState): { end: number } | null {
-  let pos = 0;
-  for (;;) {
-    const nl = buf.indexOf('\n', pos);
-    if (nl === -1) return null; // 未完整行：等更多数据（可能正是被拆开的闭合行）
-    const line = buf.slice(pos, nl);
-    if (isFenceCloseLine(line, fence)) return { end: nl + 1 };
-    pos = nl + 1;
-  }
 }
 
 function isFenceCloseLine(line: string, fence: FenceState): boolean {
@@ -1139,22 +1093,6 @@ function isFenceCloseLine(line: string, fence: FenceState): boolean {
   // 受保护的 `<tf-*>` 被真实执行。现在逐字符校验与开启字符一致。
   const run = m[2]!;
   return run[0] === fence.ch && run.length >= fence.len && run.split('').every((c) => c === fence.ch);
-}
-
-/**
- * 扣留可能是"闭合行前缀"的尾巴（跨 chunk 的 ``` 不被提前当作正文发出）。
- * 只扣留最后一行里 ≤3 空格 + 同标记字符（可带尾随空白）的形态；其余一律放行。
- */
-function fenceTailKeep(buf: string, fence: FenceState): number {
-  const nl = buf.lastIndexOf('\n');
-  const tail = nl === -1 ? buf : buf.slice(nl + 1);
-  if (tail === '') return 0;
-  const m = /^ {0,3}([`~]*)[ \t]*\r?$/.exec(tail);
-  if (m === null) return 0;
-  const markers = m[1]!;
-  if (markers !== '' && markers[0] !== fence.ch) return 0;
-  if (markers.length > fence.len + 3) return 0; // 明显不是闭合行，别无限扣留
-  return tail.length;
 }
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@ import type {
   StreamAgentFactory,
   StreamAgentFactoryDeps,
 } from './session/agent-contracts.ts';
+import { AgentLifetimes, type BindScope } from './session/agent-lifetimes.ts';
 import { AgentStorage } from './session/agent-storage.ts';
 import type { Warn } from './adapter-kit.ts';
 import { getService } from './cordis-compat.ts';
@@ -124,6 +125,7 @@ async function launch(
   deps: StreamAgentFactoryDeps,
   ownerCtx: unknown,
   request: LaunchRequest,
+  bindScope: BindScope,
 ): Promise<AgentHandleLike> {
   const warn: Warn = (message, detail) => {
     try {
@@ -162,6 +164,7 @@ async function launch(
       if (target === undefined) ctx.emit(name, payload);
       else ctx.emit(target, name, payload);
     };
+    let rawDispose: (() => unknown) | undefined;
     const agent = new StreamLoopAgent({
       id,
       session,
@@ -169,6 +172,7 @@ async function launch(
       ctx: ownerCtx,
       scopeCtx,
       scopeModule,
+      onScope: scope => { rawDispose = scope.rawDispose; },
       storedHandle: storage,
       options,
       seed,
@@ -186,6 +190,7 @@ async function launch(
       onWarning: warn,
     });
     registration.agent = agent;
+    bindScope(scopeCtx, rawDispose);
     driver.setAgent(agent);
     timer.mark('agent');
     await storage.flushPrepared();
@@ -214,20 +219,24 @@ async function launch(
   }
 }
 
-export function createStreamAgentFactory(deps: StreamAgentFactoryDeps): StreamAgentFactory {
+export function createStreamAgentFactory(deps: StreamAgentFactoryDeps): StreamAgentFactory & { dispose(): Promise<void> } {
+  const lifetimes = new AgentLifetimes(deps.onWarning);
+  const open = (owner: unknown, request: LaunchRequest) =>
+    lifetimes.start(owner, request, (admitted, bind) => launch(deps, owner, admitted, bind));
   return {
+    dispose: () => lifetimes.dispose(),
     start(owner, request) {
       switch (request.kind) {
         case 'data':
-          return launch(deps, owner, { ...request, mode: 'create' });
+          return open(owner, { ...request, mode: 'create' });
         case 'resume':
-          return launch(deps, owner, { ...request, resumeSessionId: request.sessionId });
+          return open(owner, { ...request, resumeSessionId: request.sessionId });
         case 'create':
-          return launch(deps, owner, request);
+          return open(owner, request);
       }
     },
-    createAgent: (owner, options) => launch(deps, owner, { ...options, kind: 'create' }),
-    resume: (owner, options) => launch(deps, owner, { ...options, kind: 'resume' }),
-    createFromData: (owner, data, options) => launch(deps, owner, { ...options, kind: 'data', data }),
+    createAgent: (owner, options) => open(owner, { ...options, kind: 'create' }),
+    resume: (owner, options) => open(owner, { ...options, kind: 'resume' }),
+    createFromData: (owner, data, options) => open(owner, { ...options, kind: 'data', data }),
   };
 }

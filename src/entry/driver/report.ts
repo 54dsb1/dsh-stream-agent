@@ -140,6 +140,15 @@ export interface RuntimeStatus {
   governance: GovernanceMetrics & { enabled: boolean };
 }
 
+function promptCount(value: unknown): number | null {
+  const usage = value as { inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number } | null;
+  if (typeof usage?.inputTokens !== 'number') return null;
+  const counts = [usage.inputTokens, usage.cacheReadTokens ?? 0, usage.cacheWriteTokens ?? 0];
+  if (!counts.every(n => Number.isSafeInteger(n) && n >= 0)) return null;
+  const tokens = counts.reduce((total, n) => total + n, 0);
+  return Number.isSafeInteger(tokens) && tokens > 0 ? tokens : null;
+}
+
 export class DriverReport {
   /** S5 快照贡献端口（apply() 注入 systemPrompt.context；代码通道的状态摘要注入通道）。 */
   #runtimeContextPort: ((text: string) => void) | undefined = undefined;
@@ -182,6 +191,47 @@ export class DriverReport {
       cacheHitRatio: counters.cacheHitRatio,
       ...journal.requestTotals,
     };
+  }
+
+  /** Reuse the loaded session, never reopen the log or replay usage into billing.
+   * Older versions put a tool step's usage on assistant/attempt instead of the
+   * preceding message. A request/context applies until the next route change. */
+  restoreContext(seed: readonly unknown[]): void {
+    const { counters, settings } = this.#deps;
+    if (counters.requestCount || !seed.length) return;
+    let sample: { tokens: number | null; estimate: number | null } | undefined;
+    for (let i = seed.length - 1; i >= 0; i--) {
+      const row = seed[i] as { type?: string; data?: {
+        provider?: string; model?: string; usage?: unknown; requestUsage?: unknown; step?: number;
+        estimatedInputTokens?: number;
+        stream?: { chunk?: { type?: string; usage?: unknown } }[];
+      } } | null;
+      const data = row?.data;
+      if (!data) continue;
+      if (row?.type === 'request/context') {
+        if (data.model !== settings.values.model || data.provider !== settings.values.provider) return;
+        break;
+      }
+      if (sample) continue;
+      // The end-of-turn totals use the same event name but have steps, not step.
+      if (row?.type === 'plugin:tf-agent/step' && Number.isSafeInteger(data.step)) {
+        const estimate = data.estimatedInputTokens;
+        sample = {
+          tokens: promptCount(data.requestUsage),
+          estimate: typeof estimate === 'number' && Number.isSafeInteger(estimate) && estimate > 0 ? estimate : null,
+        };
+      } else if (row?.type === 'assistant/message' || row?.type === 'assistant/attempt') {
+        const stream = data.stream;
+        const usage = data.usage ?? (Array.isArray(stream)
+          ? stream.findLast(frame => frame?.chunk?.type === 'usage')?.chunk?.usage : undefined);
+        const tokens = promptCount(usage);
+        if (tokens !== null) sample = { tokens, estimate: null };
+      }
+    }
+    if (sample) {
+      counters.lastPromptTokens = sample.tokens;
+      counters.lastWireEstimate = sample.estimate;
+    }
   }
 
   runtimeStatus(): RuntimeStatus {

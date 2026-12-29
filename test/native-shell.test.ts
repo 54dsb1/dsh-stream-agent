@@ -693,3 +693,32 @@ test('0.8.1 buffered output crosses several chunks without dropping lines', {ski
   assert.equal(cmd('cut -d: -f1,3 events').stdout,'Hello:世界\nother:y\n'.repeat(8000));
   assert.equal(cmd('grep Hello events | cut -d: -f2 | wc -l').stdout,'8000\n');
 }));
+
+test('positional slices include $0 exactly once and use bounds relative to $#', { skip }, () => {
+  const cmd = 'f(){ echo "$#:$*"; }; f "${@:0}"; f "${@:0:2}"; f "${@: -3}"; f "${@: -4}"; f "${@:0:0}"; f "${@:4}"';
+  const result = run(cmd, {args: ['demo','a','b']});
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, '3:demo a b\n2:demo a\n3:demo a b\n0:\n0:\n0:\n');
+  assert.equal(run('printf "%s\\n" "${@:0}"', {args:['demo']}).stdout, 'demo\n');
+});
+
+test('default and alternate words keep nested quoted argument boundaries', { skip }, () => {
+  const init = 'set -- "x a" "" z; x=y; f(){ echo "$#"; for s in "$@"; do echo "<$s>"; done; }; ';
+  const cmd = 'f ${1+"$@"}; f "${1+"$@"}"; f ${x:+"$@"}; f ${missing:-"$@"}; f pre${1+"$@"}post';
+  assert.equal(run(init + cmd).stdout, '3\n<x a>\n<>\n<z>\n'.repeat(4)+'3\n<prex a>\n<>\n<zpost>\n');
+});
+
+test('quoted empty lists contribute zero fields but star, empty elements and affixes survive', { skip }, () => {
+  const cmd = 'a=(); f(){ echo "$#:$*"; }; f "${a[@]}"; f "${!a[@]}"; f "${a[*]}"; f "${a[@]}x"; ' +
+    'f "${a[@]}${a[@]}"; f "${a[@]:1}"; b=("${a[@]}"); echo ${#b[@]}; ' +
+    'declare -A m; set -- "${m[@]}"; echo $#; a=("" "b c"); f "${a[@]}"';
+  assert.equal(run(cmd).stdout,'0:\n0:\n1:\n1:x\n0:\n0:\n0\n0\n2: b c\n');
+});
+
+test('array assignment returns the last substitution status unless a declaration overrides it', { skip }, () => {
+  const failed = run('set -e; a=(x $(exit 3) y); echo after');
+  assert.equal(failed.status,3);
+  assert.equal(failed.stdout,'');
+  const cmd = 'a=($(false) $(true)); echo $?; a=($(true) $(exit 4)); echo $?; a=(z); echo $?; declare -a b=($(false)); echo $?';
+  assert.equal(run(cmd).stdout,'0\n4\n0\n0\n');
+});

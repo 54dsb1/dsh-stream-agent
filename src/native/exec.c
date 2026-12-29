@@ -1244,8 +1244,10 @@ bad_fd:
       }
     }
     if (h == INVALID_HANDLE_VALUE) {
-      io_eprintf(&SB_IO_STD, "streambash: %s: cannot open for redirection\n",
-                 path != NULL ? path : (r->hd != NULL ? r->hd : "redirection"));
+      DWORD cause = GetLastError();
+      io_eprintf(&SB_IO_STD, "streambash: %s: %s\n",
+                 path != NULL ? path : (r->hd != NULL ? r->hd : "redirection"),
+                 path != NULL && cause == ERROR_ACCESS_DENIED ? "Permission denied" : "cannot open for redirection");
       rs_close(rs);
       return 0;
     }

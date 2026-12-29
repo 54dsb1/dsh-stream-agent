@@ -216,6 +216,8 @@ export class RequestPipeline {
     // 缓存读零损失；有 transient 时前缀在该 index 断裂，损失 bounded 一块）。
     // 本步的 digest 在流结束时就地落史（见 consumeStream 之后），时序：转正 → digest。
     assembly.commitDeliveredTail();
+    // Do not attribute the previous call's usage to the current prompt.
+    counters.lastPromptTokens = null;
     counters.lastWireEstimate = wireEstimate;
     const resolvedContextWindow = settings.contextWindowTokens();
     try {

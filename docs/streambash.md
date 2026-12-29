@@ -1,6 +1,6 @@
 # StreamBash
 
-Windows 版随包提供 C11 实现的 POSIX shell 子集，`bin/streambash.exe` 为 244.5 KiB。独立内建命令在当前进程执行，管道各段通过子进程隔离。部分未实现的语法可回退到本机 Git Bash。
+Windows 版随包提供 C11 实现的 POSIX shell 子集，`bin/streambash.exe` 为 246.0 KiB。独立内建命令在当前进程执行，管道各段通过子进程隔离。部分未实现的语法可回退到本机 Git Bash。
 
 ## 2.3.0 的适用范围
 
@@ -121,7 +121,8 @@ PowerShell 直接报 ParserError。引入 Git Bash 能解决方言，但带来�
 ## 2. 结构
 
 ```
-src/entry/streambash.ts     DSH 工具壳：spawn、超时、头尾截断、脱敏、read-only 守卫
+src/entry/streambash.ts     DSH 工具壳，负责执行、超时、头尾截断和环境脱敏
+src/entry/streambash-sandbox.ts  解析会话权限，调用 DSH 审批和沙箱服务
 src/native/
   sb.h            共享类型（Word/quote mask、AST、Shell、IO）
   util.c          arena、Sbuf、UTF-8/UTF-16、IO
@@ -199,7 +200,8 @@ dirname tee env which sleep date seq du xargs ln chmod stat od base64`
 | `workdir` | 否 | 绝对路径或相对会话工作区；MSYS `/d/x`、`/tmp/x` 自动归一 |
 | `cwd` | 否 | `workdir` 别名（宿主交付校验 / run 谓词传 `cwd`） |
 | `timeoutMs` | 否 | 默认 120000，上限 600000；超时杀整棵进程树 |
-| `description` / `sandbox_permissions` / `justification` | 否 | 兼容宿主入参，不参与执行 |
+| `description` | 否 | 显示在终端卡片中的操作说明 |
+| `sandbox_permissions` / `justification` | 否 | 成对提交，向 DSH 申请本次调用使用 `workspace-write` 或 `danger-full-access`。提高权限须经宿主审批 |
 
 执行器依次查找 `config.binaryPath`、`STREAMBASH_BIN`、包内的 `streambash-host.exe`、包内的 `streambash.exe` 和 PATH 中的 `streambash.exe`。无可用原生程序时可以回退到 Git Bash。
 
@@ -247,8 +249,10 @@ POSIX 机器用 `bin/streambash.sh`（`exec bash --noprofile --norc "$@"`）。
 
 ## 8. 安全边界（必须知道）
 
-- streambash 直接 spawn 子进程，不经过 DSH sandbox 执行器。会话策略明确为 `read-only` 时
-  拒绝执行；`workspace-write` 下**不**强制工作区边界。需要宿主沙箱时请显式 `shellTool: pwsh`。
+- DSH 插件每次调用都通过 `sandboxPolicy.resolve` 读取当前会话和上级调用的策略。`read-only` 和 `workspace-write` 都只执行 `sandbox.confine` 返回的命令。原生 Shell、子进程和 Git Bash 回退共享这个边界。工作目录 `workdir` 不改变宿主授权的写入范围。
+- 只有宿主判定为 `danger-full-access` 时才直接执行。缺少策略、受限模式缺少沙箱后端、宿主拒绝审批或包装失败，均停止该调用。旧参数 `enforceReadOnly` 不再控制宿主权限。
+- 结果中的 `sandbox.mode`、`sandbox.enforcement` 和 `sandbox.denied` 分别反映执行模式、宿主报告的限制程度和已识别的访问拒绝。Windows ACL 后端报告 `partial`。出现 Win32 5 时请检查工作区是否允许宿主设置目录权限。部分 Git Bash 安装在 Windows 受限令牌下可能无法初始化（`0xc0000142`），此时会返回失败。
+- 此功能覆盖本地 DSH 工具。远程执行目标请使用宿主自带的 Shell 工具。独立运行 `bin/streambash.exe` 和直接调用底层 `runBash` 使用调用进程的权限，不接入 DSH。
 - 子进程环境默认脱敏：`DSH_*` 与名字含 `KEY`/`PASSWORD`/`PASSWD`/`SECRET`/`TOKEN`/
   `CREDENTIAL` 的变量不传入（`scrubEnv: false` 关闭）。
 - 插件不提供交互式输入。通过标准输入传递的长脚本在读取完毕后才开始执行。子命令可通过管道或重定向读取数据。
@@ -260,10 +264,10 @@ POSIX 机器用 `bin/streambash.sh`（`exec bash --noprofile --norc "$@"`）。
 
 | 产物 | 大小 |
 | --- | --- |
-| `bin/streambash.exe`（终端） | 244 KiB |
-| `dist/streambash/streambash-host.exe`（后台） | 244 KiB |
+| `bin/streambash.exe`（终端） | 246.0 KiB |
+| `dist/streambash/streambash-host.exe`（后台） | 246.0 KiB |
 | `src/native/` | 约 1.53 万行 C11，含头文件 |
-| `dist/entry/streambash.js` | 约 38.8 KiB |
+| `dist/entry/streambash.js` 和 `streambash-sandbox.js` | 共约 44.9 KiB |
 
 以下为历史 `npm run bench:streambash` 样本，供区分进程启动和管道开销使用。
 

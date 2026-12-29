@@ -118,7 +118,9 @@ export function runtimeControl(host: LoopHost, settings: LoopSettings, drivers: 
   const service = {
     status() {
       const { control, persisted } = read();
-      return controlStatus(host, settings, control, persisted, drivers.current, degradedSidecar);
+      const status = controlStatus(host, settings, control, persisted, drivers.current, degradedSidecar);
+      if (!drivers.current && drivers.lastContext) status.lastContext = drivers.lastContext;
+      return status;
     },
     applyControlPatch,
     setChannel: (channel: string) => applyControlPatch({ channel }),

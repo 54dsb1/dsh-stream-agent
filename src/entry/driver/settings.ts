@@ -263,6 +263,8 @@ export class DriverSettings {
     const provider = selection.provider ?? this.values.provider;
     if (model !== this.values.model || provider !== this.values.provider) {
       this.resetCompactionPolicy();
+      this.#deps.counters.lastPromptTokens = null;
+      this.#deps.counters.lastWireEstimate = null;
       this.functionHistory.clear();
       this.functionFallback = false;
       this.values.model = model;
