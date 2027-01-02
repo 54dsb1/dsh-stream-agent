@@ -266,6 +266,19 @@ test('native calls take precedence over a legacy tag in the same response',async
  assert.deepEqual(x.actions.map(c=>c.id),['actual']);
 });
 
+test('Cordis 4.3 serialized and thrown lifecycle errors stop a retry loop without swallowing ordinary errors', async()=>{
+ const x=await play([[read('r')],[shell('s')],'unreachable'],{},c=>{
+   if(c.id==='r') return {isError:true,content:[{type:'text',text:'Error: fiber is not live'}]};
+   throw Object.assign(new Error('tool context closed'),{code:'NOT_LIVE'});
+ });
+ assert.equal(x.calls.length,2);
+ assert.equal(x.end.kind,'error');
+ if(x.end.kind==='error') assert.equal(x.end.error.code,'DSH_CONTEXT_INACTIVE');
+ const y=await play([[read('a')],[read('b')],'done'],{},()=>({isError:true,content:'program output: fiber is not live'}));
+ assert.equal(y.end.kind,'completed');
+ assert.equal(y.notes.some(n=>n.fault==='host-inactive-context'),false);
+});
+
 test('inactive host read records the lifetime state once and does not replay the tool', async()=>{
  const x=await play([[read('r')],'done'],{},()=>({isError:true,content:'Error: cannot create effect on inactive context'}));
  assert.deepEqual(x.actions.map(c=>c.id),['r']);

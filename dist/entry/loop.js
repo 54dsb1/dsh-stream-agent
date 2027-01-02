@@ -3,7 +3,7 @@ import { asPluginEffect } from './cordis-compat.js';
 import { detailString } from './host-capabilities.js';
                                                         
 import { clearTakeover, markDegrade, markTakeover } from './takeover-registry.js';
-import { bindLoopHost, registerModelProjection,                  } from './session/loop-host.js';
+import { bindLoopHost, registerHostProjections,                  } from './session/loop-host.js';
 import { loopSettings } from './session/loop-settings.js';
 import { SessionDrivers } from './session/session-driver.js';
 import { retireLegacySessions } from './session/legacy-sessions.js';
@@ -189,7 +189,7 @@ export default function apply(ctx             , config                  = {}) {
       : `TAKEOVER-ACTIVE: agent factory registered channel=${control.channel} source=${settings.codeSourceProbe() ?? '-'} tier=${control.tier}`;
     console.error(`[stream-loop] ${status}`);
   }
-  registerModelProjection(host, () => !disposed);
+  registerHostProjections(host, () => !disposed, !degraded);
   try {
     ctx.effect?.(() => dispose, 'streamAgent.setFactory()');
   } catch (error) {

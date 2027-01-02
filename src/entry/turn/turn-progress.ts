@@ -75,7 +75,7 @@ export class TurnProgress {
 
   /** 声明式待办不会改变工作区。 */
   isMutationOk(rec: CommandRecord): boolean {
-    if (MUTATING_COMMANDS.has(rec.cmd.name)) return true;
+    if (rec.programMutation || MUTATING_COMMANDS.has(rec.cmd.name)) return true;
     if (rec.cmd.name !== 'tf-call') return false;
     const tool = rec.cmd.attrs['name'] ?? 'tf-call';
     return !PLAN_ONLY_CALL_TOOLS.has(tool.toLowerCase()) && MUTATING_CALL_FAMILIES.has(classifyTool(tool));

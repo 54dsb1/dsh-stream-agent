@@ -1,17 +1,36 @@
 import { getService } from '../cordis-compat.ts';
 import type { LoopWarning } from './loop-host.ts';
 
-type Fiber = { uid?: unknown; assertActive?(): void };
+type Fiber = {
+  uid?: unknown;
+  isLive?: boolean;
+  isDisposed?: boolean;
+  assertLive?(): void;
+  assertActive?(): void;
+};
+
+// Cordis 4.3 renamed the lifecycle assertion and its error. Tools may
+// serialize the error to a single line, losing the original error code.
+export function inactiveScopeError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === 'NOT_LIVE' || code === 'INACTIVE_EFFECT') return true;
+  const message = typeof error === 'string' ? error : (error as { message?: unknown } | null)?.message;
+  return typeof message === 'string' &&
+    /^(?:(?:FiberError|Error): )?(?:fiber is not live|cannot create effect on inactive context)\s*$/.test(message);
+}
 
 export function agentScopeState(agent: unknown): 'active' | 'inactive' | 'unknown' {
   try {
     const fiber = (agent as { ctx?: { fiber?: Fiber } } | undefined)?.ctx?.fiber;
-    if (!fiber?.assertActive) return 'unknown';
+    if (!fiber) return 'unknown';
+    if (typeof fiber.isLive === 'boolean') return fiber.isLive ? 'active' : 'inactive';
+    const check = fiber.assertLive ?? fiber.assertActive;
+    if (typeof check !== 'function') return 'unknown';
     try {
-      fiber.assertActive();
+      check.call(fiber);
       return 'active';
     } catch (error) {
-      return (error as { code?: string })?.code === 'INACTIVE_EFFECT' ? 'inactive' : 'unknown';
+      return inactiveScopeError(error) ? 'inactive' : 'unknown';
     }
   } catch { return 'unknown'; }
 }
@@ -51,7 +70,8 @@ interface SessionRegistry {
 function isRetired(agent: OldAgent): boolean {
   return agent?.constructor?.name === 'StreamLoopAgent' &&
     agent.inbox?.constructor?.name === 'AgentInbox' && agent.model?.constructor?.name === 'AgentModel' &&
-    agent.ctx?.fiber?.uid === null && agentScopeState(agent) === 'inactive';
+    (agent.ctx?.fiber?.isDisposed ?? (agent.ctx?.fiber?.uid === null)) &&
+    agentScopeState(agent) === 'inactive';
 }
 
 async function release(

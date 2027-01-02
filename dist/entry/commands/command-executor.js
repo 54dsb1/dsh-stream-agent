@@ -10,7 +10,8 @@
                                                                            
                                                        
                                                                 
-import { contentFingerprint } from '../tool-results.js';
+import { blockTextOf, contentFingerprint } from '../tool-results.js';
+import { programWindow, recordProgram } from './program-evidence.js';
                                                              
 import { CommandAdmission } from './command-admission.js';
 import { InternalCommands } from './internal-commands.js';
@@ -88,8 +89,13 @@ export class CommandExecutor {
     }
     // A gate may outlive cancellation. Never start a new operation after it resolves.
     if (rec.cancelled || env.aborted || !this.#admission.admit(rec, turn, step)) return;
-    if ((cmd.name === 'tf-read' || cmd.name === 'tf-peek') && !this.#admission.needsRead(rec)) return;
-    if (cmd.name === 'tf-read' && settings.values.speculativePrefetch.enabled && prefetcher.consumePrefetch(rec))
+    // A whole-file digest or speculative snapshot cannot satisfy a projection.
+    const fresh = cmd.name === 'tf-read' && (env.files.isLocalReadCommand(cmd) ||
+      cmd.attrs.offset !== undefined || cmd.attrs.limit !== undefined ||
+      this.#deps.delivery.projectionSpecFor(cmd) !== null ||
+      env.ports.continuity?.files.conflict(cmd.attrs.path ?? ''));
+    if ((cmd.name === 'tf-read' || cmd.name === 'tf-peek') && !this.#admission.needsRead(rec, fresh)) return;
+    if (!fresh && cmd.name === 'tf-read' && settings.values.speculativePrefetch.enabled && prefetcher.consumePrefetch(rec))
       return;
 
     switch (cmd.name) {
@@ -159,6 +165,13 @@ export class CommandExecutor {
         detail = 'no-tool-mapping';
         return;
       }
+      const { settings, frame, prefetcher } = this.#deps;
+      const program = !!settings.program && call.name === 'run_code' && settings.values.mode === 'a';
+      const request = program ? frame.functionStep?.step.calls.find(item => item.id === rec.cmd.id) : undefined;
+      // Projected reads can start before the final call list arrives.
+      // They cannot mutate the workspace, and never need a session read.
+      const window = settings.source.streamProbes === 'native' && request?.name === 'run_code'
+        ? programWindow(env.agentRef) : undefined;
       let reply                       ;
       if (call.local) {
         env.live.settleWithoutTool(turn, step);
@@ -170,6 +183,26 @@ export class CommandExecutor {
         reply = await this.#tools.invoke(rec, turn, step, call);
       }
       if (!reply || rec.cancelled || env.aborted) return;
+      if (program) {
+        const actions = window && await window(reply.callId, turn, step);
+        if (rec.cancelled || env.aborted) return;
+        try {
+          recordProgram({
+            actions, request, id: rec.cmd.id, code: call.arguments.code,
+            output: blockTextOf(reply.result.content), failed: reply.result.isError,
+            book: env.diagnostics.experiments, evidence: frame.evidence,
+            invalidate(path) {
+              rec.programMutation = true;
+              if (path) prefetcher.noteFileMutation(path, false);
+              else prefetcher.noteCallMutation(undefined);
+            },
+          });
+        } catch {
+          // A malformed optional host trace cannot turn a completed action
+          // into a failed tool call, or make the model repeat its work.
+          this.#deps.journal.write('plugin:tf-agent/note', { note: 'program-evidence-unavailable', turn, step });
+        }
+      }
       this.#results.publish(rec, turn, step, call, reply);
       if (rec.status === 'failed') this.dropStreamWrite(rec, 'failed');
     } finally {

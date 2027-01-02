@@ -84,6 +84,7 @@ export class ObservationDelivery {
   invalidateDeliveries(reason: string): number {
     const { settings, memory } = this.#deps;
     memory.deliveredContentSeen.clear();
+    memory.nativePages.clear();
     settings.peek.invalidate();
     return settings.obs.invalidateDelivered(reason);
   }
@@ -254,10 +255,13 @@ export class ObservationDelivery {
     return out;
   }
 
-  storeResultIfLarge(rec: CommandRecord, obs: ObservationResult): string | null {
-    const { env, settings, frame } = this.#deps;
+  storeResultIfLarge(rec: CommandRecord, obs: ObservationResult, stage?: (commit: () => void) => void): string | null {
+    const { env, settings, frame, memory, journal } = this.#deps;
     if (settings.values.contextRaw || !obs.handle) return null;
     const native = frame.functionStep?.owns(rec.cmd.id) ?? false;
+    const tools = settings.program?.projection?.tools;
+    const paged = native && settings.source.streamProbes === 'native' && tools?.some(t => t.name === 'read') &&
+      tools.some(t => t.name === 'grep') && rec.cmd.name === 'tf-call' && rec.cmd.attrs.name === 'run_code';
     const text = this.#storedResults.store(
       rec.cmd,
       obs.handle,
@@ -265,6 +269,17 @@ export class ObservationDelivery {
       settings.values.resultStore,
       env.workspaceRoot,
       native,
+      paged && stage ? opts => {
+        const call = frame.functionStep?.step.calls.find(item => item.id === rec.cmd.id);
+        const read = call?.name === 'read';
+        // Projected reads have already passed argument validation. An explicit
+        // range always starts at the exact requested location.
+        const args = read ? JSON.parse(call.arguments) : undefined;
+        return memory.nativePages.render(opts, settings.values.resultStore.thresholdChars, {
+          read, ranged: !!args && (args.offset !== undefined || args.limit !== undefined), stage,
+          note: range => journal.write('plugin:tf-agent/cache', { cause:'native-page', cmdId:rec.cmd.id, ...range }),
+        });
+      } : undefined,
     );
     if (native && text) frame.functionStep?.stored(obs.handle);
     return text;

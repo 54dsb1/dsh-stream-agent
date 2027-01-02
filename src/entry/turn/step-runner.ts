@@ -4,7 +4,7 @@ import type { ContextCompactor } from '../context/context-compactor.ts';
 import { nextDriverSeq, type DriverJournal } from '../driver/journal.ts';
 import type { DriverSession } from '../driver/session.ts';
 import type { DriverSettings } from '../driver/settings.ts';
-import type { TaskState, TurnState, DriverCounters, CommandState } from '../driver/state.ts';
+import type { TaskState, TurnState, DriverCounters, CommandState, StepState } from '../driver/state.ts';
 import type { ModelStream } from './model-stream.ts';
 import type { PeekExecutor } from '../commands/peek-executor.ts';
 import type { ReadPrefetch } from '../context/read-prefetch.ts';
@@ -23,6 +23,7 @@ interface Dependencies {
   readonly journal: DriverJournal;
   readonly settings: DriverSettings;
   readonly memory: TaskState;
+  readonly frame: StepState;
   readonly round: TurnState;
   readonly counters: DriverCounters;
   readonly dispatch: CommandState;
@@ -37,6 +38,11 @@ interface Dependencies {
   readonly continuation: StepContinuation;
 }
 
+function isHostContext(message: unknown): boolean {
+  const kind = (message as { source?: { kind?: string } } | undefined)?.source?.kind;
+  return kind === 'agent-instructions' || kind === 'time-context' || kind === 'runtime-context';
+}
+
 export class StepRunner {
   readonly #deps: Dependencies;
 
@@ -47,6 +53,7 @@ export class StepRunner {
   async turnLoop(turn: number): Promise<TurnEndReason> {
     const { env, journal, settings, compactor, upstream, requests, decision, continuation } = this.#deps;
     settings.functionHistory.clear();
+    this.#deps.memory.nativePages.clear();
     if (settings.functionFallback) {
       settings.functionFallback = false;
       settings.syncFunctionProtocol(false);
@@ -89,6 +96,20 @@ export class StepRunner {
         requests.account(turn, response, plan.record);
         const settling = performance.now();
         await this.#settleCommands(turn, step);
+        if (response.nativeWindow) {
+          const { read, streamEnd } = response.nativeWindow;
+          const { dispatch, frame } = this.#deps;
+          // Late results may arrive after a malformed or interrupted batch.
+          // Drop them only after settlement and before building any feedback.
+          if (!frame.functionStep) for (const id of read.ids) {
+            const record = dispatch.commands.get(id);
+            if (record) dispatch.pendingFeedback.delete(record);
+          }
+          const data = read.summary(streamEnd, dispatch.commands);
+          if (data) journal.write('plugin:tf-agent/note', { note: 'native-read', turn, step, ...data });
+        }
+        env.ports.continuity?.settle(step, this.#deps.frame.stepCommandIds, this.#deps.dispatch.commands,
+          this.#deps.memory.plan?.items);
         env.diagnostics.settle(performance.now() - settling);
         draft = continuation.preview(turn, step, response, progress);
         const end = await decision.decide(turn, step, response, draft, recovery);
@@ -104,6 +125,7 @@ export class StepRunner {
         }
       }
       continuation.commit(turn, step, draft);
+      env.ports.continuity?.checkpoint();
     }
     return this.#finish(turn, step, reason);
   }
@@ -113,8 +135,18 @@ export class StepRunner {
     if (env.pendingSteers.length || env.inbox?.stepCount) {
       const steers = env.pendingSteers.splice(0);
       if (env.inbox) steers.push(...env.inbox.claimSteers(turn));
-      round.askPending = null;
+      const userSteers = steers.filter(s => !isHostContext(s.message));
+      if (userSteers.length) {
+        round.askPending = null;
+        env.ports.continuity?.steer(userSteers.map(s => s.text).join('\n'));
+      }
       for (const s of steers) {
+        // A tool touch can enqueue scoped workspace instructions between
+        // steps. Keep their source distinct from an explicit user redirect.
+        if (isHostContext(s.message)) {
+          settings.renderer.appendHistory({ role: 'user', content: s.text });
+          continue;
+        }
         const content = `[tf-stream:steer]\n${s.text}\n（用户在回合进行中插入的指令；与本回合后续工作冲突时，以本指令为准）`;
         memory.activeSteerBlocks.add(content);
         const steerMedia = extractUserMessageContent((s.message as { content?: unknown } | undefined)?.content).media;

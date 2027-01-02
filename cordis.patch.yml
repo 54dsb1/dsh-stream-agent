@@ -93,7 +93,7 @@
         # light|standard|deep）。缺省读 control.json（旧 STREAM_AGENT_MODE / config.mode
         # 走别名映射，0.6.0 移除）；maxSteps/maxInputTokens 等数值由档位决定，
         # 装配显式值为不可逾越上限（§4.6）。档位只改数值，不改工具面（D2/D3 修复）。
-        streamIdleTimeoutMs: 30000
+        streamIdleTimeoutMs: 90000
         # 0.5.0 工具面：reserved-only（默认，第三方工具透传）；'profile' = 0.4.x 过滤
         # 行为（已弃用，仅回退演练 §12.4）。
         surfacePolicy: reserved-only

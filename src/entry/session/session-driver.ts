@@ -9,6 +9,8 @@ import type { LoopHost } from './loop-host.ts';
 import type { LoopSettings, SessionInput } from './loop-settings.ts';
 import type { ControlStateWithSource } from '../control-state.ts';
 import { sessionJournal } from './session-journal.ts';
+import { openContinuity } from '../continuity/task-continuity.ts';
+import { desktopProgramStep } from './program-step.ts';
 import { sessionPtc } from './session-ptc.ts';
 
 function sandboxResolver(host: LoopHost, session: unknown): DriverPorts['resolveSandboxPolicy'] {
@@ -97,8 +99,12 @@ export class SessionDrivers {
       },
       executeTools: batch => tools.execute(batch),
       toolsService: tools,
+      programStep: desktopProgramStep(host),
       ...ptc,
       ...journal.ports,
+      continuity: (config.continuity ?? config.persistFallback ?? true)
+        ? openContinuity(host.stateRoot, projectDir, sessionId, warning)
+        : undefined,
       resolveSandboxPolicy: sandboxResolver(host, session),
       approveEscalation: escalation(host),
       revisionFacts:

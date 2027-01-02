@@ -621,10 +621,8 @@ function createFixtureRoot(sessionId: string, bareSource: boolean): { root: stri
   const project = 'fixture-project';
   const dir = join(root, 'sessions', project, sessionId);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(
-    buildFixtureRows(sessionId, bareSource).map((row) => JSON.stringify(row)).join('\n') + '\n',
-    'utf8',
-  )));
+  const lines = buildFixtureRows(sessionId, bareSource).map(row => JSON.stringify(row) + '\n');
+  writeFileSync(join(dir, 'session.v4.jsonl.zstd'), Buffer.concat(lines.map(line => zstdCompressSync(Buffer.from(line)))));
   return { root, file: join(dir, 'session.v4.jsonl.zstd') };
 }
 
@@ -645,6 +643,25 @@ function runRepair(root: string, sessionId: string, write: boolean): { status: n
 }
 
 describe('HC7. 修复脚本集成回归（三类 corrupt 的写入者必须有回归）', () => {
+  it('a single-frame legacy repair is relisted without changing JSONL bytes', () => {
+    const fixture = createFixtureRoot('session-' + randomUUID(), false);
+    try {
+      const content = zstdDecompressSync(readFileSync(fixture.file));
+      writeFileSync(fixture.file, zstdCompressSync(content));
+      const result = runRepair(fixture.root, 'session-', true);
+      assert.equal(result.status, 0, result.stdout);
+      assert.match(result.stdout, /分离会话头压缩帧/);
+      const bytes = readFileSync(fixture.file);
+      const next = bytes.indexOf(Buffer.from('28b52ffd', 'hex'), 4);
+      assert.ok(next > 4);
+      assert.deepEqual(zstdDecompressSync(bytes.subarray(0, next)), content.subarray(0, content.indexOf(10) + 1));
+      assert.deepEqual(zstdDecompressSync(bytes), content);
+      assert.match(runRepair(fixture.root, 'session-', true).stdout, /已写入 0 个/);
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+
   it('HC7a. dry-run：报告损坏与修复条数，不落盘（原文件字节不变）', () => {
     const { root, file } = createFixtureRoot(`session-${randomUUID()}`, true);
     try {

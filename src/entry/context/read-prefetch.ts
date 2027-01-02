@@ -14,10 +14,21 @@ import type { CommandRecord, DispatchBatch } from '../driver/types.ts';
 import type { FileBindings } from './file-bindings.ts';
 import type { ObservationDelivery } from '../turn/observation-delivery.ts';
 import { normalizeTaskPath, observationKey, prefetchAbsKey } from '../tool-results.ts';
-import { closeSync, openSync, readSync, statSync } from 'node:fs';
+import { closeSync, openSync, readSync, statSync, realpathSync, type Stats } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
 
 // Speculative reads and write-dependent cache invalidation.
+
+type CachedRead = { path: string; content: string; seenAssembly: boolean; truncated?: boolean; stat: Stats };
+
+function current(entry: CachedRead, path: string): boolean {
+  try {
+    const now = statSync(path);
+    const old = entry.stat;
+    return now.isFile() && now.dev === old.dev && now.ino === old.ino &&
+      now.size === old.size && now.ctimeMs === old.ctimeMs && now.mtimeMs === old.mtimeMs;
+  } catch { return false; }
+}
 
 interface Dependencies {
   readonly env: DriverSession;
@@ -33,10 +44,7 @@ export class ReadPrefetch {
   /** 0.5.4（P7a）：投机预取缓存（内存、会话生命周期；key = 归一相对路径）。
    *  每个条目只给一次消费窗口（两个装配边界之间）：第一次装配标 seenAssembly，
    *  第二次装配仍未被消费 → 静默丢弃 + 台账（零干扰判定：门控不命中零注入零开销）。 */
-  readonly #prefetchCache = new Map<
-    string,
-    { path: string; content: string; seenAssembly: boolean; truncated?: boolean }
-  >();
+  readonly #prefetchCache = new Map<string, CachedRead>();
   /** 0.5.4（P7a）：本步被预取命中的读取路径（置信门控命中 → 指针块；装配时消费并清空）。
    *  S2-6/S3-9：窗口消费移到**实际发请求**的装配路径（#consumePrefetchWindow）——
    *  非 normal 档与不发请求的收束装配不再白烧窗口；跨回合结束仍留存的缓存**条目**
@@ -146,6 +154,9 @@ export class ReadPrefetch {
             if (relCheck.startsWith('..') || isAbsolute(relCheck)) continue;
             const stat = statSync(abs);
             if (!stat.isFile()) continue;
+            // A symlink or junction can point outside the workspace or to a
+            // sensitive file even when the import path looks innocuous.
+            if (relative(realpathSync.native(projectDir), realpathSync.native(abs)) !== relCheck) continue;
             // S3-3（R2）：有界读——只读 maxCharsPerFile 的字节上界（UTF-8 每字符 ≤4 字节
             // + 少量余量），超大文件不再 readFileSync 全量进内存；超界内容按截断处理。
             // ≤maxCharsPerFile 的文件整个落在读界内，逐字节不变。读失败照旧静默 miss。
@@ -164,7 +175,7 @@ export class ReadPrefetch {
             // 条目带 truncated 标记，命中路径按实际覆盖的行段登记读范围。
             const truncated = stat.size > byteLimit || text.length > cfg.maxCharsPerFile;
             if (text.length > cfg.maxCharsPerFile) text = text.slice(0, cfg.maxCharsPerFile);
-            this.#prefetchCache.set(key, { path: key, content: text, seenAssembly: false, truncated });
+            this.#prefetchCache.set(key, { path: key, content: text, seenAssembly: false, truncated, stat });
             storedPaths.push(key);
             storedHops.push(src.hop + 1);
             stored += 1;
@@ -224,7 +235,7 @@ export class ReadPrefetch {
     }
     const declaredKey = prefetchAbsKey(declaredAbs);
     let matchedKey: string | undefined;
-    let matched: { path: string; content: string; seenAssembly: boolean; truncated?: boolean } | undefined;
+    let matched: CachedRead | undefined;
     for (const [key, entry] of this.#prefetchCache) {
       let entryAbs: string;
       try {
@@ -240,7 +251,7 @@ export class ReadPrefetch {
     if (matched === undefined || matchedKey === undefined) return false;
     // S2-2 兜底闸（不变量 2）：本任务内该路径已有成功写记录 → 缓存条目必然过期，
     // 删除并照常执行（写序不破；主闸是写成功落定处的 #invalidatePrefetchForWrite）。
-    if (this.#prefetchWritten.has(declaredKey)) {
+    if (this.#prefetchWritten.has(declaredKey) || !current(matched, declaredAbs)) {
       this.#prefetchCache.delete(matchedKey);
       return false;
     }
@@ -256,6 +267,7 @@ export class ReadPrefetch {
     });
     rec.observation = observation;
     if (observation.handle !== null) bindings.registerFileBinding(rec.cmd, observation.handle);
+    env.ports.continuity?.files.observe(rec.cmd.attrs.path ?? '');
     // revision 事实镜像（与正常 tf-read 同口径——后续 tf-edit/append 的守卫语义不因预取而缺位）
     if (env.ports.revisionFacts !== undefined) {
       const readPath = rec.cmd.attrs['path'] ?? '';
@@ -385,7 +397,7 @@ export class ReadPrefetch {
    *  ② #diskShaCache 同路径条目（S3-5：插件写后 mtime 精度不足/同 ms 同 size 双写时，
    *     mtime+size 判定会命中旧哈希——直接删条目，下次数磁盘现算）。
    */
-  noteFileMutation(rawPath: string): void {
+  noteFileMutation(rawPath: string, keepCurrentWrite = true): void {
     const { env, settings, memory, bindings } = this.#deps;
     if (rawPath === '') return;
     this.#invalidatePrefetchForWrite(rawPath);
@@ -394,7 +406,10 @@ export class ReadPrefetch {
       bindings.diskShaCache.delete(abs);
       // v0.6.6 数据新鲜度：该路径的旧句柄全部判 stale（即使绑定被淘汰 / mtime 粒度不足）。
       // keepHandle = 本次写入产生的新句柄（写句柄在写入前已登记绑定）——它的纪元跟到新值。
-      const keep = memory.writeHandleByPath.get(normalizeTaskPath(rawPath));
+      const path = normalizeTaskPath(rawPath);
+      // A PTC action has no new tf-write handle. Invalidate the prior one.
+      if (!keepCurrentWrite) memory.writeHandleByPath.delete(path);
+      const keep = keepCurrentWrite ? memory.writeHandleByPath.get(path) : undefined;
       settings.obs.invalidatePath(abs, keep);
     } catch {
       // 路径不可解析 → 缓存键也不存在，无需处理。

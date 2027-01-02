@@ -32,8 +32,18 @@ export class CommandIntake {
 
   register(input: TfCommand, turn: number, step: number, position?: number): CommandRecord | undefined {
     const { journal, settings, memory, round, frame, dispatch } = this.#deps;
+    if (settings.shellMarker && !frame.shell?.issued(input)) {
+      frame.invalidInvoke = true;
+      return;
+    }
     const cmd = this.#normalize(input, turn, step);
-    if (settings.values.channel === 'code') {
+    if (settings.program) {
+      // The selected DSH registry exclusively owns its inner tools.
+      if (cmd.name !== 'tf-call' || cmd.attrs.name !== 'run_code') {
+        frame.invalidInvoke = true;
+        return;
+      }
+    } else if (settings.values.channel === 'code') {
       const allowed = settings.codeSource === 'bridge' && cmd.name === 'tf-code';
       if (!allowed) {
         journal.record({

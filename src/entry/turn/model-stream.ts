@@ -1,6 +1,10 @@
+import { ShellPreparation } from '../session/shell-preparation.ts';
+import { NativeRead } from './native-read.ts';
+import { StreamShell } from './stream-shell.ts';
+import { programCalls, programRejection } from '../session/program-step.ts';
 import { FUNCTION_TOOLS, HISTORY_TOOLS, functionStep, parseFunctions } from '../../kernel/function-tools.ts';
 import { limitOf } from '../../kernel/limits.ts';
-import { TfStreamParser } from '../../kernel/parser.ts';
+import { TfStreamParser, type TfCommand } from '../../kernel/parser.ts';
 import { repetitiveReasoning } from '../../kernel/progress.ts';
 import type { RenderMessage } from '../../kernel/render.ts';
 import type { CommandDispatch } from '../commands/command-dispatch.ts';
@@ -27,10 +31,14 @@ import type { ToolHints } from '../commands/tool-hints.ts';
 import { REASONING_CHANNEL_NUDGE } from '../turn-feedback.ts';
 import type { StreamChunkLike } from '../stream-contracts.ts';
 import { StreamReader } from './stream-reader.ts';
+import { StreamProbes } from './stream-probes.ts';
 
 class ResponseState {
   readonly usage = new RequestUsage();
   readonly blocks = new StreamBlocks();
+  nativeRead?: NativeRead;
+  shellPreparation?: ShellPreparation;
+  readSignal?: AbortSignal;
   reasoningChars = 0;
   replayState: unknown;
   finish: FinishReasonLike | null = null;
@@ -100,8 +108,10 @@ export class ModelStream {
     /** v0.4.3（P0-7①）：本请求的 usage 累计（多条 usage chunk 相加）；适配器未上报 → null。 */
     usage: null | { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
     /** 0.6.2（第二轮 R2-3）：本流 reasoning 通道字符数（reasoning-only 收束守卫用）。 */
+    beforeContent: boolean;
     reasoningChars: number;
     repetitive?: boolean;
+    nativeWindow?: { read: NativeRead; streamEnd: number };
     /** v0.6.6：本流是否因未闭合 DSML invoke 提前中止（`stream-aborted` 不再重复记账）。 */
     dsmlRunaway: boolean;
   }> {
@@ -137,11 +147,24 @@ export class ModelStream {
     });
     const functions = settings.usingFunctions();
     const response = new ResponseState();
+    const bindings = settings.probeTools();
+    if (functions && settings.source.streamProbes === 'native' && settings.program?.sdk && settings.program.projection) {
+      response.nativeRead = new NativeRead(settings.program.sdk, settings.program.projection.tools, env.workspaceRoot);
+    }
+    if (settings.shellMarker) {
+      frame.shell = new StreamShell(settings.shellMarker, turn, step, (channel, index, text) => {
+        if (channel === 'reasoning') env.live.pushReasoning(index, text);
+        else { env.live.textIndex = index; env.live.pushText(text); }
+      }, command => {
+        if (!env.aborted) this.#deps.dispatcher.handleParserEvent({type:'command',command},turn,step);
+      });
+    } else if (bindings.length) frame.probes = new StreamProbes(bindings, turn, step, settings.source.streamProbes === 'adaptive');
     const reader = new StreamReader(env.commandSignal(), {
       firstTokenMs: settings.values.streamFirstTokenTimeoutMs,
       idleMs: settings.values.streamIdleTimeoutMs,
       warn: this.#deps.journal.warn,
     });
+    response.readSignal = reader.signal;
     let markedContent = false;
     let requestedMaxTokens = 0;
     try {
@@ -163,12 +186,32 @@ export class ModelStream {
         message: error instanceof Error ? error.message : String(error),
       };
     }
+    response.readSignal = undefined;
     const finish = this.#finishReason(reader, response);
+    const streamEnd = performance.now();
     const streamMs = reader.elapsedMs;
     env.diagnostics.stream(streamMs);
     this.#recordSpeed(response.usage, streamMs, reader.firstContentMs);
     debugTrace('stream.finish', finish);
+    frame.probes?.close();
+    frame.shell?.end(!env.aborted && finish.kind === 'stop' && !response.blocks.invalid && !response.blocks.calls().length);
+    if (frame.shell?.invalid || (frame.shell && finish.kind === 'tool-calls')) frame.invalidInvoke = true;
+    const actions = frame.streamResults;
+    if (actions?.size) {
+      const overlap = actions.overlap;
+      const settled = frame.stepCommandIds.filter(id => actions.owns(id) &&
+        ['ok', 'failed'].includes(dispatch.commands.get(id)?.status ?? '')).length;
+      await this.#deps.dispatcher.drain(step);
+      this.#deps.journal.write('plugin:tf-agent/note', {
+        note: frame.shell ? 'stream-shell' : 'stream-probes', turn, step, count: actions.size, settled, ...overlap,
+        waitMs: Math.max(0, reader.elapsedMs - streamMs),
+      });
+    }
     const natives = this.#completeCalls(turn, step, parser, functions, response, finish);
+    const prepared = response.shellPreparation?.summary(streamEnd);
+    if (prepared) this.#deps.journal.write('plugin:tf-agent/note', {
+      note: 'shell-preparation', turn, step, ...prepared, accepted: !!frame.functionStep,
+    });
     const repetitive = this.#report(
       turn,
       step,
@@ -195,9 +238,12 @@ export class ModelStream {
     }
     return {
       finish,
+      beforeContent: reader.firstContentMs === undefined && !response.blocks.callCount && !response.blocks.invalid &&
+        !response.usage.totals?.outputTokens && !response.usage.totals?.inputTokens,
       usage: response.usage.totals,
       reasoningChars: response.reasoningChars,
       repetitive,
+      nativeWindow: response.nativeRead && { read: response.nativeRead, streamEnd },
       dsmlRunaway: response.dsmlRunaway,
     };
   }
@@ -210,7 +256,7 @@ export class ModelStream {
     const wireStreamUsage = limitOf(effLimits, 'streamUsage');
     const wireMaxRetries = limitOf(effLimits, 'maxRetries');
     const wireRetryBackoffMs = limitOf(effLimits, 'retryBackoffMs');
-    const rawWireTools = functions
+    const rawWireTools = settings.program ? (functions ? settings.program.projection?.tools ?? settings.program.tools : undefined) : functions
       ? (settings.withHistory ? HISTORY_TOOLS : FUNCTION_TOOLS)
       : settings.values.assemblyPolicy === 'plan'
         ? timeline.lastPlan === null || timeline.lastPlan.tools === null
@@ -291,6 +337,12 @@ export class ModelStream {
   ): void {
     const { journal, counters } = this.#deps;
     const { blocks, usage } = response;
+    const probes = this.#deps.frame.probes;
+    if (probes && !this.#deps.env.aborted &&
+        (chunk.type === 'tool-call-delta' || (chunk.type === 'block-end' && chunk.block.type === 'tool-call'))) {
+      probes.beforeNative(cmd => this.#startProbe(turn, step, cmd));
+    } else if (chunk.type === 'text-delta' || chunk.type === 'finish' ||
+        (chunk.type === 'block-end' && chunk.block.type !== 'reasoning')) probes?.close();
     switch (chunk.type) {
       case 'text-delta':
         blocks.appendText(chunk.index, chunk.text);
@@ -308,6 +360,7 @@ export class ModelStream {
         if (chunk.block.type === 'text' && typeof chunk.block.text === 'string') {
           const tail = blocks.endText(chunk.index, chunk.block.text, journal.warn);
           if (tail) this.#text(turn, step, chunk.index, tail, parser, response, functions);
+          this.#deps.frame.shell?.endBlock('text', chunk.index, blocks.matchesText(chunk.index, chunk.block.text));
         } else {
           blocks.add(chunk, functions);
           if (chunk.block.type === 'reasoning' && typeof chunk.block.text === 'string') {
@@ -315,6 +368,10 @@ export class ModelStream {
             if (tail) {
               response.reasoningChars += tail.length;
               this.#reasoning(turn, step, { type: 'reasoning-delta', index: chunk.index, text: tail }, functions);
+            }
+            this.#deps.frame.shell?.endBlock('reasoning', chunk.index, blocks.matchesReasoning(chunk.index, chunk.block.text));
+            if (!this.#deps.env.aborted && blocks.matchesReasoning(chunk.index, chunk.block.text)) {
+              this.#deps.frame.probes?.endBlock(chunk.index, cmd => this.#startProbe(turn, step, cmd));
             }
           }
         }
@@ -336,6 +393,30 @@ export class ModelStream {
         if (functions) response.replayState = chunk.replayState;
         break;
     }
+    const read = response.nativeRead;
+    if (!read || response.finish || blocks.invalid || this.#deps.env.aborted) return;
+    if (chunk.type === 'tool-call-delta') {
+      // Avoid concatenating or parsing every partial JSON buffer.
+      if (!chunk.argumentsDelta.trimEnd().endsWith('}')) return;
+    } else if (chunk.type !== 'block-end' || chunk.block.type !== 'tool-call') return;
+    const item = blocks.callAt(chunk.index);
+    if (item?.name === 'streambash' && blocks.callCount <= 16) {
+      const tools = this.#deps.settings.program?.projection?.tools;
+      if (tools) (response.shellPreparation ??= new ShellPreparation(tools)).prepare(item);
+    }
+    this.#advanceRead(response, turn, step, chunk.type === 'tool-call-delta' ? 'delta' : 'block');
+  }
+
+  #advanceRead(response: ResponseState, turn: number, step: number, phase: 'delta' | 'block' | 'settled') {
+    const { dispatch, dispatcher, frame, env } = this.#deps;
+    const { nativeRead: read, blocks } = response;
+    if (!read || !response.readSignal || response.readSignal.aborted || response.finish ||
+        env.aborted || env.turnNumber !== turn || blocks.invalid || blocks.callCount > 16 ||
+        frame.stepCommandIds.some(id => !read.owns(id))) return;
+    const next = read.advance(blocks.calls(), phase, id => dispatch.commands.get(id)?.status);
+    if (!next) return;
+    dispatcher.handleParserEvent({ type: 'command', command: next.cmd }, turn, step);
+    dispatcher.afterActive(() => this.#advanceRead(response, turn, step, 'settled'));
   }
 
   #text(
@@ -348,6 +429,10 @@ export class ModelStream {
     functions: boolean,
   ): void {
     const { env, journal, dispatcher } = this.#deps;
+    if (this.#deps.frame.shell) {
+      this.#deps.frame.shell.feed('text', index, text);
+      return;
+    }
     env.live.textIndex = index;
     if (functions) {
       if (response.legacyCandidate === null) {
@@ -395,6 +480,10 @@ export class ModelStream {
     functions: boolean,
   ): void {
     const { env, journal, round } = this.#deps;
+    if (this.#deps.frame.shell) {
+      this.#deps.frame.shell.feed('reasoning', chunk.index, chunk.text);
+      return;
+    }
     if (!round.reasoningHit) {
       const probe = round.reasoningProbeTail + chunk.text;
       // 0.6.3（R54）：判据收窄到**真命令名**（旧判据只要出现 `<tf-` 就报——模型在思考里
@@ -423,6 +512,14 @@ export class ModelStream {
       round.reasoningProbeTail = probe.slice(-24);
     }
     env.live.pushReasoning(chunk.index, chunk.text);
+    if (!env.aborted) this.#deps.frame.probes?.feed(chunk.index, chunk.text, cmd => this.#startProbe(turn, step, cmd));
+  }
+
+  #startProbe(turn: number, step: number, command: TfCommand): void {
+    const { dispatch, dispatcher, journal } = this.#deps;
+    if (dispatch.commands.has(command.id)) return;
+    dispatcher.handleParserEvent({ type: 'command', command }, turn, step);
+    journal.write('plugin:tf-agent/note', { note: 'stream-probe-start', turn, step, cmdId: command.id });
   }
 
   #finishReason(reader: StreamReader, response: ResponseState): FinishReasonLike {
@@ -473,7 +570,7 @@ export class ModelStream {
       const text = response.legacyCandidate;
       // Do not dispatch speculatively. Explanations can start with a literal
       // tag, and a real function call can arrive after the last text chunk.
-      const events = finish.kind === 'stop' && !incoming.length && !blocks.invalid
+      const events = !settings.program && finish.kind === 'stop' && !incoming.length && !blocks.invalid
         ? [...parser.feed(text), ...parser.end()] : [];
       if (events.some(e => e.type === 'command') &&
           events.every(e => e.type === 'command' || e.type === 'done' || (e.type === 'text' && !e.text.trim()))) {
@@ -482,22 +579,36 @@ export class ModelStream {
         env.live.pushText(text);
       }
     }
-    const natives = functions || settings.functionFallback ? [] : blocks.hostCalls(turn, step);
-    if (blocks.invalid || (settings.functionFallback && incoming.length)) frame.invalidInvoke = true;
+    const natives = functions || settings.functionFallback || settings.program ? [] : blocks.hostCalls(turn, step);
+    if (blocks.invalid || (!functions && (settings.functionFallback || settings.program) && incoming.length)) frame.invalidInvoke = true;
     // Incomplete or ambiguous native batches never reach the host executor.
     if (functions && (finish.kind === 'tool-calls' || (finish.kind === 'stop' && incoming.length))) {
-      const calls = parseFunctions(incoming, settings.withHistory);
-      if (
-        !calls?.length ||
-        frame.stepCommandIds.length ||
-        frame.invalidInvoke ||
-        calls.some(c => dispatch.commands.has(c.id))
-      ) {
+      const calls = settings.program ? programCalls(incoming, settings.program.projection?.tools, response.shellPreparation) : parseFunctions(incoming, settings.withHistory);
+      const issue = frame.invalidInvoke ? 'invalid-stream'
+        : !incoming.length ? 'empty'
+        : !calls?.length ? settings.program ? programRejection(incoming, settings.program.projection?.tools) : 'invalid-arguments'
+        : response.nativeRead && !response.nativeRead.matchesBatch(calls) ? 'early-read-mismatch'
+        : frame.stepCommandIds.some(id => !response.nativeRead?.owns(id) && !frame.probes?.owns(id)) ? 'mixed-commands'
+        : calls.some(c => !response.nativeRead?.owns(c.id) && dispatch.commands.has(c.id)) ? 'duplicate-id'
+        : undefined;
+      if (issue || !calls) {
+        const read = response.nativeRead;
+        const verified = !calls && !frame.invalidInvoke && !env.aborted && read &&
+          frame.stepCommandIds.every(id => read.owns(id)) ? read.confirmedPrefix(incoming) : undefined;
+        if (verified) {
+          // Correlate the observations, but do not replay the incomplete assistant block.
+          frame.functionStep = new NativeFeedback(functionStep(verified, new Map(), undefined));
+        }
         frame.invalidInvoke = true;
-        journal.write('plugin:tf-agent/fault', { fault: 'invalid-function-batch', turn, step, count: incoming.length });
+        journal.write('plugin:tf-agent/fault', { fault: 'invalid-function-batch', turn, step, count: incoming.length, issue,
+          ...(verified && { recoveredReads: verified.length }) });
       } else {
-        frame.functionStep = new NativeFeedback(functionStep(calls, blocks.ordered(), replayState));
-        for (const c of calls) dispatcher.handleParserEvent({ type: 'command', command: c.cmd }, turn, step);
+        const single = incoming.length === 1 && settings.program?.projection ? incoming[0] : undefined;
+        const probeId = single?.name ? frame.probes?.claim(single.name, single.arguments, dispatch.commands) : undefined;
+        const pending = response.nativeRead?.commit(calls) ?? calls;
+        frame.functionStep = new NativeFeedback(functionStep(calls, blocks.ordered(), replayState), probeId, response.nativeRead?.aliases);
+        if (probeId) journal.write('plugin:tf-agent/note', {note:'stream-probe-reuse', turn, step, cmdId:probeId});
+        else for (const c of pending) dispatcher.handleParserEvent({ type: 'command', command: c.cmd }, turn, step);
       }
     }
     // v0.3.2：finish=max-tokens 本身就是"输出被截断"的硬信号（即使命令恰好闭合，

@@ -98,7 +98,7 @@ export class WorkspaceChanges {
     const raw = cmd.attrs.path;
     if (!this.#hooks.enabled || !raw) return;
     try {
-      const abs = this.#files.resolvePath(raw);
+      const abs = this.#files.localPath(raw);
       const workspace = this.#files.root;
       const rel = relative(workspace,abs);
       this.#pending.set(cmd.id,{workspace,path:rel && !rel.startsWith('..') ? rel : abs,before:facts(abs)});
@@ -114,7 +114,7 @@ export class WorkspaceChanges {
     const { workspace, path, before } = pending;
     try {
       if (!samePath(workspace,this.#files.root)) throw new Error('workspace changed');
-      const after = facts(this.#files.resolvePath(path));
+      const after = facts(this.#files.localPath(path));
       const reason = before.tooLarge || after.tooLarge ? 'snapshot_too_large'
         : snapshotReason(before.text, after.text, { binary:before.binary || after.binary });
       const entry = this.#store.begin({
@@ -181,7 +181,7 @@ export class WorkspaceChanges {
   }
 
   #revert(cmd           , entry             )          {
-    const abs = this.#files.resolvePath(entry.path);
+    const abs = this.#files.localPath(entry.path, true);
     const plan = planRevert(entry, cmd.attrs.expected ?? '', facts(abs).hash);
     if (!plan.ok) return fail(plan.reason);
     if (plan.before === null || !entry.snapshots) return fail('invalid_change_receipt: snapshots missing');

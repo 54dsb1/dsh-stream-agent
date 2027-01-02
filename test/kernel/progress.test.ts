@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { repetitiveReasoning, dependencyHints } from '../../src/kernel/progress.ts';
+import { ProgressAdvice, repetitiveReasoning, dependencyHints } from '../../src/kernel/progress.ts';
 
 test('dependency hints use observed imports, avoid ambiguous, external and unobserved files',()=>{
  const f=(path,text='')=>({path,text,handle:'obs:read:r1@v1'});
@@ -25,3 +25,16 @@ test('repetition detector ignores short or distinct samples and retains no previ
   assert.equal(repetitiveReasoning(unique),false);
 });
 
+
+test('large observation hint is turn-local, rare and resets across writes',()=>{
+ const progress = new ProgressAdvice(true);
+ const sample=(step:number,returnedChars:number,changed=false)=>
+   progress.observe({step,returnedChars,changed,timing:null,profile:false,reasoning:0,writes:[]});
+ assert.equal(sample(1,8192),undefined);
+ assert.equal(sample(2,10000,true),undefined);
+ assert.equal(sample(3,10001),undefined);
+ assert.equal(sample(4,8191),undefined);
+ assert.equal(sample(8,9100),undefined);
+ assert.equal(sample(9,12000)?.note,'large-observation-context');
+ assert.equal(sample(10,12000),undefined);
+});

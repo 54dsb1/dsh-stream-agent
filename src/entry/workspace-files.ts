@@ -1,6 +1,6 @@
 // Local file operations share the session root and the same sensitive-path policy.
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { appendFileSync, closeSync, existsSync, lstatSync, realpathSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { MAX_GUARDED_FILE_BYTES } from '../kernel/change-store.ts';
 import type { TfCommand } from '../kernel/parser.ts';
 import { isSecretPath, secretReadRefusalDetail } from '../kernel/security.ts';
@@ -13,7 +13,10 @@ export class WorkspaceFiles {
   root: string;
   readonly #allowSensitivePaths: boolean;
 
-  constructor(root: string, allowSensitivePaths: boolean) {
+  readonly #policy?: () => unknown;
+
+  constructor(root: string, allowSensitivePaths: boolean, policy?: () => unknown) {
+    this.#policy = policy;
     this.root = root;
     this.#allowSensitivePaths = allowSensitivePaths;
   }
@@ -26,6 +29,38 @@ export class WorkspaceFiles {
    */
   resolvePath(raw: string): string {
     return resolve(this.root, raw);
+  }
+
+  /** Direct operations have no host executor to enforce path or write policy. */
+  localPath(raw: string, write = false): string {
+    const rel = relative(this.root, this.resolvePath(raw));
+    if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep) || (write && !rel))
+      throw new Error('workspace-boundary: 本地操作需要工作区内的具体路径');
+    let path = realpathSync.native(this.root);
+    for (const part of rel ? rel.split(sep) : []) {
+      if (process.platform === 'win32' && /:|[. ]$/.test(part))
+        throw new Error('workspace-boundary: 无法确认 Windows 路径');
+      path = join(path, part);
+      if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink())
+        throw new Error('workspace-boundary: 本地操作不跟随链接');
+    }
+    if (!this.#allowSensitivePaths && isSecretPath(path)) throw new Error(secretReadRefusalDetail(raw));
+    if (write && this.#policy) {
+      const policy = this.#policy() as { mode?: string; workspaceRoot?: string; additionalWritableRoots?: string[] } | undefined;
+      if (policy?.mode !== 'workspace-write' && policy?.mode !== 'danger-full-access')
+        throw new Error('read-only: 宿主未允许本地写入');
+      if (policy.mode === 'workspace-write') {
+        const roots = [policy.workspaceRoot ?? this.root, ...(policy.additionalWritableRoots ?? [])];
+        const allowed = roots.some(root => {
+          try {
+            const child = relative(realpathSync.native(root), path);
+            return !!child && !isAbsolute(child) && child !== '..' && !child.startsWith('..' + sep);
+          } catch { return false; }
+        });
+        if (!allowed) throw new Error('workspace-boundary: 目标不在宿主的可写目录内');
+      }
+    }
+    return path;
   }
 
   /** 0.6.2（第十一轮 B）：目标文件当前字节数；缺失 / 非普通文件 / stat 失败 → null。
@@ -88,7 +123,7 @@ export class WorkspaceFiles {
       return { ok: false, detail: secretReadRefusalDetail(raw) };
     }
     try {
-      const abs = this.resolvePath(raw);
+      const abs = this.localPath(raw, true);
       let prefix = '';
       if (existsSync(abs)) {
         const info = statSync(abs);
@@ -128,7 +163,7 @@ export class WorkspaceFiles {
       return { error: secretReadRefusalDetail(raw) };
     }
     try {
-      const abs = this.resolvePath(raw);
+      const abs = this.localPath(raw, true);
       let existing = '';
       if (existsSync(abs)) {
         const info = statSync(abs);
@@ -190,7 +225,7 @@ export class WorkspaceFiles {
       return { content: secretReadRefusalDetail(raw), isError: true };
     }
     try {
-      const abs = this.resolvePath(raw);
+      const abs = this.localPath(raw);
       const info = statSync(abs);
       if (!info.isFile()) return { content: `read-not-file: ${raw} 不是普通文件`, isError: true };
       if (info.size > MAX_GUARDED_FILE_BYTES) {
@@ -220,16 +255,18 @@ export class WorkspaceFiles {
       const limRaw = cmd.attrs['limit_chars'] ?? cmd.attrs['limit'] ?? '4000';
       if (!/^\d+$/.test(offRaw)) return { content: `invalid-offset-chars:${offRaw}（须为非负整数，单位是字符）`, isError: true };
       if (!/^\d+$/.test(limRaw)) return { content: `invalid-limit-chars:${limRaw}（须为正整数，单位是字符）`, isError: true };
-      const offset = Number(offRaw);
+      let offset = Number(offRaw);
       const limit = Math.min(Math.max(1, Number(limRaw)), 20_000);
       if (offset > text.length) {
         return { content: `offset-chars-out-of-range: ${offset} > 内容长度 ${text.length}`, isError: true };
       }
-      const end = Math.min(text.length, offset + limit);
+      if (offset > 0 && /[\uDC00-\uDFFF]/.test(text[offset] ?? '')) offset--;
+      let end = Math.min(text.length, offset + limit);
+      if (/[\uDC00-\uDFFF]/.test(text[end] ?? '')) end++;
       const slice = text.slice(offset, end);
-      const keyLabel = key !== undefined && key !== '' ? ` select_key="${key}"` : '';
+      const keyLabel = key !== undefined && key !== '' ? ` select_key="${key.replace(/"/g, '&quot;')}"` : '';
       const cont = end < text.length
-        ? `；续读：<tf-read path="${raw.replace(/"/g, '&quot;')}" offset_chars="${end}" limit_chars="${limit}"/>\n（offset_chars 是字符位置，不是行号）`
+        ? `；续读：<tf-read path="${raw.replace(/"/g, '&quot;')}" offset_chars="${end}" limit_chars="${limit}"${keyLabel}/>\n（offset_chars 是字符位置，不是行号）`
         : '';
       return { content: `[tf-read${keyLabel} chars ${offset}-${end} of ${text.length}]${cont}\n${slice}` };
     } catch (error) {
@@ -253,7 +290,7 @@ export class WorkspaceFiles {
         const raw = cmd.attrs['path'] ?? '';
         const denied = guard(raw);
         if (denied !== null) return { content: `tf-mkdir: ${denied}`, isError: true };
-        const abs = this.resolvePath(raw);
+        const abs = this.localPath(raw, true);
         const recursive = cmd.attrs['recursive'] !== 'false';
         if (existsSync(abs)) {
           const info = statSync(abs);
@@ -270,7 +307,7 @@ export class WorkspaceFiles {
         if (raw === '.' || raw === './' || raw === '/' || /^[A-Za-z]:[\\/]?$/.test(raw)) {
           return { content: `rm-refused: 拒绝删除工作区根/磁盘根（${raw}）——请给出具体路径`, isError: true };
         }
-        const abs = this.resolvePath(raw);
+        const abs = this.localPath(raw, true);
         const recursive = cmd.attrs['recursive'] === 'true';
         const force = cmd.attrs['force'] === 'true';
         if (!existsSync(abs)) {
@@ -290,8 +327,8 @@ export class WorkspaceFiles {
         if (deniedFrom !== null) return { content: `tf-mv from: ${deniedFrom}`, isError: true };
         const deniedTo = guard(to);
         if (deniedTo !== null) return { content: `tf-mv to: ${deniedTo}`, isError: true };
-        const fromAbs = this.resolvePath(from);
-        const toAbs = this.resolvePath(to);
+        const fromAbs = this.localPath(from, true);
+        const toAbs = this.localPath(to, true);
         if (fromAbs === toAbs) return { content: `mv-noop: from 与 to 相同（${from}）`, isError: true };
         if (!existsSync(fromAbs)) return { content: `mv-not-found: ${from}`, isError: true };
         if (existsSync(toAbs) && cmd.attrs['overwrite'] !== 'true') {
@@ -309,7 +346,7 @@ export class WorkspaceFiles {
       const raw = cmd.attrs['path'] ?? '';
       const denied = guard(raw);
       if (denied !== null) return { content: `tf-stat: ${denied}`, isError: true };
-      const abs = this.resolvePath(raw);
+      const abs = this.localPath(raw);
       if (!existsSync(abs)) {
         return { content: JSON.stringify({ path: raw, exists: false }, null, 2) };
       }
@@ -342,8 +379,8 @@ export class WorkspaceFiles {
     const maxRaw = cmd.attrs['max'] ?? '200';
     if (!/^\d+$/.test(maxRaw)) return { content: `invalid-max:${maxRaw}（tf-glob max 须为正整数）`, isError: true };
     const max = Math.max(1, Math.min(Number(maxRaw), 10_000));
-    const baseAbs = this.resolvePath(baseRaw);
     try {
+      const baseAbs = this.localPath(baseRaw);
       if (!existsSync(baseAbs)) return { content: `glob-path-not-found: ${baseRaw}`, isError: true };
       if (!statSync(baseAbs).isDirectory()) return { content: `glob-not-directory: ${baseRaw}`, isError: true };
       const found: string[] = [];

@@ -63,7 +63,8 @@ export class WorkspaceResults {
   constructor(hooks: Hooks) { this.#hooks = hooks; }
 
   store(cmd: TfCommand, handle: string, obs: Pick<ObservationLedger, 'contentOf'>,
-    cfg: ResultStoreOptions, root: string | undefined, native: boolean): string | null {
+    cfg: ResultStoreOptions, root: string | undefined, native: boolean,
+    render: typeof renderStoredResult = renderStoredResult): string | null {
     if (!cfg.enabled || cfg.thresholdChars <= 0 || !handle) return null;
     if (this.#root !== root) {
       this.#root = root;
@@ -77,7 +78,7 @@ export class WorkspaceResults {
       try {
         if (!root || directory(root, cfg.dir, false) !== dirname(cached.file)
           || !lstatSync(cached.file).isFile()) throw Error('Missing local result');
-        return this.#render(handle, cached, readFileSync(cached.file, 'utf8'));
+        return this.#render(handle, cached, readFileSync(cached.file, 'utf8'), render);
       } catch {
         this.#entries.delete(handle);
         this.#hooks.log('plugin:tf-agent/cache', {cause:'result-store-reread-failed', ...source, store:cached.store});
@@ -119,7 +120,7 @@ export class WorkspaceResults {
         this.#entries.delete(oldest);
         this.#hooks.log('plugin:tf-agent/cache', {cause:'result-store-block-evict', handle:oldest, kept:RESULT_STORE_BLOCKS_MAX});
       }
-      return this.#render(handle, entry, raw);
+      return this.#render(handle, entry, raw, render);
     } catch (error) {
       this.#hooks.log('plugin:tf-agent/fault', {
         fault:'result-store-failed', ...source, dir:cfg.dir,
@@ -130,8 +131,8 @@ export class WorkspaceResults {
     }
   }
 
-  #render(handle: string, entry: Stored, raw: string): string {
-    const text = renderStoredResult({ ...entry, handle, text:raw });
+  #render(handle: string, entry: Stored, raw: string, render: typeof renderStoredResult): string {
+    const text = render({ ...entry, handle, text:raw });
     const bytes = utf8Bytes(text);
     if (bytes > RESULT_STORE_BLOCK_CACHE_MAX_BYTES) return text;
     for (const previous of this.#entries.values()) {

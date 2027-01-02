@@ -18,23 +18,30 @@ export class NativeFeedback {
   readonly #ids: Set<string>;
   readonly #shown = new Set<string>();
 
-  constructor(step: StepFunctions) {
+  // The provider still sees its own call id. Only the lookup of the
+  // executed command and its observation use the already completed probe.
+  readonly #probeId?: string;
+  readonly #aliases?: ReadonlyMap<string, string>;
+  constructor(step: StepFunctions, probeId?: string, aliases?: ReadonlyMap<string, string>) {
+    this.#aliases = aliases;
     this.step = step;
+    if (step.calls.length === 1) this.#probeId = probeId;
     this.#ids = new Set(step.calls.map(call => call.id));
   }
 
-  owns(id: string): boolean { return this.#ids.has(id); }
+  owns(id: string): boolean { return this.#ids.has(id) || id === this.#probeId; }
 
   stored(handle: string): void { this.#shown.add(handle); }
 
   take(id: string, text: string): boolean {
+    if (id === this.#probeId) id = this.step.calls[0]!.id;
     if (!this.#ids.has(id)) return false;
     this.step.results.set(id, text);
     return true;
   }
 
   observation(id: string, handle: string | null, body: string): string | undefined {
-    if (!this.#ids.has(id)) return;
+    if (!this.owns(id)) return;
     if (!handle) return body;
     this.#shown.add(handle);
     return `[handle=${handle}]\n${body}`;
@@ -47,9 +54,11 @@ export class NativeFeedback {
     delta: DirectoryDelta,
     notes: readonly (string | null | undefined)[],
   ) {
-    const results = this.step.calls.map(({ id }) => {
-      const record = records.get(id);
-      const refusal = rejected.get(id);
+    const delivered = new Set<string>();
+    const results = this.step.calls.map(call => {
+      const id = this.#aliases?.get(call.id) ?? call.id;
+      const record = records.get(this.#probeId ?? id);
+      const refusal = rejected.get(this.#probeId ?? id);
       const error = record?.status !== 'ok' || refusal !== undefined;
       let text = this.step.results.get(id);
       if (text === undefined) {
@@ -57,6 +66,12 @@ export class NativeFeedback {
         text = [status, refusal?.detail ?? record?.detail, disk.get(id), record?.handle].filter(Boolean).join(' ');
         if (record?.handle) this.#shown.add(record.handle);
       }
+      // The original response precedes its aliases in this atomic exchange.
+      // Keep the original bytes once, all provider IDs, and full errors.
+      if (!error && id !== call.id && delivered.has(id) && text.length >= 1024) {
+        return { text: 'Identical to tool result ' + id + ' in this batch.', error };
+      }
+      delivered.add(call.id);
       return { text: redactSecrets(text), error };
     });
 

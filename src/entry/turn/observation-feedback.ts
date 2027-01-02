@@ -74,7 +74,7 @@ export class ObservationFeedback {
       const result =
         rec.cmd.name === 'tf-read'
           ? this.#read(rec, obs, obs.payload.rendered, batch, window)
-          : this.#tool(rec, obs, obs.payload.rendered);
+          : this.#tool(rec, obs, obs.payload.rendered, batch);
       entries.push('body' in result ? this.#render(rec, obs, result, batch) : result);
     }
     batch.highInjected = entries.length > 0;
@@ -82,7 +82,8 @@ export class ObservationFeedback {
       stage(() => delivery.noteFeedback(kind, content));
     };
     const remaining = entries.filter(entry => {
-      if (!entry.cmdId || !frame.functionStep?.take(entry.cmdId, entry.content)) return true;
+      if (!entry.cmdId || !(frame.streamResults?.take(entry.cmdId, entry.content) ||
+          frame.functionStep?.take(entry.cmdId, entry.content))) return true;
       noteFeedback(entry.kind, entry.content);
       return false;
     });
@@ -265,12 +266,12 @@ export class ObservationFeedback {
     return { body, feedbackClass };
   }
 
-  #tool(rec: CommandRecord, obs: ObservationResult, rendered: string): Body | ObservationEntry {
+  #tool(rec: CommandRecord, obs: ObservationResult, rendered: string, batch: FeedbackBatch): Body | ObservationEntry {
     const { journal, settings, memory, delivery } = this.#deps;
     if (rec.cmd.name === 'tf-code' && rec.output !== undefined) {
       return { body: redactSecrets(rec.output), feedbackClass: 'full' };
     }
-    const stored = delivery.storeResultIfLarge(rec, obs);
+    const stored = delivery.storeResultIfLarge(rec, obs, batch.stage);
     if (stored !== null) return { cmdId: rec.cmd.id, content: stored, kind: 'handle' };
     const rawForProjection = obs.handle !== null ? (settings.obs.contentOf(obs.handle) ?? rendered) : rendered;
     // 只对「测试/命令/搜索」类结果做确定性投影；office/tf-call 等结构化结果
@@ -373,7 +374,7 @@ export class ObservationFeedback {
         delivery.markObservationDelivered(body, obs.handle, batch.seen);
       }
     }
-    const observationContent =
+    const observationContent = frame.streamResults?.owns(rec.cmd.id) ? body :
       frame.functionStep?.observation(rec.cmd.id, obs.handle, body) ??
       `[tf-stream:observation handle=${obs.handle ?? ''} key=${observationKey(rec.cmd)}]\n${body}` +
         (feedbackClass === 'dedup' ? '' : `\n（细节用 tf-peek handle="${obs.handle}" from_line=.. to_line=.. 取回）`);

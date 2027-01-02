@@ -1,5 +1,5 @@
 // Convert host session events and preserve user attachments.
-                                                            
+                                                                           
 import { detailString } from './host-capabilities.js';
                                                                                     
 import { normalizeProse, visibleAssistantProse } from './turn-feedback.js';
@@ -301,4 +301,36 @@ export function extractUserMessageContent(content         )                     
 export function debugTrace(milestone        , detail          )       {
   if (process.env.STREAM_LOOP_DEBUG !== '1') return;
   console.error(`[stream-loop:debug] ${milestone}${detail === undefined ? '' : ` :: ${detailString(detail)}`}`);
+}
+
+// The host projects the active branch, compacted ranges and attachment
+// offloads. Reading the raw event log instead would resurrect hidden messages.
+// Only restore conversation content. Tools, replay signatures, temporary
+// runtime samples and agent instructions have separate lifecycles.
+export function conversationHistory(session         )                  {
+  const host = session                                                         ;
+  if (typeof host?.deriveMessages !== 'function') return [];
+  const history                  = [];
+  for (const item of host.deriveMessages()) {
+    if (!item || typeof item !== 'object') continue;
+    const { role, source, content } = item     
+                                                                                                                                
+     ;
+    if (role === 'user') {
+      // DSH supplies an agent's original assignment as a labelled relay,
+      // sometimes its only user-role input. Preserve it as history only.
+      const relay = (source?.kind === 'agent-message' || source?.kind === 'subagent-settled') &&
+        typeof source.senderSessionId === 'string' && source.senderSessionId.length > 0;
+      if (!relay && source?.kind !== 'user' && source?.kind !== 'compact-checkpoint') continue;
+      const { text, media } = extractUserMessageContent(content);
+      if (text || media.length) history.push({ role, content: text, ...(media.length ? { media } : {}) });
+    } else if (role === 'assistant' && source?.kind === 'model') {
+      const text = extractUserMessageContent(content).text;
+      if (!text.trim()) continue;
+      history.push({ role, content: text, source: {
+        kind: 'model', provider: source.provider || 'unknown', model: source.model || 'unknown',
+      } });
+    }
+  }
+  return history;
 }

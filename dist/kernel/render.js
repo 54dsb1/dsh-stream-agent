@@ -309,7 +309,7 @@ export function renderHash(messages                          )         {
 // ContextRenderer
 // ---------------------------------------------------------------------------
 
-                                                                  
+                                                                                      
 
                        
                                  
@@ -409,6 +409,17 @@ export class ContextRenderer {
   }
 
   // ------------------------------------------------------------------ 追加区
+
+  /** DSH snapshots supersede earlier ones. Keep the exact position sent on
+   * the wire so native assistant turns extend the previous input. Only a
+   * renderer-owned block can suppress an update, even after compaction. */
+  syncRuntimeContext(snapshot        )       {
+    const latest = this.#appendBlocks.findLast(block => block.kind === 'runtime-context');
+    if (!latest && !snapshot) return;
+    const content = snapshot || 'The previous runtime-context snapshot is no longer active.';
+    if (latest?.message.content === content) return;
+    this.#appendBlocks.push(appendBlock('runtime-context', { role: 'user', content }));
+  }
 
   /** 追加历史消息（assistant / user / tool）。system 归稳定前缀所有，此处禁止。 */
   appendHistory(msg               )       {

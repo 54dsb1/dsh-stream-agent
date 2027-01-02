@@ -78,7 +78,7 @@
         #     codeMaxWallMs: 120000     # tf-code 墙钟（未设 = 跟随宿主 runtime.timeout.maxMs）
         #
         # limitsByChannel / limitsByTier 可再按通道/档位覆盖（docs/limits.md §3）。
-        streamIdleTimeoutMs: 30000
+        streamIdleTimeoutMs: 90000
         # K1：tf-code 默认关闭；显式开启见 docs/protocol.md（前提 K2–K6）。
         enableCode: false
         # projectDir 设置工作目录。命令执行后回灌结果，普通正文或可选 tf-final 均可结束。

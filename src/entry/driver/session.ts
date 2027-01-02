@@ -107,7 +107,8 @@ export class DriverSession {
     // 0.6.0（PE-3）：文件句柄 stat 校验的解析根（未注入 projectDir = 进程 cwd）。
     // 0.6.0 收口（核验 P2）：resolve 归一（相对 projectDir / 尾分隔符 / `..` 段）——
     // #changePath、回执 workspace、绑定 path 共用同一根形态。
-    this.files = new WorkspaceFiles(resolve(config.projectDir ?? process.cwd()), config.allowSensitivePaths === true);
+    this.files = new WorkspaceFiles(resolve(config.projectDir ?? process.cwd()),
+      config.allowSensitivePaths === true, ports.resolveSandboxPolicy);
     this.workspaceRoot = config.projectDir !== undefined && config.projectDir !== '' ? this.files.root : undefined;
     this.#projectDir = config.projectDir;
     this.changes = new WorkspaceChanges(this.files, {
@@ -117,6 +118,8 @@ export class DriverSession {
       log: data => journal.write('plugin:tf-agent/change', data),
       restored: (path, hash) => {
         if (ports.revisionFacts) this.revisionGuard.noteWrite(path, hash);
+        if (hash === 'missing') ports.continuity?.files.confirmMissing(path);
+        else ports.continuity?.files.observe(path);
         onRestore(path);
       },
     });

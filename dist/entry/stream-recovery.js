@@ -101,14 +101,21 @@ export function recoveryDelay(baseMs        , status         , hint         , ra
   return Math.min(MAX_GATEWAY_WAIT, Math.ceil(baseMs * (8 + 4 * random())));
 }
 
-/** One shared recovery allowance per turn. Successful steps never replenish it.
- * A transient failure preserves the native history and outgoing tool schemas.
- * Only an explicit capability rejection warrants changing the wire protocol.
+/** One general recovery per turn. Projected pre-content setup errors share
+ * the configured turn limit. A throttle and a gateway disconnect may both
+ * occur during one setup, but the same class cannot loop. Only successful
+ * tool progress starts a new setup. No extra retries for partial responses.
  */
 export class StreamRecovery {
   #used = false;
+  #setupAttempts = 0;
+           #setupFailures = new Set                        ();
 
-  interrupt(finish                  , usingFunctions         ) {
+  toolRoundTrip()       {
+    this.#setupFailures.clear();
+  }
+
+  interrupt(finish                  , usingFunctions         , setupLimit         ) {
     const code = finishCode(finish);
     const detail = finishDetail(finish);
     const status = httpStatus(finish);
@@ -119,11 +126,23 @@ export class StreamRecovery {
       (TOOL_REJECTIONS.has(code) || (['INVALID_REQUEST', 'UNSUPPORTED_OPTION'].includes(code)
       && /\btools?\b|tool_choice|function calling/i.test(detail)));
     const fatal = status === 401 || status === 403 || (!rejectedTools && isNonRetryableStreamCode(code) && !overflow);
-    const fault = fatal ? 'stream-fatal' : this.#used ? 'stream-error-exhausted' : 'stream-' + finish.kind;
+    const cause = status === 429 ? 'throttle'
+      : status === 502 || status === 503 || status === 504 ? 'gateway' : undefined;
+    const setup = setupLimit !== undefined && cause !== undefined;
+    const allowed = setup
+      ? (!this.#used || this.#setupAttempts > 0) && this.#setupAttempts < setupLimit && !this.#setupFailures.has(cause)
+      : !this.#used;
+    const fault = fatal ? 'stream-fatal' : !allowed ? 'stream-error-exhausted' : 'stream-' + finish.kind;
     // Do not retry sooner than instructed, or block a turn for an unbounded interval.
     const excessiveWait = retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter > MAX_GATEWAY_WAIT;
-    const retry = !fatal && !this.#used && !excessiveWait;
-    if (retry) this.#used = true;
+    const retry = !fatal && allowed && !excessiveWait;
+    if (retry) {
+      this.#used = true;
+      if (setup) {
+        this.#setupFailures.add(cause);
+        this.#setupAttempts++;
+      }
+    }
     return { code, detail, fault, retry, rejectedTools, temporary, status, retryAfter };
   }
 }

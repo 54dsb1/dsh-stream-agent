@@ -1,5 +1,6 @@
 // Host inbox entries are pending work, not yet user/message history. Keep one
 // queue for both the desktop editor and the driver's next step boundary.
+import { replayInbox } from './inbox-projections.js';
 import { extractUserMessageContent } from '../session-events.js';
 
                                
@@ -23,41 +24,42 @@ function validTarget(target         )                        {
 }
 
 export class AgentInbox {
-           #queues                                      = { 'next-turn': [], 'next-step': [] };
+           #queues                                     ;
            #append                          ;
            #deliver                                 ;
            #notify        ;
   #interrupted                 = [];
+  #claimed                 = [];
+
+  // Preserve object identity for the host's pre-step middleware. These
+  // messages already have user/message events and must never be written twice.
+  takeClaimed()                 {
+    const messages = this.#claimed;
+    this.#claimed = [];
+    return messages;
+  }
 
   constructor(append                          , deliver                                 , notify        , seed                    ) {
     this.#append = append;
     this.#deliver = deliver;
     this.#notify = notify;
-    // Replay committed edits only. Claims that never reached step/start are
-    // recoverable after a host-recorded interruption, never across a fork.
-    let pending                 = [];
-    for (const row of seed) {
-      const event = row                                                            ;
-      if (event?.type === 'agent/inbox/spliced') {
-        const data = event.data          ;
-        if (!validTarget(data?.target) || !Array.isArray(data.inserted)) throw new Error('Invalid stored agent inbox splice');
-        const queue = this.#queues[data.target];
-        const count = data.removedCount ?? 0;
-        if (!Number.isSafeInteger(data.start) || data.start < 0 || !Number.isSafeInteger(count) ||
-            count < 0 || data.start + count > queue.length) throw new Error('Invalid stored agent inbox range');
-        const removed = queue.splice(data.start, count, ...data.inserted);
-        if (data.outcome !== 'canceled') pending.push(...removed);
-        else if (removed.length) {
-          const discarded = new Set(removed.map(m => m.id));
-          for (const m of data.inserted) discarded.delete(m.id);
-          pending = pending.filter(m => !discarded.has(m.id));
-          this.#interrupted = this.#interrupted.filter(m => !discarded.has(m.id));
-        }
-      } else if (event?.type === 'step/start') {
-        pending = [];
-      } else if (event?.type === 'turn/end' || (event?.type === 'session/end-seed' && event.data?.inherited === true)) {
-        this.#interrupted = (event.data?.reason                     )?.kind === 'interrupted' ? pending : [];
-        pending = [];
+    const state = replayInbox(seed);
+    this.#queues = state.queues;
+    // A process can disappear after a queue removal, before user/message
+    // or even turn/start. Restore only the uncommitted tail of that claim.
+    // Committed messages already live on the host surface, including those
+    // delivered immediately before an interrupted first step.
+    const claims = [...state.claim.interrupted, ...state.claim.pending];
+    if (claims.length) {
+      const known = new Set        ();
+      for (const raw of seed) {
+        const row = raw                                                    ;
+        if (row?.type === 'user/message' && row.data?.id) known.add(row.data.id);
+      }
+      for (const message of claims) {
+        if (message.id && known.has(message.id)) continue;
+        if (message.id) known.add(message.id);
+        this.#interrupted.push(message);
       }
     }
   }
@@ -100,6 +102,7 @@ export class AgentInbox {
   }
 
   claimTask(turn        )                           {
+    this.#claimed = [];
     return this.#change(this.turnCount ? 'next-turn' : 'next-step', 0, 1, [], turn)[0];
   }
 
@@ -135,8 +138,23 @@ export class AgentInbox {
       ...(length ? { removedCount: length } : {}),
       ...(length && turn === undefined ? { outcome: 'canceled'          } : {}) });
     const removed = queue.splice(offset, length, ...items);
-    for (const message of removed) {
-      if (turn !== undefined) this.#deliver(message);
+    for (const [index, message] of removed.entries()) {
+      if (turn !== undefined) {
+        try {
+          this.#deliver(message);
+        } catch (failure) {
+          // The claim was logged but admission failed. Put the unsent suffix
+          // back at the same position. If storage is still unavailable, its
+          // pending claim remains recoverable when reopening the session.
+          try {
+            this.splice(target, offset, 0, removed.slice(index));
+          } catch (rollback) {
+            throw new AggregateError([failure, rollback], '消息接收和重新入队均失败');
+          }
+          throw failure;
+        }
+        this.#claimed.push(message);
+      }
       this.#notify(turn === undefined ? 'discarded' : 'claimed', message, turn);
     }
     for (const message of items) this.#notify('inserted', message);

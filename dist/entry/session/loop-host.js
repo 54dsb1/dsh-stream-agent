@@ -1,4 +1,5 @@
 import { makeWarn } from '../adapter-kit.js';
+import { inboxProjection, admissionProjection } from './inbox-projections.js';
 import { acquireHostModule } from './host-modules.js';
                                                                
 import { getService } from '../cordis-compat.js';
@@ -100,14 +101,43 @@ export function bindLoopHost(ctx             , config                 ) {
 
                                                        
 
-export function registerModelProjection(host          , active               )       {
+                                                            
+                                                                                               
+
+// The stock agent-loop normally supplies these variables. Desktop personas
+// interpolate them when DSH assembles a prompt in the selected Agent scope.
+function registerPromptVariables(host          )       {
+  const prompt = getService  
+                                                                                            
+    (host.ctx, 'systemPrompt');
+  if (!prompt?.variable) return;
+  for (const key of ['provider', 'model']         ) {
+    try {
+      prompt.variable(key, context => context.modelSelection?.[key] ?? context.agent?.options?.[key]);
+    } catch (error) {
+      host.warning('宿主提示词变量注册失败 ' + key, error);
+    }
+  }
+}
+
+export function registerHostProjections(host          , active               , ownsLoop         )       {
   const { ctx, warning } = host;
-  const projections = getService                                                      (ctx, 'sessionProjections');
+  if (ownsLoop) registerPromptVariables(host);
+  const projections = getService                                                                                (ctx, 'sessionProjections');
   if (typeof projections?.register !== 'function') {
     warning('ctx.sessionProjections.register 不可达，桌面端模型选择器可能一直处于加载状态');
     return;
   }
   const register = projections.register.bind(projections);
+  // DSH 0.4.x exposes client views via getProjections. Only the active
+  // loop owns queue state. Cordis releases registrations with its scope.
+  if (ownsLoop && typeof projections.getProjections === 'function') {
+    for (const definition of [inboxProjection, admissionProjection]) {
+      const failed = (error         ) => warning(definition.key + ' 消息队列投影注册失败', error);
+      try { void Promise.resolve(register(definition)).catch(failed); }
+      catch (error) { failed(error); }
+    }
+  }
   void acquireHostModule(ctx, '@deepseek-ai/dsh-agent')
     .then(async mod => {
       if (!active()) return;

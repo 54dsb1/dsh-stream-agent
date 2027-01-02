@@ -5,6 +5,13 @@ import type { SingleStreamDriver } from './single-stream-driver.ts';
 import { AgentModel } from './session/agent-model.ts';
 import { AgentInbox, type AgentMessage, type InboxTarget } from './session/agent-inbox.ts';
 
+// Only a host replacement/projection changes this generation. A normal
+// append must not invalidate in-flight tool results or rehydrate old prompts.
+function projectionVersion(session: unknown): number | undefined {
+  const host = session as { surface?: { contentGeneration?: number }; deriveMessages?: unknown } | undefined;
+  return typeof host?.deriveMessages === 'function' ? host.surface?.contentGeneration : undefined;
+}
+
 type Activity =
   | { kind: 'turn'; done: Promise<void> }
   | { kind: 'maintenance'; done: Promise<void>; abort: AbortController; wakeRequested: boolean };
@@ -20,7 +27,7 @@ export interface StreamLoopAgentDeps {
   storedHandle?: { close?(): Promise<void> } | undefined;
   /** AgentOptions 的模型路由（headless 传入 agentOptions = {...selection}） */
   modelSelection?: { provider: string; model: string; reasoningEffort?: string };
-  /** 启动请求上下文（仅在没有会话父上下文时使用）：宿主工具管线读 agent.ctx.fiber.assertActive()
+  /** 启动请求上下文（仅在没有会话父上下文时使用）：宿主工具管线检查 agent.ctx.fiber 的活动状态
    * 与 agent.ctx 服务面（dsh-working-directory/lib/index.js:97 实证）。缺省 = 工具批
    * 不带 agent（独立执行），fs 工具的 session 解析会失败——2026-11-15 真连 W1 教训。 */
   ctx?: unknown;
@@ -83,7 +90,7 @@ export class StreamLoopAgent {
       selection => this.#driver.applySelection({ ...selection, reasoningEffort: selection.reasoningEffort }),
       selection => this.#appendSessionEvent('model/selection', selection),
     );
-    if (seed.length) this.#driver.restoreContext?.(seed);
+    if (seed.length) this.#driver.restoreContext?.(seed, this.session);
     this.inbox = new AgentInbox(
       splice => this.#appendSessionEvent('agent/inbox/spliced', splice),
       message => this.#appendSessionEvent('user/message', message, { surfaceOp: 'append' }),
@@ -163,6 +170,7 @@ export class StreamLoopAgent {
   ): Promise<T> {
     if (this.#disposed) throw new Error(`agent "${this.id}" disposed`);
     if (this.#activity) throw new Error(`agent "${this.id}" already has active work`);
+    const generation = projectionVersion(this.session);
     const abort = new AbortController();
     const signal = external === undefined ? abort.signal : AbortSignal.any([abort.signal, external]);
     const done = Promise.withResolvers<void>();
@@ -172,6 +180,13 @@ export class StreamLoopAgent {
       try {
         return await operation(signal, ...args);
       } finally {
+        try {
+          if (!this.#disposed && generation !== undefined && projectionVersion(this.session) !== generation) {
+            this.#driver.refreshConversation(this.session);
+          }
+        } catch {
+          this.#warning('宿主维护后无法刷新可见对话，请重新打开会话');
+        }
         this.#setActivity(undefined);
         if (maintenance.wakeRequested && signal.reason?.kind !== 'disposed') this.wake();
         done.resolve();

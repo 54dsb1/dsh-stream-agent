@@ -28,6 +28,14 @@ export class StreamBlocks {
     this.#reasoning.set(index, (this.#reasoning.get(index) ?? '') + text);
   }
 
+  matchesText(index: number, full: string): boolean {
+    return this.#text.get(index) === full;
+  }
+
+  matchesReasoning(index: number, full: string): boolean {
+    return this.#reasoning.get(index) === full;
+  }
+
   endReasoning(index: number, full: string): string {
     const seen = this.#reasoning.get(index) ?? '';
     // A provider may redact or rewrite its final block. Never splice two
@@ -68,11 +76,19 @@ export class StreamBlocks {
       call.id = id;
       this.#indices.set(id, index);
     }
+    if (block.name && call.name && block.name !== call.name) {
+      this.invalid = true;
+      return;
+    }
     if (block.name) call.name = block.name;
     if (chunk.type === 'tool-call-delta') call.arguments += chunk.argumentsDelta;
-    else if (chunk.block.arguments) call.arguments = chunk.block.arguments;
+    else if (chunk.block.arguments !== undefined) call.arguments = chunk.block.arguments;
     this.#calls.set(index, call);
   }
+
+  callAt(index: number): Readonly<Call> | undefined { return this.#calls.get(index); }
+
+  get callCount(): number { return this.#calls.size; }
 
   calls(): Call[] {
     return [...this.#calls.values()].sort((a,b) => a.index - b.index);

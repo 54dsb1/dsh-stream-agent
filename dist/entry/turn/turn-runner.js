@@ -49,6 +49,22 @@ export class TurnRunner {
     this.#deps = deps;
   }
 
+  replaceHistory(history                          )       {
+    const { settings, timeline, replayLog, delivery } = this.#deps;
+    const { renderer } = settings;
+    const { dropped } = renderer.dropAppendHead(renderer.appendBlockCount, { reason: 'DSH surface projection' });
+    renderer.clearTail();
+    replayLog.forgetDurableReplayIfDropped(dropped);
+    delivery.invalidateDeliveries('segment-drop');
+    for (const message of history) renderer.appendHistory(message);
+    timeline.lastRequest = null;
+    timeline.lastStepDigest = null;
+    timeline.deliveredTail = null;
+    timeline.resetSeq++;
+    timeline.resetCause = 'host-projection';
+    settings.resetCompactionPolicy();
+  }
+
   async runTurn()                         {
     const { env, journal, steps, reporter } = this.#deps;
     const turn = env.beginTurn();
@@ -61,6 +77,7 @@ export class TurnRunner {
       } catch (error) {
         journal.warn('turn/start 事件写入失败', error);
       }
+      if (!blocked) env.ports.continuity?.start(turn);
       reason = blocked ?? (await steps.turnLoop(turn));
       env.diagnostics.end();
       if (!blocked) reporter.dumpEval(turn, reason);
@@ -86,6 +103,7 @@ export class TurnRunner {
       try {
         if (env.resumeHalt === null) await this.#drainAndCommit(turn);
       } finally {
+        env.ports.continuity?.finish(reason?.kind ?? 'error');
         this.#release(turn);
       }
     }
@@ -303,6 +321,8 @@ export class TurnRunner {
     try {
       settings.functionHistory.clear();
       frame.functionStep = undefined;
+      frame.probes = undefined;
+      frame.shell = undefined;
       if (env.aborted) this.#settleAbortedTurn(turn);
     } finally {
       env.endTurn();

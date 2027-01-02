@@ -38,6 +38,8 @@
                                   
                             
                                                    
+                                                                           
+                                          
                                        
  
 
@@ -103,22 +105,26 @@ function fieldText(doc            , name        )         {
   return doc.text;
 }
 
-/** 构建索引（O(字段×词数)；调用方只在新文档追加时重建或增量维护）。 */
+function vectorize(doc            , fields                              ) {
+  const map = new Map                ();
+  let len = 0;
+  for (const field of fields) {
+    for (const token of tokenizeHistory(fieldText(doc, field.name))) {
+      map.set(token, (map.get(token) ?? 0) + field.weight);
+      len += field.weight;
+    }
+  }
+  return { map, len };
+}
+
+/** Build a standalone snapshot. */
 export function buildHistoryIndex(docs                       , fields                               = HISTORY_FIELDS)               {
   const tf                        = [];
   const docLen           = [];
   const df = new Map                ();
   const postings = new Map                  ();
   for (const [index, doc] of docs.entries()) {
-    const map = new Map                ();
-    let len = 0;
-    for (const field of fields) {
-      const tokens = tokenizeHistory(fieldText(doc, field.name));
-      for (const token of tokens) {
-        map.set(token, (map.get(token) ?? 0) + field.weight);
-        len += field.weight;
-      }
-    }
+    const { map, len } = vectorize(doc, fields);
     for (const term of map.keys()) {
       df.set(term, (df.get(term) ?? 0) + 1);
       const current = postings.get(term);
@@ -138,6 +144,75 @@ export function buildHistoryIndex(docs                       , fields           
     postings,
     fields,
   };
+}
+
+                                                                                 
+
+/** A bounded live index. Stable posting IDs allow arbitrary eviction, replacement
+ * and reordering without revisiting the terms of unchanged documents. */
+export class HistoryWindow {
+           #rows = new Map                    ();
+           #postings = new Map                  ();
+           #df = new Map                ();
+  #next = 0;
+  #view               ;
+  #indexed = 0;
+
+  get indexedDocuments()         { return this.#indexed; }
+
+  // The returned view is for immediate use, valid until the next sync.
+  sync(docs                       )               {
+    const handles = new Set(docs.map(doc => doc.handle));
+    if (handles.size !== docs.length) throw new Error('duplicate history handle');
+    let changed = false;
+    for (const [handle, row] of this.#rows) {
+      if (!handles.has(handle)) {
+        this.#remove(row);
+        changed = true;
+      }
+    }
+    const rows = docs.map((doc, position) => {
+      const old = this.#rows.get(doc.handle);
+      if (this.#view?.docs[position] !== doc) changed = true;
+      if (old && old.doc.text === doc.text && old.doc.target === doc.target && old.doc.tool === doc.tool) return old;
+      if (old) this.#remove(old);
+      // Callers can reuse a mutable object. Keep the fields used for indexing
+      // independent from it, including the handle used to evict the row.
+      const row = { ...vectorize(doc, HISTORY_FIELDS), doc: { ...doc }, id: ++this.#next };
+      for (const term of row.map.keys()) {
+        const list = this.#postings.get(term) ?? [];
+        list.push(row.id);
+        this.#postings.set(term, list);
+        this.#df.set(term, list.length);
+      }
+      this.#rows.set(doc.handle, row);
+      this.#indexed++;
+      changed = true;
+      return row;
+    });
+    if (!changed && this.#view) return this.#view;
+    const total = rows.reduce((sum, row) => sum + row.len, 0);
+    this.#view = {
+      docs: [...docs], fields: HISTORY_FIELDS, df: this.#df, postings: this.#postings,
+      positions: new Map(rows.map((row, i) => [row.id, i])),
+      tf: rows.map(row => row.map), docLen: rows.map(row => row.len),
+      avgLen: rows.length ? total / rows.length : 0,
+    };
+    return this.#view;
+  }
+
+  #remove(row            ) {
+    this.#rows.delete(row.doc.handle);
+    for (const term of row.map.keys()) {
+      const list = this.#postings.get(term) ;
+      list.splice(list.indexOf(row.id), 1);
+      if (list.length) this.#df.set(term, list.length);
+      else {
+        this.#postings.delete(term);
+        this.#df.delete(term);
+      }
+    }
+  }
 }
 
 function idf(df        , total        )         {
@@ -205,7 +280,10 @@ export function searchHistory(
   for (const { literal, terms } of termsPerQuery) {
     const candidates = new Set        ();
     for (const term of terms) {
-      for (const docIndex of index.postings.get(term) ?? []) candidates.add(docIndex);
+      for (const id of index.postings.get(term) ?? []) {
+        const position = index.positions ? index.positions.get(id) : id;
+        if (position !== undefined) candidates.add(position);
+      }
     }
     const snippetTerms = [...terms].sort((a, b) => (index.df.get(a) ?? 0) - (index.df.get(b) ?? 0) || b.length - a.length);
     for (const docIndex of candidates) {

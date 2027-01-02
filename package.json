@@ -1,9 +1,9 @@
 {
   "name": "@hugesb/dsh-stream-agent",
-  "version": "0.8.7",
+  "version": "0.9.0-alpha1",
   "license": "Apache-2.0",
   "type": "module",
-  "description": "DeepSeek Harness 单流工具插件，支持自然结束、命令结果回灌、可选任务清单、PTC 兼容、原生百万上下文、压缩归档、按句柄取回与文件版本保护。",
+  "description": "DeepSeek Harness 单流工具插件，支持任务检查点、跨进程恢复、项目记忆、文件变更感知、StreamBash、原生百万上下文与压缩归档。",
   "publishConfig": {
     "access": "public"
   },
@@ -66,6 +66,7 @@
     "README.md",
     "README.en.md",
     "docs/architecture.md",
+    "docs/continuity.md",
     "docs/streambash.md",
     "docs/limits.md",
     "docs/control-page.png",

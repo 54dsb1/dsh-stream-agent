@@ -562,7 +562,58 @@ window.__ModuleLoader__.load({
     }
     const inject = ["slots"];
 
+    // On DSH 0.4.1-alpha.1 detaching an agent removes its row even when
+    // persistence still owns the session. Only the host can tell a detach
+    // from deletion. Reconcile the list without opening any conversations.
+    function watchSessionList(ctx) {
+      let sessions;
+      try { sessions = ctx.get?.("sessions"); } catch { return; }
+      const list = sessions?.list;
+      if (typeof list?.subscribe !== "function" || typeof list.getSnapshot !== "function" || typeof sessions.refresh !== "function") return;
+      let previous = list.getSnapshot();
+      if (!Array.isArray(previous?.ids) || !previous.byId) return;
+      let timer, busy = false, dirty = false, stopped = false;
+      function schedule() {
+        dirty = true;
+        if (busy || timer !== undefined) return;
+        timer = setTimeout(pull, 180);
+      }
+      async function pull() {
+        timer = undefined;
+        dirty = false;
+        busy = true;
+        try {
+          await sessions.refresh();
+        } catch {
+          // The desktop may itself be disconnecting. It refreshes on reconnect.
+        } finally {
+          busy = false;
+          // The host merges removals received during a pull over its result.
+          if (dirty) schedule();
+        }
+      }
+      const unsubscribe = list.subscribe(() => {
+        const before = previous;
+        previous = list.getSnapshot();
+        if (stopped || before.phase !== "ready" || previous.phase !== "ready") return;
+        if (before.ids.length > previous.ids.length ||
+            (before.ids.length === previous.ids.length && before.ids.some(id => !previous.byId[id]))) schedule();
+      });
+      // Also recover rows removed before this plugin was enabled.
+      if (previous.phase === "ready") schedule();
+      return () => {
+        stopped = true;
+        unsubscribe();
+        // UI teardown can precede backend detachment. Leave a single trailing
+        // refresh on the host service, never a subscription or polling loop.
+        clearTimeout(timer);
+        timer = undefined;
+        schedule();
+      };
+    }
+
     function apply(ctx) {
+      ctx.effect(() => watchSessionList(ctx), "stream-agent-ui: session list");
       ctx.effect(() => {
         const style = document.createElement("style");
         style.dataset.dshStreamAgentUi = "control";

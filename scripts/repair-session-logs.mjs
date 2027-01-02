@@ -23,11 +23,11 @@
 //
 // 纪律：零依赖；只改被判定为"缺广告或缺 model source"的会话；形状完好的会话一个字节都不动。
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 
 // ---------------------------------------------------------------------------
 // 参数
@@ -55,7 +55,7 @@ if (!existsSync(SESSIONS_ROOT)) {
 }
 
 // ---------------------------------------------------------------------------
-// zstd 多帧解码 / 单帧编码（宿主的日志是"每次 append 一帧"）
+// DSH 用首帧读取列表。首帧必须只有一行 header，后续帧承载事件。
 // ---------------------------------------------------------------------------
 
 function frameEnd(buf, start) {
@@ -77,7 +77,7 @@ function frameEnd(buf, start) {
     const type = (header >> 1) & 3;
     const size = header >> 3;
     if (type === 3) throw new Error('zstd block type 3（reserved）');
-    p += size;
+    p += type === 1 ? 1 : size; // RLE stores one repeated byte.
     if (last) break;
   }
   if (checksum) p += 4;
@@ -89,10 +89,25 @@ function decodeZstdFrames(buf) {
   const chunks = [];
   while (p < buf.length) {
     const end = frameEnd(buf, p);
+    if (end > buf.length) throw new Error('不完整的 zstd 帧');
     chunks.push(zstdDecompressSync(buf.subarray(p, end)));
     p = end;
   }
-  return Buffer.concat(chunks).toString('utf8');
+  const head = chunks[0];
+  if (!head) throw new Error('空日志');
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+  if (!text.endsWith('\n')) throw new Error('日志末行不完整');
+  return { text, reframe: head.indexOf(10) !== head.length - 1 };
+}
+
+function encodeLog(text) {
+  const options = { params: { [constants.ZSTD_c_checksumFlag]: 1 } };
+  const frames = [];
+  for (const [line] of text.matchAll(/[^\n]*\n/g)) frames.push(zstdCompressSync(Buffer.from(line), options));
+  const encoded = Buffer.concat(frames);
+  const checked = decodeZstdFrames(encoded);
+  if (checked.reframe || checked.text !== text) throw new Error('压缩后复核失败');
+  return encoded;
 }
 
 // ---------------------------------------------------------------------------
@@ -412,12 +427,6 @@ function findSessionFiles(root) {
   return found;
 }
 
-function readRows(file) {
-  const buf = readFileSync(file);
-  const text = file.endsWith('.zstd') ? decodeZstdFrames(buf) : buf.toString('utf8');
-  return text.split('\n').filter((line) => line.trim() !== '').map((line) => JSON.parse(line));
-}
-
 let scanned = 0;
 let needRepair = 0;
 let written = 0;
@@ -441,16 +450,18 @@ if (hostModules !== undefined && hostModules.trim() !== '') {
 }
 for (const { sessionId, file } of findSessionFiles(SESSIONS_ROOT)) {
   scanned += 1;
-  let rows;
+  let rows, original, decoded;
   try {
-    rows = readRows(file);
+    original = readFileSync(file);
+    decoded = decodeZstdFrames(original);
+    rows = decoded.text.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
   } catch (error) {
     console.log(`[skip] ${sessionId}：日志无法解码（${error.message}）`);
     continue;
   }
   let result;
   try {
-    result = repairedRows(rows, sessionId);
+    result = repairedRows(structuredClone(rows), sessionId);
   } catch (error) {
     console.log(`[skip] ${sessionId}：${error.message}`);
     continue;
@@ -462,12 +473,14 @@ for (const { sessionId, file } of findSessionFiles(SESSIONS_ROOT)) {
   } catch (error) {
     shapeBroken = true;
   }
-  if (!result.changed && !shapeBroken) {
+  if (!result.changed && !shapeBroken && !decoded.reframe) {
     console.log(`[ok]   ${sessionId}：无缺失广告，model source 完好`);
     continue;
   }
   needRepair += 1;
   const fixes = [
+    decoded.reframe ? '分离会话头压缩帧' : '',
+    result.reordered ? '恢复步骤内消息顺序' : '',
     result.inserted > 0 ? `补 ${result.inserted} 条广告（覆盖 ${result.unadvertised} 个 tool/call）` : '',
     result.fixedSources > 0 ? `补齐 ${result.fixedSources} 条 model source（${MODEL_PROVIDER}/${MODEL_NAME}）` : '',
     shapeBroken && !result.changed ? '消息形状损坏（见修复后复核）' : '',
@@ -482,12 +495,20 @@ for (const { sessionId, file } of findSessionFiles(SESSIONS_ROOT)) {
     continue;
   }
   if (!WRITE) continue;
-  const backup = `${file}.bak-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-  copyFileSync(file, backup);
-  const jsonl = `${result.rows.map((row) => JSON.stringify(row)).join('\n')}\n`;
-  const tmp = `${file}.tmp`;
-  writeFileSync(tmp, zstdCompressSync(Buffer.from(jsonl, 'utf8')));
-  renameSync(tmp, file);
+  // Frame-only repair must preserve the entire uncompressed log byte for byte.
+  const encoded = encodeLog(result.changed
+    ? result.rows.map(row => JSON.stringify(row)).join('\n') + '\n'
+    : decoded.text);
+  const backup = file + '.bak-' + new Date().toISOString().replace(/[:.]/g, '-');
+  const tmp = file + '.' + randomUUID() + '.tmp';
+  try {
+    writeFileSync(tmp, encoded, { flag: 'wx' });
+    writeFileSync(backup, original, { flag: 'wx' });
+    if (!original.equals(readFileSync(file))) throw new Error('会话已变化，停止修复');
+    renameSync(tmp, file);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
   const cache = join(PROJ_CACHE, `${sessionId}.json`);
   if (existsSync(cache)) rmSync(cache, { force: true });
   written += 1;

@@ -5,11 +5,10 @@ import { nextDriverSeq,                    } from '../driver/journal.js';
 import { EXPECT_SHA_MIN_BYTES } from '../driver/policy.js';
                                                           
                                                             
-                                                    
                                                         
                                                                 
                                                                            
-import { normalizeTaskPath } from '../tool-results.js';
+import { CONFLICT } from '../continuity/task-continuity.js';
 
 // Synchronous checks run after host admission and before any local or remote mutation.
 
@@ -17,7 +16,6 @@ import { normalizeTaskPath } from '../tool-results.js';
                               
                                   
                                     
-                             
                                   
                                          
  
@@ -35,30 +33,28 @@ export class CommandAdmission {
     );
   }
 
-  #isSelfWrittenPath(path        )          {
-    const { memory } = this.#deps;
-    const key = normalizeTaskPath(path).replace(/^\.\//, '');
-    for (const written of memory.writtenPaths) {
-      if (written.replace(/^\.\//, '') === key) return true;
-    }
-    return false;
-  }
-
   #checkRevision(rec               , turn        , step        )          {
     const { env, journal, settings } = this.#deps;
     const { cmd } = rec;
+    const files = env.ports.continuity?.files;
+    if (files) {
+      const targets = cmd.name === 'tf-mv' ? [cmd.attrs.from, cmd.attrs.to]
+        : ['tf-write', 'tf-edit', 'tf-append', 'tf-rm'].includes(cmd.name) ? [cmd.attrs.path] : [];
+      if (targets.some(path => path && files.conflict(path))) {
+        rec.status = 'rejected';
+        rec.detail = CONFLICT;
+        journal.command(rec);
+        journal.write('plugin:tf-agent/command', {
+          cmdId: cmd.id, name: cmd.name, status: 'rejected', reason: 'revision_conflict', turn, step,
+        });
+        return false;
+      }
+    }
     if (
       (cmd.name === 'tf-write' || cmd.name === 'tf-edit' || cmd.name === 'tf-append') &&
       env.ports.revisionFacts !== undefined
     ) {
       const targetPath = cmd.attrs['path'] ?? '';
-      // 0.6.2 修复（Bug B）：本任务自写文件再次改写被 read_required 误拒（写后 noteWrite
-      // 在无读观察时是空操作）——自写即视为已读，在守卫判定前按当前 revision 登记全文读
-      // 观察。只对自写路径生效：模型没写过的已有文件仍必须先 tf-read（read_required 不变）。
-      if (targetPath !== '' && this.#isSelfWrittenPath(targetPath)) {
-        const rev = env.ports.revisionFacts.revision(targetPath);
-        if (rev !== null) env.revisionGuard.observeRead(targetPath, rev);
-      }
       const verdict = env.revisionGuard.guardEdit(targetPath, env.ports.revisionFacts, {
         exactEdit: cmd.name === 'tf-edit',
         targetRange:
@@ -177,11 +173,11 @@ export class CommandAdmission {
     return true;
   }
 
-  needsRead(rec               )          {
+  needsRead(rec               , fresh = false)          {
     const { env, journal, settings, bindings, delivery } = this.#deps;
     const { cmd } = rec;
     if (
-      settings.values.contentIdentity.enabled &&
+      !fresh && settings.values.contentIdentity.enabled &&
       (cmd.name === 'tf-read' || cmd.name === 'tf-peek') &&
       cmd.attrs['expect_sha'] !== undefined
     ) {
@@ -223,6 +219,7 @@ export class CommandAdmission {
           rec.detail = 'unchanged-sha: 内容与 expect_sha 一致（零正文回执）';
           // 0.6.1 审计 P2：expect_sha 命中是"确认过当前内容"的读取，必须与普通 tf-read
           // 同口径登记读观察——否则紧随的 tf-edit 被 revision guard 判 read_required。
+          if (cmd.name === 'tf-read') env.ports.continuity?.files.observe(cmd.attrs.path ?? '');
           if (cmd.name === 'tf-read' && env.ports.revisionFacts !== undefined) {
             const readPath = cmd.attrs['path'] ?? '';
             const rev = env.ports.revisionFacts.revision(readPath);

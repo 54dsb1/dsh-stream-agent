@@ -70,7 +70,7 @@ export class RevisionGuard {
     }
     // 审查修正：已有同版本全文读时，范围读不得把授权降级（对齐 [TF]/executor.py:313-314）。
     if (prev !== undefined && prev.ranges.length === 0 && prev.revision === revision) return;
-    if (prev === undefined) {
+    if (prev === undefined || prev.revision !== revision) {
       this.reads.set(key, { revision, ranges: [range] });
       return;
     }

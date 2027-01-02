@@ -7,6 +7,7 @@ import type { AgentMode, ChannelId, TierId } from '../kernel/modes.ts';
 import type { ProtocolLevel, ProtocolSectionId } from '../kernel/protocol.ts';
 import type { ToolFlowMode } from '../kernel/tool-flow.ts';
 import type { CodeExecutor, CodeQuota, PtcRuntimeDescriptor } from './ptc-bridge.ts';
+import type { AgentMessage } from './session/agent-inbox.ts';
 import type { FinishReasonLike } from './stream-recovery.ts';
 import type { ToolMapping } from './tool-mapping.ts';
 import type { SurfacePolicy, SurfaceProfile, ToolsServiceLike } from './tool-surface.ts';
@@ -59,6 +60,7 @@ export interface StreamRequestOptions {
 
 /** 镜像 executor.d.ts:16-45 ToolBatchInput（probe B 实测形状；单命令批 = calls 长度 1） */
 export interface ToolBatchInputLike {
+  toolStep?: unknown;
   calls: readonly { type: 'tool-call'; id: string; name: string; arguments: string }[];
   signal: AbortSignal;
   maxParallelToolCalls?: number;
@@ -74,6 +76,22 @@ export interface ToolBatchResultLike {
   results: readonly { callId: string; result: { content: unknown; isError: boolean; meta?: { exitCode?: number; timedOut?: boolean } } }[];
   additionalContexts?: readonly unknown[];
   concluded?: boolean;
+}
+
+export interface ProgramPosition {
+  turn: number;
+  step: number;
+  messages: readonly AgentMessage[];
+}
+
+export interface ProgramStep {
+  sdk?: string;
+  projection?: Pick<ProgramStep, 'tools' | 'prompt'>;
+  additions?: readonly AgentMessage[];
+  step: unknown;
+  tools: NonNullable<StreamRequestOptions['tools']>;
+  prompt: string;
+  context: string;
 }
 
 export interface StreamDriverConfig {
@@ -359,6 +377,10 @@ export interface StreamDriverConfig {
   nativeTools?: boolean;
   /** A mode function transport. Auto for DeepSeek V4, false for text protocol only. */
   functionTools?: boolean;
+  /** Opt-in, scoped desktop PTC only. true enables explicit directives. 'adaptive' enables listing. 'native' uses only validated SDK lookups. */
+  streamProbes?: boolean | 'adaptive' | 'native';
+  /** Experimental PTC-only transport. Only explicit streaming StreamBash actions can run. */
+  streamBashOnly?: boolean;
   /** 0.6.0（RA-5）：请求装配策略。`host`（默认）= 沿用 0.5.x 渲染器直发；`plan` = 由
    *  AssemblyPlan 纯函数投影生成请求内容（dry-run 可对账），异常/前缀违规自动回退 host。
    *  回退后本会话固定 host（不来回抖动），事件落台账可检索。 */
@@ -470,6 +492,7 @@ export interface StreamDriverConfig {
 }
 
 export interface DriverPorts {
+  continuity?: import('./continuity/task-continuity.ts').TaskContinuity;
   /** 发起一次流式请求（真实宿主 = ctx.llm.stream；离线 = normalizeStreamShim 包裹的 mock adapter） */
   stream(options: StreamRequestOptions): AsyncIterable<StreamChunkLike>;
   /** 工具执行（真实宿主 = ctx.tools.execute 单命令批；离线 = 沙箱执行器） */
@@ -499,6 +522,9 @@ export interface DriverPorts {
   /** v0.4.0 工具面（P1）：宿主 tools 服务的完整面（resolve/schemas/execute）。
    *  缺省 = 无宿主面 → ToolSurfaceHolder 返回 undefined（L2 protocol-only，0.3.x 行为）。 */
   toolsService?: ToolsServiceLike;
+  /** Desktop agents can have a scoped PTC root even when the host root is native. */
+  programStep?(agent: unknown, signal: AbortSignal, selection: { provider: string; model: string; reasoningEffort?: string },
+    position: ProgramPosition): Promise<ProgramStep | undefined>;
   /** 驱动器自身异常/账本落盘失败的告警出口（红线 5：不许静默） */
   onWarning?: (message: string, detail?: unknown) => void;
   /** v0.6.6（P2-1）：语义检查点端口——仅在 compactionGovernance.semanticCheckpoint=true

@@ -18,6 +18,9 @@ export interface CommandRecord {
   observation?: ObservationResult;
   /** 0.5.4（P2）：所属派发波（批次台账 id；合批反馈按它分组）。 */
   batchId?: string;
+  /** Monotonic dispatch interval for native PTC overlap metrics, never persisted verbatim. */
+  nativeInterval?: { start: number; end?: number };
+  programMutation?: boolean;
   /** S2-5：tf-batch 批内成功 tf-read op 的候选源（path + 脱敏正文，截到 20k 字符）——
    *  预取源从"恒空的聚合 path"修正为逐 op 真实路径（#maybePrefetchBatch 消费）。 */
   batchReadSources?: Array<{ path: string; content: string }>;

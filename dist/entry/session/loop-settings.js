@@ -83,6 +83,8 @@ const FORWARDED = [
   'invariants',
   'protocolAppend',
   'functionTools',
+  'streamProbes',
+  'streamBashOnly',
 ]                                                                                 ;
 
 function forwarding(config                 ) {

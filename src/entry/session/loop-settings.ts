@@ -83,6 +83,8 @@ const FORWARDED = [
   'invariants',
   'protocolAppend',
   'functionTools',
+  'streamProbes',
+  'streamBashOnly',
 ] as const satisfies readonly (keyof LoopEntryConfig & keyof StreamDriverConfig)[];
 
 function forwarding(config: LoopEntryConfig) {

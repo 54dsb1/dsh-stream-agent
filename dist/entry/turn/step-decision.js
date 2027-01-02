@@ -94,6 +94,11 @@ export class StepDecision {
       maxSteps: settings.effectiveLimits().maxSteps,
       aggressiveness: settings.values.compactAggressiveness,
     }).atLimit;
+    if (stepProgressed && !this.#deps.frame.invalidInvoke && !correction &&
+        (streamOutcome.finish.kind === 'tool-calls' || streamOutcome.finish.kind === 'stop') &&
+        this.#deps.frame.stepCommandIds.some(id => this.#deps.dispatch.commands.get(id)?.status === 'ok')) {
+      recovery.toolRoundTrip();
+    }
     const stall = settings.values.stallReentries;
     let end                           ;
     if (env.aborted) {
@@ -196,6 +201,10 @@ export class StepDecision {
     const { code, detail, fault, retry, rejectedTools, temporary, status, retryAfter } = recovery.interrupt(
       streamOutcome.finish,
       settings.usingFunctions(),
+      !progressed && streamOutcome.beforeContent && !this.#deps.frame.stepCommandIds.length &&
+        settings.source.streamProbes === 'native' && settings.program?.projection && settings.usingFunctions()
+        ? limitOf(settings.limitsFor(settings.values.channel, settings.values.tier), 'maxRetries')
+        : undefined,
     );
     journal.record({ seq: nextDriverSeq(), kind: 'fault', fault, detail });
     journal.write('plugin:tf-agent/fault', { fault, turn, step, code, detail, status, retryAfter });
@@ -236,7 +245,10 @@ export class StepDecision {
     const normalizedProse = normalizeProse(env.live.prose);
     const digestEcho = isPluginDigestProse(normalizedProse);
     const rawProse = digestEcho ? '' : normalizedProse;
-    const stepCommandCount = frame.stepCommandIds.length + frame.stepNatives.length;
+    // A speculative listing must not prevent a direct answer from ending.
+    const incidental = rawProse && frame.probes?.inventoryOnly && !frame.functionStep &&
+      frame.stepCommandIds.every(id => frame.probes .owns(id));
+    const stepCommandCount = (incidental ? 0 : frame.stepCommandIds.length) + frame.stepNatives.length;
     timeline.deferCompactionForReasoning =
       !failed && (retryTruncation || (streamOutcome.reasoningChars > 0 && stepCommandCount === 0 && rawProse === ''));
 
@@ -305,12 +317,14 @@ export class StepDecision {
       round.invokeEchoNudges++;
       injections.blocks.push({
         role: 'user',
-        content: settings.usingFunctions()
-          ? 'A call could not be decoded. Use the named functions with their declared JSON arguments. Only retry actions without results.'
+        content: settings.shellHint ?? (settings.usingFunctions()
+          ? settings.program?.projection && this.#deps.frame.invalidInvoke
+            ? 'Invalid function batch. Use the returned observations as data. Send only the missing action separately with its declared JSON fields. Line numbers start at 1.'
+            : 'A call could not be decoded. Use the named functions with their declared JSON arguments. Only retry actions without results.'
           : runaway
             ? DSML_RUNAWAY_NUDGE
             : '[tf-stream:protocol-error] 有调用未能解析。请用 tf-* 标签重发未执行部分，已执行的操作以工具结果为准。' +
-              '例如 <tf-bash cmd="pwd"/> 或 <tf-write path="demo.py">print(42)</tf-write>。',
+              '例如 <tf-bash cmd="pwd"/> 或 <tf-write path="demo.py">print(42)</tf-write>。'),
       });
     }
   }
@@ -331,15 +345,15 @@ export class StepDecision {
         break;
       case 'intent-only-continue':
         round.intentOnlyNudges++;
-        content = settings.usingFunctions()
+        content = settings.shellHint ?? (settings.usingFunctions()
           ? 'The action you described did not run. Use a provided function if needed, or answer directly.'
-          : '[tf-stream:continue] 动作说明不会执行。需要操作时可用 tf-* 命令，也可直接回答。';
+          : '[tf-stream:continue] 动作说明不会执行。需要操作时可用 tf-* 命令，也可直接回答。');
         break;
       case 'protocol-echo':
         round.protocolEchoNudges++;
-        content = settings.usingFunctions()
+        content = settings.shellHint ?? (settings.usingFunctions()
           ? 'A copied tool record does not run an action. Use a provided function if needed, or answer directly.'
-          : '[tf-stream:protocol-error] 这段系统记录没有执行。tf-* 命令使用尖括号标签，如 <tf-read path="main.py"/>。也可直接回答。';
+          : '[tf-stream:protocol-error] 这段系统记录没有执行。tf-* 命令使用尖括号标签，如 <tf-read path="main.py"/>。也可直接回答。');
         break;
     }
     injections.blocks.push({ role: 'user', content });

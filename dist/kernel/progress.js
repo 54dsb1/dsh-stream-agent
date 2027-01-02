@@ -94,7 +94,15 @@ export function dependencyHints(files                           )         {
 
                         
                 
+                         
                              
+                                         
+                   
+                        
+                              
+                       
+                      
+                         
                              
                    
                     
@@ -108,6 +116,13 @@ export class ProgressAdvice {
            #measurements                 ;
            #rewrites                ;
   #repetitionNoted = false;
+  #tables                                                 = [];
+  #tableNoted = false;
+  #lastLarge = -Infinity;
+  #largeNoted = false;
+  #quotingNoted = false;
+  #shellTextNoted = false;
+  #processLoopNoted = false;
 
   constructor(trackActions         , book                 ) {
     if (trackActions) {
@@ -119,7 +134,38 @@ export class ProgressAdvice {
   observe(step              ) {
     const observation = this.#measurements?.observe(step);
     const revisions = this.#rewrites?.observe(step.reasoning, step.writes);
+    const stepNo = step.step ?? 0;
+    // Count different steps, not multiple observations in a single batch.
+    // Keep only a short window of digests and sizes. A save or known edit
+    // starts a new observation window, even if no advice has been emitted.
+    if (step.changed || step.tableSave) this.#tables.length = 0;
+    let repeatedSource = false;
+    if (step.native && !this.#tableNoted && !step.changed && !step.tableSave && step.tableSource && stepNo > 0) {
+      const key = step.tableSource;
+      this.#tables = this.#tables.filter(t => t.step < stepNo && t.step >= stepNo - 4);
+      this.#tables.push({ key, step:stepNo, chars:step.returnedChars ?? 0 });
+      const recent = this.#tables.filter(t => t.key === key);
+      const volume = recent.reduce((sum,t) => sum + t.chars,0);
+      repeatedSource = (recent.length >= 3 && volume >= 4096) || (recent.length >= 2 && volume >= 8192);
+    }
+    if (step.changed) this.#lastLarge = -Infinity;
+    const large = stepNo > 0 && !step.changed && (step.returnedChars ?? 0) >= 8192;
+    const repeatedLarge = large && stepNo > this.#lastLarge && stepNo - this.#lastLarge <= 4;
+    if (large) this.#lastLarge = stepNo;
+    if (step.native && step.shellTextMismatch && !this.#shellTextNoted) {
+      this.#shellTextNoted = true;
+      return { note:'streambash-result-shape', text:'StreamBash already ran. Its stdout and stderr are strings. If the result variable is still available, inspect(r.stdout, r.stderr, r.exitCode) using its name. Avoid repeating side effects.' };
+    }
+    if (step.native && !this.#processLoopNoted && Number.isFinite(step.processLoopMs) && (step.processLoopMs ?? 0) >= 5000) {
+      this.#processLoopNoted = true;
+      return { note:'process-loop-context', text:'This tool call took ' + (step.processLoopMs  / 1000).toFixed(1) +
+        ' s including host overhead. Starting an interpreter per case can dominate. For independent correctness checks, consider batching cases in one process when isolation is unnecessary.' };
+    }
     if (observation) return observation;
+    if (step.native && step.pwshQuoting && !this.#quotingNoted) {
+      this.#quotingNoted = true;
+      return { note:'pwsh-python-quoting', text:'pwsh parses Python -c quotes and does not support POSIX heredocs. For multiline Python use a PowerShell single-quoted here-string piped to python -.' };
+    }
     if (revisions) {
       const ids = JSON.stringify(revisions.map(id => id.slice(0, 64)));
       return { note:'repeated-write-context', text:'最近多步写入同一路径，调用 ' + ids
@@ -128,6 +174,16 @@ export class ProgressAdvice {
     if (step.repetitive && !this.#repetitionNoted) {
       this.#repetitionNoted = true;
       return { note:'repeated-reasoning-context', text:'推理中有显著重复。可沿用已有结论，把注意力放在新信息上。' };
+    }
+    if (repeatedSource) {
+      this.#tableNoted = true;
+      this.#largeNoted = true;
+      this.#tables.length = 0;
+      return { note:'repeated-table-context', text:'Several scripts reference the same table. Compare candidate rules against the known rows in a single pass. Return counts and exceptions, then reuse the supported rule for the requested range.' };
+    }
+    if (repeatedLarge && !this.#largeNoted && !step.tableSource) {
+      this.#largeNoted = true;
+      return { note:'large-observation-context', text:'近期两步返回了大量数据。可在工具端筛选或聚合，只返回相关行、差异和计数。' };
     }
   }
 }

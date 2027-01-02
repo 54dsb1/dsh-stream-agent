@@ -9,6 +9,8 @@ import { createFsRevisionFacts } from '../tool-results.js';
                                                                      
                                                                   
 import { sessionJournal } from './session-journal.js';
+import { openContinuity } from '../continuity/task-continuity.js';
+import { desktopProgramStep } from './program-step.js';
 import { sessionPtc } from './session-ptc.js';
 
 function sandboxResolver(host          , session         )                                      {
@@ -97,8 +99,12 @@ export class SessionDrivers {
       },
       executeTools: batch => tools.execute(batch),
       toolsService: tools,
+      programStep: desktopProgramStep(host),
       ...ptc,
       ...journal.ports,
+      continuity: (config.continuity ?? config.persistFallback ?? true)
+        ? openContinuity(host.stateRoot, projectDir, sessionId, warning)
+        : undefined,
       resolveSandboxPolicy: sandboxResolver(host, session),
       approveEscalation: escalation(host),
       revisionFacts:

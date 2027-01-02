@@ -71,7 +71,25 @@ export class CommandResults {
     if ((cmd.name === 'tf-read' || WRITE_BODY_COMMANDS.has(cmd.name)) && !isError) {
       bindings.registerFileBinding(cmd, observation.handle);
     }
-    if (!isError) this.#observeRevision(cmd, contentText);
+    if (!isError) {
+      this.#observeRevision(cmd, contentText);
+      const files = env.ports.continuity?.files;
+      if (files) {
+        if (cmd.name === 'tf-read' || WRITE_BODY_COMMANDS.has(cmd.name)) files.observe(cmd.attrs.path ?? '');
+        if (cmd.name === 'tf-rm') files.confirmMissing(cmd.attrs.path ?? '');
+        if (cmd.name === 'tf-mv') {
+          files.confirmMissing(cmd.attrs.from ?? '');
+          files.observe(cmd.attrs.to ?? '');
+        }
+      }
+      if (cmd.name === 'tf-rm') env.revisionGuard.invalidate(cmd.attrs.path ?? '');
+      if (cmd.name === 'tf-mv') {
+        env.revisionGuard.invalidate(cmd.attrs.from ?? '');
+        env.revisionGuard.invalidate(cmd.attrs.to ?? '');
+      }
+    } else if (cmd.name === 'tf-read' && env.ports.continuity?.files.confirmMissing(cmd.attrs.path ?? '')) {
+      env.revisionGuard.invalidate(cmd.attrs.path ?? '');
+    }
     journal.record({
       seq: nextDriverSeq(),
       kind: 'observation',
@@ -220,7 +238,8 @@ export class CommandResults {
         const hasRange = off !== undefined || lim !== undefined;
         // 0.6.1 审计 P2：投影（select/head/lines/where/count）与行锚索引只把部分内容
         // 投给模型，不能登记成"全文读过"——否则 guardEdit 会放行未读行的编辑。
-        const projectionOnly = delivery.projectionSpecFor(cmd) !== null;
+        const projectionOnly = env.files.isLocalReadCommand(cmd) || delivery.projectionSpecFor(cmd) !== null ||
+          /\(line truncated to \d+ chars?\)/i.test(contentText);
         const indexOnly =
           settings.values.peekIndex &&
           settings.values.maxReadChars > 0 &&
@@ -239,7 +258,10 @@ export class CommandResults {
     ) {
       const writePath = cmd.attrs['path'] ?? '';
       const rev = env.ports.revisionFacts.revision(writePath);
-      if (rev !== null) env.revisionGuard.noteWrite(writePath, rev);
+      // Only a successful whole-file write establishes a new full baseline.
+      // Re-sampling at the next write would silently authorize external edits.
+      if (rev !== null && cmd.name === 'tf-write') env.revisionGuard.observeRead(writePath, rev);
+      else if (rev !== null) env.revisionGuard.noteWrite(writePath, rev);
     }
   }
 
@@ -280,7 +302,7 @@ export class CommandResults {
       prefetcher.noteFileMutation(cmd.attrs['to'] ?? '');
     } else if (cmd.name === 'tf-rm' || cmd.name === 'tf-mkdir') {
       prefetcher.noteFileMutation(cmd.attrs['path'] ?? '');
-    } else if (cmd.name === 'tf-call' && progressMeter.isMutationOk(rec)) {
+    } else if (cmd.name === 'tf-call' && !rec.programMutation && progressMeter.isMutationOk(rec)) {
       prefetcher.noteCallMutation(mapped.arguments);
     }
   }

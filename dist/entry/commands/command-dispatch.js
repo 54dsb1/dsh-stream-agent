@@ -73,6 +73,8 @@ export class CommandDispatch {
     const { env, journal, settings, frame, dispatch, progressMeter } = this.#deps;
     if (env.aborted) return;
     for (const rec of dispatch.queue.ready(dispatch.commands)) {
+      // Persistent PTC rejects concurrent programs for the same state owner.
+      if (settings.program && this.#inFlight.size) return;
       if (this.#inFlight.size >= settings.values.maxParallelToolCalls) return;
       dispatch.queue.dispatch(rec);
       if (progressMeter.isContentMutation(rec)) frame.stepWrites.push(rec);
@@ -87,7 +89,9 @@ export class CommandDispatch {
         name: rec.cmd.name,
         status: 'dispatched',
       });
+      if (settings.program && settings.source.streamProbes === 'native') rec.nativeInterval = { start: performance.now() };
       const task                = this.#run(rec, turn, step).finally(() => {
+        if (rec.nativeInterval) rec.nativeInterval.end = performance.now();
         dispatch.queue.settle(rec);
         this.#inFlight.delete(task);
         env.notifySettled();
@@ -181,6 +185,13 @@ export class CommandDispatch {
       rec.detail = '依赖未满足：' + missing.join(', ');
       journal.command(rec);
     });
+  }
+
+  // A single wakeup for the current owner. No polling or new drain barrier.
+  afterActive(callback            )       {
+    if (!this.#inFlight.size) return;
+    void Promise.allSettled([...this.#inFlight]).then(callback).catch(error =>
+      this.#deps.journal.warn('读取队列接续失败', error));
   }
 
   async drain(step        )                {

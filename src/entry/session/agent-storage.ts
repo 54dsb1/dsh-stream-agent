@@ -93,7 +93,7 @@ export class AgentStorage {
     let seed: readonly unknown[] | undefined;
     if (mode && this.#data) {
       this.#preparation = normalize(sessions.prepare(this.#data, { mode }));
-      seed = this.#data.snapshotEvents?.(0);
+      seed = this.#data.snapshotEvents?.(0) ?? (this.#preparation.session as SessionView | undefined)?.snapshotEvents?.(0);
     } else {
       seed = await this.#prepareLegacy(id, sessions, request);
     }

@@ -104,6 +104,26 @@ export function secretReadRefusalDetail(path: string): string {
 const SENSITIVE_ASSIGNMENT_RE =
   /(["']?(?:api[_-]?key|token|secret|password|passwd|private[_-]?key|access[_-]?token|refresh[_-]?token|bearer[_-]?token)[A-Za-z0-9_]*["']?\s*[:=]\s*)(?:(["'])([^"']+)\2|([^"'\s,}]+))/gi;
 
+// A tokenizer's local collection can look like a compound credential key.
+// Exempt only a complete, bounded tokenization expression, never a literal,
+// a URL, a singular token, an environment key or a field of another object.
+// DSH read may put a line number before the declaration.
+const collectionAssignment = /^(?:tokens|tokenList|token_list|tokenized)[ \t]*=[ \t]*$/;
+const splitCall = /^(?:[a-zA-Z_$][\w$]{0,48}\.){1,5}(?:(?:read|readline|strip|trim|decode)\(\)\.){0,3}(?:split|rsplit|includes|indexOf|find)\((?:"[ \t,;:|]{1,4}"|'[ \t,;:|]{1,4}'|\/\\s\+?\/)?\)$/;
+const whitespaceTest = /^\/\\s\+?\/\.test\([a-zA-Z_$][\w$]{0,48}\)$/;
+
+function isCollectionExpression(input: string, offset: number, prefix: string) {
+  if (!collectionAssignment.test(prefix)) return false;
+  const before = input.slice(Math.max(0, offset - 100), offset);
+  if (!/(?:^|\n)(?:\d+: )?[ \t]*(?:(?:let|const|var)[ \t]+)?$/.test(before)) return false;
+  const start = offset + prefix.length;
+  const line = input.slice(start, start + 257).split('\n',1)[0]!;
+  if (line.length > 256) return false;
+  // cat -A can append a visible end-of-line marker.
+  const expr = line.trimEnd().replace(/(?:\^M)?\$/,'').trimEnd().replace(/;$/,'').trimEnd();
+  return whitespaceTest.test(expr) || splitCall.test(expr.replace(/[ \t]*(?:[!=]==?|[<>]=?)[ \t]*-?\d{1,3}$/,''));
+}
+
 /** 模型可见文本脱敏（观测登记前调用；幂等：[REDACTED] 不再二次命中值形态）。 */
 export function redactSecrets(text: string): string {
   if (text === '') return text;
@@ -112,7 +132,9 @@ export function redactSecrets(text: string): string {
     // 没有 "key=value" 形态，通用赋值正则覆盖不到。
     .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@')
     .replace(/\b(authorization\s*[:=]\s*)(?:Bearer|Basic|Token)?\s*[^\s,;]+/gi, '$1[REDACTED]')
-    .replace(SENSITIVE_ASSIGNMENT_RE, (_match, prefix: string, quote: string | undefined, quoted: string | undefined) => {
+    .replace(SENSITIVE_ASSIGNMENT_RE, (match, prefix: string, quote: string | undefined, quoted: string | undefined,
+      _plain: string | undefined, offset: number, input: string) => {
+      if (!quote && isCollectionExpression(input, offset, prefix)) return match;
       if (quote !== undefined && quoted !== undefined) return `${prefix}${quote}[REDACTED]${quote}`;
       return `${prefix}[REDACTED]`;
     });

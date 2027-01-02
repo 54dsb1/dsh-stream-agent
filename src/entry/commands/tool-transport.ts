@@ -5,7 +5,8 @@ import type { DriverSession } from '../driver/session.ts';
 import type { DriverSettings } from '../driver/settings.ts';
 import type { ToolBatchResultLike, ToolCallAdvertisement } from '../stream-contracts.ts';
 import { safeToolLog } from '../tool-results.ts';
-import { agentScopeState } from '../session/legacy-sessions.ts';
+import { agentScopeState, inactiveScopeError } from '../session/legacy-sessions.ts';
+import { CONFLICT, fileOperation } from '../continuity/task-continuity.ts';
 
 interface Transport {
   readonly env: DriverSession;
@@ -21,7 +22,7 @@ function inactiveContext(result: ToolReply['result']): boolean {
   if (!result.isError) return false;
   const body = result.content;
   const text = Array.isArray(body) && body.length === 1 ? body[0]?.text : body;
-  return typeof text === 'string' && /^(?:Error: )?cannot create effect on inactive context\s*$/.test(text);
+  return inactiveScopeError(text);
 }
 
 function reportInactive({ env, journal }: Transport, turn: number, step: number): void {
@@ -51,7 +52,7 @@ function advertise({ env, journal }: Transport, turn: number, step: number, call
   env.live.endAttempt(settlement);
 }
 
-type Options = { kind: 'single' } | { kind: 'batch' } | { kind: 'native'; signal: AbortSignal };
+type Options = { kind: 'single'; fileChecked?: boolean } | { kind: 'batch' } | { kind: 'native'; signal: AbortSignal };
 
 export async function executeHostCalls(
   transport: Transport,
@@ -71,10 +72,17 @@ export async function executeHostCalls(
   let closeBatch: (() => void) | undefined;
   try {
     signal.throwIfAborted();
+    const files = options.kind === 'single' && options.fileChecked ? undefined : env.ports.continuity?.files;
+    // Cover tf-call and raw provider calls too. Reject the entire request
+    // before dispatch, so a failed precondition cannot partially run a batch.
+    const operations = files ? calls.map(fileOperation) : [];
+    if (files && operations.some(op => op && !op.read && files.conflict(op.path))) throw new Error(CONFLICT);
+    const reads = operations.map(op => op?.read ? files?.sample(op.path) : undefined);
     closeBatch = env.diagnostics.openBatch();
     const output = await env.executeTools({
       calls: calls.map(({ id, name, arguments: args }) => ({ type: 'tool-call', id, name, arguments: args })),
       signal,
+      ...(settings.program ? { toolStep: settings.program.step } : {}),
       ...(options.kind === 'native' ? {} : { maxParallelToolCalls: parallel }),
       ...(env.agentRef === undefined ? {} : { agent: env.agentRef }),
       ...(settings.values.strictAdmission && settings.currentSurface?.toolSet !== undefined
@@ -96,6 +104,17 @@ export async function executeHostCalls(
         replies.set(reply.callId, reply);
       }
     }
+    if (files) {
+      for (const [i, op] of operations.entries()) {
+        const reply = replies.get(calls[i]!.id);
+        if (!op || !reply || reply.result.isError) continue;
+        if (files.changedDuringRead(reads[i])) {
+          replies.set(reply.callId, { ...reply, result: { isError: true, content: [
+            { type: 'text', text: 'revision_conflict: 读取期间文件发生变化，请重新读取。' },
+          ] } });
+        } else files.observe(op.path);
+      }
+    }
     // Apply the same ID and first-reply rules to the retry decision as to
     // the observations delivered to the model.
     for (const { result } of replies.values()) {
@@ -104,8 +123,7 @@ export async function executeHostCalls(
     }
     return replies;
   } catch (error) {
-    if ((error as { code?: string })?.code === 'INACTIVE_EFFECT' ||
-        (error instanceof Error && error.message === 'cannot create effect on inactive context')) {
+    if (inactiveScopeError(error)) {
       reportInactive(transport, turn, step);
     }
     throw error;

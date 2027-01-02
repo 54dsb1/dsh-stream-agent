@@ -62,7 +62,12 @@ export class StepContinuation {
 
   preview(turn        , step        , streamOutcome               , progress                )            {
     const { journal, round, frame, timeline, dispatch, assembly, feedbackBuilder } = this.#deps;
-    if (frame.functionStep) timeline.lastStepDigest = null;
+    const shellHistory = frame.shell?.history();
+    if (shellHistory) {
+      const { settings } = this.#deps;
+      settings.renderer.appendHistory({ role:'assistant', content:shellHistory, source:settings.modelSource() });
+    }
+    if (frame.functionStep || frame.streamResults?.size) timeline.lastStepDigest = null;
     else assembly.commitStepDigest();
     // A genuine tool call ends a sequence of format errors even if the
     // shell exits nonzero or a peek returns no new data. Those are tool results.
@@ -78,19 +83,34 @@ export class StepContinuation {
       round.protocolEchoNudges = 0;
     }
     const issues = feedbackBuilder.collectIssues();
+    const changed = frame.evidence.programChanged || frame.evidence.programWrites.size > 0 || frame.stepWrites.some(rec => rec.status === 'ok');
+    if (changed) this.#deps.memory.nativePages.clear();
     const injections = feedbackBuilder.buildInjections(issues);
-    const changed = frame.stepWrites.some(rec => rec.status === 'ok');
+    let returnedChars = 0;
+    if (frame.functionStep && this.#deps.settings.source.streamProbes === 'native' && !issues.length) {
+      for (const text of frame.functionStep.step.results.values()) returnedChars += text.length;
+      returnedChars = Math.max(returnedChars, frame.evidence.programResultChars);
+    }
+    const loopId = frame.evidence.processLoopId;
+    const interval = loopId ? dispatch.commands.get(loopId)?.nativeInterval : undefined;
     const advice = progress.observe({
-      step,
+      processLoopMs: interval?.end === undefined ? undefined : interval.end - interval.start,
+      step, returnedChars,
+      native: !!frame.functionStep && this.#deps.settings.source.streamProbes === 'native' && !!this.#deps.settings.program?.projection,
+      measuredCommands: frame.evidence.measuredCommands,
+      pwshQuoting: frame.evidence.pwshQuoting,
+      shellTextMismatch: frame.evidence.shellTextMismatch,
+      tableSource: frame.evidence.tableSource,
+      tableSave: frame.evidence.tableSave,
       timing: frame.evidence.timing,
       profile: frame.evidence.profile,
       keys: frame.evidence.keys,
       reasoning: streamOutcome.reasoningChars,
       repetitive: streamOutcome.repetitive,
       changed,
-      writes: frame.stepWrites
+      writes: [...frame.evidence.programWrites, ...frame.stepWrites
         .filter(rec => rec.status === 'ok' && rec.cmd.name === 'tf-write')
-        .map(({ cmd }) => [cmd.attrs.path ?? '', cmd.id]         ),
+        .map(({ cmd }) => [cmd.attrs.path ?? '', cmd.id]         )],
     });
     if (advice) {
       journal.write('plugin:tf-agent/note', { note: advice.note, turn, step });

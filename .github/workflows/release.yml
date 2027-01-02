@@ -52,7 +52,11 @@ jobs:
       - name: GitHub Release
         run: |
           # 幂等：release.mjs 不再调用 Releases API；tag 重推/重跑时 view 命中即跳过。
+          flags=(--generate-notes)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --generate-notes --title "$GITHUB_REF_NAME"
+            || gh release create "$GITHUB_REF_NAME" "${flags[@]}" --title "$GITHUB_REF_NAME"
         env:
           GH_TOKEN: ${{ github.token }}

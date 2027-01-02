@@ -337,3 +337,17 @@ test('S5-1. 路径身份归一：./ 与 .. 段、尾分隔符、win32 大小写�
     h.cleanup();
   }
 });
+test('source replay preserves tokenization expressions without exposing credentials',()=>{
+  for (const line of [
+    '    tokens = sys.stdin.buffer.read().split()', 'tokens = raw.split()', "const tokens = item.includes(' ')$", "const tokens = line.indexOf(' ') !== -1",
+    '36:       const tokens = /\\s/.test(trimmed)\n        ? trimmed.split(/\\s+/)\n        : Array.from(trimmed);',
+    "  let tokens = line.includes(' ')\r\n    ? fields : words;", "tokenList = text.split(',');",
+  ]) assert.equal(redactSecrets(line),line);
+  for (const line of [
+    'const tokens = "sensitive"', 'tokens=private-value', 'token = line.split()',
+    'ACCESS_TOKENS=private-value', 'token_list = "value, other"', "tokens = raw.split('private-value')",
+    'data.tokens = raw.split()', 'secretKey = sys.stdin.buffer.read().split()',
+    'tokens = raw.split().join(key)', 'tokens = raw.split() + password', 'api_key=abc',
+  ]) assert.match(redactSecrets(line),/\[REDACTED\]/);
+  assert.equal(redactSecrets('tokens = raw.split()\naccess_token=hidden'),'tokens = raw.split()\naccess_token=[REDACTED]');
+});

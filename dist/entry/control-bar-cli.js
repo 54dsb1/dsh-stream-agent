@@ -45,6 +45,7 @@ import {
                                                                  
 import { ControlSession } from './control-session.js';
 import { resolveStateDir } from './json-persistence.js';
+import { continuityCommand } from './continuity/cli.js';
 import { acknowledgeSessionIntents, loadIntentRecords, pendingIntents } from './intent-log.js';
 
 const CLEAR = '\x1b[2J\x1b[H';
@@ -77,6 +78,9 @@ function usage(lang      )           {
     '  dsh-stream-agent limits --set k=v[,k=v]      ' + (zh ? '定义上限（增量）；例 --set maxSteps=40,maxInputTokens=48000' : 'define limits (merge); e.g. --set maxSteps=40,maxInputTokens=48000'),
     '  dsh-stream-agent limits --replace k=v        ' + (zh ? '整组替换（先清空再写入）' : 'replace the whole set'),
     '  dsh-stream-agent limits --reset              ' + (zh ? '清空自定义上限，恢复默认值' : 'clear overrides and restore defaults'),
+    '  dsh-stream-agent task [list | show <id> | forget <id>] [--json]',
+    '  dsh-stream-agent memory [list [--all] | set <key> <text> [--pin] [--ttl 7d]] [--json]',
+    '  dsh-stream-agent memory [pin|unpin|archive|restore|forget] <key> | memory prune',
     '  dsh-stream-agent intents [--ack <sessionId>] ' + (zh ? 'F6 意图核对：列出"有意图无回执"（--ack 人工确认后闭合）' : 'F6 intent triage: list intents without receipts (--ack to close)'),
     '  dsh-stream-agent protocol [--level <full|lean|minimal>] [--sections plan=off,...]',
     '        ' + (zh ? '协议组装预览：逐段字符数 + 总量对比 full + 组装全文（--stats-only 只看数字）'
@@ -359,6 +363,7 @@ function main(argv                   )         {
   const once = args.includes('--once');
   const rest = args.filter((a) => a !== '--json' && a !== '--once');
   const command = rest[0] ?? 'bar';
+  if (command === 'task' || command === 'memory') return continuityCommand(resolveStateDir(), process.cwd(), rest, json);
   const state = loadState();
 
   switch (command) {

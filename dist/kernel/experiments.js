@@ -4,7 +4,7 @@
 
 const timerCommand = /(?:^|[;&|(\n])[ \t]*(?:do[ \t]+)?time[ \t]+/;
 const pythonCommand = /(?:^|[;&|(\n])[ \t]*(?:(?:\w+=\S+|time|env)[ \t]+)*(?:[^\s"'|;&]*[\\/])?(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?[ \t]+/i;
-const failed = /^(?:streambash:|Traceback \(most recent call last\):|\[(?:exit code: [1-9]|timed out|truncated))|cannot open for redirection/m;
+const failed = /^(?:streambash:|Traceback \(most recent call last\)|\[(?:exit code: [1-9]|timed out|truncated))|cannot open for redirection/m;
 
 export function shellTimings(command        , output        )                     {
   if (!timerCommand.test(command.slice(0, 32768))) return null;
@@ -39,11 +39,41 @@ export function isTimingProbe(command        , output        )          {
 }
 
 export class StepEvidence {
+  programResultChars = 0;
+  tableSource         ;
+  tableSave = false;
+  pwshQuoting = false;
+  shellTextMismatch = false;
+  processLoopId         ;
+           measuredCommands = new Set        ();
   timing                     = null;
   profile = false;
            keys = new Set        ();
+           programWrites = new Map                ();
+  programChanged = false;
 
-  add(command        , output        , key         )       {
+  result(key        , output        )       {
+    if (this.keys.size < 16 && !output.includes('[truncated')) this.keys.add(key);
+  }
+
+  // PTC descriptions vary across otherwise identical programs. Compare
+  // actual code and results. Never interpret source text as a measured time.
+  program(code        , output        , key        )       {
+    this.result(key, output);
+    if (/\btools\.(?:pwsh|bash|streambash)\s*\(/.test(code)) this.programTiming(code, output);
+  }
+
+  programTiming(code        , output        )          {
+    if (!/\d+\.\d+/.test(output.slice(0, 8192)) || failed.test(output)) return false;
+    const timer = /\b(?:perf_counter|process_time|monotonic|time\.time|performance\.now)\s*\(/g;
+    const detected = (/\bStopwatch\b/i.test(code) && /\.Elapsed(?:Milliseconds|Ticks)?\b/i.test(code)) ||
+      /\bMeasure-Command\b|\bpython\d*\s+-m\s+(?:cProfile|timeit)\b/i.test(code) ||
+      (timer.test(code) && timer.test(code));
+    this.profile ||= detected;
+    return detected;
+  }
+
+  add(command        , output        , key         )          {
     const next = shellTimings(command, output);
     if (next) {
       const first = this.timing;
@@ -53,8 +83,10 @@ export class StepEvidence {
         high: Math.max(first.high, next.high),
       };
     }
-    this.profile ||= isTimingProbe(command, output);
+    const profile = isTimingProbe(command, output);
+    this.profile ||= profile;
     if (key && this.keys.size < 16) this.keys.add(key);
+    return !!next || profile;
   }
 }
 
@@ -65,11 +97,14 @@ export class StepEvidence {
                    
                 
                              
+                   
+                                         
  
 
                       
                
                      
+                         
                          
                      
                  
@@ -81,13 +116,15 @@ export class TimingWindow {
   #reported = false;
   #afterChange = false;
 
-  observe(group                    , profile = false, reasoning = 0, changed = false)                {
+  observe(group                    , profile = false, reasoning = 0, changed = false, native = false)                {
+    // Never combine the old and revised program in one native reminder.
+    if (native && changed) this.#recent.length = 0;
     if (this.#reported && changed && !this.#afterChange) {
       this.#afterChange = true;
       this.#reported = false;
       this.#recent.length = 0;
     }
-    if (this.#reported) return null;
+    if (this.#reported || (native && changed)) return null;
     this.#recent.push({ group, profile, reasoning });
     if (this.#recent.length > 10) this.#recent.shift();
     if (!group && !profile) return null;
@@ -103,13 +140,14 @@ export class TimingWindow {
     this.#reported = true;
     const prefix = batches.length ? '本机计时 real ' + batches.slice(-3).map(g =>
       g.count === 1 ? g.low.toFixed(3) + 's' : g.count + ' 次 ' + g.low.toFixed(3) + '–' + g.high.toFixed(3) + 's'
-    ).join('、') + '。包含启动、I/O 和系统等待。' : '已有 ' + probes + ' 步局部计时，可能未覆盖冷启动和依赖导入。';
-    return prefix + '不同输入或负载下的秒数不能直接比较。若最坏规模的计算量和内存有余量，可沿用简洁实现；仅针对明确瓶颈调整。';
+    ).join('、') + '。包含启动、I/O 和系统等待。' : '已有 ' + probes + ' 步局部计时。';
+    return prefix + '本机负载会影响秒数。若无明确测时需求，可依据最坏规模的运算量和内存判断，保留已验证的实现。';
   }
 }
 
 export class ExperimentBook {
            #window = new TimingWindow();
+           #tested = new Map                ();
            #recent               = [];
            #matches = new Map                  ();
   #epoch = 0;
@@ -119,6 +157,42 @@ export class ExperimentBook {
   #noted = false;
   #recorded = 0;
 
+  // Retain only the workspace names of recently written timer scripts.
+  // A write or an arbitrary numeric value alone is not a measurement.
+           #timerScripts = new Set        ();
+  noteScript(path        , content         )       {
+    // The host may report an edited file as an absolute path. Forget any
+    // matching short name conservatively, but never learn a new alias from it.
+    const leaf = path.split(/[\\/]/).at(-1)?.toLowerCase();
+    for (const known of this.#timerScripts) if (known.toLowerCase() === leaf) this.#timerScripts.delete(known);
+    if (!/^[\w.-]{1,160}\.py$/.test(path) || !content) return;
+    const timer = /\b(?:perf_counter|process_time|monotonic|time\.time)(?:_ns)?\s*\(/g;
+    if (!timer.test(content) || !timer.test(content)) return;
+    this.#timerScripts.add(path);
+    if (this.#timerScripts.size > 16) this.#timerScripts.delete(this.#timerScripts.values().next().value );
+  }
+
+  invalidateScripts()       { this.#timerScripts.clear(); }
+
+  executedScript(command        , output        )          {
+    if (!this.#timerScripts.size || failed.test(output) || !/\d+\.\d+/.test(output.slice(0,8192))) return false;
+    // Accept only a direct invocation or the Windows stdin-redirection
+    // wrapper. Never run or expand command text. Exclude chained commands.
+    const text = command.trim();
+    const wrapped = /^cmd(?:\.exe)?(?:\s+\/(?:d|s))*\s+\/c\s+(?:"([^"]+)"|'([^']+)'|([^"']+))$/i.exec(text);
+    const cmd = wrapped?.[1] ?? wrapped?.[2] ?? wrapped?.[3] ?? text;
+    if (/[&|;\r\n`]/.test(cmd)) return false;
+    const match = /^(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:\.[\\/])?([\w.-]+\.py)(?=[\s<>]|$)/i.exec(cmd);
+    return !!match && this.#timerScripts.has(match[1] );
+  }
+
+  scriptMeasurement(code        , output        )          {
+    if (!this.#timerScripts.size || failed.test(output) || !/\d+\.\d+/.test(output.slice(0,8192)) ||
+        !/\btools\.(?:streambash|bash|pwsh)\s*\(/.test(code) || /\b(?:workdir|cwd)["']?\s*:/.test(code)) return false;
+    const match = /\bcommand["']?\s*:\s*["'](?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\s+(?:\.\/)?([\w.-]+\.py)(?=["'\s])/.exec(code);
+    return !!match && this.#timerScripts.has(match[1] );
+  }
+
   observe(sample        ) {
     const { timing, profile, reasoning, changed, keys } = sample;
     const step = sample.step ?? this.#steps + 1;
@@ -126,6 +200,7 @@ export class ExperimentBook {
     if (changed) {
       this.#epoch++;
       this.#matches.clear();
+      this.#tested.clear();
     }
     let repeatedFrom                    ;
     let triple                      ;
@@ -140,16 +215,37 @@ export class ExperimentBook {
         if (this.#matches.size > 64) this.#matches.delete(this.#matches.keys().next().value );
       }
     }
+    // Match invocations independently of noisy numeric output. Identical
+    // command text never implies equal inputs or interchangeable timings.
+    let sameCommandAt                    ;
+    if (!changed && sample.measuredCommands && (timing || profile)) {
+      for (const key of sample.measuredCommands) {
+        const prior = this.#tested.get(key);
+        if (prior && prior < step && step - prior < 10) sameCommandAt = Math.max(sameCommandAt ?? 0, prior);
+        this.#tested.delete(key);
+        this.#tested.set(key, step);
+        if (this.#tested.size > 32) this.#tested.delete(this.#tested.keys().next().value );
+      }
+    }
     if (timing || profile) this.#timed++;
     if (repeatedFrom) this.#repeats++;
     if (timing || profile || repeatedFrom) {
       this.#recorded++;
       this.#recent.push({ step, writeEpoch: this.#epoch, reasoningChars: reasoning,
         ...(timing ? { wall: { ...timing } } : {}), ...(profile ? { profile: true } : {}),
-        ...(repeatedFrom ? { repeatedFrom } : {}) });
+        ...(sameCommandAt ? { sameCommandAt } : {}), ...(repeatedFrom ? { repeatedFrom } : {}) });
       if (this.#recent.length > 24) this.#recent.shift();
     }
-    const text = this.#window.observe(timing, profile, reasoning, changed);
+    const text = this.#window.observe(timing, profile, reasoning, changed, sample.native);
+    if (text && sample.native) {
+      const recent = this.#recent.filter(row => row.writeEpoch === this.#epoch && row.step > step-10 && (row.profile || row.wall));
+      const at = recent.slice(-3).map(r => r.step).join(', ');
+      const evidence = sameCommandAt ? 'The timing command was also run in step ' + sameCommandAt + '.'
+        : 'Local timing steps: ' + at + '.';
+      const tip = this.#epoch ? 'Host wall times vary with scheduling, I/O and startup. Focus changes on demonstrated complexity or correctness issues. Compare equivalent inputs if benchmarks are requested.'
+        : 'A local microbenchmark cannot predict target runtime. Prefer a scalable implementation and small in-process checks unless asked to benchmark.';
+      return { note:'repeated-timing-context', text:evidence + ' ' + tip };
+    }
     if (text) return { note: 'repeated-timing-context', text };
     if (triple && !this.#noted) {
       this.#noted = true;

@@ -89,6 +89,9 @@ export class StepFeedback {
     this.#appendDiagnostics(batch, issues);
     this.#observations.append(batch);
     this.#appendDirectResults(batch);
+    const probes = this.#deps.frame.streamResults;
+    const result = probes?.size ? probes.feedback(dispatch.commands) : '';
+    if (result) batch.blocks.push({ role: 'user', content: result });
     this.#appendContext(batch);
     batch.stage(() => {
       dispatch.commitFeedback();
@@ -101,7 +104,7 @@ export class StepFeedback {
     const { memory, frame, dispatch, delivery } = this.#deps;
     const { blocks, stage } = batch;
     for (const issue of issues) {
-      if (!frame.functionStep?.take(issue.cmdId, issue.reason))
+      if (!frame.streamResults?.take(issue.cmdId, issue.reason) && !frame.functionStep?.take(issue.cmdId, issue.reason))
         blocks.push({
           role: 'user',
           content: `[tf-stream:error id=${issue.cmdId} cmd=${issue.name}${issue.target ? ` target=${issue.target}` : ''}] ${issue.reason}\n建议：${issue.suggestion}`,

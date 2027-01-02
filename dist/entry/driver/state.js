@@ -1,10 +1,13 @@
+                                                           
                                                              
                                                                                 
 import { createCompactionFeedback,                              } from '../../kernel/governor.js';
+import { NativeResultPages } from '../native-result-pages.js';
 import { StepEvidence } from '../../kernel/experiments.js';
                                                                              
 import { CommandQueue } from '../command-queue.js';
 import { GovernanceState } from '../compaction-runtime.js';
+                                                             
                                                              
 import { NativeFeedback } from '../native-feedback.js';
                                                         
@@ -25,6 +28,7 @@ export class TaskState {
    * 键 = 内容指纹（不含句柄/命令身份）；值 = 首发请求号 + 句柄 + 规模，用于指针文案。
    * 失效面：任务边界、压缩换基、段边界丢弃（被丢块已离开上下文，内容不再"在上文里"）。
    */
+           nativePages = new NativeResultPages();
   deliveredContentSeen = new Map                                                                           ();
   /** 本任务请求数（控制栏"本任务 N"；pushUserTask 清零）。 */
   taskRequestCount = 0;
@@ -123,6 +127,7 @@ export class TaskState {
     this.batchFingerprints.clear();
     this.batchDedupIndex.clear();
     this.deliveredContentSeen.clear();
+    this.nativePages.clear();
     this.toolIndexRevealed.clear();
     this.activeSteerBlocks.clear();
     this.strayCloseCounts.clear();
@@ -214,11 +219,16 @@ export class StepState {
     this.evidence = new StepEvidence();
     this.stepNatives = [];
     this.functionStep = undefined;
+    this.probes = undefined;
+    this.shell = undefined;
     this.stepRejected.clear();
   }
 
   lastCommand                ;
   functionStep                 ;
+  probes               ;
+  shell              ;
+  get streamResults() { return this.shell ?? this.probes; }
   /** 当前流内命令序号（隐式写序：后续命令等待先闭合的同流 tf-write —— 上游 ThinkFlow 语义） */
   streamSeqCounter = 0;
   /** Only the current response can explicitly end a step. */

@@ -13,6 +13,8 @@ import type { SurfacePolicy, SurfaceProfile } from './tool-surface.ts';
 // ⑤ apply —— Cordis 函数插件入口（生产 preset 挂载；F1 路线接管）
 // ---------------------------------------------------------------------------
 export interface LoopEntryConfig {
+  /** Local task checkpoints, explicit project memory and tracked file changes. */
+  continuity?: boolean;
   dependencyRecall?: boolean;
   /** P0-3：只读工具的并发安全标记（默认开）。宿主调度器只认 `isConcurrencySafe === true`，
    *  而 dsh-tool-fs-search 未声明 → glob/grep 名义并行、实际串行。这里在调度决策点补标记；
@@ -297,6 +299,12 @@ export interface LoopEntryConfig {
   nativeTools?: boolean;
   /** A mode function transport. Auto for DeepSeek V4, false for text protocol only. */
   functionTools?: boolean;
+  /** Opt-in, scoped desktop PTC only. true enables explicit directives. 'adaptive' enables listing. 'native' uses only validated SDK lookups. */
+  streamProbes?: boolean | 'adaptive' | 'native';
+  /** Experimental PTC-only transport. Only explicit streaming StreamBash actions can run. */
+  streamBashOnly?: boolean;
+  /** Offer the Standard file/shell schemas over a scoped native PTC step. */
+  programShortcuts?: boolean;
   /** v0.4.0 tf-call 通用调用通道（默认 true） */
   callCommand?: boolean;
   /** v0.4.0 toolSet 准入收紧（R5：beta 默认 false；P6 复跑后再默认开） */

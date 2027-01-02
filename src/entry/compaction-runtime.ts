@@ -8,7 +8,7 @@
 // 不做本次压缩；绝不"压了但没备份"。
 
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import {
@@ -597,23 +597,69 @@ export function archiveHistoryDocument(
   return { handle, tool: family ? `tf-${family}` : 'archive', target: parsed?.key ?? '', text: content, turn };
 }
 
-/** Load only completed, intact checkpoints in the current session's archive namespace. */
-export function recoverSessionHistory(projectDir: string, dir: string, sessionId: string): HistoryDoc[] {
-  try {
+function archiveStamp(file: string): string {
+  const stat = lstatSync(file, { bigint: true });
+  if (!stat.isFile()) throw new Error('归档不是普通文件');
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+}
+
+type CachedArchive = { version: string; docs: HistoryDoc[]; partial?: boolean };
+
+/** Reconcile the current session on demand. Only previously verified immutable
+ * files can be reused. No second, unsanitized on-disk copy of a conversation. */
+export class SessionArchiveReader {
+  #cache = new Map<string, CachedArchive>();
+  #decoded = 0;
+  get decodedFiles() { return this.#decoded; }
+
+  read(projectDir: string, dir: string, sessionId: string): HistoryDoc[] {
     const docs = new Map<string, HistoryDoc>();
-    for (const checkpoint of completedArchives(projectDir, dir, sessionId)) {
-      const entries = completedArchiveEntries(projectDir, checkpoint);
-      for (const entry of entries.reverse()) {
-        const doc = archiveHistoryDocument(entry.content, checkpoint.turn, checkpoint.archivePath, entry.index);
-        if (doc !== null && !docs.has(doc.handle)) docs.set(doc.handle, doc);
-        if (docs.size >= 512) break;
+    const next = new Map<string, CachedArchive>();
+    let remaining = 512;
+    try {
+      for (const checkpoint of completedArchives(projectDir, dir, sessionId)) {
+        try {
+          const path = resolve(projectDir, checkpoint.archivePath);
+          const stamp = archiveStamp(path);
+          const version = JSON.stringify([sessionId, checkpoint, stamp]);
+          let cached = this.#cache.get(path);
+          // A window can end inside an archive. Reuse its prefix until a
+          // rotation or overlapping handle makes older rows visible again.
+          const needsOlder = cached?.partial &&
+            docs.size + cached.docs.filter(doc => !docs.has(doc.handle)).length < 512;
+          if (cached?.version !== version || needsOlder) {
+            const entries = completedArchiveEntries(projectDir, checkpoint);
+            this.#decoded++;
+            if (!entries.length || archiveStamp(path) !== stamp) continue;
+            const members = new Map<string, HistoryDoc>();
+            for (const entry of entries.reverse()) {
+              const doc = archiveHistoryDocument(entry.content, checkpoint.turn, checkpoint.archivePath, entry.index);
+              if (doc && !members.has(doc.handle)) members.set(doc.handle, doc);
+              if (members.size === 512) break;
+            }
+            cached = { version, docs: [...members.values()] };
+          }
+          if (remaining > 0) {
+            const keep = cached.docs.length <= remaining ? cached
+              : { version, docs: cached.docs.slice(0, remaining), partial: true };
+            next.set(path, keep);
+            remaining -= keep.docs.length;
+          }
+          for (const doc of cached.docs) {
+            if (!docs.has(doc.handle)) docs.set(doc.handle, doc);
+            if (docs.size === 512) break;
+          }
+          if (docs.size === 512) break;
+        } catch { /* An archive can disappear while a different process rotates it. */ }
       }
-      if (docs.size >= 512) break;
-    }
+    } catch { /* A missing archive directory is an empty index. */ }
+    this.#cache = next;
     return [...docs.values()].reverse();
-  } catch {
-    return [];
   }
+}
+
+export function recoverSessionHistory(projectDir: string, dir: string, sessionId: string): HistoryDoc[] {
+  return new SessionArchiveReader().read(projectDir, dir, sessionId);
 }
 
 // Discover a resumable archive without reading the full conversation or building
@@ -642,13 +688,19 @@ function completedArchives(projectDir: string, dir: string, sessionId: string): 
 
 function completedArchive(projectDir: string, dir: string, sessionId: string, name: string): CompactionCheckpointRecord | null {
   if (!checkpointNameMatches(name, sessionId)) return null;
+  try {
+    const file = safeArchiveDir(projectDir, join(dir, name));
+    const info = lstatSync(file);
+    if (!info.isFile() || info.size > 131072) return null;
+  } catch { return null; }
   const { record } = readCompactionCheckpointFile(projectDir, join(dir, name));
   if (record === null || record.processed !== record.total) return null;
   if (record.archiveNamespace !== undefined && record.archiveNamespace !== archiveNamespace(sessionId)) return null;
   const expectedPath = resolve(projectDir, dir, name.replace(/\.checkpoint\.json$/, '.jsonl'));
   if (resolve(projectDir, record.archivePath) !== expectedPath) return null;
   try {
-    if (name.startsWith(`${archiveNamespace(sessionId)}-t`) && statSync(expectedPath).size !== record.offset) return null;
+    const info = lstatSync(expectedPath);
+    if (!info.isFile() || (name.startsWith(`${archiveNamespace(sessionId)}-t`) && info.size !== record.offset)) return null;
   } catch { return null; }
   return record;
 }

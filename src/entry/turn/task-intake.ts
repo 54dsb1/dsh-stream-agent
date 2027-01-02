@@ -43,6 +43,7 @@ export class TaskIntake {
     settings.peek.invalidate();
 
     timeline.segmentKeepFrom = settings.renderer.appendBlockCount;
+    env.ports.continuity?.prepare(env.turnNumber + 1, text);
     const taskMedia = extractUserMessageContent((message as { content?: unknown } | undefined)?.content).media;
     // DSH admits an empty, identified message for retrying the previous
     // request. Keep the durable marker out of the model's text input.

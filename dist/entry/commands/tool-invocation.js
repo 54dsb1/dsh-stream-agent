@@ -80,7 +80,7 @@ export class ToolInvoker {
     const { journal, settings } = this.#deps;
     const { cmd } = rec;
     const toolName = cmd.attrs['name'] ?? '';
-    let nameError = settings.surface.validateCallName(toolName);
+    let nameError = settings.program && toolName === 'run_code' ? null : settings.surface.validateCallName(toolName);
     // 0.6.2：宿主没有 delete_file/move_file 时给出本插件原语，而不是只说 unknown-tool。
     const alias = TOOL_NAME_ALIASES[toolName.toLowerCase()];
     if (nameError !== null && alias !== undefined) nameError = `${nameError}；改用 ${alias}`;
@@ -198,7 +198,9 @@ export class ToolInvoker {
       let errorDetail                    ;
       let aborted = false;
       try {
-        const results = await executeHostCalls(this.#deps, turn, step, [attemptAd], { kind: 'single' });
+        const fileChecked = ['tf-write', 'tf-edit', 'tf-append'].includes(cmd.name) &&
+          mapped.arguments.file_path === cmd.attrs.path && attempt === 0;
+        const results = await executeHostCalls(this.#deps, turn, step, [attemptAd], { kind: 'single', fileChecked });
         reply = results.get(id);
       } catch (error) {
         aborted = isAbortError(error);

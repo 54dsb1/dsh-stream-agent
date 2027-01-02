@@ -1,3 +1,4 @@
+import { hasShellBinding } from './stream-shell.js';
 import { PrefixBrokenError, renderHash,                    } from '../../kernel/render.js';
                                                                         
                                                                       
@@ -11,7 +12,9 @@ import { nextDriverSeq,                    } from '../driver/journal.js';
                                                                      
                                                                       
 import { estimatePromptTokens } from '../request-messages.js';
+import { remainingContext, selectBackground } from '../context/on-demand.js';
                                                                                           
+import { extractUserMessageContent } from '../session-events.js';
 import { isContextOverflowFinish } from '../stream-recovery.js';
                                                            
 import { degradedLine } from '../tool-surface.js';
@@ -54,16 +57,39 @@ export class RequestPipeline {
   async prepare(turn        , step        )                       {
     const { env, settings, compactor, archiveIndex, hints } = this.#deps;
     const start = performance.now();
+    const messages = env.inbox?.takeClaimed() ?? [];
     await this.#resolveSurface();
+    if (env.ports.programStep && (settings.program || settings.currentSurface?.names.includes('run_code'))) {
+      try {
+        const { provider, model, reasoningEffort } = settings.values;
+        const program = await env.ports.programStep(env.agentRef, env.commandSignal(),
+          { provider, model, reasoningEffort }, { turn, step, messages });
+        settings.setProgram(program);
+        for (const addition of program?.additions ?? []) {
+          const { text, media } = extractUserMessageContent(addition.content);
+          settings.renderer.appendHistory({ role: 'user', content: text, ...(media.length ? { media } : {}) });
+        }
+      } catch (error) {
+        if (env.aborted) return { kind: 'stop', reason: { kind: 'aborted' } };
+        this.#deps.journal.warn('DSH 智能体预设解析失败', error);
+        return this.#blocked(turn, step, 'DSH 智能体步骤未能进入，请检查当前预设及运行日志。');
+      }
+    }
+    if (settings.shellMarker && !hasShellBinding(settings.program)) {
+      return this.#blocked(turn, step, '仅 StreamBash 模式需要 DSH 智能体和当前会话授权的 StreamBash。未发送模型请求。');
+    }
     env.diagnostics.surface(performance.now() - start);
     if (env.aborted) return { kind: 'stop', reason: { kind: 'aborted' } };
     if (step === 1) {
-      const firstHint = hints.toolsHint();
+      const firstHint = settings.program ? null : hints.toolsHint();
       if (firstHint !== null) settings.renderer.appendHistory({ role: 'user', content: firstHint });
+    } else {
+      env.ports.continuity?.scan();
     }
     if (settings.values.governance.enabled) await compactor.maybeCompactForInputBudget(turn, step - 1);
+    // Compaction may have evicted the last snapshot. Reconcile before render and wire accounting.
+    if (settings.program) settings.renderer.syncRuntimeContext(settings.program.context);
     archiveIndex.prepareFunctions();
-    if (step === 1) archiveIndex.appendFocusedHistory(turn);
     if (env.aborted) return { kind: 'stop', reason: { kind: 'aborted' } };
     return this.#render(turn, step);
   }
@@ -138,7 +164,7 @@ export class RequestPipeline {
     }
     let planTailLen = 0;
     let planApplied = false;
-    if (settings.values.assemblyPolicy === 'plan') {
+    if (!settings.program && settings.values.assemblyPolicy === 'plan') {
       const projection = assembly.projectAssembly(turn, step);
       if (projection.kind === 'budget') {
         return this.#blocked(turn, step, projection.detail);
@@ -160,12 +186,10 @@ export class RequestPipeline {
             Math.max(1, Math.min(timeline.lastRequest?.stableLen ?? messages.length - 1, messages.length - 1)),
           )
         : messages;
-    const wireEstimate = estimatePromptTokens(
-      wireNext,
-      planApplied && settings.values.nativeTools
-        ? JSON.stringify(timeline.lastPlan?.tools ?? []).length
-        : settings.toolChars(),
-    );
+    const toolChars = planApplied && settings.values.nativeTools
+      ? JSON.stringify(timeline.lastPlan?.tools ?? []).length
+      : settings.toolChars();
+    let wireEstimate = estimatePromptTokens(wireNext, toolChars);
     if (timeline.overflowRetryEstimate !== null && wireEstimate >= timeline.overflowRetryEstimate) {
       const detail = `上下文溢出后没有找到可发送的更小请求（上次估算 ${timeline.overflowRetryEstimate}，当前 ${wireEstimate} tokens）`;
       progressMeter.deliverFallbackFinal(turn, step, detail);
@@ -184,6 +208,21 @@ export class RequestPipeline {
         return { kind: 'retry' };
       }
       return this.#prefixFailure(turn, step, wire.detail);
+    }
+    // The stable prefix has been verified. Select only supplementary data
+    // that fits, after tool and user messages, without growing that prefix.
+    const { env, archiveIndex } = this.#deps;
+    if (env.ports.continuity || (step === 1 && settings.values.governance.history)) {
+      const budget = remainingContext(settings, wireEstimate, timeline.overflowRetryEstimate);
+      const extra = selectBackground(budget, env.ports.continuity, archiveIndex, turn, step);
+      if (extra.messages.length) {
+        messages = messages.concat(extra.messages);
+        planTailLen += extra.messages.length;
+        wireEstimate = estimatePromptTokens(messages, toolChars);
+        journal.write('plugin:tf-agent/context', {
+          event: 'context-selected', turn, step, sources: extra.sources, reservedTokens: extra.reservedTokens,
+        });
+      }
     }
     const record = this.#startRequest(turn, step, messages, wireEstimate, planApplied ? planTailLen : null);
     return { kind: 'ready', messages, record };

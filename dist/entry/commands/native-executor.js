@@ -55,6 +55,7 @@ export class NativeExecutor {
         isError: !reply || reply.result.isError === true,
       };
       this.#track(item);
+      env.ports.continuity?.native(item.name, !item.isError);
       return this.#feedback(item);
     });
     counters.injectedChars += blocks.reduce((n, b) => n + b.content.length, 0);

@@ -5,6 +5,13 @@ import { debugTrace, extractUserMessageContent } from './session-events.js';
 import { AgentModel } from './session/agent-model.js';
 import { AgentInbox,                                     } from './session/agent-inbox.js';
 
+// Only a host replacement/projection changes this generation. A normal
+// append must not invalidate in-flight tool results or rehydrate old prompts.
+function projectionVersion(session         )                     {
+  const host = session                                                                                      ;
+  return typeof host?.deriveMessages === 'function' ? host.surface?.contentGeneration : undefined;
+}
+
                
                                          
                                                                                                  
@@ -20,7 +27,7 @@ import { AgentInbox,                                     } from './session/agent
                                                          
                                                                       
                                                                                  
-                                                                   
+                                                           
                                                                        
                                                                  
                 
@@ -83,7 +90,7 @@ export class StreamLoopAgent {
       selection => this.#driver.applySelection({ ...selection, reasoningEffort: selection.reasoningEffort }),
       selection => this.#appendSessionEvent('model/selection', selection),
     );
-    if (seed.length) this.#driver.restoreContext?.(seed);
+    if (seed.length) this.#driver.restoreContext?.(seed, this.session);
     this.inbox = new AgentInbox(
       splice => this.#appendSessionEvent('agent/inbox/spliced', splice),
       message => this.#appendSessionEvent('user/message', message, { surfaceOp: 'append' }),
@@ -163,6 +170,7 @@ export class StreamLoopAgent {
   )             {
     if (this.#disposed) throw new Error(`agent "${this.id}" disposed`);
     if (this.#activity) throw new Error(`agent "${this.id}" already has active work`);
+    const generation = projectionVersion(this.session);
     const abort = new AbortController();
     const signal = external === undefined ? abort.signal : AbortSignal.any([abort.signal, external]);
     const done = Promise.withResolvers      ();
@@ -172,6 +180,13 @@ export class StreamLoopAgent {
       try {
         return await operation(signal, ...args);
       } finally {
+        try {
+          if (!this.#disposed && generation !== undefined && projectionVersion(this.session) !== generation) {
+            this.#driver.refreshConversation(this.session);
+          }
+        } catch {
+          this.#warning('宿主维护后无法刷新可见对话，请重新打开会话');
+        }
         this.#setActivity(undefined);
         if (maintenance.wakeRequested && signal.reason?.kind !== 'disposed') this.wake();
         done.resolve();

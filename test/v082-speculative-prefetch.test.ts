@@ -35,6 +35,7 @@ async function* toAsync(source: Iterable<Chunk> | AsyncIterable<Chunk>): AsyncGe
 interface LedgerRecord { type: string; data: unknown }
 
 interface Harness {
+  root: string;
   driver: SingleStreamDriver;
   prompts: string[];
   ledger: LedgerRecord[];
@@ -104,7 +105,7 @@ function makeHarness(opts: { task: string; script: Script; files: Record<string,
   });
   driver.attachLedger({ record: (type, data) => ledger.push({ type: type as string, data }) });
   driver.pushUserTask(opts.task);
-  return { driver, prompts, ledger, executedReads, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+  return { root, driver, prompts, ledger, executedReads, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 const FILES = {
@@ -127,6 +128,36 @@ const MISS_SCRIPT: Script = (call) => {
 };
 
 describe('P7a 投机预取：验收（默认关闭的实验特性）', () => {
+
+  it('投影请求不能被整文件预取替换', async () => {
+    const h = makeHarness({
+      task: '读 index 和 helper 的首行',
+      script: call => call === 1 ? say('<tf-read path="src/helper.ts" head="1" id="r2"/>') : HIT_SCRIPT(call),
+      files: FILES, config: { speculativePrefetch: { enabled: true }, projection: { enabled: true } },
+    });
+    try {
+      await h.driver.runTurn();
+      assert.deepEqual(h.executedReads, ['src/index.ts', 'src/helper.ts']);
+      assert.match(h.prompts[2]!, /HELPER-LINE-1/);
+      assert.doesNotMatch(h.prompts[2]!, /HELPER-LINE-2/);
+    } finally { h.cleanup(); }
+  });
+
+  it('外部修改预取文件后，丢弃缓存并由宿主读取新版本', async () => {
+    const h: Harness = makeHarness({
+      task: '读 index 和 helper',
+      script(call) {
+        if (call === 1) writeFileSync(join(h.root, 'src/helper.ts'), 'NEW-EXTERNAL-CONTENT');
+        return HIT_SCRIPT(call);
+      },
+      files: FILES, config: { speculativePrefetch: { enabled: true } },
+    });
+    try {
+      await h.driver.runTurn();
+      assert.deepEqual(h.executedReads, ['src/index.ts', 'src/helper.ts']);
+      assert.match(h.prompts[2]!, /NEW-EXTERNAL-CONTENT/);
+    } finally { h.cleanup(); }
+  });
 
   it('A1. 开启 + 门控命中：声明的读取被预取——省一次宿主工具执行；对照组（关）同读取必须走 executeTools', async () => {
     const on = makeHarness({

@@ -135,11 +135,9 @@ export class InternalCommands {
   #readHistory(rec               , handle        )       {
     const { env, settings, journal, archiveIndex } = this.#deps;
     const { cmd } = rec;
-    const doc =
-      archiveIndex.historyDocs.find(d => d.handle === handle) ??
-      (env.sessionId !== undefined && settings.values.governance.wal
-        ? recoverHistoryDocument(env.files.root, settings.values.governance.archiveDir, env.sessionId, handle)
-        : null);
+    const doc = env.sessionId && settings.values.governance.wal
+      ? recoverHistoryDocument(env.files.root, settings.values.governance.archiveDir, env.sessionId, handle)
+      : archiveIndex.historyDocs.find(d => d.handle === handle) ?? null;
     if (doc === null) {
       rec.status = 'failed';
       rec.detail = `unknown-history-handle:${handle}（已归档 ${archiveIndex.historyDocs.length} 条；先用 queries 检索）`;

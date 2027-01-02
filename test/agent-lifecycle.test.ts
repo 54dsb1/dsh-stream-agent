@@ -8,7 +8,7 @@ import {
   type StreamAgentFactoryDeps,
 } from '../src/entry/agent-factory.ts';
 import { SingleStreamDriver } from '../src/entry/single-stream-driver.ts';
-import { retireLegacySessions } from '../src/entry/session/legacy-sessions.ts';
+import { agentScopeState, retireLegacySessions } from '../src/entry/session/legacy-sessions.ts';
 
 function driver(onDispose?: () => void) {
   return new SingleStreamDriver(
@@ -30,6 +30,15 @@ function harness(parts: Partial<StreamAgentFactoryDeps>) {
     ...parts,
   });
 }
+
+test('Cordis scope lifetime distinguishes disposal in progress from a dead agent', () => {
+  const agent = (fiber: object) => ({ ctx: { fiber } });
+  assert.equal(agentScopeState(agent({ isDisposed: true, isLive: true })), 'active');
+  assert.equal(agentScopeState(agent({ isDisposed: true, isLive: false })), 'inactive');
+  assert.equal(agentScopeState(agent({ assertLive() { throw Object.assign(new Error(), { code: 'NOT_LIVE' }); } })), 'inactive');
+  assert.equal(agentScopeState(agent({ assertLive() { throw new Error('other'); } })), 'unknown');
+  assert.equal(agentScopeState(agent({ assertActive() {} })), 'active');
+});
 
 test('legacy cleanup waits for maintenance acquired during the persistence flush', async () => {
   const session = { id: 'legacy', seq: 1, data: { handle: {} } };

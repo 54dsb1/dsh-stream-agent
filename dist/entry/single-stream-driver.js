@@ -1,3 +1,4 @@
+import { conversationHistory } from './session-events.js';
                                                              
                                                             
                                                           
@@ -140,6 +141,7 @@ export class SingleStreamDriver {
     });
     const steps = new StepRunner({
       ...session,
+      frame,
       round,
       counters,
       dispatch,
@@ -336,8 +338,34 @@ export class SingleStreamDriver {
     return this.#env.dispose();
   }
 
-  restoreContext(seed                    )       {
+  #restoredConversation = false;
+
+  restoreContext(seed                    , session          )       {
     this.#reporter.restoreContext(seed);
+    if (!seed.length || !session || this.#restoredConversation || this.#settings.renderer.appendBlockCount) return;
+    // Restore only in the new driver's renderer. Never append to the host
+    // log, enqueue an old task or execute a tool while opening a session.
+    let history;
+    try {
+      history = conversationHistory(session);
+    } catch {
+      // A projection failure must not prevent the user from opening the log.
+      this.#journal.warn('无法读取宿主当前可见的历史消息，保留原会话记录');
+      return;
+    }
+    if (!history.length) return;
+    for (const message of history) this.#settings.renderer.appendHistory(message);
+    this.#restoredConversation = true;
+    this.#env.ports.continuity?.restoredConversation?.();
+  }
+
+  // Host maintenance runs while the driver is idle. Project before dropping
+  // anything so a failed host read leaves the previous renderer intact.
+  refreshConversation(session         )       {
+    const history = conversationHistory(session);
+    this.#runner.replaceHistory(history);
+    this.#restoredConversation = true;
+    this.#env.ports.continuity?.restoredConversation?.();
   }
 
   runtimeStatus() {

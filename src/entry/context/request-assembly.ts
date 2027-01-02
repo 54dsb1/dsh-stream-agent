@@ -62,7 +62,9 @@ export class RequestAssembly {
       settings.values.reasoningStrategy === 'provider-required',
       contentTokenWeight,
     );
-    settings.renderer.appendHistory(block);
+    // An invalid batch has no faithful native replay. Keep only the redacted
+    // read receipts, without any provider state or synthetic assistant turn.
+    settings.renderer.appendHistory(frame.invalidInvoke ? { role: 'user', content: block.content } : block);
     journal.write('plugin:tf-agent/note', { note: 'function-results', turn, step, count: results.length, failed });
     frame.functionStep = undefined;
   }
